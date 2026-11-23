@@ -228,6 +228,8 @@ export class Projection {
         })
         break
       }
+      case "branch-default":
+        break
       case "branch-end": {
         const ancestor = content.ancestor
         this.push({
