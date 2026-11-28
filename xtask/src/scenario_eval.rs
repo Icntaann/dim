@@ -412,7 +412,7 @@ fn judge_phase_budget(given_ms: Option<u64>) -> Duration {
     given_ms.map_or(JUDGE_PHASE_BUDGET, Duration::from_millis)
 }
 
-const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed; every other field of the request appears in full only when it changed, and otherwise reads {\"unchanged\": true}. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed; every other field of the request appears in full only when it changed against the request it is rendered against (that line's previous request, or the previous request in the view when the line has none), and otherwise reads {\"unchanged\": true}. A prompt/changed or context/configured event's field likewise appears in full only when it changed against the previous event of the same type and name, and otherwise reads {\"unchanged\": true}. Nothing is dropped: a field that reads {\"unchanged\": true} repeats the value of the field it was rendered against. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
 
 /// The message that asks the judge again, `{what}` saying why its last answer
 /// could not be used.
@@ -8862,9 +8862,14 @@ async fn idle(
 /// The export as the judge reads it (issue #635): every line in order, with
 /// each request-bearing event's request rendered against the previous request
 /// of the same line, so a run does not carry a request's unchanged history
-/// once per model call. A request's consecutive `step/thinking` deltas render
-/// as one line with their text joined, because a delta line carries mostly an
-/// id and field names and the judge reads the run as a whole (issue #2139).
+/// once per model call. A line's first request has no previous request of its
+/// own, so its other fields are rendered against the previous request in the
+/// view, and `prompt/changed` and `context/configured` data are rendered
+/// against the previous event of their own kind in the same way, so a branch
+/// that repeats the fixed parts of the run does not carry them again (issue
+/// #2257). A request's consecutive `step/thinking` deltas render as one line
+/// with their text joined, because a delta line carries mostly an id and field
+/// names and the judge reads the run as a whole (issue #2139).
 fn judge_view(export: &str) -> String {
     /// A request's open `step/thinking` line and its deltas' text so far.
     struct Thinking {
@@ -8883,6 +8888,9 @@ fn judge_view(export: &str) -> String {
     };
     let mut view = String::new();
     let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+    let mut nearest_request: Option<Value> = None;
+    let mut previous_prompt_changed: Option<Value> = None;
+    let mut previous_context_configured: Option<Value> = None;
     let mut thinking: Option<Thinking> = None;
     for raw in export.lines() {
         let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
@@ -8894,8 +8902,24 @@ fn judge_view(export: &str) -> String {
         if line["event"]["data"]["request"].is_object() {
             let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
             let request = line["event"]["data"]["request"].clone();
-            line["event"]["data"]["request"] = rendered_request(&request, previous.get(&branch));
+            line["event"]["data"]["request"] =
+                rendered_request(&request, previous.get(&branch), nearest_request.as_ref());
+            nearest_request = Some(request.clone());
             previous.insert(branch, request);
+        } else if line["event"]["type"] == "prompt"
+            && line["event"]["name"] == "changed"
+            && line["event"]["data"].is_object()
+        {
+            let data = line["event"]["data"].clone();
+            line["event"]["data"] = rendered_data(&data, previous_prompt_changed.as_ref());
+            previous_prompt_changed = Some(data);
+        } else if line["event"]["type"] == "context"
+            && line["event"]["name"] == "configured"
+            && line["event"]["data"].is_object()
+        {
+            let data = line["event"]["data"].clone();
+            line["event"]["data"] = rendered_data(&data, previous_context_configured.as_ref());
+            previous_context_configured = Some(data);
         }
         let Some(key) = thinking_key(&line) else {
             flush(&mut view, &mut thinking);
@@ -8946,12 +8970,19 @@ fn thinking_key(line: &Value) -> Option<(String, String, String)> {
 /// itself so that nothing is dropped: the messages added since the line's
 /// previous request, when that request's messages are a prefix of this one's,
 /// or all of them otherwise; every other field in full when it differs from
-/// the previous request's, or a marker when it does not. Every request can be
-/// rebuilt from the view, whatever fields the request type gains later.
-fn rendered_request(request: &Value, previous: Option<&Value>) -> Value {
+/// the reference request's, or a marker when it does not. The reference is
+/// the line's previous request, or the previous request in the view when the
+/// line has none, so a line's first request does not carry the fixed parts
+/// again (issue #2257). Every request can be rebuilt from the view, whatever
+/// fields the request type gains later.
+fn rendered_request(
+    request: &Value,
+    line_previous: Option<&Value>,
+    nearest: Option<&Value>,
+) -> Value {
     let messages = request["messages"].as_array();
     let added = messages.and_then(|messages| {
-        let previous = previous?["messages"].as_array()?;
+        let previous = line_previous?["messages"].as_array()?;
         let added = messages.get(previous.len()..)?;
         messages[..previous.len()]
             .iter()
@@ -8972,6 +9003,28 @@ fn rendered_request(request: &Value, previous: Option<&Value>) -> Value {
             );
             continue;
         }
+        let reference = line_previous.or(nearest);
+        let unchanged = reference.is_some_and(|reference| reference.get(field) == Some(value));
+        rendered.insert(
+            field.clone(),
+            if unchanged {
+                json!({"unchanged": true})
+            } else {
+                value.clone()
+            },
+        );
+    }
+    Value::Object(rendered)
+}
+
+/// One `prompt/changed` or `context/configured` data object as [`judge_view`]
+/// renders it: every field in full when it differs from the previous event of
+/// the same kind's, or a marker when it does not, so a branch that repeats
+/// the run's fixed parts does not carry them again and nothing is dropped
+/// (issue #2257).
+fn rendered_data(data: &Value, previous: Option<&Value>) -> Value {
+    let mut rendered = serde_json::Map::new();
+    for (field, value) in data.as_object().into_iter().flatten() {
         let unchanged = previous.is_some_and(|previous| previous.get(field) == Some(value));
         rendered.insert(
             field.clone(),
@@ -14608,9 +14661,10 @@ mod tests {
     /// snapshot, request metadata and a field added after the renderer was
     /// written comes back whole, because the renderer starts from the request
     /// itself and replaces only what it renders. The view also says each
-    /// request's message count, and a branch's first request is given in full
-    /// against its own line's previous request, never another line's (issue
-    /// #635).
+    /// request's message count, and a branch's first request carries its
+    /// messages in full against its own line's previous request, never
+    /// another line's (issue #635), while its other fields render against the
+    /// previous request in the view (issue #2257).
     ///
     /// A dedicated test, because no flow produces these fields: both of the
     /// runner's flows serve a development model configuration, whose
@@ -14652,7 +14706,8 @@ mod tests {
             line("main", request(&["one"])),
             line("main", request(&["one", "two"])),
             // The other line's first request is the one `main` made last, so
-            // only the line it belongs to says it was given in full.
+            // only the line it belongs to gives its messages in full; its
+            // other fields fold against the previous request in the view.
             line("other", request(&["one", "two"])),
             r#"{"kind":"end","branches":2,"events":3}"#.to_owned(),
         ]
@@ -14735,13 +14790,301 @@ mod tests {
         );
     }
 
+    /// A branch that repeats the run's fixed parts does not carry them again
+    /// (issue #2257): the line's first request renders its other fields
+    /// against the previous request in the view, and `prompt/changed` and
+    /// `context/configured` render against the previous event of their own
+    /// kind. The messages of a first request are still given in full, the
+    /// first carrier of a kind is never folded, and two branches with the
+    /// same fixed parts fold into the same rendering.
+    #[test]
+    fn the_judge_view_folds_repeated_fixed_parts() {
+        let request = |branch_messages: &[&str]| {
+            json!({
+                "providerId": "p",
+                "modelId": "m",
+                "messages": branch_messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "tools": [{"name": "read"}],
+                "config": {"maxTokens": 8},
+                "metadata": {"sessionId": "s"},
+            })
+        };
+        let prompt_changed = |timeline: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "prompt", "name": "changed", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "reason": "initialize",
+                    "changes": [{"op": "set", "entry": {"source": "dim/base", "body": "BASE"}}],
+                    "inputs": [format!("input-{timeline}")],
+                }},
+            })
+            .to_string()
+        };
+        let configured = |timeline: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "context", "name": "configured", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "settings": {"tools": []},
+                    "system": "S",
+                    "system_source": "BASE",
+                }},
+            })
+            .to_string()
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            prompt_changed("main"),
+            configured("main"),
+            call("main", request(&["one"])),
+            call("main", request(&["one", "two"])),
+            prompt_changed("other"),
+            configured("other"),
+            call("other", request(&["one", "two", "three"])),
+            prompt_changed("third"),
+            configured("third"),
+            call("third", request(&["one", "two", "three"])),
+            r#"{"kind":"end","branches":3,"events":9}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let marker = json!({"unchanged": true});
+        // The first carrier of a kind is given in full.
+        assert_eq!(
+            lines[1]["event"]["data"]["changes"],
+            json!([{"op": "set", "entry": {"source": "dim/base", "body": "BASE"}}]),
+            "the first prompt/changed carries its changes: {}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2]["event"]["data"]["system"], "S",
+            "the first context/configured carries its system"
+        );
+        // The repeated fixed parts fold, the identity fields do not.
+        for index in [5, 8] {
+            assert_eq!(
+                lines[index]["event"]["data"]["changes"], marker,
+                "a repeated prompt/changed's changes fold: {}",
+                lines[index]
+            );
+            assert_ne!(
+                lines[index]["event"]["data"]["revision"], marker,
+                "the revision is the event's own: {}",
+                lines[index]
+            );
+        }
+        for index in [6, 9] {
+            for field in ["settings", "system", "system_source"] {
+                assert_eq!(
+                    lines[index]["event"]["data"][field], marker,
+                    "a repeated context/configured's {field} folds: {}",
+                    lines[index]
+                );
+            }
+        }
+        // The branches' first requests fold their fixed fields against the
+        // previous request in the view and keep their messages in full.
+        for index in [7, 10] {
+            let rendered = &lines[index]["event"]["data"]["request"];
+            for field in [
+                "providerId",
+                "modelId",
+                "system",
+                "tools",
+                "config",
+                "metadata",
+            ] {
+                assert_eq!(
+                    rendered[field], marker,
+                    "a first request's repeated {field} folds: {rendered}"
+                );
+            }
+            assert!(
+                rendered["messages"].is_array(),
+                "a first request's messages are given in full: {rendered}"
+            );
+        }
+        // Two branches with the same fixed parts fold into the same
+        // rendering.
+        assert_eq!(
+            lines[5]["event"]["data"]["changes"], lines[8]["event"]["data"]["changes"],
+            "the prompt/changed repetitions render alike"
+        );
+        assert_eq!(
+            lines[6]["event"]["data"]["system"], lines[9]["event"]["data"]["system"],
+            "the context/configured repetitions render alike"
+        );
+        assert_eq!(
+            lines[7]["event"]["data"]["request"], lines[10]["event"]["data"]["request"],
+            "the two first requests render alike"
+        );
+        // Nothing is dropped: everything rebuilds from the view alone.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            assert_eq!(
+                request, original["event"]["data"]["request"],
+                "the request at line {index} is rebuilt from the view"
+            );
+        }
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
+    /// A fixed part that differs is given in full, and only the fields that
+    /// repeat fold: the comparison is field by field and byte for byte, so a
+    /// branch with its own tools or prompt entries keeps them in the view
+    /// (issue #2257).
+    #[test]
+    fn the_judge_view_keeps_differing_fixed_parts_in_full() {
+        let request = |system: &str, tools: Value| {
+            json!({
+                "providerId": "p",
+                "modelId": "m",
+                "messages": [json!({"role": "user", "content": "one"})],
+                "system": system,
+                "tools": tools,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let prompt_changed = |timeline: &str, body: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "prompt", "name": "changed", "data": {
+                    "timeline": timeline,
+                    "changes": [{"op": "set", "entry": {"source": "dim/base", "body": body}}],
+                }},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            prompt_changed("main", "BASE"),
+            call("main", request("S", json!([{"name": "read"}]))),
+            prompt_changed("other", "OTHER BASE"),
+            call("other", request("S", json!([{"name": "write"}]))),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines[3]["event"]["data"]["changes"],
+            json!([{"op": "set", "entry": {"source": "dim/base", "body": "OTHER BASE"}}]),
+            "a differing prompt/changed carries its changes in full: {}",
+            lines[3]
+        );
+        let rendered = &lines[4]["event"]["data"]["request"];
+        assert_eq!(
+            rendered["tools"],
+            json!([{"name": "write"}]),
+            "differing tools are given in full: {rendered}"
+        );
+        assert_eq!(
+            rendered["system"],
+            json!({"unchanged": true}),
+            "the repeating system still folds: {rendered}"
+        );
+        let rebuilt = rebuilt_requests(&view);
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            assert_eq!(
+                request, original["event"]["data"]["request"],
+                "the request at line {index} is rebuilt from the view"
+            );
+        }
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
+    /// `assert_fixed_parts_rebuild` pairs the export with the view past a
+    /// merged run of `step/thinking` deltas (issue #2257): the view joins the
+    /// deltas into one line, so the fixed parts that follow them sit at
+    /// another position than in the export, and the pairing still rebuilds
+    /// every fixed part without dropping anything.
+    #[test]
+    fn the_fixed_parts_rebuild_pairs_past_merged_thinking() {
+        let configured = |timeline: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "context", "name": "configured", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "settings": {"tools": []},
+                    "system": "S",
+                    "system_source": "BASE",
+                }},
+            })
+            .to_string()
+        };
+        let thinking = |id: &str, sequence: u64, delta: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"id": id, "sequence": sequence, "type": "step", "name": "thinking",
+                          "data": {"turn_id": "t1", "request_id": "r1", "delta": delta}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            configured("main"),
+            thinking("e1", 1, "one "),
+            thinking("e2", 2, "two"),
+            configured("other"),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        assert_eq!(
+            export.lines().count() - view.lines().count(),
+            1,
+            "the merged thinking run shortens the view"
+        );
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
     /// The requests [`judge_view`] rendered, rebuilt from the view alone: the
     /// line each came from, and the request its export carried. A field
     /// rendered as `{"unchanged": true}` takes the previous request's value on
-    /// its line, `addedMessages` continues the previous request's list, and
-    /// the view's message count must be the rebuilt list's.
+    /// its line, or the previous rebuilt request's when the line has none,
+    /// `addedMessages` continues the previous request's list, and the view's
+    /// message count must be the rebuilt list's.
     fn rebuilt_requests(view: &str) -> Vec<(usize, Value)> {
         let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+        let mut nearest: Option<Value> = None;
         let mut rebuilt = Vec::new();
         for (index, raw) in view.lines().enumerate() {
             let Ok(line) = serde_json::from_str::<Value>(raw) else {
@@ -14771,11 +15114,11 @@ mod tests {
                     }
                     "messages" => messages = Some(value.clone()),
                     _ if unchanged => {
+                        let reference = earlier.as_ref().or(nearest.as_ref());
                         request.insert(
                             field.clone(),
-                            earlier
-                                .as_ref()
-                                .and_then(|earlier| earlier.get(field))
+                            reference
+                                .and_then(|reference| reference.get(field))
                                 .cloned()
                                 .unwrap_or(Value::Null),
                         );
@@ -14797,6 +15140,7 @@ mod tests {
                 "the message count is the rebuilt request's"
             );
             let request = Value::Object(request);
+            nearest = Some(request.clone());
             previous.insert(branch, request.clone());
             rebuilt.push((index, request));
         }
@@ -17173,6 +17517,73 @@ mod tests {
                     .then(|| line["event"]["data"]["request"].clone())
             })
             .collect()
+    }
+
+    /// Asserts that every `prompt/changed` and `context/configured` event of
+    /// the export is rebuilt from the view alone into the one the export
+    /// carried: a field rendered as `{"unchanged": true}` takes the previous
+    /// rebuilt event of the same kind's value, and the first event of a kind
+    /// is given in full. The two files pair by order inside each kind rather
+    /// than by line position, because the view joins a request's consecutive
+    /// `step/thinking` deltas into one line.
+    fn assert_fixed_parts_rebuild(export: &str, view: &str) {
+        let kinds = |line: &Value| {
+            (line["event"]["type"] == "prompt" && line["event"]["name"] == "changed")
+                .then_some("prompt")
+                .or(
+                    (line["event"]["type"] == "context" && line["event"]["name"] == "configured")
+                        .then_some("context"),
+                )
+        };
+        let events = |text: &str, kind: &str| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|line| kinds(line) == Some(kind))
+                .collect::<Vec<_>>()
+        };
+        for kind in ["prompt", "context"] {
+            let originals = events(export, kind);
+            let rendereds = events(view, kind);
+            assert_eq!(
+                originals.len(),
+                rendereds.len(),
+                "the view carries every {kind} event of the export"
+            );
+            let mut rebuilt: Option<Value> = None;
+            for (original, rendered) in originals.iter().zip(rendereds.iter()) {
+                assert_eq!(
+                    rendered["branch_id"], original["branch_id"],
+                    "the {kind} event pairs with the same branch's"
+                );
+                let mut data = serde_json::Map::new();
+                for (field, value) in rendered["event"]["data"]
+                    .as_object()
+                    .expect("the fixed part's data is an object")
+                {
+                    let unchanged = value.as_object().is_some_and(|marker| {
+                        marker.len() == 1 && marker.get("unchanged") == Some(&json!(true))
+                    });
+                    data.insert(
+                        field.clone(),
+                        if unchanged {
+                            rebuilt
+                                .as_ref()
+                                .and_then(|previous| previous.get(field))
+                                .cloned()
+                                .unwrap_or(Value::Null)
+                        } else {
+                            value.clone()
+                        },
+                    );
+                }
+                let data = Value::Object(data);
+                assert_eq!(
+                    data, original["event"]["data"],
+                    "the {kind} fixed part is rebuilt from the view"
+                );
+                rebuilt = Some(data);
+            }
+        }
     }
 
     /// The mode `session.submit` carried for the `input/message` event in
@@ -22268,6 +22679,138 @@ mod tests {
                     "a request carries {attribute}"
                 );
             }
+        }
+    }
+
+    /// A run whose lines repeat the fixed parts does not carry them again in
+    /// its judge view (issue #2257): the user-line scenario opens three
+    /// branches whose requests share the same system and tools and whose
+    /// `prompt/changed` and `context/configured` initializations carry the
+    /// same content, so exactly one carrier of each fixed part is given in
+    /// full, every later one reads `{"unchanged": true}`, and the view still
+    /// rebuilds the export without dropping anything. Both arms render by
+    /// the same rule.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_judge_view_carries_each_fixed_part_once() {
+        let case =
+            repository().join("xtask/scenario-eval/timeline-branches/user-line-becomes-default");
+        let scenario: Value =
+            serde_json::from_slice(&std::fs::read(case.join("scenario.json")).unwrap()).unwrap();
+        let workspace: Vec<(String, String)> = workspace_files(&case)
+            .into_iter()
+            .map(|(path, text)| {
+                (
+                    path.strip_prefix("workspace")
+                        .expect("a file under workspace")
+                        .to_string_lossy()
+                        .into_owned(),
+                    text,
+                )
+            })
+            .collect();
+        let workspace: Vec<(&str, &str)> = workspace
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let fixture = Fixture::with_window(
+            "judge-view-fold",
+            user_line_notes,
+            scenario,
+            &workspace,
+            131_072,
+        )
+        .await;
+        let options = fixture.options(fixture.directory.join("out"));
+        let report = fixture.evaluate(&options).await.unwrap();
+        assert!(report.contains("candidate is inconclusive"), "{report}");
+        let marker = json!({"unchanged": true});
+        for arm in ["current", "candidate"] {
+            let directory = options.out.join("outputs").join(arm).join("case");
+            let view = std::fs::read_to_string(directory.join("run-0.judge-view.jsonl")).unwrap();
+            let lines: Vec<Value> = view
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let prepare_lines: Vec<&Value> = lines
+                .iter()
+                .filter(|line| {
+                    line["event"]["type"] == "context" && line["event"]["name"] == "prepare"
+                })
+                .collect();
+            assert!(
+                prepare_lines.len() > 3,
+                "{arm}: the scenario's lines each prepare more than once"
+            );
+            let mut full_systems = 0;
+            let mut full_tools = 0;
+            for line in &prepare_lines {
+                let request = &line["event"]["data"]["request"];
+                if request["system"].is_string() {
+                    full_systems += 1;
+                } else {
+                    assert_eq!(
+                        request["system"], marker,
+                        "{arm}: every other prepare's system reads the marker: {line}"
+                    );
+                }
+                if request["tools"].is_array() {
+                    full_tools += 1;
+                }
+            }
+            assert_eq!(
+                full_systems, 1,
+                "{arm}: one prepare carries the system in full"
+            );
+            assert_eq!(
+                full_tools, 1,
+                "{arm}: one prepare carries the tools in full"
+            );
+            let prompt_changes: Vec<&Value> = lines
+                .iter()
+                .filter(|line| {
+                    line["event"]["type"] == "prompt" && line["event"]["name"] == "changed"
+                })
+                .collect();
+            if prompt_changes.len() > 1 {
+                assert_eq!(
+                    prompt_changes
+                        .iter()
+                        .filter(|line| line["event"]["data"]["changes"].is_array())
+                        .count(),
+                    1,
+                    "{arm}: one prompt/changed carries its changes in full"
+                );
+            }
+            let configureds: Vec<&Value> = lines
+                .iter()
+                .filter(|line| {
+                    line["event"]["type"] == "context" && line["event"]["name"] == "configured"
+                })
+                .collect();
+            if configureds.len() > 1 {
+                assert_eq!(
+                    configureds
+                        .iter()
+                        .filter(|line| line["event"]["data"]["system"].is_string())
+                        .count(),
+                    1,
+                    "{arm}: one context/configured carries its system in full"
+                );
+            }
+            // A branch's first request keeps its own messages: the move's
+            // follow-ups reach the judge, nothing about the turn is folded.
+            for line in lines.iter().filter(|line| {
+                line["event"]["type"] == "context" && line["event"]["name"] == "prepare"
+            }) {
+                let request = &line["event"]["data"]["request"];
+                assert!(
+                    request["messages"].is_array() || request["addedMessages"].is_array(),
+                    "{arm}: every prepare keeps its messages: {line}"
+                );
+            }
+            assert_view_rebuilds(&directory);
+            let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
+            assert_fixed_parts_rebuild(&export, &view);
         }
     }
 
