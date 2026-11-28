@@ -136,12 +136,37 @@ a hook context's or a `Stop` follow-up's body closed, only expanded opens it,
 and a click on the row toggles that row alone.
 
 In scrollback, expanded thinking streams its complete body into native terminal
-history, without a preview line limit or an omitted-prefix marker. Only the
-unfinished wrapping tail remains live. A streamed thought has a fixed `Thought`
-heading and appends its duration below the body on completion; it never prints
-the body again to replace the heading. Collapsed thinking remains a single-row
-excerpt. It uses only visible provider reasoning in its original language,
-not a generated summary. New complete sentences or nonempty hard lines replace
+history, without a preview line limit or an omitted-prefix marker. The body is
+Markdown: it renders with the same renderer, styles and syntax highlighting as
+assistant text, inside the thought's gutter. Committed rows are append-only at
+a fixed width. A row commits only when its block is closed in the streaming
+sense: a paragraph, heading, quote, table or list commits once a blank line
+followed by a new block leaves it behind; an open code fence commits each
+completed line as it arrives, rendered as the line will read once the fence
+closes. Rows of a block still open at the end of the stream stay live and may
+rewrap as the block grows; nothing already written changes. The live tail
+renders the Markdown as far as it is written: an unfinished fence-opening
+marker, or a mermaid diagram fence that has not closed yet, is not rendered —
+a diagram shows only a bounded `drawing diagram` notice until its fence closes —
+while a lone `-`, an unfinished `#` heading or an unclosed emphasis span reads
+as its literal characters because that is how the Markdown renderer renders it.
+When the stream ends, the remainder renders once and the thought ends exactly
+as tall as it ran: a non-diagram fence still open at the end renders as closed,
+so it keeps the shape its committed lines already had, and the settled thought
+appends its duration below the body without ever printing the body again. A
+terminal resize re-lays retained history from source text at the new width,
+for thoughts the same as for every other block.
+
+Known boundary: a reference link whose definition arrives after the reference
+itself renders as literal text in scrollback, and nothing retroactively links
+it — re-rendering a block whole (resize, history reconstruction, fullscreen)
+renders the link. Rows and visible text are identical either way; only the
+link styling of that reference differs.
+
+Collapsed thinking remains a single-row excerpt. It uses only visible provider
+reasoning in its original language,
+not a generated summary, and stays plain text even where the body is Markdown.
+New complete sentences or nonempty hard lines replace
 the excerpt; an unfinished suffix keeps the previous complete unit. Before any
 complete unit exists, show a marked, bounded prefix instead of a sliding tail.
 Content refreshes coalesce over 500ms; completion and phase changes are immediate.
@@ -152,9 +177,15 @@ not by rescanning the full thinking text on animation frames. It adds no model
 request, RPC, Timeline fact or persisted setting. See the
 [thinking display design](tui-thinking-excerpts.md) for selection and cost bounds.
 
-Fullscreen and the line side panel retain their existing expanded previews.
-Their expanded and collapsed thought titles share the same gutter and label
+Fullscreen and the line side panel render the same Markdown body. Their
+expanded and collapsed thought titles share the same gutter and label
 column; the body bar occupies that gutter, not an extra indentation layer.
+Fullscreen redraws retained history rather than appending, so the append-only
+rule does not apply there. On the web, the thought body renders with the same
+Markdown component as assistant text, scoped inside the thinking quote in its
+font size and spacing, with embedded HTML escaped; the web redraws rather than
+appends, so streaming blocks may rewrap as they grow. The collapsed excerpt is
+plain text on every client.
 Fullscreen mouse gestures, including thought- and tool-body collapse and selection
 priority, follow the [CLI interaction contract](../../crates/dim-cli/README.md).
 
