@@ -593,11 +593,8 @@ impl Projection {
                 let index = match self.assistant_rows.get(&data.request_id) {
                     Some(index) => *index,
                     None => {
-                        let index = self.push(
-                            row_id.clone(),
-                            RowKind::StreamingAssistant,
-                            String::new(),
-                        );
+                        let index =
+                            self.push(row_id.clone(), RowKind::StreamingAssistant, String::new());
                         self.row(index).streaming = true;
                         self.assistant_rows.insert(data.request_id.clone(), index);
                         index
@@ -1419,7 +1416,8 @@ impl Projection {
                     let scan = older.scan_rows.get(&row.row_id);
                     scan_merges.push((
                         row.row_id.clone(),
-                        scan.map(|state| state.raw.clone()).unwrap_or_else(|| row.text.clone()),
+                        scan.map(|state| state.raw.clone())
+                            .unwrap_or_else(|| row.text.clone()),
                         scan.and_then(|state| state.thought),
                         existing.streaming,
                     ));
@@ -1436,7 +1434,10 @@ impl Projection {
                 true
             }
         });
-        let merged: HashSet<String> = scan_merges.iter().map(|(row_id, ..)| row_id.clone()).collect();
+        let merged: HashSet<String> = scan_merges
+            .iter()
+            .map(|(row_id, ..)| row_id.clone())
+            .collect();
         for (row_id, state) in older.scan_rows {
             if !merged.contains(&row_id) {
                 self.scan_rows.entry(row_id).or_insert(state);
@@ -2026,7 +2027,8 @@ impl Projection {
     }
 
     fn push(&mut self, row_id: String, kind: RowKind, text: String) -> usize {
-        self.rows.push(Arc::new(Self::blank_row(row_id, kind, text)));
+        self.rows
+            .push(Arc::new(Self::blank_row(row_id, kind, text)));
         self.rows.len() - 1
     }
 
@@ -3315,7 +3317,10 @@ mod tests {
         let mut plain = Projection::default();
         apply(
             &mut plain,
-            &[step_with_id(2, "text-1", "text", "\n  plain"), output_end(3)],
+            &[
+                step_with_id(2, "text-1", "text", "\n  plain"),
+                output_end(3),
+            ],
         );
         let rows = plain.snapshot().rows;
         assert_eq!(rows.len(), 1, "{rows:?}");
@@ -3328,7 +3333,10 @@ mod tests {
     #[test]
     fn tags_that_are_not_the_reply_stay_verbatim() {
         for (reply, name) in [
-            ("inline <thinking>not a tag</thinking> ANSWER", "a tag inside the text"),
+            (
+                "inline <thinking>not a tag</thinking> ANSWER",
+                "a tag inside the text",
+            ),
             ("<thinkinXmore", "a broken open tag"),
             ("<thinking>\nNEVER-CLOSED", "an unclosed section"),
             ("<thin\nSTILL-TEXT", "a split open token"),
@@ -3359,10 +3367,7 @@ mod tests {
             ],
         );
         let mut older = Projection::default();
-        apply(
-            &mut older,
-            &[step_with_id(2, "text-1", "text", "<thin")],
-        );
+        apply(&mut older, &[step_with_id(2, "text-1", "text", "<thin")]);
         newer.prepend(older);
         let rows = newer.snapshot().rows;
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -3378,7 +3383,10 @@ mod tests {
         let mut newer = Projection::default();
         apply(
             &mut newer,
-            &[step_with_id(5, "text-1", "text", "thinking>inside</thinking> rest"), output_end(6)],
+            &[
+                step_with_id(5, "text-1", "text", "thinking>inside</thinking> rest"),
+                output_end(6),
+            ],
         );
         let mut older = Projection::default();
         apply(&mut older, &[step_with_id(2, "text-1", "text", "plain <")]);
@@ -5446,6 +5454,6 @@ mod tests {
         assert!(
             !rows.iter().any(|row| row.kind == RowKind::Thinking),
             "the replaced thought leaves no empty row: {rows:?}"
-        );    }
-
+        );
+    }
 }

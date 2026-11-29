@@ -1982,7 +1982,9 @@ async fn incomplete_tag_replies_stream_verbatim() {
             })
             .collect();
         assert!(
-            texts.iter().any(|delta| delta.contains("<thin\nSTILL-TEXT")),
+            texts
+                .iter()
+                .any(|delta| delta.contains("<thin\nSTILL-TEXT")),
             "the split open token is its letters: {texts:?}"
         );
         assert!(

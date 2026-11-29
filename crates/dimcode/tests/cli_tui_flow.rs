@@ -8539,4 +8539,3 @@ fn tui_groups_a_tag_split_across_history_pages() {
     terminal.wait();
     daemon.join().unwrap();
 }
-
