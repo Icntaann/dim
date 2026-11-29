@@ -2067,10 +2067,8 @@ impl Projection {
             }
         }
         for state in self.scan_rows.values_mut() {
-            if let Some(at) = state.thought.as_mut() {
-                if *at >= index {
-                    *at += 1;
-                }
+            if let Some(at) = state.thought.as_mut().filter(|at| **at >= index) {
+                *at += 1;
             }
         }
         index
