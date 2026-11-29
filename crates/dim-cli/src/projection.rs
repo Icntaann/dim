@@ -32,16 +32,17 @@ mod thinking;
 
 use tags::{Scan, ScanState, scan};
 
-/// The tagged scan of one assistant text row: everything the row received,
-/// its scan so far, and where its thought row sits. The state stays only
-/// while the row can still merge with an earlier page — the scan undecided
-/// or open, its tag closed, or its flush still joinable into one; a row
-/// whose scan is literal text drops it, since such a row scans to itself.
+/// The tagged scan of one assistant text row: everything the row received
+/// and its scan so far. The state stays only while the row can still merge
+/// with an earlier page — the scan undecided or open, its tag closed, or its
+/// flush still joinable into one; a row whose scan is literal text drops it,
+/// since such a row scans to itself. The thought row carries the
+/// deterministic id `scan-thought-{row_id}`, so its place is never tracked
+/// here: a merge or a trim relocates rows without touching the scan, and
+/// whichever fragment drew the row is the one the scan keeps writing.
 struct RowScan {
     raw: String,
     scan: Scan,
-    /// The scan thought row's index, when the thought has content.
-    thought: Option<usize>,
 }
 
 /// Reasoning that is still arriving: the row shows what the Timeline holds
@@ -639,7 +640,6 @@ impl Projection {
                             RowScan {
                                 raw: data.delta.clone(),
                                 scan,
-                                thought: None,
                             },
                         );
                     }
@@ -1432,34 +1432,43 @@ impl Projection {
             .iter()
             .map(|(request, index)| (request.clone(), older.rows[*index].row_id.clone()))
             .collect();
-        let mut renames: Vec<(String, String)> = Vec::new();
-        for (row_id, (request, block)) in self.text_rows.clone() {
-            let shift = older.text_closes.get(&request).copied().unwrap_or(0);
+        // The renames compute from the ids the newer page assigned, so the
+        // whole map settles before anything moves: renaming in place could
+        // hand one row's new id to another row that still carries it as its
+        // old one, and the order the map happens to iterate would decide
+        // which scan and text state survives. Rows, scan states and block
+        // numbers all rebuild from the finished map instead.
+        let mut renames: HashMap<String, String> = HashMap::new();
+        for (row_id, (request, block)) in &self.text_rows {
+            let shift = older.text_closes.get(request).copied().unwrap_or(0);
             if shift == 0 {
                 continue;
             }
-            let new_id = assistant_row_id(&request, block + shift);
-            if new_id == row_id {
-                continue;
-            }
-            renames.push((row_id, new_id));
+            let new_id = assistant_row_id(request, block + shift);
+            renames.insert(format!("scan-thought-{row_id}"), format!("scan-thought-{new_id}"));
+            renames.insert(row_id.clone(), new_id);
         }
-        for (old_id, new_id) in renames {
-            if let Some(row) = self.rows.iter_mut().find(|row| row.row_id == old_id) {
-                Arc::make_mut(row).row_id = new_id.clone();
+        for row in self.rows.iter_mut() {
+            let row = Arc::make_mut(row);
+            if let Some(new_id) = renames.get(&row.row_id) {
+                row.row_id = new_id.clone();
             }
-            let thought_id = format!("scan-thought-{old_id}");
-            if let Some(row) = self.rows.iter_mut().find(|row| row.row_id == thought_id) {
-                Arc::make_mut(row).row_id = format!("scan-thought-{new_id}");
-            }
-            if let Some(state) = self.scan_rows.remove(&old_id) {
-                self.scan_rows.insert(new_id.clone(), state);
-            }
-            if let Some((request, block)) = self.text_rows.remove(&old_id) {
+        }
+        self.scan_rows = std::mem::take(&mut self.scan_rows)
+            .into_iter()
+            .map(|(row_id, state)| {
+                let key = renames.get(&row_id).cloned().unwrap_or(row_id);
+                (key, state)
+            })
+            .collect();
+        self.text_rows = std::mem::take(&mut self.text_rows)
+            .into_iter()
+            .map(|(row_id, (request, block))| {
                 let shift = older.text_closes.get(&request).copied().unwrap_or(0);
-                self.text_rows.insert(new_id, (request, block + shift));
-            }
-        }
+                let key = renames.get(&row_id).cloned().unwrap_or(row_id);
+                (key, (request, block + shift))
+            })
+            .collect();
         // A scan-thought row in the older page that has its answer row in
         // the newer one duplicates the newer row's thought; the merged scan
         // rewrites whichever survives, so the older copy only goes. Scan
@@ -1541,35 +1550,27 @@ impl Projection {
         }
         older.rows.append(&mut self.rows);
         self.rows = older.rows;
-        // A scan's thought row carries a deterministic id, so the indexes
-        // the two pages kept mean nothing once rows drop and shift: each
-        // entry finds its row again by name, and inserts and removals keep
-        // them in step from here.
-        let keys: Vec<String> = self.scan_rows.keys().cloned().collect();
-        for key in keys {
-            let thought_id = format!("scan-thought-{key}");
-            let at = self.rows.iter().position(|row| row.row_id == thought_id);
-            if let Some(state) = self.scan_rows.get_mut(&key) {
-                state.thought = at;
-            }
-        }
+        // A block is one byte stream whichever pages its events landed in:
+        // the fragments the two sides kept concatenate in order, and the
+        // joined text scans again as one, exactly the pass the live fold
+        // makes over the same events. The thought row a fragment already
+        // drew is the merged scan's row — it carries the deterministic id,
+        // so `apply_scan` finds and rewrites it instead of drawing another.
         for (row_id, older_raw, streaming) in scan_merges {
-            let (newer_raw, thought) = match self.scan_rows.remove(&row_id) {
-                Some(state) => (state.raw, state.thought),
-                None => (
-                    self.rows
-                        .iter()
-                        .find(|row| row.row_id == row_id)
-                        .map(|row| row.text.clone())
-                        .unwrap_or_default(),
-                    None,
-                ),
+            let newer_raw = match self.scan_rows.remove(&row_id) {
+                Some(state) => state.raw,
+                None => self
+                    .rows
+                    .iter()
+                    .find(|row| row.row_id == row_id)
+                    .map(|row| row.text.clone())
+                    .unwrap_or_default(),
             };
             let raw = format!("{older_raw}{newer_raw}");
             let scan = scan(&raw, !streaming);
             let literal = scan.state == ScanState::Literal;
             self.scan_rows
-                .insert(row_id.clone(), RowScan { raw, scan, thought });
+                .insert(row_id.clone(), RowScan { raw, scan });
             self.apply_scan(&row_id);
             if literal {
                 self.scan_rows.remove(&row_id);
@@ -1642,18 +1643,8 @@ impl Projection {
         let present: HashSet<&str> = self.rows.iter().map(|row| row.row_id.as_str()).collect();
         self.text_rows
             .retain(|row_id, _| present.contains(row_id.as_str()));
-        self.scan_rows.retain(|row_id, state| {
-            if !present.contains(row_id.as_str()) {
-                return false;
-            }
-            if let Some(at) = state.thought.as_mut() {
-                match at.checked_sub(count) {
-                    Some(shifted) => *at = shifted,
-                    None => state.thought = None,
-                }
-            }
-            true
-        });
+        self.scan_rows
+            .retain(|row_id, _| present.contains(row_id.as_str()));
     }
 
     pub fn tasks(&self) -> &[TaskView] {
@@ -2165,11 +2156,6 @@ impl Projection {
                 *value += 1;
             }
         }
-        for state in self.scan_rows.values_mut() {
-            if let Some(at) = state.thought.as_mut().filter(|at| **at >= index) {
-                *at += 1;
-            }
-        }
         index
     }
 
@@ -2178,7 +2164,10 @@ impl Projection {
     /// the thought row — inserted before the answer the first time the scan
     /// exposes thought — carries the tag's content. The scan's output grows
     /// only forward, so each row appends; a scan that ends unresolved is the
-    /// one exception, settling as the literal bytes it is.
+    /// one exception, settling as the literal bytes it is. The thought row's
+    /// id derives from the answer row's, so whichever fragment of the block
+    /// drew it — the live fold or either side of a page merge — is the row
+    /// the scan keeps writing, and a merge never draws the thought twice.
     fn apply_scan(&mut self, row_id: &str) {
         let Some(index) = self.row_index(row_id) else {
             return;
@@ -2187,30 +2176,19 @@ impl Projection {
             return;
         };
         let settled = scan.state != ScanState::Undecided && scan.state != ScanState::Open;
+        let thought_id = format!("scan-thought-{row_id}");
+        let mut thought_index = self.row_index(&thought_id);
         if scan.thought.is_empty() {
-            if let Some(at) = self.scan_rows.get(row_id).and_then(|state| state.thought) {
+            if let Some(at) = thought_index {
                 self.remove_row(at);
-                if let Some(state) = self.scan_rows.get_mut(row_id) {
-                    state.thought = None;
-                }
+                thought_index = None;
             }
-        } else if self
-            .scan_rows
-            .get(row_id)
-            .is_some_and(|state| state.thought.is_none())
-        {
-            let mut thought = Self::blank_row(
-                format!("scan-thought-{row_id}"),
-                RowKind::Thinking,
-                scan.thought.clone(),
-            );
+        } else if thought_index.is_none() {
+            let mut thought = Self::blank_row(thought_id, RowKind::Thinking, scan.thought.clone());
             thought.streaming = !settled;
-            let at = self.insert_row(index, thought);
-            if let Some(state) = self.scan_rows.get_mut(row_id) {
-                state.thought = Some(at);
-            }
+            thought_index = Some(self.insert_row(index, thought));
         }
-        if let Some(at) = self.scan_rows.get(row_id).and_then(|state| state.thought) {
+        if let Some(at) = thought_index {
             let row = self.row(at);
             if !scan.thought.starts_with(&row.text) {
                 row.text = scan.thought.clone();
@@ -2414,11 +2392,6 @@ impl Projection {
         }
         for value in self.cards.values_mut() {
             shift(value);
-        }
-        for state in self.scan_rows.values_mut() {
-            if let Some(at) = state.thought.as_mut() {
-                shift(at);
-            }
         }
     }
 
@@ -5874,5 +5847,269 @@ mod tests {
             !rows.iter().any(|row| row.kind == RowKind::Thinking),
             "the replaced thought leaves no empty row: {rows:?}"
         );
+    }
+
+    /// Event builders that name their request: the shared helpers all speak
+    /// for `r1`, and the adjacent-requests sequence needs a second one.
+    fn text_step(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "text",
+            "data": { "turn_id": "t1", "request_id": request, "delta": delta },
+        })
+    }
+
+    fn thinking_step(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
+        let mut step = text_step(sequence, id, request, delta);
+        step["name"] = "thinking".into();
+        step
+    }
+
+    fn tool_use_req(sequence: u64, request: &str, call: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "tool-use",
+            "data": { "turn_id": "t1", "request_id": request,
+                "call": {"id": call, "name": "echo", "input": {}}},
+        })
+    }
+
+    fn output_end_req(sequence: u64, request: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-output-end",
+            "data": { "turn_id": "t1", "request_id": request, "status": "completed", "finish_reason": "end_turn" },
+        })
+    }
+
+    /// The rows a projection shows, as a page join has to reproduce them:
+    /// kind, text, row id, and whether the row still streams.
+    fn shapes(projection: &Projection) -> Vec<(RowKind, String, String, bool)> {
+        projection
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone(), row.streaming))
+            .collect()
+    }
+
+    /// The events paged at `cuts`, every older page prepended onto the rest
+    /// in turn — the order the window loads history in.
+    fn project_split(events: &[serde_json::Value], cuts: &[usize]) -> Projection {
+        let mut pages: Vec<&[serde_json::Value]> = Vec::new();
+        let mut start = 0;
+        for cut in cuts {
+            pages.push(&events[start..*cut]);
+            start = *cut;
+        }
+        pages.push(&events[start..]);
+        let mut merged = Projection::default();
+        apply(&mut merged, pages[pages.len() - 1]);
+        for page in pages[..pages.len() - 1].iter().rev() {
+            let mut older = Projection::default();
+            apply(&mut older, page);
+            merged.prepend(older);
+        }
+        merged
+    }
+
+    /// The sequences the boundary sweep runs: a tagged block the boundary
+    /// cuts through, a request whose newer page starts several text blocks,
+    /// tool uses back to back, two requests side by side, a lone
+    /// step/thinking between the blocks, and a boundary ahead of a literal
+    /// tag mention.
+    fn differential_sequences() -> Vec<(&'static str, Vec<serde_json::Value>)> {
+        vec![
+            (
+                "a tagged block the boundary cuts",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thin"),
+                    step_with_id(3, "text-1", "text", "king>answer1"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "several tagged blocks across two tool uses",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>a</thinking>answer1"),
+                    tool_use(3, "c1"),
+                    step_with_id(4, "text-2", "text", "<thinking>b</thin"),
+                    step_with_id(5, "text-2", "text", "king>answer2"),
+                    tool_use(6, "c2"),
+                    step_with_id(7, "text-3", "text", "<thinking>c</thinking>answer3"),
+                    output_end(8),
+                ],
+            ),
+            (
+                "back to back tool uses without text between them",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                    tool_use(3, "c1"),
+                    tool_use(4, "c2"),
+                    step_with_id(5, "text-2", "text", "<thinking>y</thinking>answer2"),
+                    output_end(6),
+                ],
+            ),
+            (
+                "two requests side by side",
+                vec![
+                    text_step(2, "r1-t1", "r1", "<thinking>a</thinking>answer1"),
+                    output_end_req(3, "r1"),
+                    text_step(4, "r2-t1", "r2", "<thinking>b</thinking>answer2"),
+                    output_end_req(5, "r2"),
+                ],
+            ),
+            (
+                "thinking between the blocks",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                    tool_use(3, "c1"),
+                    thinking_step(4, "r1-th", "r1", "w0"),
+                    step_with_id(5, "text-2", "text", "<thinking>y</thinking>answer2"),
+                    output_end(6),
+                ],
+            ),
+            (
+                "a boundary ahead of a literal tag mention",
+                vec![
+                    step_with_id(2, "text-1", "text", "plain lead "),
+                    step_with_id(3, "text-1", "text", "<thinking>quoted</thinking> rest"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "an open token the boundary splits",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thin"),
+                    step_with_id(3, "text-1", "text", "king>inner</thinking>answer"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a boundary inside the close tag",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</th"),
+                    step_with_id(3, "text-1", "text", "inking>answer"),
+                    output_end(4),
+                ],
+            ),
+            (
+                "a close alone on the newer side",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thin"),
+                    step_with_id(3, "text-1", "text", "king>"),
+                    step_with_id(4, "text-1", "text", "answer"),
+                    output_end(5),
+                ],
+            ),
+        ]
+    }
+
+    /// The cuts of a three-way split: a few spread pairs, each leaving every
+    /// page non-empty.
+    fn three_way_cuts(len: usize) -> Vec<Vec<usize>> {
+        let mut out: Vec<Vec<usize>> = Vec::new();
+        for pair in [(1, len - 1), (len / 3 + 1, 2 * len / 3 + 1), (len / 2, len / 2 + 1)] {
+            if pair.0 < pair.1 && pair.1 < len {
+                let cuts = vec![pair.0, pair.1];
+                if !out.contains(&cuts) {
+                    out.push(cuts);
+                }
+            }
+        }
+        out
+    }
+
+    /// However history pages the same events, the joined transcript is the
+    /// one the events project in a single pass: every two-page boundary of
+    /// each sequence, and a few three-way splits of each, row for row —
+    /// kind, text, row id, and whether the row still streams.
+    ///
+    /// The one exception is the sequence whose blocks a lone step/thinking
+    /// separates. The thinking machinery predates this work, and neither its
+    /// close nor its continuation crosses a page boundary: on the base
+    /// revision the same sequence already projects its thinking row ahead of
+    /// the older page's rows and leaves it streaming when the close lands on
+    /// the newer side. The sweep therefore compares that sequence's rows as
+    /// a multiset and reads every row's streaming bit except the
+    /// step/thinking row's; the scan rows this work owns still have to match
+    /// exactly.
+    #[test]
+    fn page_boundaries_never_change_the_projected_rows() {
+        for (name, events) in differential_sequences() {
+            let mut live = Projection::default();
+            apply(&mut live, &events);
+            let expected = shapes(&live);
+            let two_page: Vec<Vec<usize>> = (1..events.len()).map(|cut| vec![cut]).collect();
+            let three_page = three_way_cuts(events.len());
+            for cuts in two_page.into_iter().chain(three_page) {
+                let merged = project_split(&events, &cuts);
+                let rows = shapes(&merged);
+                if name == "thinking between the blocks" {
+                    let shape = |rows: &[(RowKind, String, String, bool)]| {
+                        rows.iter()
+                            .map(|(kind, text, row_id, streaming)| {
+                                let streaming = *streaming && !row_id.starts_with("thinking-");
+                                (format!("{kind:?}"), text.clone(), row_id.clone(), streaming)
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    let mut joined = shape(&rows);
+                    let mut whole = shape(&expected);
+                    joined.sort();
+                    whole.sort();
+                    assert_eq!(joined, whole, "{name} split at {cuts:?} (order excepted)");
+                } else {
+                    assert_eq!(rows, expected, "{name} split at {cuts:?}");
+                }
+            }
+        }
+    }
+
+    /// A tagged block the page boundary cuts, whose continuation opens with
+    /// plain text: the thought the first page already drew is the merged
+    /// scan's row, so the tag's content shows once, exactly as the events
+    /// project in one pass.
+    #[test]
+    fn a_mid_tag_join_keeps_the_thought_row_the_first_page_drew() {
+        let events = [
+            step_with_id(2, "text-1", "text", "<thinking>x</thin"),
+            step_with_id(3, "text-1", "text", "king>answer1"),
+            output_end(4),
+        ];
+        let mut live = Projection::default();
+        apply(&mut live, &events);
+        let expected = shapes(&live);
+        let merged = project_split(&events, &[1]);
+        assert_eq!(shapes(&merged), expected);
+    }
+
+    /// Renumbering the newer page's blocks settles as one map before
+    /// anything moves: the blocks a request carries across two tool uses
+    /// keep their own scans and their own text, in their own order, however
+    /// the hash map happens to iterate.
+    #[test]
+    fn a_page_join_renumbers_the_newer_blocks_as_one_map() {
+        let events = [
+            step_with_id(2, "text-1", "text", "<thinking>a</thinking>answer1"),
+            tool_use(3, "c1"),
+            step_with_id(4, "text-2", "text", "<thinking>b</thin"),
+            step_with_id(5, "text-2", "text", "king>answer2"),
+            tool_use(6, "c2"),
+            step_with_id(7, "text-3", "text", "<thinking>c</thinking>answer3"),
+            output_end(8),
+        ];
+        let mut live = Projection::default();
+        apply(&mut live, &events);
+        let expected = shapes(&live);
+        let merged = project_split(&events, &[2]);
+        assert_eq!(shapes(&merged), expected);
     }
 }
