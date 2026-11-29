@@ -1445,7 +1445,10 @@ impl Projection {
                 continue;
             }
             let new_id = assistant_row_id(request, block + shift);
-            renames.insert(format!("scan-thought-{row_id}"), format!("scan-thought-{new_id}"));
+            renames.insert(
+                format!("scan-thought-{row_id}"),
+                format!("scan-thought-{new_id}"),
+            );
             renames.insert(row_id.clone(), new_id);
         }
         for row in self.rows.iter_mut() {
@@ -1569,8 +1572,7 @@ impl Projection {
             let raw = format!("{older_raw}{newer_raw}");
             let scan = scan(&raw, !streaming);
             let literal = scan.state == ScanState::Literal;
-            self.scan_rows
-                .insert(row_id.clone(), RowScan { raw, scan });
+            self.scan_rows.insert(row_id.clone(), RowScan { raw, scan });
             self.apply_scan(&row_id);
             if literal {
                 self.scan_rows.remove(&row_id);
@@ -5896,7 +5898,14 @@ mod tests {
             .snapshot()
             .rows
             .iter()
-            .map(|row| (row.kind, row.text.clone(), row.row_id.clone(), row.streaming))
+            .map(|row| {
+                (
+                    row.kind,
+                    row.text.clone(),
+                    row.row_id.clone(),
+                    row.streaming,
+                )
+            })
             .collect()
     }
 
@@ -6016,7 +6025,11 @@ mod tests {
     /// page non-empty.
     fn three_way_cuts(len: usize) -> Vec<Vec<usize>> {
         let mut out: Vec<Vec<usize>> = Vec::new();
-        for pair in [(1, len - 1), (len / 3 + 1, 2 * len / 3 + 1), (len / 2, len / 2 + 1)] {
+        for pair in [
+            (1, len - 1),
+            (len / 3 + 1, 2 * len / 3 + 1),
+            (len / 2, len / 2 + 1),
+        ] {
             if pair.0 < pair.1 && pair.1 < len {
                 let cuts = vec![pair.0, pair.1];
                 if !out.contains(&cuts) {
