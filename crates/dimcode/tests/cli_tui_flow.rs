@@ -8584,17 +8584,12 @@ fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
         "quoted</thinking>",
         "as an example",
     ] {
-        fragments.push(
-            terminal
-                .transcript
-                .find(fragment)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "the transcript keeps {fragment:?} verbatim:\n{}",
-                        terminal.transcript
-                    )
-                }),
-        );
+        fragments.push(terminal.transcript.find(fragment).unwrap_or_else(|| {
+            panic!(
+                "the transcript keeps {fragment:?} verbatim:\n{}",
+                terminal.transcript
+            )
+        }));
     }
     assert!(
         fragments.windows(2).all(|pair| pair[0] < pair[1]),

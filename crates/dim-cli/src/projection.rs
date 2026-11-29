@@ -604,11 +604,7 @@ impl Projection {
                 let index = match self.assistant_rows.get(&data.request_id) {
                     Some(index) => *index,
                     None => {
-                        let block = self
-                            .text_closes
-                            .get(&data.request_id)
-                            .copied()
-                            .unwrap_or(0);
+                        let block = self.text_closes.get(&data.request_id).copied().unwrap_or(0);
                         let row_id = assistant_row_id(&data.request_id, block);
                         let index =
                             self.push(row_id.clone(), RowKind::StreamingAssistant, String::new());
@@ -1453,11 +1449,7 @@ impl Projection {
                 Arc::make_mut(row).row_id = new_id.clone();
             }
             let thought_id = format!("scan-thought-{old_id}");
-            if let Some(row) = self
-                .rows
-                .iter_mut()
-                .find(|row| row.row_id == thought_id)
-            {
+            if let Some(row) = self.rows.iter_mut().find(|row| row.row_id == thought_id) {
                 Arc::make_mut(row).row_id = format!("scan-thought-{new_id}");
             }
             if let Some(state) = self.scan_rows.remove(&old_id) {
@@ -1576,7 +1568,8 @@ impl Projection {
             let raw = format!("{older_raw}{newer_raw}");
             let scan = scan(&raw, !streaming);
             let literal = scan.state == ScanState::Literal;
-            self.scan_rows.insert(row_id.clone(), RowScan { raw, scan, thought });
+            self.scan_rows
+                .insert(row_id.clone(), RowScan { raw, scan, thought });
             self.apply_scan(&row_id);
             if literal {
                 self.scan_rows.remove(&row_id);
