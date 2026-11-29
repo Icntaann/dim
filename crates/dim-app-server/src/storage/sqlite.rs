@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 54;
+pub const FORMAT: u32 = 55;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 54))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 55))",
     ),
     (
         "settings_documents",
@@ -275,11 +275,15 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "session_worktrees",
-        "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
+        "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, source_cwd TEXT, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
     ),
     (
         "session_worktrees_by_directory",
         "CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id)",
+    ),
+    (
+        "session_worktrees_origins",
+        "CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL",
     ),
     (
         "session_metadata",
@@ -351,10 +355,17 @@ const WORKTREE_DIRECTORIES_BEFORE_V45: &str = "CREATE TABLE worktree_directories
 /// write and removal: an upgrade cannot fill the rows it never recorded, so
 /// the column is nullable and a `NULL` time is unknown.
 const V45_COLUMNS: &str = "ALTER TABLE worktree_directories ADD COLUMN last_used_at_ms INTEGER";
+/// The text of `session_worktrees` before v55 records the source workspace;
+/// `schema_of` uses it to recognize a store older than v55.
+const SESSION_WORKTREES_BEFORE_V55: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
+/// v55 adds the canonical source workspace a managed creation started from.
+/// Only creation writes it; an upgrade cannot recover it for the rows it never
+/// recorded, so the column is nullable and `NULL` means no recorded source.
+const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd TEXT";
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 40] = [
+const UPGRADES: [(u32, &[&str]); 41] = [
     (
         13,
         &[
@@ -520,6 +531,11 @@ const UPGRADES: [(u32, &[&str]); 40] = [
     // and `model/call` records, so without this a v53 daemon accepts the
     // store and fails on the first decode of either.
     (53, &[]),
+    // #1956: the source workspace a managed worktree creation started from.
+    // Only creation records it; a store from before this format keeps `NULL`
+    // because the source cannot be recovered, and the index covers the rows
+    // that recorded one.
+    (54, &["session_worktrees_origins"]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -560,6 +576,7 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                 "worktree_directories" if version < 45 => {
                     WORKTREE_DIRECTORIES_BEFORE_V45.to_owned()
                 }
+                "session_worktrees" if version < 55 => SESSION_WORKTREES_BEFORE_V55.to_owned(),
                 "session_owners" if version < 41 => SESSION_OWNERS_BEFORE_V38.to_owned(),
                 "agents" if version < 27 => AGENTS_BEFORE_V27.to_owned(),
                 "timeline_events" if version < 31 => TIMELINE_EVENTS_BEFORE_V31.to_owned(),
@@ -1671,6 +1688,13 @@ impl SqliteStorage {
                         })
                     {
                         connection.execute_batch(V45_COLUMNS).map_err(storage)?;
+                    }
+                    if *from == 54
+                        && actual.iter().any(|(name, sql)| {
+                            name == "session_worktrees" && sql == SESSION_WORKTREES_BEFORE_V55
+                        })
+                    {
+                        connection.execute_batch(V55_COLUMNS).map_err(storage)?;
                     }
                     if *from == 30 {
                         connection.execute_batch(V31_COLUMNS).map_err(storage)?;

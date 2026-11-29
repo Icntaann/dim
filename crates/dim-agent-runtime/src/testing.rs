@@ -398,6 +398,81 @@ pub(crate) async fn dispatch_wait(session_id: &str, branch: &str) {
     }
 }
 
+/// One Session publication, stopped after its assembly returned and before
+/// the Agent decides whether it is Ready.
+struct PublicationHold {
+    session: String,
+    arrived: mpsc::UnboundedSender<()>,
+    release: watch::Receiver<bool>,
+}
+static PUBLICATIONS: Mutex<Vec<PublicationHold>> = Mutex::new(Vec::new());
+
+/// The next publication of `session_id`, held after its assembly returned and
+/// before Ready is decided: a fault recorded here keeps the Session from
+/// publishing, as one recorded during its assembly does.
+pub struct HeldPublication {
+    session: String,
+    arrived: mpsc::UnboundedReceiver<()>,
+    release: watch::Sender<bool>,
+}
+impl HeldPublication {
+    /// Resolves once creation has stopped there.
+    pub async fn arrived(&mut self) {
+        let _ = self.arrived.recv().await;
+    }
+    /// Lets creation continue.
+    pub fn release(&self) {
+        self.release.send_replace(true);
+    }
+}
+impl Drop for HeldPublication {
+    fn drop(&mut self) {
+        self.release();
+        let session = std::mem::take(&mut self.session);
+        PUBLICATIONS
+            .lock()
+            .unwrap()
+            .retain(|hold| hold.session != session);
+    }
+}
+
+/// Holds the next publication of `session_id` before the Agent decides
+/// whether the Session is Ready.
+pub fn hold_publication(session_id: &str) -> HeldPublication {
+    let (arrived, wait) = mpsc::unbounded_channel();
+    let (release, released) = watch::channel(false);
+    PUBLICATIONS.lock().unwrap().push(PublicationHold {
+        session: session_id.to_owned(),
+        arrived,
+        release: released,
+    });
+    HeldPublication {
+        session: session_id.to_owned(),
+        arrived: wait,
+        release,
+    }
+}
+
+/// The hook [`hold_publication`] installs: no hold, no wait. It takes no lock
+/// while it waits, so the caller holds none either. A hold stops one
+/// publication: once one reaches it, later creations pass.
+pub(crate) async fn publishing(session_id: &str) {
+    let (arrived, mut release) = {
+        let mut holds = PUBLICATIONS.lock().unwrap();
+        let Some(index) = holds.iter().position(|hold| hold.session == session_id) else {
+            return;
+        };
+        let hold = holds.remove(index);
+        (hold.arrived, hold.release)
+    };
+    let _ = arrived.send(());
+    while !*release.borrow_and_update() {
+        if release.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Mounts the loader on `root`, reconciles the assembly and creates the
 /// Agent instance, then builds the Agent in it.
 async fn assemble(

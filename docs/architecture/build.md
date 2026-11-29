@@ -406,8 +406,9 @@ provider: `remote` for one refreshed from PublicProviderConf's published `dist/`
 for one maintained here, with a one-line reason a reviewer reads, and a `local` provider
 is never touched by a sync. A `remote` policy may keep the provider's base URL, default
 model, or curated model list, name the upstream file when it differs from the provider id,
-or declare its bundled rows authoritative. `model-overrides.json` holds field patches per
-provider and model, re-applied after every sync. A patch merges key by key into the
+declare its bundled rows authoritative, or name the ids its bundled destination does not serve
+for chat by exact id or pattern, each rule with a reason. `model-overrides.json` holds
+field patches per provider and model, re-applied after every sync. A patch merges key by key into the
 upstream row, so a `limit` patch keeps the output cap upstream states, and a patch that no
 longer matches a model fails the run instead of disappearing. Both tables are read by the
 sync alone: the binary embeds the compiled catalog and `reasoning-off-overrides.json`
@@ -417,9 +418,20 @@ The offline validation checks the tables against the catalog: every provider has
 no policy names a provider the catalog lacks, a `local` policy states a reason, every model
 override names a provider whose policy is `remote`, every provider with models states
 whether it is a `vendor` or an `aggregator`, and each provider's `metadata.source` follows
-its policy. The bundled `k3.1-pro` context limit uses the 262,144 tokens available to Plus
-subscribers, and its override states it. The same model ID supports a larger window on
-higher tiers.
+its policy. A `chatUnavailable` rule is emitted as the provider's
+`metadata.chatUnavailable`, the concrete model ids in the order the provider lists them;
+the rows stay in the catalog, and the App Server reads the statement when it builds that
+provider's catalog at the bundled destination to refuse those ids for conversational
+selection ([Provider
+management](../design/appserver/provider-management.md#36-selectable-models-for-process-owners)).
+A generated default is chosen from the rows those rules do not mark, so the catalog
+never names a chat default its own destination refuses; a `keepDefaultModel` provider
+whose kept default a rule marks fails by name, and a provider with no unmarked row
+leaves the default unset. The check also refuses a rule that names no model, and a
+`metadata.chatUnavailable` that is not exactly the set its policy states, so the policy
+cannot drift from the catalog unnoticed. The bundled `k3.1-pro` context limit uses the
+262,144 tokens available to Plus subscribers, and its override states it. The same model
+ID supports a larger window on higher tiers.
 [Kimi Code model limits](https://www.kimi.com/code/docs/en/third-party-tools/claude-code.html)
 
 Sync replaces the complete catalog after validation and prints a summary. The changes a

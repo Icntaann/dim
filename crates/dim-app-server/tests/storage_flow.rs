@@ -420,9 +420,11 @@ const V33_ADDITIONS: &[&str] = &[
 ];
 /// The same tables from v42, whose `worktree_directories` carries the
 /// last-used time; `schema_of` returns the schema a format actually has.
+const SESSION_WORKTREES_V45: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
+const SESSION_WORKTREES_V55: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, source_cwd TEXT, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
 const V33_ADDITIONS_V45: &[&str] = &[
     "CREATE TABLE worktree_directories (repository TEXT NOT NULL, root TEXT NOT NULL, last_used_at_ms INTEGER, PRIMARY KEY (repository, root))",
-    "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
+    SESSION_WORKTREES_V45,
     "CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id)",
 ];
 const V35_ADDITIONS: &[&str] = &[
@@ -484,7 +486,39 @@ const V52_ADDITIONS: &[&str] = &[
     "CREATE TABLE provider_name_keys (provider_id TEXT NOT NULL, key TEXT NOT NULL, model_id TEXT NOT NULL, PRIMARY KEY(provider_id,key,model_id), FOREIGN KEY(provider_id,model_id) REFERENCES provider_names(provider_id,model_id) ON DELETE CASCADE)",
 ];
 
+/// Takes a live store back to before v55: the worktree table without the
+/// recorded source and without the index over it.
+fn drop_v55(connection: &Connection) {
+    let has_source = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('session_worktrees') WHERE name='source_cwd'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some();
+    if !has_source {
+        return;
+    }
+    connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
+             DROP TABLE session_worktrees;
+             {SESSION_WORKTREES_V45};
+             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
+             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
+             DROP TABLE worktrees_before_v55;
+             PRAGMA foreign_keys=ON;"
+        ))
+        .unwrap();
+}
+
+/// Removes the provider tables v51 added and the worktree source v55 added;
+/// fixtures that take a live store back to an earlier format call this.
 fn drop_v51(connection: &Connection) {
+    drop_v55(connection);
     for table in [
         "provider_model_state",
         "provider_name_keys",
@@ -578,6 +612,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V40_ADDITIONS.iter().filter(|_| version >= 40))
         .chain(V51_ADDITIONS.iter().filter(|_| version == 51))
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
+        .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -625,6 +660,13 @@ fn schema_of(version: u32) -> Vec<String> {
                 sql
             } else {
                 sql.replace(AGENT_SESSIONS_V30, AGENT_SESSIONS_V42)
+            }
+        })
+        .map(|sql| {
+            if version >= 55 && sql == SESSION_WORKTREES_V45 {
+                SESSION_WORKTREES_V55.to_owned()
+            } else {
+                sql
             }
         })
         .collect();
@@ -714,6 +756,9 @@ fn rows(connection: &Connection, table: &str) -> Vec<String> {
         // v45 adds the nullable last-used time; the identity rows are the
         // facts these upgrade tests compare.
         "worktree_directories" => "repository, root",
+        // v55 adds the nullable source workspace; the association facts these
+        // upgrade tests compare are the Session, directory and subtree.
+        "session_worktrees" => "session_id, repository, root, subtree",
         _ => "*",
     };
     let mut query = connection
@@ -8530,6 +8575,11 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
     upgrades_in_place_once(&database, connection, 41).await;
     let connection = Connection::open(&database.0).unwrap();
     for (name, sql) in &referencing {
+        let expected = if name == "session_worktrees" {
+            SESSION_WORKTREES_V55
+        } else {
+            sql.as_str()
+        };
         assert_eq!(
             connection
                 .query_row(
@@ -8538,7 +8588,7 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
                     |row| { row.get::<_, String>(0) }
                 )
                 .unwrap(),
-            *sql,
+            expected,
             "the rebuild leaves the referencing table {name} as it was"
         );
     }

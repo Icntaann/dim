@@ -59,6 +59,8 @@ export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   updatedAt: number
   /** Whether this daemon closed the Session, reported by a read that asked for closed rows. */
   closed?: boolean
+  /** The canonical source workspace of the managed worktree this Session was created in; absent outside one. */
+  sourceCwd?: string
 }
 
 export type CreateResult = { sessionId: string; model: ModelId; sequence: number }

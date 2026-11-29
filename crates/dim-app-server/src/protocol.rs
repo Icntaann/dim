@@ -1524,6 +1524,12 @@ pub struct SessionSummary {
     /// Whether this daemon closed the Session; its rows stay stored, and
     /// only a read that asked for closed Sessions lists it.
     pub closed: bool,
+    /// The canonical source workspace of the managed worktree this Session
+    /// was created in; absent when it was created outside one, or when the
+    /// stored repository does not name a working tree, as the association
+    /// records it. See [managed worktrees §4.1](../../../docs/design/worktree-management.md#41-来源工作区sourcecwd).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_cwd: Option<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -39,6 +39,12 @@ const pageTitle = computed(() => {
 watch(pageTitle, (title) => { document.title = `${title} — Dim` }, { immediate: true })
 
 function onKey(event: KeyboardEvent): void {
+  if (event.key === "Escape" && detailOpen.value && ui.detailFocused && ui.extension === undefined) {
+    event.preventDefault()
+    if (sessionId.value === undefined) ui.closeDetail()
+    else ui.leaveLines(sessionId.value)
+    return
+  }
   // ⌘B / Ctrl+B toggles the sidebar: the drawer in compact mode, the inline rail otherwise.
   const mod = navigator.userAgent.includes("Mac") ? event.metaKey : event.ctrlKey
   if (mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "b") {

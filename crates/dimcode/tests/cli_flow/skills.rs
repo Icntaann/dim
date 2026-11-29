@@ -457,8 +457,7 @@ fn tui_skills_panel_reads_again_after_a_failed_read() {
     terminal.until("catalog unavailable");
     terminal.raw(b"\x12");
     terminal.until("commit");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -533,10 +532,9 @@ fn tui_skills_panel_lists_toggles_and_reloads() {
     terminal.until("/w/.agents/skills/old/SKILL.md: no name");
     terminal.raw(b"\t");
     terminal.until("Disabled commit.");
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     // Esc alone stands: a byte arriving within the escape window would read
     // as its modifier.
-    thread::sleep(Duration::from_millis(200));
     terminal.write(b"/reload-skills\r");
     terminal.until("Reloaded Skills: 0 entries.");
     terminal.until("/w/old: unreadable");
@@ -608,8 +606,7 @@ fn tui_skills_panel_reloads_an_empty_catalog() {
     terminal.raw(b"\x12");
     terminal.until("commit");
     terminal.until("Reloaded.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -651,8 +648,7 @@ fn tui_skills_panel_says_when_the_daemon_cannot_manage_them() {
     shown.send(()).unwrap();
     terminal.write(b"/skills\r");
     terminal.until("This daemon cannot manage skills.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());

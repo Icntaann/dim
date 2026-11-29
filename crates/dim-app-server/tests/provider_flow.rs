@@ -20,7 +20,7 @@ use dim_app_server::{
     managed_provider::ManagedProvidersPlugin,
     model_catalog::{BundledCatalog, ModelEntry, ModelStatus, ProviderRole},
     provider::{
-        ConnectionInput, CreateProvider, CredentialUpdate, LegacyRow, ModelPreferences,
+        ConnectionInput, CreateProvider, CredentialUpdate, LegacyRow, ModelPreferences, ModelQuery,
         ProviderCatalog, ProviderError, ProviderModel, ProviderPlugin, ProviderService, StaticAuth,
         StaticProviderRecord, StoredSelectionError, convert_legacy_provider, stored_selection,
     },
@@ -2617,6 +2617,409 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
         "{error:?}"
     );
     server.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The bundled route states which of its rows it does not serve for chat. Those
+/// rows stay discoverable, the picker omits them and an explicit chat id is
+/// refused, while the provider's default and any unsuffixed counterpart stay
+/// selectable. The statement belongs to the bundled route: a separately
+/// configured route can still select the same id.
+#[tokio::test]
+async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_one() {
+    let home = std::env::temp_dir().join(format!(
+        "provider-chat-unavailable-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let provider = root.get::<ProviderService>().unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let cancel = CancellationToken::new();
+    let bundled = BundledCatalog::load().unwrap();
+    for id in ["openrouter", "fireworks", "huggingface"] {
+        let seeded = provider
+            .management(id.into(), None, &cancel)
+            .await
+            .unwrap()
+            .providers
+            .remove(0);
+        let base_url = bundled.provider(id).unwrap().default_base_url.unwrap();
+        provider
+            .update(
+                id.into(),
+                seeded.info.version.unwrap(),
+                serde_json::from_value(json!({
+                    "baseUrl": base_url,
+                    "credential": {"action": "set", "value": "route-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let routes = [
+        (
+            "openrouter",
+            "~anthropic/claude-fable-latest",
+            "mistralai/mistral-small-2603",
+            "mistralai/mistral-small-2603:batch",
+        ),
+        (
+            "fireworks",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+            "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        ),
+        (
+            "huggingface",
+            "NousResearch/Hermes-4-405B",
+            "NousResearch/Hermes-4-405B",
+            "Qwen/Qwen3.8-Flash-Next",
+        ),
+    ];
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let is_listed = |provider_id: &str, model_id: &str| {
+        listed.iter().any(|model| {
+            model.target.provider_id == provider_id && model.target.model_id == model_id
+        })
+    };
+    for (provider_id, default, supported, excluded) in routes {
+        let catalog = provider
+            .catalog_for(provider_id.into(), &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = catalog
+            .models
+            .iter()
+            .find(|model| model.id == excluded)
+            .unwrap_or_else(|| panic!("{provider_id}/{excluded} must stay discoverable"));
+        assert_eq!(
+            row.unavailable_reason.as_deref(),
+            Some("provider_unavailable"),
+            "{provider_id}/{excluded}"
+        );
+        assert!(
+            !is_listed(provider_id, excluded),
+            "{provider_id}/{excluded} must not be listed"
+        );
+        assert!(
+            is_listed(provider_id, default),
+            "{provider_id}/{default} must stay listed"
+        );
+        assert!(
+            is_listed(provider_id, supported),
+            "{provider_id}/{supported} must stay listed"
+        );
+        let pageless = |model_id: &'static str| {
+            let provider = provider.clone();
+            let cancel = cancel.clone();
+            async move {
+                provider
+                    .query_models(
+                        ModelQuery {
+                            selectable_only: true,
+                            provider_id: Some(provider_id.into()),
+                            model_id: Some(model_id.into()),
+                            ..Default::default()
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            pageless(excluded).await.models.is_empty(),
+            "{provider_id}/{excluded} must not be in the picker"
+        );
+        for model_id in [default, supported] {
+            assert_eq!(
+                pageless(model_id).await.models.len(),
+                1,
+                "{provider_id}/{model_id} must be in the picker"
+            );
+        }
+        let error = provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: excluded.into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                &cancel,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Explicit model is unavailable",
+            "{provider_id}/{excluded}"
+        );
+        for model_id in [default, supported] {
+            provider
+                .configuration(
+                    Some(ModelId {
+                        provider_id: provider_id.into(),
+                        model_id: model_id.into(),
+                    }),
+                    None,
+                    ModelPreferences::default(),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    const DEDICATED: &str = "00000000-0000-4000-8000-000000000050";
+    let mut dedicated = input(
+        DEDICATED,
+        "http://127.0.0.1:1/v1",
+        StaticAuth::Bearer,
+        Some("dedicated-key"),
+        "dedicated",
+        1000,
+    );
+    dedicated.models = [
+        "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        "mistralai/mistral-small-2603:batch",
+        "Qwen/Qwen3.8-Flash-Next",
+    ]
+    .map(|id| model(id, 1000))
+    .to_vec();
+    provider.create(dedicated, &cancel).await.unwrap();
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    for model_id in [
+        "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        "mistralai/mistral-small-2603:batch",
+        "Qwen/Qwen3.8-Flash-Next",
+    ] {
+        assert!(
+            listed.iter().any(|model| {
+                model.target.provider_id == DEDICATED && model.target.model_id == model_id
+            }),
+            "a separately configured route selects {model_id}"
+        );
+        provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: DEDICATED.into(),
+                    model_id: model_id.into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    // A builtin record re-pointed at another destination is that route: the
+    // bundled statement no longer applies, and catalog, picker and offline
+    // reads accept the id there.
+    const FIREWORKS: &str = "fireworks";
+    const NEMOTRON: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
+    let normal_startup = provider
+        .startup_configuration(
+            dim_app_server::protocol::ModelSelection {
+                provider: Some(FIREWORKS.into()),
+                model_id: Some(NEMOTRON.into()),
+            },
+            &home,
+            ModelPreferences::default(),
+            serde_json::from_value(json!({})).unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+        .await;
+    assert!(
+        normal_startup.is_err(),
+        "normal startup refuses the bundled destination"
+    );
+    let original = stored_record(&home, FIREWORKS);
+    assert!(
+        matches!(
+            stored_selection(&bundled, FIREWORKS, &original, NEMOTRON),
+            Err(StoredSelectionError::Unavailable { .. })
+        ),
+        "offline selection refuses the bundled destination"
+    );
+    let seeded = provider
+        .management(FIREWORKS.into(), None, &cancel)
+        .await
+        .unwrap()
+        .providers
+        .remove(0);
+    provider
+        .update(
+            FIREWORKS.into(),
+            seeded.info.version.unwrap(),
+            serde_json::from_value(json!({"baseUrl": "http://127.0.0.1:1/v1"})).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let catalog = provider
+        .catalog_for(FIREWORKS.into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let row = catalog
+        .models
+        .iter()
+        .find(|model| model.id == NEMOTRON)
+        .unwrap();
+    assert!(
+        row.unavailable_reason.is_none(),
+        "a re-pointed route serves {NEMOTRON}"
+    );
+    let view = provider
+        .management(FIREWORKS.into(), None, &cancel)
+        .await
+        .unwrap();
+    let entry = view.providers[0]
+        .models
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.model.model_id == NEMOTRON)
+        .unwrap();
+    assert!(entry.unavailable_reason.is_none());
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    assert!(listed.iter().any(|model| {
+        model.target.provider_id == FIREWORKS && model.target.model_id == NEMOTRON
+    }));
+    let page = provider
+        .query_models(
+            ModelQuery {
+                selectable_only: true,
+                provider_id: Some(FIREWORKS.into()),
+                model_id: Some(NEMOTRON.into()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page.models.len(),
+        1,
+        "the re-pointed picker lists {NEMOTRON}"
+    );
+    provider
+        .configuration(
+            Some(ModelId {
+                provider_id: FIREWORKS.into(),
+                model_id: NEMOTRON.into(),
+            }),
+            None,
+            ModelPreferences::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let record = stored_record(&home, FIREWORKS);
+    assert!(
+        stored_selection(&bundled, FIREWORKS, &record, NEMOTRON).is_ok(),
+        "offline selection accepts a re-pointed route"
+    );
+
+    // A stored temporary binding is the route the user configured, whatever
+    // its base URL: the official URL may serve a dedicated deployment. Both
+    // resolve; the bundled destination is refused at selection and normal
+    // startup instead.
+    let bundled_fireworks = bundled
+        .provider(FIREWORKS)
+        .unwrap()
+        .default_base_url
+        .unwrap();
+    let binding = |base_url: &str| {
+        provider.startup_configuration(
+            dim_app_server::protocol::ModelSelection {
+                provider: None,
+                model_id: Some(NEMOTRON.into()),
+            },
+            &home,
+            ModelPreferences::default(),
+            serde_json::from_value(json!({
+                "connection": {
+                    "apiFormat": "openai-compatible",
+                    "baseUrl": base_url,
+                    "apiKey": "binding-key"
+                }
+            }))
+            .unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+    };
+    let bundled_binding = binding(&bundled_fireworks).await.unwrap();
+    let mut metadata = bundled_binding.model.metadata.clone().unwrap();
+    metadata
+        .extensions
+        .insert("scopedRouteProvider".into(), json!(FIREWORKS));
+    let request = Arc::new(ModelRequest {
+        capability_snapshot: bundled_binding.model.capability_snapshot.clone(),
+        metadata: Some(metadata),
+        ..ModelRequest::new(
+            bundled_binding.model.provider_id.clone(),
+            bundled_binding.model.model_id.clone(),
+            vec![Message::text(Role::User, "hello")],
+        )
+    });
+    resolver.0.resolve(request, cancel.clone()).await.unwrap();
+    let alternative_binding = binding("http://127.0.0.1:1/v1").await.unwrap();
+    let mut metadata = alternative_binding.model.metadata.clone().unwrap();
+    metadata
+        .extensions
+        .insert("scopedRouteProvider".into(), json!(FIREWORKS));
+    let request = Arc::new(ModelRequest {
+        capability_snapshot: alternative_binding.model.capability_snapshot.clone(),
+        metadata: Some(metadata),
+        ..ModelRequest::new(
+            alternative_binding.model.provider_id.clone(),
+            alternative_binding.model.model_id.clone(),
+            vec![Message::text(Role::User, "hello")],
+        )
+    });
+    resolver.0.resolve(request, cancel.clone()).await.unwrap();
+    root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
 

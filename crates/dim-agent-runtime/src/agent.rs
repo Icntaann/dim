@@ -262,24 +262,39 @@ impl Agent {
             if let Err(error) = &result {
                 tracing::error!(session_id = %id, %error, "Session failed to build");
             }
+            #[cfg(feature = "testing")]
+            if result.is_ok() {
+                crate::testing::publishing(&id).await;
+            }
             let unpublished = {
                 let mut entries = owner.0.entries.lock().unwrap();
                 match &result {
                     Ok(session) if !owner.0.closing.is_cancelled() => {
-                        *session.0.agent.lock().unwrap() = Arc::downgrade(&owner.0);
-                        entries.insert(id.clone(), Entry::Ready(session.clone()));
-                        session.activate();
-                        None
+                        // Ready is decided with the Session's faults held: a
+                        // report that completed by now keeps it out of the
+                        // published set, and one that waits for this decision
+                        // is a fault of the published Session (#1955).
+                        let faults = session.0.owner.lifecycle.faults.hold();
+                        if faults.failure().is_some() {
+                            Some(session.clone())
+                        } else {
+                            *session.0.agent.lock().unwrap() = Arc::downgrade(&owner.0);
+                            entries.insert(id.clone(), Entry::Ready(session.clone()));
+                            session.activate();
+                            None
+                        }
                     }
                     Ok(session) => Some(session.clone()),
                     Err(_) => None,
                 }
             };
             if let Some(session) = unpublished {
-                let cancelled = AgentError::Cancelled("agent closed during initialization".into());
+                let reason = session.failure().unwrap_or_else(|| {
+                    AgentError::Cancelled("agent closed during initialization".into())
+                });
                 result = match session.close().await {
-                    Ok(()) => Err(cancelled),
-                    Err(cleanup) => Err(cancelled.with_cleanup(cleanup)),
+                    Ok(()) => Err(reason),
+                    Err(cleanup) => Err(reason.with_cleanup(cleanup)),
                 };
             }
             if let Err(failure) = result {

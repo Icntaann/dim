@@ -302,7 +302,7 @@ pub(super) fn provide(
                         let catalog = match p.model_id {
                             Some(model_id) => {
                                 provider
-                                    .catalog_target(p.provider_id, model_id, cancel)
+                                    .catalog_target(p.provider_id, model_id, None, cancel)
                                     .await
                             }
                             None => provider.catalog_for(p.provider_id, cancel).await,

@@ -1494,6 +1494,11 @@ struct App {
     /// The draft set aside while Ctrl+O/Ctrl+P has the palette open; it
     /// comes back when command entry ends.
     palette_stash: Option<SavedDraft>,
+    /// The command list a panel opened from the palette returns to: its
+    /// query and selected row.
+    palette_return: Option<(String, usize)>,
+    /// The command list an asynchronous update offers to return to.
+    pending_menu_return: Option<(String, usize)>,
     /// The workspace's git branch for the banner and composer.
     branch: Option<String>,
     git_head: Option<PathBuf>,
@@ -1957,6 +1962,8 @@ impl App {
             notified_tasks: HashSet::new(),
             runs: Runs::default(),
             palette_stash: None,
+            palette_return: None,
+            pending_menu_return: None,
             branch: None,
             git_head: None,
             git_checked: Instant::now(),
@@ -2063,10 +2070,49 @@ impl App {
     /// Opens the command palette on the draft it replaces; the draft comes
     /// back when command entry ends ([`Self::handle`]).
     fn open_palette(&mut self) {
+        self.palette_return = None;
+        self.pending_menu_return = None;
         if let Some(draft) = self.composer.take_draft() {
             self.palette_stash = Some(draft);
         }
         self.set_draft("/");
+    }
+
+    /// Whether a prompt is a panel the command list can open, rather than a
+    /// decision or an update the list did not open.
+    fn command_panel(prompt: &Prompt) -> bool {
+        matches!(
+            prompt,
+            Prompt::Devices(_)
+                | Prompt::Sessions(_)
+                | Prompt::Tasks(_)
+                | Prompt::Lines(_)
+                | Prompt::Timeline(_)
+                | Prompt::Queue(_)
+                | Prompt::Export(_)
+                | Prompt::Report(_)
+                | Prompt::Fork(_)
+                | Prompt::Models(_)
+                | Prompt::Providers(_)
+                | Prompt::Plugins(_)
+                | Prompt::Runtime(_)
+                | Prompt::Management(_)
+                | Prompt::Login(_)
+                | Prompt::Approvals(_)
+                | Prompt::Theme(_)
+                | Prompt::Language(_)
+                | Prompt::Settings(_)
+                | Prompt::RemoteAccess(_)
+                | Prompt::Isolation(_)
+                | Prompt::Effort(_)
+        )
+    }
+
+    /// Puts the command list back as the closed panel found it.
+    fn restore_command_menu(&mut self) {
+        if let Some((query, selected)) = self.palette_return.take() {
+            self.composer.restore_palette(&query, selected);
+        }
     }
 
     /// Opens the target picker, optionally starting at the current computer's sessions.
@@ -2665,6 +2711,7 @@ impl App {
                 Ok(Err(reason)) => self.set_notice(reason),
                 Err(()) => self.set_notice(t("The image could not be read")),
             }
+            self.settle_pending_attachment();
             changed = true;
         }
         if self.running() && self.prompt.is_none() {
@@ -2753,6 +2800,17 @@ impl App {
     }
 
     fn apply(&mut self, update: Update) {
+        let menu_panel = self.prompt.as_ref().is_some_and(Self::command_panel);
+        self.apply_update(update);
+        if menu_panel
+            && self.palette_return.is_some()
+            && !self.prompt.as_ref().is_some_and(Self::command_panel)
+        {
+            self.palette_return = None;
+        }
+    }
+
+    fn apply_update(&mut self, update: Update) {
         match update {
             Update::Withdrawn(input) => {
                 self.dismiss_suggestion();
@@ -3723,20 +3781,47 @@ impl App {
                 }
                 match checked {
                     Ok(Some(offer)) => {
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.palette_return = self.pending_menu_return.take();
+                            }
+                        }
                         self.upgrade = Some(UpgradeDialog::new(offer));
                         self.reopen_upgrade();
                     }
-                    Ok(None) => self.reports.push(Block::Status {
-                        text: tf(
-                            "DimCode {version} is up to date.",
-                            &[("version", env!("CARGO_PKG_VERSION"))],
-                        ),
-                        tone: Tone::Muted,
-                    }),
-                    Err(reason) => self.reports.push(Block::Status {
-                        text: reason,
-                        tone: Tone::Warning,
-                    }),
+                    Ok(None) => {
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.pending_menu_return = None;
+                                self.restore_stashed_draft();
+                            }
+                        }
+                        self.reports.push(Block::Status {
+                            text: tf(
+                                "DimCode {version} is up to date.",
+                                &[("version", env!("CARGO_PKG_VERSION"))],
+                            ),
+                            tone: Tone::Muted,
+                        });
+                    }
+                    Err(reason) => {
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.pending_menu_return = None;
+                                self.restore_stashed_draft();
+                            }
+                        }
+                        self.reports.push(Block::Status {
+                            text: reason,
+                            tone: Tone::Warning,
+                        });
+                    }
                 }
             }
             Update::ApprovalPending {
@@ -3890,14 +3975,74 @@ impl App {
     }
 
     fn handle(&mut self, event: InputEvent) -> Outcome {
+        let escape = matches!(&event, InputEvent::Key(key) if key.code == KeyCode::Esc);
         let outcome = self.handle_input(event);
         self.restore_question();
-        if self.composer.is_empty()
+        if self.pending_menu_return.is_some()
+            && self.composer.palette_open()
+            && self.composer.text() == "/"
+        {
+            self.pending_menu_return = None;
+        } else if self.pending_menu_return.is_some() && self.draft_started_during_update() {
+            self.abandon_pending_menu_return();
+        }
+        if self.palette_return.is_some() {
+            let back_to_menu = escape
+                && self
+                    .prompt
+                    .as_ref()
+                    .is_none_or(|prompt| matches!(prompt, Prompt::Ask(_) | Prompt::Upgrade(_)));
+            if back_to_menu {
+                self.restore_command_menu();
+            } else if !self.prompt.as_ref().is_some_and(Self::command_panel) {
+                self.palette_return = None;
+            }
+        }
+        self.restore_stashed_draft();
+        outcome
+    }
+
+    /// Gives back the draft Ctrl+O replaced once command entry has ended.
+    fn restore_stashed_draft(&mut self) {
+        if self.prompt.is_none()
+            && !self.composer.palette_open()
+            && self.palette_return.is_none()
+            && self.pending_menu_return.is_none()
+            && self.composer.is_empty()
             && let Some(draft) = self.palette_stash.take()
         {
             self.composer.put_draft(draft);
         }
-        outcome
+    }
+
+    /// The operator started a draft while an update check waited: the old
+    /// list return no longer applies and the replaced draft is superseded.
+    fn abandon_pending_menu_return(&mut self) {
+        self.pending_menu_return = None;
+        self.palette_stash = None;
+    }
+
+    fn draft_started_during_update(&self) -> bool {
+        !self.composer.is_empty()
+    }
+
+    fn attachment_read_pending(&self) -> bool {
+        self.clipboard.is_some() || self.image_read.is_some()
+    }
+
+    /// Resolves an update return once a clipboard or image read has settled:
+    /// inserted content supersedes the old draft, and a failed or empty read
+    /// gives that draft back.
+    fn settle_pending_attachment(&mut self) {
+        if self.pending_menu_return.is_none() {
+            return;
+        }
+        if !self.composer.is_empty() {
+            self.abandon_pending_menu_return();
+        } else if !self.attachment_read_pending() {
+            self.pending_menu_return = None;
+            self.restore_stashed_draft();
+        }
     }
 
     fn handle_input(&mut self, event: InputEvent) -> Outcome {
@@ -4276,7 +4421,16 @@ impl App {
             _ => {}
         }
         match self.composer.handle_key(key) {
-            ComposerOutcome::Command { name, args } => return self.run_command(&name, &args),
+            ComposerOutcome::Command { name, args } => {
+                let menu = self.composer.take_palette_return();
+                let outcome = self.run_command(&name, &args);
+                if self.prompt.as_ref().is_some_and(Self::command_panel) {
+                    self.palette_return = menu;
+                } else if name == "update" {
+                    self.pending_menu_return = menu;
+                }
+                return outcome;
+            }
             outcome => {
                 self.dispatch_composer(outcome, mode, self.target_line(), self.target_session());
             }
@@ -4627,6 +4781,7 @@ impl App {
                 self.set_notice(tf("Clipboard: {reason}", &[("reason", &error.to_string())]))
             }
         }
+        self.settle_pending_attachment();
     }
 
     /// Asks the running shell command to end, once.
@@ -6418,6 +6573,7 @@ impl App {
     }
 
     fn run_command(&mut self, name: &str, args: &str) -> Outcome {
+        self.pending_menu_return = None;
         if let Some(command) = COMMANDS.iter().find(|c| c.name == name)
             && !command.available(self.context())
         {
@@ -14965,6 +15121,9 @@ mod tests {
             assert!(settings.contains("Process isolation"), "{settings}");
             assert!(settings.contains("Permission"), "{settings}");
             drawn.key(KeyCode::Esc);
+            // The panel, its filter and the bar: one Esc per level.
+            drawn.key(KeyCode::Esc);
+            drawn.key(KeyCode::Esc);
             typed(&mut drawn.app, "/model");
             drawn.key(KeyCode::Enter);
             let models = screen(&mut drawn);
@@ -20968,6 +21127,9 @@ mod tests {
                 press(&mut app, KeyCode::Enter);
                 assert!(app.frame((36, 16)).live.join("\n").contains(message));
                 assert_eq!(sent.borrow().len(), before + 1);
+                // The picker, its filter and the bar: one Esc per level.
+                press(&mut app, KeyCode::Esc);
+                press(&mut app, KeyCode::Esc);
                 press(&mut app, KeyCode::Esc);
                 assert_eq!(selection(&app), answer);
             }
@@ -23003,6 +23165,411 @@ mod tests {
         );
     }
 
+    /// The draft Ctrl+O replaced—text and token—comes back only when the
+    /// command bar itself closes, not when a panel takes the screen.
+    #[test]
+    fn a_panel_round_trip_keeps_the_replaced_draft_and_its_token() {
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "remote draft");
+            let draft = app.composer.text().to_owned();
+            assert_eq!(draft, "/skill:review remote draft");
+
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "models");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/models");
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "the last Esc restores the draft and its token"
+            );
+        }
+    }
+
+    /// `/update` answers asynchronously. Its dialog returns to the command
+    /// list it was run from; a background offer keeps dismissing as before.
+    #[test]
+    fn escape_from_an_async_update_returns_to_its_command_list() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "keep");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+            assert!(app.prompt.is_none());
+
+            app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+            assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none());
+            assert!(app.composer.palette_open());
+            assert_eq!(app.composer.text(), "/upd");
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                "keep",
+                "the replaced draft comes back last"
+            );
+
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            assert_eq!(
+                app.composer.text(),
+                "keep",
+                "an up-to-date check gives the draft back without a dialog"
+            );
+        }
+    }
+
+    /// A draft entered while an explicit update check waits is not replaced
+    /// when the offer arrives; its text and token stay in the composer.
+    #[test]
+    fn a_draft_typed_while_an_update_check_waits_survives_the_offer() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "new draft");
+            let draft = app.composer.text().to_owned();
+
+            app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+            assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none());
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "the draft and token typed while waiting stay put"
+            );
+        }
+    }
+
+    /// A clipboard attachment that lands while an update check waits is kept,
+    /// and deleting it does not bring back the old Ctrl+O draft.
+    #[test]
+    fn a_clipboard_attachment_during_an_update_check_is_kept() {
+        for fullscreen in [false, true] {
+            for offer_first in [false, true] {
+                for delete in [false, true] {
+                    if offer_first && delete {
+                        continue;
+                    }
+                    let (mut app, sent, _home) = session_with_queue(false, &[]);
+                    app.fullscreen = fullscreen;
+                    typed(&mut app, "old");
+                    let ctrl_o =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_o));
+                    typed(&mut app, "upd");
+                    press(&mut app, KeyCode::Enter);
+                    assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                    let (send, receive) = std::sync::mpsc::channel();
+                    app.clipboard = Some(ClipboardRead::Native(receive));
+                    if offer_first {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                    }
+                    send.send(Ok(crate::clipboard::Source::Text("attached".into())))
+                        .unwrap();
+                    app.tick();
+                    assert_eq!(app.composer.text(), "attached");
+                    if delete {
+                        for _ in 0.."attached".len() {
+                            press(&mut app, KeyCode::Backspace);
+                        }
+                        assert!(app.composer.is_empty());
+                    }
+
+                    if !offer_first {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                    }
+                    press(&mut app, KeyCode::Esc);
+                    assert!(app.prompt.is_none());
+                    assert!(!app.composer.palette_open());
+                    assert_eq!(
+                        app.composer.text(),
+                        if delete { "" } else { "attached" },
+                        "the clipboard attachment survives; a deleted one does not reveal the old draft"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A deleted clipboard attachment does not reveal the old draft when the
+    /// explicit check reports that DimCode is already up to date.
+    #[test]
+    fn a_deleted_clipboard_attachment_does_not_reveal_the_old_draft() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            let (send, receive) = std::sync::mpsc::channel();
+            app.clipboard = Some(ClipboardRead::Native(receive));
+            send.send(Ok(crate::clipboard::Source::Text("attached".into())))
+                .unwrap();
+            app.tick();
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            for _ in 0.."attached".len() {
+                press(&mut app, KeyCode::Backspace);
+            }
+            assert!(app.composer.is_empty());
+            assert!(
+                !app.composer.palette_open(),
+                "the old draft does not come back after the attachment is deleted"
+            );
+        }
+    }
+
+    /// A failed clipboard read during an update check leaves the old Ctrl+O
+    /// draft recoverable; a successful read still supersedes it.
+    #[test]
+    fn a_failed_clipboard_read_during_an_update_check_keeps_the_old_draft() {
+        for fullscreen in [false, true] {
+            for offer in [false, true] {
+                let (mut app, sent, _home) = session_with_queue(false, &[]);
+                app.fullscreen = fullscreen;
+                typed(&mut app, "old");
+                let ctrl_o =
+                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                app.handle(InputEvent::Key(ctrl_o));
+                typed(&mut app, "upd");
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                let (send, receive) = std::sync::mpsc::channel();
+                app.clipboard = Some(ClipboardRead::Native(receive));
+                if offer {
+                    app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                    assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                } else {
+                    app.apply(Update::UpgradeChecked(Ok(None)));
+                }
+                send.send(Err("no clipboard".into())).unwrap();
+                app.tick();
+                if offer {
+                    press(&mut app, KeyCode::Esc);
+                }
+                assert!(app.prompt.is_none());
+                assert!(!app.composer.palette_open());
+                assert_eq!(
+                    app.composer.text(),
+                    "old",
+                    "a failed read leaves the replaced draft recoverable"
+                );
+            }
+        }
+    }
+
+    /// A new Ctrl+O menu opened while an old check runs keeps its draft when
+    /// that older result arrives.
+    #[test]
+    fn an_old_update_result_does_not_clear_a_new_command_menu() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            typed(&mut app, "new");
+            app.handle(InputEvent::Key(ctrl_o));
+            assert!(app.composer.palette_open());
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            assert!(app.composer.palette_open(), "the new menu stays open");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                "new",
+                "the old result does not replace the new menu's draft"
+            );
+        }
+    }
+
+    /// Reopening an empty command bar during an update check keeps the draft
+    /// and token the first bar replaced.
+    #[test]
+    fn an_empty_command_bar_during_an_update_check_keeps_the_old_draft() {
+        for fullscreen in [false, true] {
+            for gesture in ["ctrl_o", "slash"] {
+                for offer in [false, true] {
+                    let (mut app, sent, _home) = session_with_queue(false, &[]);
+                    app.fullscreen = fullscreen;
+                    app.composer.prepend_skill("/skill:review");
+                    typed(&mut app, "keep");
+                    let draft = app.composer.text().to_owned();
+                    let ctrl_o =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_o));
+                    typed(&mut app, "upd");
+                    press(&mut app, KeyCode::Enter);
+                    assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                    if gesture == "ctrl_o" {
+                        app.handle(InputEvent::Key(ctrl_o));
+                    } else {
+                        typed(&mut app, "/");
+                    }
+                    assert!(app.composer.palette_open());
+                    press(&mut app, KeyCode::Esc);
+                    assert!(!app.composer.palette_open());
+                    assert_eq!(app.composer.text(), draft, "the saved draft returns");
+
+                    if offer {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                        press(&mut app, KeyCode::Esc);
+                    } else {
+                        app.apply(Update::UpgradeChecked(Ok(None)));
+                    }
+                    assert_eq!(
+                        app.composer.text(),
+                        draft,
+                        "the later result does not clear the restored draft"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Esc clears the command filter before it closes the bar; only the
+    /// unfiltered list closes it and gives the replaced draft back.
+    #[test]
+    fn escape_clears_the_command_filter_then_closes_at_the_root() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "keep");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "mod");
+            assert_eq!(app.composer.text(), "/mod");
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/", "the filter is cleared");
+            assert!(app.composer.palette_open(), "the command list stays open");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open(), "the root closes the bar");
+            assert_eq!(app.composer.text(), "keep", "the replaced draft returns");
+            assert!(sent.borrow().is_empty(), "Esc sent nothing");
+        }
+    }
+
+    /// A panel opened from the command list returns to that list, with the
+    /// query and selected row it had, before its root Esc closes anything.
+    #[test]
+    fn escape_returns_from_a_panel_root_to_the_command_list() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "/");
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+            assert!(matches!(sent.borrow().last(), Some(Command::ListModels)));
+
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none(), "the panel root closes at Esc");
+            assert!(
+                app.composer.palette_open(),
+                "the command list stays open at the panel's root"
+            );
+            assert_eq!(app.composer.text(), "/", "the list query is restored");
+
+            let before = sent.borrow().len();
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                matches!(app.prompt, Some(Prompt::Models(_))),
+                "the selected row is restored"
+            );
+            assert_eq!(
+                sent.borrow().len(),
+                before + 1,
+                "the restored row runs the command it names"
+            );
+        }
+    }
+
+    /// A child page returns to its panel root first; the next Esc returns to
+    /// the command list, so one Esc never unwinds two levels.
+    #[test]
+    fn escape_steps_back_from_a_panel_child_to_its_root_before_the_list() {
+        use crate::model::session::{ModelPolicyUpdate, SubagentModelPolicy};
+
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "/models");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+            app.apply(Update::ModelPolicy(ModelPolicyUpdate::Read {
+                revision: "1".into(),
+                policy: SubagentModelPolicy::Inherit,
+                saved: false,
+            }));
+
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                matches!(app.prompt, Some(Prompt::Models(_))),
+                "the child page returns to the panel root"
+            );
+            assert!(
+                !app.composer.palette_open(),
+                "the command list does not open from the panel root's parent"
+            );
+
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none(), "the panel root closes at Esc");
+            assert!(app.composer.palette_open());
+            assert_eq!(app.composer.text(), "/models");
+        }
+    }
+
     fn open_test_report(app: &mut App) -> u64 {
         press(app, KeyCode::Char('/'));
         typed(app, "report");
@@ -24696,6 +25263,9 @@ mod tests {
                 .expect("opening /resume starts repository discovery")
         };
         let closed = open_picker(&mut drawn);
+        // The picker, its filter and the bar: one Esc per level.
+        drawn.key(KeyCode::Esc);
+        drawn.key(KeyCode::Esc);
         drawn.key(KeyCode::Esc);
         let mut sequence: Vec<(&str, Vec<&'static str>)> = Vec::new();
         for open in 1..=2 {

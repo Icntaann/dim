@@ -2024,7 +2024,25 @@ pub(crate) async fn build_session(
                 Err(AgentError::Cancelled("session initialization".into()))
             }
         };
-        if let Err(error) = initialize {
+        // A fault recorded before the Session publishes ends its assembly, and
+        // a failure of main initialization is settled the same way: the
+        // recorded fault is the more precise cause, while a storage failure
+        // supersedes a non-storage one as it does among reported faults
+        // (#1955).
+        let failure = match (initialize, owner.lifecycle.faults.failure()) {
+            (Ok(()), recorded) => recorded,
+            (Err(error), Some(fault))
+                if matches!(fault, AgentError::Storage(_))
+                    || !matches!(error, AgentError::Storage(_)) =>
+            {
+                Some(fault)
+            }
+            (Err(error), _) => Some(error),
+        };
+        if let Some(error) = failure {
+            // The Session never publishes, so it is closing for the parts that
+            // wait on it before its tree closes, as `Session::close` has it.
+            owner.closing.cancel();
             return match tree.close().await {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(error.with_cleanup(cleanup)),

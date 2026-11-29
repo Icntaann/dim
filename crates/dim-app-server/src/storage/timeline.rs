@@ -1518,11 +1518,26 @@ pub struct WorktreeDirectoryRecord {
 }
 
 /// The directory a Session creation records in its own transaction, with the
-/// subtree the new Session starts in.
+/// subtree the new Session starts in and the canonical source workspace the
+/// creation started from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedWorktree {
     pub directory: WorktreeDirectory,
     pub subtree: PathBuf,
+    pub source: PathBuf,
+}
+
+/// A Session's recorded managed-worktree creation: the directory's Git common
+/// directory and root, and the canonical source workspace the creation started
+/// from. Only a managed creation records a source; a discovery association
+/// records none and has no origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeOrigin {
+    pub session_id: String,
+    pub repository: PathBuf,
+    pub root: PathBuf,
+    pub source: PathBuf,
 }
 
 impl SessionStore {
@@ -1898,7 +1913,12 @@ impl SessionStore {
         }
         let worktree = worktree
             .map(
-                |PreparedWorktree { directory, subtree }| -> Result<(String, String, String, i64)> {
+                |PreparedWorktree {
+                     directory,
+                     subtree,
+                     source,
+                 }|
+                 -> Result<(String, String, String, String, i64)> {
                     let repository = stored_worktree_path(&directory.repository)?.to_owned();
                     let root = stored_worktree_path(&directory.root)?.to_owned();
                     if !subtree.starts_with(&directory.root) {
@@ -1907,8 +1927,9 @@ impl SessionStore {
                         ));
                     }
                     let subtree = stored_worktree_path(&subtree)?.to_owned();
+                    let source = stored_worktree_path(&source)?.to_owned();
                     let now = sql_sequence(dim_agent_runtime::core::unix_millis())?;
-                    Ok((repository, root, subtree, now))
+                    Ok((repository, root, subtree, source, now))
                 },
             )
             .transpose()?;
@@ -1929,7 +1950,7 @@ impl SessionStore {
                     params![session, agent, protocol_version],
                 )
                 .map_err(error)?;
-            if let Some((repository, root, subtree, now)) = &worktree {
+            if let Some((repository, root, subtree, source, now)) = &worktree {
                 connection
                     .execute(
                         "INSERT INTO worktree_directories (repository, root, last_used_at_ms) \
@@ -1940,10 +1961,10 @@ impl SessionStore {
                     .map_err(error)?;
                 connection
                     .execute(
-                        "INSERT INTO session_worktrees (session_id, repository, root, subtree) \
-                         VALUES (?1, ?2, ?3, ?4) ON CONFLICT (session_id, repository, root) \
-                         DO UPDATE SET subtree=excluded.subtree",
-                        params![session, repository, root, subtree],
+                        "INSERT INTO session_worktrees (session_id, repository, root, subtree, source_cwd) \
+                         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (session_id, repository, root) \
+                         DO UPDATE SET subtree=excluded.subtree, source_cwd=excluded.source_cwd",
+                        params![session, repository, root, subtree, source],
                     )
                     .map_err(error)?;
             }
@@ -2393,6 +2414,47 @@ impl SessionStore {
                         Ok(WorktreeUsage {
                             session_id: row.get(0)?,
                             subtree: PathBuf::from(row.get::<_, String>(1)?),
+                        })
+                    })
+                    .map_err(error)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(error)
+            })
+            .await
+    }
+
+    /// The managed-worktree creation each of the given Sessions recorded: its
+    /// directory and the canonical source workspace it started from. Only a
+    /// managed creation records a source, so a Session without one has no
+    /// origin. The read walks the partial index over recorded sources and
+    /// honors `cancel`.
+    pub async fn worktree_origins(
+        &self,
+        sessions: &[String],
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Vec<WorktreeOrigin>> {
+        if sessions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sessions = serde_json::to_string(sessions).map_err(error)?;
+        let cancel = cancel.clone();
+        self.timeline
+            .db
+            .run_read_cancellable(cancel, move |connection| {
+                connection
+                    .prepare(
+                        "SELECT session_id, repository, root, source_cwd FROM session_worktrees \
+                         WHERE session_id IN (SELECT value FROM json_each(?1)) \
+                         AND source_cwd IS NOT NULL \
+                         ORDER BY session_id, repository, root",
+                    )
+                    .map_err(error)?
+                    .query_map(params![sessions], |row| {
+                        Ok(WorktreeOrigin {
+                            session_id: row.get(0)?,
+                            repository: PathBuf::from(row.get::<_, String>(1)?),
+                            root: PathBuf::from(row.get::<_, String>(2)?),
+                            source: PathBuf::from(row.get::<_, String>(3)?),
                         })
                     })
                     .map_err(error)?

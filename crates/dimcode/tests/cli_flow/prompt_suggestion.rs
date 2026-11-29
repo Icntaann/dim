@@ -219,7 +219,7 @@ fn a_pending_question_keeps_the_interface_from_asking() {
     terminal.until("Which database should the service use?");
     arm.send(()).unwrap();
     settle.recv_timeout(PATIENCE).unwrap();
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -500,7 +500,7 @@ fn settings_shows_no_suggestion_row_without_the_methods() {
     arm.send(()).unwrap();
     settle.recv_timeout(PATIENCE).unwrap();
     terminal.until("Startup UI form");
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -569,7 +569,7 @@ fn settings_toggles_the_switch_through_the_daemon() {
         terminal.raw(b"\x1b[B");
     }
     terminal.raw(b"\r");
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");

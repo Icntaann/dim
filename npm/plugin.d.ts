@@ -202,12 +202,16 @@ export interface WorktreeRequest {
   branch?: string;
 }
 /** The created worktree (worktree management §3): the task id, the management
- * root and the directory the Session starts in. */
+ * root, the directory the Session starts in and the canonical source workspace
+ * it was created from. */
 export interface WorktreeReply {
   taskId: string;
   root: string;
   cwd: string;
   repository: string;
+  /** The canonical source workspace the creation started from; absent only in a
+   * reply from a daemon that predates the field. */
+  sourceCwd?: string;
   base: string;
   branch: string;
 }
@@ -636,6 +640,8 @@ export interface ManagedSearch {
 }
 
 export interface WorktreeDirectory { repository: string; root: string }
+/** One Session's recorded managed-worktree creation: the Session, the directory's Git common directory and root, and the canonical source workspace the worktree was created from. */
+export type WorktreeOrigin = { sessionId: string; repository: string; root: string; source: string }
 export interface TimelineReadScope {
   key: { sessionId: string; branchId: string };
   through: number;
@@ -695,11 +701,13 @@ export interface Store {
   sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string }) | null }): Promise<{}>;
+  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
   worktreeDirectories(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
   sessionsUnderWorkspace(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;
   worktreeUsages(request: WorktreeDirectory): Promise<{ usages: { sessionId: string; subtree: string }[] }>;
+  /** Each given Session's recorded managed-worktree creation, with its canonical source workspace; Sessions without one are absent. */
+  worktreeOrigins(request: { sessionIds: string[] }): Promise<{ origins: WorktreeOrigin[] }>;
   /** The root is checked and registered under the native ownership mutex, then the callback runs outside it; creation, fork, association, directory-record deletion and removal at, under or above the root stay refused until it returns. */
   removeWorktree(request: WorktreeDirectory, remove: (path: string) => Promise<void>): Promise<{ removed: boolean }>;
   /** Removes an unregistered directory after the final workspace check; the callback runs outside the native ownership mutex and the path stays refused as above until it returns. */

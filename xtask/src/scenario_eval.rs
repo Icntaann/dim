@@ -9905,6 +9905,35 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         "| attempted runs | current {}, candidate {} |\n| incomplete fixtures | current {}, candidate {} |\n",
         current.attempted, candidate.attempted, current.incomplete, candidate.incomplete,
     );
+    // The judged runs' peak view estimate and least headroom under the
+    // judge's budget, so a scenario that nears the budget is visible in the
+    // report itself (model-prompts §8.1). A judged run whose record was
+    // written before the pair was recorded states no numbers of its own.
+    let mut measured = 0usize;
+    let mut unrecorded = 0usize;
+    let mut peak = 0.0f64;
+    let mut headroom = f64::MAX;
+    for record in records.iter().filter(|record| record.judged()) {
+        match (record.judge_estimate, record.judge_budget) {
+            (Some(estimate), Some(budget)) => {
+                measured += 1;
+                peak = peak.max(estimate);
+                headroom = headroom.min(budget - estimate);
+            }
+            _ => unrecorded += 1,
+        }
+    }
+    if measured > 0 {
+        let mut row = format!(
+            "| judge margin | peak estimate {peak:.0} tokens, least headroom {headroom:.0} tokens under the judge's budget, over {measured} judged runs",
+        );
+        if unrecorded > 0 {
+            row += &format!("; not recorded for {unrecorded} runs");
+        }
+        text += &format!("{row} |\n");
+    } else {
+        text += "| judge margin | no judged runs recorded the estimate and the budget |\n";
+    }
     if instrument.sources.is_none() {
         let tokens: Vec<String> = instrument
             .tokens
@@ -14460,6 +14489,106 @@ mod tests {
         );
     }
 
+    /// The judge margin row reads the judged runs' estimate-budget pairs: the
+    /// peak is the largest estimate, the least headroom the smallest margin
+    /// under the budget, and a run whose record was written before the pair
+    /// was recorded is counted apart (model-prompts §8.1).
+    #[test]
+    fn the_report_states_the_judged_runs_peak_estimate_and_least_headroom() {
+        let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
+        let mut nearest = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        nearest.judge_estimate = Some(23_000.);
+        nearest.judge_budget = Some(23_800.);
+        let mut widest = record(
+            "candidate",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        widest.judge_estimate = Some(30_000.);
+        widest.judge_budget = Some(127_800.);
+        // A record written before the runner recorded the pair states none,
+        // and is counted apart rather than read as a zero estimate.
+        let unrecorded = record(
+            "candidate",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        // Neither an unjudged run nor a failed one enters the row: the row is
+        // the judged runs' margin, and the unjudged runs are listed with the
+        // estimate and the budget of their own.
+        let mut unfit = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Unparsed)],
+            JudgeOutcome::Unfit,
+        );
+        unfit.judge_estimate = Some(90_000.);
+        unfit.judge_budget = Some(23_800.);
+        let mut failed = record(
+            "candidate",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::CallFailed,
+        );
+        failed.judge_estimate = Some(50_000.);
+        failed.judge_budget = Some(23_800.);
+        let records = [nearest, widest, unrecorded, unfit, failed];
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            &records,
+        );
+        assert!(
+            text.contains("| judge margin | peak estimate 30000 tokens, least headroom 800 tokens under the judge's budget, over 2 judged runs; not recorded for 1 runs |"),
+            "the peak and the least headroom read the judged runs only: {text}"
+        );
+    }
+
+    /// No judged run — or none whose record carries the pair — leaves the row
+    /// without numbers, and it says so instead of vanishing (model-prompts
+    /// §8.1).
+    #[test]
+    fn the_report_states_when_no_judged_run_recorded_the_pair() {
+        let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
+        let failed = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Unparsed)],
+            JudgeOutcome::CallFailed,
+        );
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            std::slice::from_ref(&failed),
+        );
+        assert!(
+            text.contains("| judge margin | no judged runs recorded the estimate and the budget |"),
+            "no judged run at all: {text}"
+        );
+        let judged_without_pair = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            std::slice::from_ref(&judged_without_pair),
+        );
+        assert!(
+            text.contains("| judge margin | no judged runs recorded the estimate and the budget |"),
+            "a judged run whose record predates the pair: {text}"
+        );
+    }
+
     /// Twenty runs an arm whose every judge call failed are not twenty judged
     /// runs: the probe rows have nothing to compare, so the verdict is
     /// inconclusive and never `pass` (model-prompts §8.1).
@@ -18113,13 +18242,18 @@ mod tests {
             pooled(options, |_| {}).await
         }
         /// The options of one run per arm over this fixture, with `out`.
+        /// The judge is the wide-window entry: a flow measures the behaviour
+        /// it asserts, not the run model's window.
         fn options(&self, out: PathBuf) -> Options {
             Options {
                 scenarios: self.scenarios.clone(),
                 baseline: pairs(&[("context-compaction/summary", BASELINE)]),
                 texts: pairs(&[("context-compaction/summary", CANDIDATE)]),
                 model: self.target(),
-                judge: self.target(),
+                judge: ModelId {
+                    provider_id: "judge".into(),
+                    model_id: "mock".into(),
+                },
                 runs: 1,
                 jobs: 1,
                 out,
@@ -18680,7 +18814,8 @@ mod tests {
             VIEW_WINDOW,
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let mut options = fixture.options(fixture.directory.join("out"));
+        options.judge = fixture.target();
         let report = fixture.evaluate(&options).await.unwrap();
         assert!(
             report.contains("candidate is inconclusive: no comparison is a regression"),
@@ -19112,6 +19247,48 @@ mod tests {
                 "the view fitted the judge before its first call: {record}"
             );
         }
+    }
+
+    /// The fixture judges with the wide window by default: both arms are
+    /// judged, and the report's margin row reads the records' estimates
+    /// against the judge's budget of 127,800 tokens (model-prompts §8.1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_report_states_the_judged_runs_margin_under_the_default_judge() {
+        let fixture = Fixture::start(
+            "judge-margin",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let options = fixture.options(fixture.directory.join("out"));
+        let report = fixture.evaluate(&options).await.unwrap();
+        let records = fixture.records(&options.out);
+        assert_eq!(records.len(), 2, "one run per arm");
+        let mut peak = 0.0f64;
+        let mut headroom = f64::MAX;
+        for record in &records {
+            assert_eq!(record["judgeOutcome"], "judged", "{record}");
+            let estimate = record["judgeEstimate"].as_f64().unwrap();
+            let budget = record["judgeBudget"].as_f64().unwrap();
+            assert_eq!(
+                budget, 127_800.,
+                "the default judge is the fixture's wide window: {record}"
+            );
+            assert!(estimate < budget, "{record}");
+            peak = peak.max(estimate);
+            headroom = headroom.min(budget - estimate);
+        }
+        assert!(
+            report.contains(&format!(
+                "| judge margin | peak estimate {peak:.0} tokens, least headroom {headroom:.0} tokens under the judge's budget, over 2 judged runs |"
+            )),
+            "the report states the margin the judged runs kept: {report}"
+        );
     }
 
     /// A run offers the shipped assembly's whole tool catalog — the workspace

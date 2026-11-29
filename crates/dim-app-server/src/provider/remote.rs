@@ -215,7 +215,7 @@ impl ProviderService {
                                 &serde_json::to_string(&record)?,
                             )?;
                             tx.commit()?;
-                            Ok(static_catalog(&bundled, &provider_id, &record, true))
+                            Ok(static_catalog(&bundled, &provider_id, &record, true, None))
                         })())
                     })
                     .await?

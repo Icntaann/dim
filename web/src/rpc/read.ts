@@ -246,6 +246,7 @@ export function readSummaries(value: unknown): SessionSummary[] {
     const parentSessionId = optStr(source, "parentSessionId", at)
     const closed = source.closed
     if (closed !== undefined && typeof closed !== "boolean") fail(`${at}.closed`, "a boolean")
+    const sourceCwd = optStr(source, "sourceCwd", at)
     return {
       ...readSessionTitle(source, at),
       sessionId: str(source, "sessionId", at),
@@ -261,6 +262,7 @@ export function readSummaries(value: unknown): SessionSummary[] {
       ...(origin === undefined ? {} : { origin }),
       ...(parentSessionId === undefined ? {} : { parentSessionId }),
       ...(closed === undefined ? {} : { closed: closed as boolean }),
+      ...(sourceCwd === undefined ? {} : { sourceCwd }),
       updatedAt: num(source, "updatedAt", at),
     }
   })

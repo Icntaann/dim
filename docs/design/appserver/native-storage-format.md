@@ -1,5 +1,13 @@
 # Rust 会话存储格式
 
+## v55：托管 worktree 的来源工作区
+
+v55 是 `(54, &["session_worktrees_origins"])`：`session_worktrees` 增加可空列 `source_cwd TEXT`，并增加只覆盖已记录来源的局部索引 `session_worktrees_origins(session_id, repository, root) WHERE source_cwd IS NOT NULL`。升级在原有事务里 `ALTER TABLE session_worktrees ADD COLUMN source_cwd TEXT` 后建索引；不扫业务表、不回填。
+
+托管创建在写入 Session 的同一事务里写入它校验过的规范源工作区。按需识别写入的关联与 v55 之前写入的行保持 `NULL`：源工作区是创建输入，旧记录里没有能恢复它的字段，所以升级不回填，这些行的 `sourceCwd` 不出现。可空即表达“没有记录”，不用空串或占位路径。
+
+读侧只读这一列，不从 `repository` 推导（[托管 Worktree §4.1](../worktree-management.md#41-来源工作区sourcecwd)）：持久化的 Git 公共目录无法区分工作树自己的 `.git` 与恰好命名为 `.git` 的独立 Git 目录，推导会给后者一个错误路径。主键、外键、其他列与 `session_worktrees_by_directory` 都不变；局部索引让目录读取只走已记录来源的行。
+
 ## v54：`context/configured` 携带显式 auto 压缩窗口的标记
 
 v54 是一条**只升标记**的格式决定 `(53, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行（#2235 PR 1b）。

@@ -1551,6 +1551,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
             serde_json::from_value(json!({"contextWindow": tokens, "autoCompactWindow": 400_000}))
                 .unwrap(),
             None,
+            None,
             &cancel,
         )
     };

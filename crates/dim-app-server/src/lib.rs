@@ -428,6 +428,15 @@ impl RunningServer {
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_rollback())
     }
+    /// Holds the next catalog enrichment before it reads the managed worktree
+    /// root, so a test can cancel the read while that lookup is pending.
+    /// Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_source(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_source())
+    }
     /// Holds the next subscription's `follow` task open until `release`, so a
     /// test can keep an attach or detach in flight at a known point. Feature
     /// `testing` only.

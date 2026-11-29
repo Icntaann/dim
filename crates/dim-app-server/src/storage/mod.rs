@@ -57,7 +57,7 @@ pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtim
 pub(crate) use timeline::WorktreeCreation;
 pub use timeline::{
     PreparedWorktree, SessionStore, SessionStorePlugin, SqliteTimelineStore, TurnWindow,
-    WorktreeDirectoryRecord, WorktreeUsage,
+    WorktreeDirectoryRecord, WorktreeOrigin, WorktreeUsage,
 };
 
 /// The directory below the database directory where WorkspaceTools keeps each

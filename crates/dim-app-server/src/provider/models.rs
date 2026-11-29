@@ -137,7 +137,7 @@ impl ProviderService {
                     provider_id.clone(),
                     expected_version,
                     move |record, _| {
-                        let model = static_models(&bundled, &id, record, true)
+                        let model = static_models(&bundled, &id, record, true, None)
                             .into_iter()
                             .find(|model| model.id == model_id)
                             .ok_or(ProviderError::NotFound)?;
@@ -276,7 +276,7 @@ impl ProviderService {
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true))
+        Ok(static_catalog(&self.bundled, &id, &record, true, None))
     }
 
     pub async fn delete_model(
@@ -323,7 +323,7 @@ impl ProviderService {
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true))
+        Ok(static_catalog(&self.bundled, &id, &record, true, None))
     }
 
     pub async fn update_model_config(
@@ -508,6 +508,7 @@ impl ProviderService {
                 &result_id,
                 &record,
                 available,
+                None,
             ));
         }
         if endpoint.is_some() {
@@ -634,7 +635,7 @@ impl ProviderService {
                                 ));
                             }
                             let catalog =
-                                static_catalog(&bundled, &provider_id, &record, available);
+                                static_catalog(&bundled, &provider_id, &record, available, None);
                             let next = record
                                 .version
                                 .checked_add(1)
@@ -712,7 +713,7 @@ impl ProviderService {
                         // can use: an unavailable entry keeps the enablement
                         // it has, whether the set names it or omits it.
                         let governed: Vec<String> =
-                            static_models(&bundled, &scoped, record, available)
+                            static_models(&bundled, &scoped, record, available, None)
                                 .into_iter()
                                 .filter(|model| model.unavailable_reason.is_none())
                                 .map(|model| model.id)
@@ -728,7 +729,7 @@ impl ProviderService {
                     cancel,
                 )
                 .await?;
-            return Ok(static_catalog(&self.bundled, &id, &record, available));
+            return Ok(static_catalog(&self.bundled, &id, &record, available, None));
         }
         let owner = self.clone();
         self.owned(cancel, move |cancel| {

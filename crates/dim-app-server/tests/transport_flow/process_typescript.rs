@@ -1626,7 +1626,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
     let created = client.rpc("storefixture.create", json!({"create": {
         "sessionId":"wire-source", "config":config, "agentId":agent_id, "protocolVersion":3,
         "leaderSessionId":null, "origin":"client",
-        "worktree":{"repository":directory.repository,"root":directory.root,"subtree":workspace}
+        "worktree":{"repository":directory.repository,"root":directory.root,"subtree":workspace,"source":workspace}
     }})).await;
     assert_ok(&created);
     assert!(store.has_records("wire-source").await.unwrap());

@@ -1443,7 +1443,7 @@ impl AgentIndex {
             closed.iter().cloned().collect()
         };
         let mut page = store
-            .catalog(request, agent, version, hosts, excluded, cancel)
+            .catalog(request, agent, version, hosts, excluded, cancel.clone())
             .await?;
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
@@ -1464,6 +1464,35 @@ impl AgentIndex {
                 Err(_) if session.is_unloading() => {}
                 Err(error) => {
                     tracing::warn!(session_id=%summary.session.session_id, %error, "Session state was not read for the catalog");
+                }
+            }
+        }
+        if !page.sessions.is_empty()
+            && let Some(managed) = self
+                .ctx
+                .get()
+                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>())
+        {
+            let sessions: Vec<String> = page
+                .sessions
+                .iter()
+                .map(|summary| summary.session.session_id.clone())
+                .collect();
+            match managed.session_sources(&sessions, &cancel).await {
+                Ok(sources) => {
+                    let sources: HashMap<_, _> = sources.into_iter().collect();
+                    for summary in &mut page.sessions {
+                        summary.source_cwd = sources.get(&summary.session.session_id).cloned();
+                    }
+                }
+                Err(crate::worktrees::WorktreeError::Interrupted(reason)) => {
+                    return Err(AgentError::Cancelled(reason));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = error.message(),
+                        "worktree sources were not read for the catalog"
+                    );
                 }
             }
         }

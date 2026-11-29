@@ -434,6 +434,126 @@ impl DynPlugin for LifecycleProbePlugin {
     }
 }
 
+/// A required Session part that records faults the way a native part does when
+/// it cannot continue, and returns from `apply` as a success (#1955).
+pub struct StartupFault {
+    faults: Vec<FaultKind>,
+    after_publication: bool,
+    session: Mutex<Option<String>>,
+    lifecycle: Mutex<Option<Arc<SessionLifecycle>>>,
+    pub reported: Arc<Notify>,
+}
+impl StartupFault {
+    /// Records a component fault during `apply`, before the Session publishes.
+    pub fn while_assembling() -> Self {
+        Self::recorded(vec![FaultKind::Component])
+    }
+    /// Records a component fault and then a storage fault during `apply`.
+    pub fn storage_after_component() -> Self {
+        Self::recorded(vec![FaultKind::Component, FaultKind::Storage])
+    }
+    /// Records nothing itself: the test reports through [`Self::lifecycle`].
+    pub fn reported_by_hand() -> Self {
+        Self::recorded(vec![])
+    }
+    /// Records its component fault from its own task once the Session publishes.
+    pub fn after_publication() -> Self {
+        Self {
+            after_publication: true,
+            ..Self::while_assembling()
+        }
+    }
+    fn recorded(faults: Vec<FaultKind>) -> Self {
+        Self {
+            faults,
+            after_publication: false,
+            session: Mutex::default(),
+            lifecycle: Mutex::default(),
+            reported: Arc::default(),
+        }
+    }
+    /// The Session the part applied in, read through its Session identity.
+    pub fn session(&self) -> String {
+        self.session
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fault part applied")
+    }
+    /// The lifecycle the part injects in that Session.
+    pub fn lifecycle(&self) -> Arc<SessionLifecycle> {
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fault part applied")
+    }
+}
+#[derive(Clone, Copy)]
+enum FaultKind {
+    Component,
+    Storage,
+}
+impl FaultKind {
+    fn fault(self) -> SessionFault {
+        match self {
+            Self::Component => SessionFault::Fault {
+                component: "StartupFault".into(),
+                message: "the part reported a fault".into(),
+            },
+            Self::Storage => SessionFault::Storage("the probe store failed".into()),
+        }
+    }
+}
+struct StartupFaultPlugin {
+    fault: Arc<StartupFault>,
+    lifecycle: Key<SessionLifecycle>,
+    identity: Key<SessionIdentity>,
+}
+impl StartupFaultPlugin {
+    fn new(names: &Names<'_>, fault: Arc<StartupFault>) -> rutis::Result<Self> {
+        Ok(Self {
+            fault,
+            lifecycle: names.key()?,
+            identity: names.key()?,
+        })
+    }
+}
+impl DynPlugin for StartupFaultPlugin {
+    fn name(&self) -> &str {
+        "StartupFault"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.lifecycle.erase(), self.identity.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let id = ctx.require_at(&self.identity)?.session_id.clone();
+            *self.fault.session.lock().unwrap() = Some(id);
+            *self.fault.lifecycle.lock().unwrap() = Some(lifecycle.clone());
+            if self.fault.after_publication {
+                let reported = self.fault.reported.clone();
+                let faults = self.fault.faults.clone();
+                tokio::spawn(async move {
+                    if lifecycle.activated().await {
+                        for fault in faults {
+                            lifecycle.report_fault(fault.fault());
+                        }
+                        reported.notify_one();
+                    }
+                });
+            } else {
+                for fault in &self.fault.faults {
+                    lifecycle.report_fault(fault.fault());
+                }
+                self.fault.reported.notify_one();
+            }
+            Ok(Effect::Done)
+        })
+    }
+}
+
 pub struct Env {
     pub root: rutis::Ctx,
     pub agent: MinimalHost,
@@ -476,6 +596,8 @@ pub struct Options {
     /// The inactivity budget of every Session and branch opening.
     pub startup_timeout: Option<std::time::Duration>,
     pub probe: Option<Arc<LifecycleProbe>>,
+    /// A required Session part that reports a fault and returns success.
+    pub startup_fault: Option<Arc<StartupFault>>,
     /// Skills' factory configuration: the text replacing the built-in
     /// instructions.
     pub instructions: Option<Arc<str>>,
@@ -516,6 +638,7 @@ impl Default for Options {
             opening_dispatch_hold: None,
             startup_timeout: None,
             probe: None,
+            startup_fault: None,
             instructions: None,
             require_without_install: false,
             clients: None,
@@ -696,6 +819,13 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         builder.require_feature(
             Feature::new("LifecycleProbe").session("LifecycleProbe", move |names| {
                 Ok(Box::new(LifecycleProbePlugin::new(names, probe.clone())?))
+            }),
+        );
+    }
+    if let Some(fault) = options.startup_fault {
+        builder.require_feature(
+            Feature::new("StartupFault").session("StartupFault", move |names| {
+                Ok(Box::new(StartupFaultPlugin::new(names, fault.clone())?))
             }),
         );
     }

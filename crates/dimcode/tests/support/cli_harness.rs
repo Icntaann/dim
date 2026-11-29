@@ -1073,6 +1073,12 @@ impl Terminal {
                 .collect::<Vec<_>>(),
         );
     }
+    /// Leaves the command bar from a child page: returns through the panel
+    /// pages and its root, clears the command filter and closes the bar.
+    pub fn leave_command_bar(&mut self) {
+        self.write(b"\x1b[27u\x1b[27u\x1b[27u\x1b[27u");
+        thread::sleep(Duration::from_millis(200));
+    }
     pub fn raw(&mut self, mut bytes: &[u8]) {
         let deadline = Instant::now() + HANG_GUARD;
         while !bytes.is_empty() {

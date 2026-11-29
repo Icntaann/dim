@@ -28,6 +28,8 @@ boundary. `session.summaries` keeps its contract and reads the same projection, 
   read (§4).
 - **Method.** `session.catalog` with `limit`, `cursor`, `query`, `cwd`, `withPreview` and `includeClosed` (§3.1).
 - **Lease-free.** A listing loads no Session, restores none, and starts no model, tool or MCP server (§3.4).
+- **Worktree source.** A row of a Session created in a managed worktree names the source workspace it was created
+  from (`sourceCwd`, §3.1), so a client groups worktrees with their project without stripping `.git` or running Git.
 - **Clients.** The picker pages, searches on the server and drops a pending read (§6).
 
 For a computer's active-session picker, `session.active {}` returns an array of
@@ -73,7 +75,7 @@ It does not own:
 | `withAcpHistory` | Boolean, default `false`, advertised by `session.catalog.acpHistory`. With `withAcpSessions: true`, ACP rows bypass both `withPreview` and the process-local closed exclusion, so ACP visibility is independent of Session state. All other origins keep those filters. With `withAcpSessions: false`, ACP rows remain excluded. Applied before pagination, included in the cursor digest, and never loads or reopens a Session. Existing callers that omit it are unchanged |
 | `withAutomationSessions` | Boolean, default `false`. `true` lists the Sessions whose origin is `automation` — work a saved configuration launched with no person present; `false` drops them, applied before the page boundary. It selects that class alone: it lists neither `internal` rows nor the ACP class, and `withInternal` does not list `automation` rows. What the class means and who writes it: [Session classification §3.5](session-classification.md#35-catalog-visibility) |
 | `includeClosed` | Boolean, default `false`, with the meaning `session.summaries` gives it (§3.3): `true` removes the process-local closed filter and marks a closed Session's row `closed: true`. It is part of the cursor's filter set |
-| Reply | `SessionSummary` entries, the shape `session.summaries` returns: a `SessionInfo` record — `origin` and `parentSessionId` among its fields ([Session classification](session-classification.md#33-reported-fields)) — with `preview`, `updatedAt` and `closed`, false for a Session this daemon did not close (§3.3). `nextCursor` is absent on the last page |
+| Reply | `SessionSummary` entries, the shape `session.summaries` returns: a `SessionInfo` record — `origin` and `parentSessionId` among its fields ([Session classification](session-classification.md#33-reported-fields)) — with `preview`, `updatedAt` and `closed`, false for a Session this daemon did not close (§3.3), and `sourceCwd` for a Session created in a managed worktree (§3.1 below). `nextCursor` is absent on the last page |
 
 A `cursor` that does not decode, or whose digest does not match the request's `query`, `cwd`, `sessionIds`,
 `withPreview`, `withInternal`, `withAcpSessions`, `withAcpHistory`, `withAutomationSessions` and `includeClosed`, is
@@ -94,6 +96,23 @@ The three classification filters prune rows while the query walks its activity i
 past its limit, so a filtered page costs one page plus the rows it hides, and visits only the `agent_sessions` row it
 already joins. They add no index: the cost and the reason are
 [Session classification §3.6](session-classification.md#36-cost-of-a-listing).
+
+**A row of a managed worktree names its source workspace.** A Session created through `session.create`'s or
+`sessions.launch`'s `worktree` option carries `sourceCwd`: the canonical source workspace that creation started from,
+recorded by the creation transaction as [Managed worktrees §4.1](../worktree-management.md#41-来源工作区sourcecwd)
+defines it. The field is read, not derived: the association's `source_cwd` column holds the canonical source the
+creation resolved, so a repository with a separate Git directory named `.git` cannot produce a wrong path. One extra
+store read answers the whole page with the page's Session ids over the partial index of rows that recorded a source;
+it honors the catalog's cancellation, and it visits only those creation associations, not each Session's other
+associations. A Session with no such association — created outside a managed worktree, its creating Session deleted,
+or an association written before the source was recorded — has no `sourceCwd`; a client then falls back to the row's
+workspace, as it does for every Session today. `session.summaries` returns the same rows and so the same field. The
+enrichment is optional: an unavailable managed worktree root or a failed read leaves ordinary rows unenriched rather
+than failing the listing.
+
+The field is additive and needs no `hello.features` entry: a feature names a method or a request member an older
+daemon would refuse, while a client that does not read `sourceCwd` ignores it, and one that reads it sees an absent
+field on every daemon that does not answer it.
 
 ### 3.2 Order, cursor and paging
 
@@ -179,6 +198,31 @@ the row's preview is still undecided and the deciding message lies in the window
 Backfilled and live rows are therefore column-identical
 ([native storage format](native-storage-format.md#556-v23-格式决定)). Dropping or narrowing the window would be a
 separate, visible change to what `session.summaries` lists.
+
+**Both supported host configurations serve `session.summaries`.** Every daemon this repository's executables start in
+a product or configured profile opens native storage: `serve` refuses a product home without one, and configured
+execution is refused without `--home` or `--database`, so these two profiles always list with the projection. A host
+without a native store (`ServerConfig.database_path: None`) is equally supported, not a degenerate one: an embedded
+host of the App Server library may start with no store, and a mock daemon started without `--home` or `--database`
+runs the same configuration, where the tests exercise the storeless row reads. No native Session is persisted or
+restored there: every Session such a host knows was created in the same process, `session.catalog`, `session.fork`
+and the `session.history` turn window are not advertised, and no idle unload pass runs, because a Session that
+could unload could never be restored — the runtime cannot restore an in-memory Session without a store
+([idle unload §1](idle-unload.md#1-summary), [session history window §5.3](session-history-window.md#53-where-the-reads-live)).
+The data files of plugins are no part of that persistence: an embedded host can still configure the plugin files
+root (`ServerConfig.plugin_files`), and a plugin then writes under the data directory it is given below the root.
+So the storeless read path above is first-class contract, not a fallback to be deleted.
+
+**The pieces of the storeless read.** Each row captures one cutoff snapshot for both of its reads: the preview reads
+the root through the root's sequence, and the activity and opening time read the default branch through that line's
+sequence. When a concurrent move ends that line under the read, the row is read again from the Session's new default,
+at most once: the attempt counter of two covers the first read and one re-read, and a line that ends again answers
+its error. On a host with a store none of this runs, because the projection answers the listing instead of reading
+line facts. The same host answer serves the publish path: a publish whose target omits its branch resolves the
+Session's default once per Session per request, failure included, so a Session whose read fails is written up with
+one `failed` receipt entry however many entries named it ([EventHub](../plugins/EventHub.md)). On a host without a
+store that failure is terminal for the request — a Session the process does not hold is not restorable — and nothing
+is cached beyond the request: the next publish resolves again.
 
 ### 3.4 Lease-free
 
@@ -268,7 +312,12 @@ Timeline: the catalog is display data for a picker, which
 | `hello.features` (App Server) | The method list a client discovers the catalog through: the catalog is listed under the conditions that list `session.summaries`, plus the native-store condition `session.fork` also requires |
 | Agents' catalog read | The agent filtering, and the protocol-version bound: a Session is listed when its recorded version does not exceed the connection's, as `session.summaries` applies it |
 | Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them |
+| [Managed worktrees](../worktree-management.md#41-来源工作区sourcecwd) | The managed worktree root, and each listed Session's recorded creation source (`session_worktrees.source_cwd`, set by the creation transaction). Read after the page, for the page's Session ids, through the partial index over rows that recorded a source; cancellation is honored, and absent where the process has no managed root or the read fails. |
 | [Approval](../../architecture/rust-agent/plugins/Permission.md#approval-data-face) and [Questions](../plugins/Questions.md#2-data-and-state) | Agents reads each live owner's pending summary through the loaded Session to count requests and select the oldest start. |
+
+The page read takes no lease and no other plugin service. After it, Agents reads the recorded `sourceCwd` of the
+page's Sessions from the ManagedWorktrees part, and reads each loaded Session's pending approvals and questions
+for the attention fields; both reach the row as reply data, not as another catalog query.
 
 ## 6. Clients
 
@@ -410,6 +459,12 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
   Sessions as today.
 - A Session whose `main` ends in a full `context/compaction` is listed with its stored preview without decoding that
   event.
+- A Session created in a managed worktree lists with `sourceCwd` equal to the canonical source workspace, and
+  `session.summaries` and `worktree.list` report the same value; a worktree of a repository subdirectory reports that
+  subdirectory, one launched through a symlinked path reports its real path, and one created from a repository whose
+  Git directory is a separate `.git` directory reports the real source, not the Git directory's parent. A Session
+  with no managed worktree association has no `sourceCwd`, and an unavailable managed root leaves ordinary rows
+  listed rather than failing the read.
 - A listing taken while the Session is idle unloaded replies the same stored fields as while it is loaded, reads it
   as not running, and starts no model, tool or MCP server.
 - `session.summaries` keeps its reply shape for protocol v3; its contents widen to the Sessions of every recorded version at or below the connection's.

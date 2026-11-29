@@ -352,8 +352,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "Ficheiros",
         "Searching…" => "A pesquisar…",
-        "type filter · enter select · esc clear/close" => {
-            "escrever filtro · enter selecionar · esc limpar/fechar"
+        "type filter · enter select · esc back · closes at /" => {
+            "escrever filtro · enter selecionar · esc voltar · fecha em /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ selecionar · enter/tab inserir · esc fechar"

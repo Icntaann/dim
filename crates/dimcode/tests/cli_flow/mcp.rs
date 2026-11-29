@@ -330,8 +330,7 @@ fn tui_mcp_panel_lists_manages_and_tests_entries() {
     terminal.until("Owned by a plugin; change it through Plugins.");
     terminal.raw(b"\x18");
     thread::sleep(Duration::from_millis(200));
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/mcp list\r");
     terminal.until("Columns: ID, source, transport, enablement, authorization.");
     terminal.write(b"/exit\r");
@@ -416,8 +415,7 @@ fn tui_mcp_panel_edits_and_creates_entries() {
         terminal.until("Saved docs.");
         terminal.raw(b"\x0e");
         terminal.until("Added example.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -646,8 +644,7 @@ fn tui_mcp_panel_keeps_the_users_text_when_the_revision_is_stale() {
         terminal.until("text is kept in");
         terminal.raw(b"\x05");
         terminal.until("Saved docs.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -699,8 +696,7 @@ fn tui_mcp_panel_reports_a_refused_write() {
     terminal.until("text is kept in");
     terminal.raw(b"\x05");
     terminal.until("Saved docs.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2226,8 +2222,7 @@ fn tui_mcp_list_keeps_a_session_state_on_one_line() {
     terminal.until("message line");
     terminal.until("Version v1 x rejected: reason y");
     terminal.until("MCP catalog: catalog error");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2535,8 +2530,7 @@ fn tui_mcp_panel_keeps_the_users_text_when_a_create_finds_a_conflict() {
     terminal.until("text is kept in");
     terminal.raw(b"\x0e");
     terminal.until("Added example.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2883,8 +2877,7 @@ fn tui_mcp_panel_marks_a_broken_entry_invalid_and_offers_removal() {
     terminal.until("broken? Enter confirm");
     terminal.raw(b"\r");
     terminal.until("Removed broken.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2984,8 +2977,7 @@ fn tui_mcp_panel_removes_the_row_of_the_source_it_names() {
     terminal.until("docs? Enter confirm");
     terminal.raw(b"\r");
     terminal.until("Removed docs.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());

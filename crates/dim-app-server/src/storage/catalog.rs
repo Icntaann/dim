@@ -415,6 +415,9 @@ impl SessionStore {
                         // Agents marks the rows this daemon closed; the query
                         // already leaves them out unless it asked for them.
                         closed: false,
+                        // Agents fills the source workspace of a managed
+                        // worktree once the page is read.
+                        source_cwd: None,
                     })
                 })();
                 match parsed {

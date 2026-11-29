@@ -301,6 +301,7 @@ async fn a_token_window_after_an_explicit_auto_resets_the_explicit_fact() {
             ModelPreferences::default(),
             input(json!("auto")),
             None,
+            None,
             &cancel,
         )
         .await
@@ -339,6 +340,7 @@ async fn a_token_window_after_an_explicit_auto_resets_the_explicit_fact() {
                 &home,
                 ModelPreferences::default(),
                 input(window.clone()),
+                None,
                 Some(&configuration),
                 &cancel,
             )
@@ -440,6 +442,7 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
                 ModelPreferences::default(),
                 launch_input(window.clone()),
                 None,
+                None,
                 &cancel,
             )
             .await
@@ -450,6 +453,7 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
                 &home,
                 ModelPreferences::default(),
                 resume_input(),
+                None,
                 Some(&dim_agent_types::ModelConfiguration {
                     provider_id: launched.model.provider_id.clone(),
                     model_id: launched.model.model_id.clone(),
@@ -481,6 +485,7 @@ async fn a_resume_without_a_window_keeps_the_adopted_startup_compaction_choice()
                 &home,
                 ModelPreferences::default(),
                 launch_input(json!(64_000u64)),
+                None,
                 Some(&dim_agent_types::ModelConfiguration {
                     provider_id: launched.model.provider_id.clone(),
                     model_id: launched.model.model_id.clone(),
