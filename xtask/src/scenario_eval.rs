@@ -412,7 +412,7 @@ fn judge_phase_budget(given_ms: Option<u64>) -> Duration {
     given_ms.map_or(JUDGE_PHASE_BUDGET, Duration::from_millis)
 }
 
-const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed; every other field of the request appears in full only when it changed against the request it is rendered against (that line's previous request, or the previous request in the view when the line has none), and otherwise reads {\"unchanged\": true}. A prompt/changed or context/configured event's field likewise appears in full only when it changed against the previous event of the same type and name, and otherwise reads {\"unchanged\": true}. Nothing is dropped: a field that reads {\"unchanged\": true} repeats the value of the field it was rendered against. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed. A field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
 
 /// The message that asks the judge again, `{what}` saying why its last answer
 /// could not be used.
@@ -8863,13 +8863,17 @@ async fn idle(
 /// each request-bearing event's request rendered against the previous request
 /// of the same line, so a run does not carry a request's unchanged history
 /// once per model call. A line's first request has no previous request of its
-/// own, so its other fields are rendered against the previous request in the
-/// view, and `prompt/changed` and `context/configured` data are rendered
-/// against the previous event of their own kind in the same way, so a branch
-/// that repeats the fixed parts of the run does not carry them again (issue
-/// #2257). A request's consecutive `step/thinking` deltas render as one line
-/// with their text joined, because a delta line carries mostly an id and field
-/// names and the judge reads the run as a whole (issue #2139).
+/// own, so its system and tools are rendered against the previous request in
+/// the view while every other field is given in full, and `prompt/changed`
+/// and `context/configured` data are rendered against the previous event of
+/// their own kind in the same way, so a branch that repeats the fixed parts
+/// of the run does not carry them again (issue #2257). Every folded field —
+/// a request's or an initialization event's — leaves the object and is named
+/// in its `unchangedFields` list, so a value of any shape is still data and
+/// only absence plus the list reads as a repetition. A request's consecutive
+/// `step/thinking` deltas render as one line with their text joined, because
+/// a delta line carries mostly an id and field names and the judge reads the
+/// run as a whole (issue #2139).
 fn judge_view(export: &str) -> String {
     /// A request's open `step/thinking` line and its deltas' text so far.
     struct Thinking {
@@ -8968,12 +8972,19 @@ fn thinking_key(line: &Value) -> Option<(String, String, String)> {
 
 /// One request as [`judge_view`] renders it, starting from the request object
 /// itself so that nothing is dropped: the messages added since the line's
-/// previous request, when that request's messages are a prefix of this one's,
-/// or all of them otherwise; every other field in full when it differs from
-/// the reference request's, or a marker when it does not. The reference is
-/// the line's previous request, or the previous request in the view when the
-/// line has none, so a line's first request does not carry the fixed parts
-/// again (issue #2257). Every request can be rebuilt from the view, whatever
+/// previous request, when that request's messages serialize to a prefix of
+/// this one's bytes, or all of them otherwise; every other field in full when
+/// its serialization differs from the reference request's — byte for byte,
+/// down to the order of an object's keys and the sign of a zero — or absent
+/// and named in `unchangedFields` when it does not, so a field is always the
+/// request's own data, whatever shape it has, and only absence plus the list
+/// reads as a repetition. The reference is the line's previous request, or —
+/// for system and tools alone — the previous request in the view when the
+/// line has none, so a line's first request does not carry its system and
+/// tools again while its other fields are given in full (issue #2257). The
+/// request type is open: a request that ever gains an `unchangedFields` field
+/// of its own folds nothing, so the folding roster can never overwrite a
+/// field's own value. Every request can be rebuilt from the view, whatever
 /// fields the request type gains later.
 fn rendered_request(
     request: &Value,
@@ -8987,10 +8998,12 @@ fn rendered_request(
         messages[..previous.len()]
             .iter()
             .zip(previous)
-            .all(|(message, earlier)| message == earlier)
+            .all(|(message, earlier)| serialized_bytes(message) == serialized_bytes(earlier))
             .then_some(added)
     });
+    let carries_roster_key = request.get("unchangedFields").is_some();
     let mut rendered = serde_json::Map::new();
+    let mut folded = Vec::new();
     for (field, value) in request.as_object().into_iter().flatten() {
         if field == "messages" {
             match added {
@@ -9003,37 +9016,66 @@ fn rendered_request(
             );
             continue;
         }
-        let reference = line_previous.or(nearest);
-        let unchanged = reference.is_some_and(|reference| reference.get(field) == Some(value));
-        rendered.insert(
-            field.clone(),
-            if unchanged {
-                json!({"unchanged": true})
+        let mut unchanged = false;
+        if !carries_roster_key {
+            unchanged = if let Some(line_previous) = line_previous {
+                line_previous
+                    .get(field)
+                    .is_some_and(|inherited| serialized_bytes(inherited) == serialized_bytes(value))
             } else {
-                value.clone()
-            },
-        );
+                (field == "system" || field == "tools")
+                    && nearest.is_some_and(|nearest| {
+                        nearest.get(field).is_some_and(|inherited| {
+                            serialized_bytes(inherited) == serialized_bytes(value)
+                        })
+                    })
+            };
+        }
+        if unchanged {
+            folded.push(field.clone());
+        } else {
+            rendered.insert(field.clone(), value.clone());
+        }
+    }
+    if !folded.is_empty() {
+        rendered.insert("unchangedFields".to_owned(), json!(folded));
     }
     Value::Object(rendered)
 }
 
+/// The bytes a value serializes to: the shape a repetition is compared in,
+/// so two values fold only when nothing about their serialized form differs,
+/// down to the order of an object's keys and the sign of a zero (issue
+/// #2257).
+fn serialized_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("a parsed value serializes")
+}
+
 /// One `prompt/changed` or `context/configured` data object as [`judge_view`]
-/// renders it: every field in full when it differs from the previous event of
-/// the same kind's, or a marker when it does not, so a branch that repeats
-/// the run's fixed parts does not carry them again and nothing is dropped
-/// (issue #2257).
+/// renders it: every field in full when its serialization differs from the
+/// previous event of the same kind's — byte for byte, down to the order of an
+/// object's keys and the sign of a zero — or absent and named in
+/// `unchangedFields` when it does not, so a branch that repeats the run's
+/// fixed parts does not carry them again, nothing is dropped, and a field is
+/// always the event's own data, whatever shape it has, rather than a
+/// reference (issue #2257).
 fn rendered_data(data: &Value, previous: Option<&Value>) -> Value {
     let mut rendered = serde_json::Map::new();
+    let mut folded = Vec::new();
     for (field, value) in data.as_object().into_iter().flatten() {
-        let unchanged = previous.is_some_and(|previous| previous.get(field) == Some(value));
-        rendered.insert(
-            field.clone(),
-            if unchanged {
-                json!({"unchanged": true})
-            } else {
-                value.clone()
-            },
-        );
+        let unchanged = previous.is_some_and(|previous| {
+            previous
+                .get(field)
+                .is_some_and(|inherited| serialized_bytes(inherited) == serialized_bytes(value))
+        });
+        if unchanged {
+            folded.push(field.clone());
+        } else {
+            rendered.insert(field.clone(), value.clone());
+        }
+    }
+    if !folded.is_empty() {
+        rendered.insert("unchangedFields".to_owned(), json!(folded));
     }
     Value::Object(rendered)
 }
@@ -14662,9 +14704,10 @@ mod tests {
     /// written comes back whole, because the renderer starts from the request
     /// itself and replaces only what it renders. The view also says each
     /// request's message count, and a branch's first request carries its
-    /// messages in full against its own line's previous request, never
-    /// another line's (issue #635), while its other fields render against the
-    /// previous request in the view (issue #2257).
+    /// messages, and every field but system and tools, in full against its
+    /// own line's previous request, never another line's (issue #635), while
+    /// its system and tools render against the previous request in the view
+    /// (issue #2257).
     ///
     /// A dedicated test, because no flow produces these fields: both of the
     /// runner's flows serve a development model configuration, whose
@@ -14706,8 +14749,9 @@ mod tests {
             line("main", request(&["one"])),
             line("main", request(&["one", "two"])),
             // The other line's first request is the one `main` made last, so
-            // only the line it belongs to gives its messages in full; its
-            // other fields fold against the previous request in the view.
+            // only the line it belongs to gives its messages and its fields
+            // other than system and tools in full; its system and tools fold
+            // against the previous request in the view.
             line("other", request(&["one", "two"])),
             r#"{"kind":"end","branches":2,"events":3}"#.to_owned(),
         ]
@@ -14791,12 +14835,13 @@ mod tests {
     }
 
     /// A branch that repeats the run's fixed parts does not carry them again
-    /// (issue #2257): the line's first request renders its other fields
-    /// against the previous request in the view, and `prompt/changed` and
-    /// `context/configured` render against the previous event of their own
-    /// kind. The messages of a first request are still given in full, the
-    /// first carrier of a kind is never folded, and two branches with the
-    /// same fixed parts fold into the same rendering.
+    /// (issue #2257): the line's first request renders its system and tools
+    /// against the previous request in the view while its other fields are
+    /// given in full, and `prompt/changed` and `context/configured` render
+    /// against the previous event of their own kind. The messages of a first
+    /// request are still given in full, the first carrier of a kind is never
+    /// folded, and two branches with the same fixed parts fold into the same
+    /// rendering.
     #[test]
     fn the_judge_view_folds_repeated_fixed_parts() {
         let request = |branch_messages: &[&str]| {
@@ -14869,7 +14914,6 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        let marker = json!({"unchanged": true});
         // The first carrier of a kind is given in full.
         assert_eq!(
             lines[1]["event"]["data"]["changes"],
@@ -14881,43 +14925,31 @@ mod tests {
             lines[2]["event"]["data"]["system"], "S",
             "the first context/configured carries its system"
         );
-        // The repeated fixed parts fold, the identity fields do not.
-        for index in [5, 8] {
-            assert_eq!(
-                lines[index]["event"]["data"]["changes"], marker,
-                "a repeated prompt/changed's changes fold: {}",
-                lines[index]
-            );
-            assert_ne!(
-                lines[index]["event"]["data"]["revision"], marker,
-                "the revision is the event's own: {}",
-                lines[index]
-            );
-        }
-        for index in [6, 9] {
-            for field in ["settings", "system", "system_source"] {
-                assert_eq!(
-                    lines[index]["event"]["data"][field], marker,
-                    "a repeated context/configured's {field} folds: {}",
-                    lines[index]
-                );
-            }
-        }
-        // The branches' first requests fold their fixed fields against the
-        // previous request in the view and keep their messages in full.
+        // The branches' first requests fold their system and tools against
+        // the previous request in the view, give every other field in full
+        // even when it repeats, and keep their messages in full.
         for index in [7, 10] {
             let rendered = &lines[index]["event"]["data"]["request"];
-            for field in [
-                "providerId",
-                "modelId",
-                "system",
-                "tools",
-                "config",
-                "metadata",
+            for field in ["system", "tools"] {
+                assert!(
+                    rendered.get(field).is_none(),
+                    "a first request's repeated {field} leaves the request object: {rendered}"
+                );
+            }
+            assert_eq!(
+                rendered["unchangedFields"],
+                json!(["system", "tools"]),
+                "a first request's folded fields are named in unchangedFields: {rendered}"
+            );
+            for (field, value) in [
+                ("providerId", json!("p")),
+                ("modelId", json!("m")),
+                ("config", json!({"maxTokens": 8})),
+                ("metadata", json!({"sessionId": "s"})),
             ] {
                 assert_eq!(
-                    rendered[field], marker,
-                    "a first request's repeated {field} folds: {rendered}"
+                    rendered[field], value,
+                    "a first request's {field} is given in full even when it repeats: {rendered}"
                 );
             }
             assert!(
@@ -14925,15 +14957,86 @@ mod tests {
                 "a first request's messages are given in full: {rendered}"
             );
         }
-        // Two branches with the same fixed parts fold into the same
-        // rendering.
+        // A later request of `main` folds every repeated field against the
+        // line's own previous request, the same-line rule the cross-line
+        // fallback narrows nothing about (issue #635).
+        let second = &lines[4]["event"]["data"]["request"];
+        for field in [
+            "providerId",
+            "modelId",
+            "system",
+            "tools",
+            "config",
+            "metadata",
+        ] {
+            assert!(
+                second.get(field).is_none(),
+                "a same-line request's repeated {field} leaves the request object: {second}"
+            );
+        }
+        let mut second_named: Vec<&str> = second["unchangedFields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        second_named.sort_unstable();
         assert_eq!(
-            lines[5]["event"]["data"]["changes"], lines[8]["event"]["data"]["changes"],
-            "the prompt/changed repetitions render alike"
+            second_named,
+            [
+                "config",
+                "metadata",
+                "modelId",
+                "providerId",
+                "system",
+                "tools"
+            ],
+            "a same-line request's folded fields are named in unchangedFields: {second}"
+        );
+        // The repeated fixed parts fold out of the data object into its
+        // unchangedFields list, the identity fields do not.
+        for index in [5, 8] {
+            let data = &lines[index]["event"]["data"];
+            assert!(
+                data.get("changes").is_none(),
+                "a repeated prompt/changed's changes leave the data object: {data}"
+            );
+            assert_eq!(
+                data["unchangedFields"],
+                json!(["reason", "changes"]),
+                "the folded fields are named in unchangedFields: {data}"
+            );
+            assert!(
+                data["revision"].is_string(),
+                "the revision is the event's own: {data}"
+            );
+        }
+        for index in [6, 9] {
+            let data = &lines[index]["event"]["data"];
+            for field in ["settings", "system", "system_source"] {
+                assert!(
+                    data.get(field).is_none(),
+                    "a repeated context/configured's {field} leaves the data object: {data}"
+                );
+            }
+            assert_eq!(
+                data["unchangedFields"],
+                json!(["settings", "system", "system_source"]),
+                "the folded fields are named in unchangedFields: {data}"
+            );
+        }
+        // Two branches with the same fixed parts fold into the same
+        // rendering of those parts: the same fields leave the objects for
+        // the same unchangedFields lists.
+        assert_eq!(
+            lines[5]["event"]["data"]["unchangedFields"],
+            lines[8]["event"]["data"]["unchangedFields"],
+            "the prompt/changed repetitions render their fixed parts alike"
         );
         assert_eq!(
-            lines[6]["event"]["data"]["system"], lines[9]["event"]["data"]["system"],
-            "the context/configured repetitions render alike"
+            lines[6]["event"]["data"]["unchangedFields"],
+            lines[9]["event"]["data"]["unchangedFields"],
+            "the context/configured repetitions render their fixed parts alike"
         );
         assert_eq!(
             lines[7]["event"]["data"]["request"], lines[10]["event"]["data"]["request"],
@@ -15012,10 +15115,14 @@ mod tests {
             json!([{"name": "write"}]),
             "differing tools are given in full: {rendered}"
         );
+        assert!(
+            rendered.get("system").is_none(),
+            "the repeating system leaves the request object: {rendered}"
+        );
         assert_eq!(
-            rendered["system"],
-            json!({"unchanged": true}),
-            "the repeating system still folds: {rendered}"
+            rendered["unchangedFields"],
+            json!(["system"]),
+            "the repeating system is named in unchangedFields: {rendered}"
         );
         let rebuilt = rebuilt_requests(&view);
         for (index, request) in rebuilt {
@@ -15076,12 +15183,489 @@ mod tests {
         assert_fixed_parts_rebuild(&export, &view);
     }
 
+    /// The view's folding compares serializations byte for byte (issue
+    /// #2257): a tool schema whose object keys come in another order, and a
+    /// zero whose sign flipped, unfold although the structural value reads
+    /// the same, while a repetition that is byte-for-byte identical still
+    /// folds. Everything that unfolds carries the original bytes, which the
+    /// rebuild restores byte for byte.
+    #[test]
+    fn the_judge_view_unfolds_fixed_parts_that_differ_in_bytes() {
+        let schema_ab = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"alpha": {"type": "string"}, "beta": {"type": "number"}}},
+        });
+        let schema_ba = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"beta": {"type": "number"}, "alpha": {"type": "string"}}},
+        });
+        assert_ne!(
+            serde_json::to_vec(&schema_ab).unwrap(),
+            serde_json::to_vec(&schema_ba).unwrap(),
+            "the reordered schema serializes to other bytes"
+        );
+        assert_eq!(schema_ab, schema_ba, "structurally the two read the same");
+        let request = |tools: Value| {
+            json!({
+                "messages": [json!({"role": "user", "content": "one"})],
+                "system": "S",
+                "tools": tools,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let configured = |timeline: &str, temperature: f64| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "context", "name": "configured", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "settings": {"temperature": temperature},
+                    "system": "S",
+                }},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            configured("main", 0.0),
+            call("main", request(json!([schema_ab]))),
+            configured("other", -0.0),
+            call("other", request(json!([schema_ba]))),
+            configured("third", -0.0),
+            call("third", request(json!([schema_ba]))),
+            r#"{"kind":"end","branches":3,"events":6}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // `other`'s first request: the reordered schema unfolds, and the
+        // byte-identical repetition on `third` folds again.
+        let others = &lines[4]["event"]["data"]["request"];
+        assert_eq!(
+            others["tools"],
+            json!([schema_ba]),
+            "the reordered schema is given in full: {others}"
+        );
+        assert!(
+            others.get("system").is_none(),
+            "the byte-identical system leaves the request object: {others}"
+        );
+        assert_eq!(
+            others["unchangedFields"],
+            json!(["system"]),
+            "the byte-identical system is named in unchangedFields: {others}"
+        );
+        let thirds = &lines[6]["event"]["data"]["request"];
+        for field in ["system", "tools"] {
+            assert!(
+                thirds.get(field).is_none(),
+                "the byte-identical {field} repetition leaves the request object: {thirds}"
+            );
+        }
+        assert_eq!(
+            thirds["unchangedFields"],
+            json!(["system", "tools"]),
+            "the byte-identical repetitions are named in unchangedFields: {thirds}"
+        );
+        // `other`'s temperature flips the sign of zero and unfolds; `third`
+        // repeats it byte for byte and folds.
+        let other_data = &lines[3]["event"]["data"];
+        assert_eq!(
+            serde_json::to_vec(&other_data["settings"]).unwrap(),
+            serde_json::to_vec(&json!({"temperature": -0.0})).unwrap(),
+            "the flipped zero is given in full with its own bytes: {other_data}"
+        );
+        assert!(
+            other_data["unchangedFields"]
+                .as_array()
+                .is_none_or(|fields| !fields.iter().any(|field| field == "settings")),
+            "the flipped zero is no repetition: {other_data}"
+        );
+        let third_data = &lines[5]["event"]["data"];
+        assert!(
+            third_data.get("settings").is_none(),
+            "the byte-identical repetition folds out of the data object: {third_data}"
+        );
+        assert!(
+            third_data["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "settings")),
+            "the byte-identical repetition is named in unchangedFields: {third_data}"
+        );
+        // Nothing is dropped: the rebuild restores every byte.
+        assert_fixed_parts_rebuild(&export, &view);
+        let rebuilt = rebuilt_requests(&view);
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            for field in ["system", "tools"] {
+                assert_eq!(
+                    serde_json::to_vec(&request[field]).unwrap(),
+                    serde_json::to_vec(&original[field]).unwrap(),
+                    "the request at line {index} rebuilds {field} byte for byte"
+                );
+            }
+        }
+    }
+
+    /// A field that literally holds the unchanged marker's shape is data, not
+    /// a reference (issue #2257): the folding never writes a marker into a
+    /// field's place, so every value the view gives is the event's own, and
+    /// only absence plus the `unchangedFields` list reads as a repetition. A
+    /// literal `{"unchanged": true}` survives as itself while a byte-for-byte
+    /// repetition of it folds, and both rebuild into the original bytes.
+    #[test]
+    fn the_judge_view_keeps_marker_shaped_literals_as_data() {
+        let changed = |timeline: &str, note: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "prompt", "name": "changed", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "note": note,
+                }},
+            })
+            .to_string()
+        };
+        let literal = json!({"unchanged": true});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            changed("main", json!("plain")),
+            changed("other", literal.clone()),
+            changed("third", literal.clone()),
+            changed("fourth", json!("plain")),
+            r#"{"kind":"end","branches":4,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // `other` introduces the literal: it is given as itself, not read as
+        // a repetition of `main`'s note.
+        let other_data = &lines[2]["event"]["data"];
+        assert_eq!(
+            other_data["note"], literal,
+            "the marker-shaped literal is given as the data it is: {other_data}"
+        );
+        assert!(
+            other_data["unchangedFields"]
+                .as_array()
+                .is_none_or(|fields| !fields.iter().any(|field| field == "note")),
+            "the marker-shaped literal is no repetition: {other_data}"
+        );
+        // `third` repeats the literal byte for byte: only now the field is
+        // absent and named.
+        let third_data = &lines[3]["event"]["data"];
+        assert!(
+            third_data.get("note").is_none(),
+            "the byte-identical repetition of the literal folds: {third_data}"
+        );
+        assert!(
+            third_data["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "note")),
+            "the repetition is named in unchangedFields: {third_data}"
+        );
+        // The two renderings differ although both notes serialize alike.
+        assert_ne!(
+            other_data, third_data,
+            "the literal and the repetition render differently"
+        );
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
+    /// A same-line request field folds only when it repeats the line's
+    /// previous request byte for byte (issue #2257): a zero whose sign
+    /// flipped unfolds although the structural value reads the same, while
+    /// the line whose zero does not flip folds, and both lines' requests
+    /// rebuild byte for byte. The byte comparison matches the cross-line and
+    /// initialization folding, so one rule covers the whole view.
+    #[test]
+    fn a_same_line_request_field_unfolds_a_flipped_zeros_sign() {
+        let request = |messages: &[&str], temperature: f64| {
+            json!({
+                "messages": messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "config": {"temperature": temperature},
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        assert_eq!(
+            json!({"temperature": 0.0}),
+            json!({"temperature": -0.0}),
+            "structurally the flipped zero reads the same"
+        );
+        assert_ne!(
+            serde_json::to_vec(&json!({"temperature": 0.0})).unwrap(),
+            serde_json::to_vec(&json!({"temperature": -0.0})).unwrap(),
+            "the flipped zero serializes to other bytes"
+        );
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            call("flip", request(&["one"], 0.0)),
+            call("flip", request(&["one", "two"], -0.0)),
+            call("stay", request(&["one"], -0.0)),
+            call("stay", request(&["one", "two"], -0.0)),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // On `flip` the second request's config carries the flipped zero in
+        // full; on `stay` the byte-identical repetition folds.
+        let flipping = &lines[2]["event"]["data"]["request"];
+        assert_eq!(
+            serde_json::to_vec(&flipping["config"]).unwrap(),
+            serde_json::to_vec(&json!({"temperature": -0.0})).unwrap(),
+            "the flipped zero is given in full with its own bytes: {flipping}"
+        );
+        let staying = &lines[4]["event"]["data"]["request"];
+        assert!(
+            staying.get("config").is_none(),
+            "the byte-identical repetition leaves the request object: {staying}"
+        );
+        assert!(
+            staying["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "config")),
+            "the byte-identical repetition is named in unchangedFields: {staying}"
+        );
+        assert_ne!(
+            flipping, staying,
+            "the flipped and the repeating request render differently"
+        );
+        // Nothing is dropped: both lines rebuild byte for byte.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            assert_eq!(
+                serde_json::to_vec(&request["config"]).unwrap(),
+                serde_json::to_vec(&original["config"]).unwrap(),
+                "the request at line {index} rebuilds its config byte for byte"
+            );
+        }
+    }
+
+    /// A same-line request field folds only when it repeats the line's
+    /// previous request byte for byte (issue #2257): a tool schema whose
+    /// object keys come in another order unfolds although the structural
+    /// value reads the same, while the line whose schema repeats byte for
+    /// byte folds, and both lines' requests rebuild byte for byte.
+    #[test]
+    fn a_same_line_request_field_unfolds_reordered_tool_schema_keys() {
+        let schema_ab = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"alpha": {"type": "string"}, "beta": {"type": "number"}}},
+        });
+        let schema_ba = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"beta": {"type": "number"}, "alpha": {"type": "string"}}},
+        });
+        assert_eq!(schema_ab, schema_ba, "structurally the two read the same");
+        assert_ne!(
+            serde_json::to_vec(&schema_ab).unwrap(),
+            serde_json::to_vec(&schema_ba).unwrap(),
+            "the reordered schema serializes to other bytes"
+        );
+        let request = |messages: &[&str], tools: Value| {
+            json!({
+                "messages": messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "tools": tools,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            call("reorder", request(&["one"], json!([schema_ab]))),
+            call("reorder", request(&["one", "two"], json!([schema_ba]))),
+            call("repeat", request(&["one"], json!([schema_ba]))),
+            call("repeat", request(&["one", "two"], json!([schema_ba]))),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // On `reorder` the second request's tools carry the reordered schema
+        // in full; on `repeat` the byte-identical repetition folds.
+        let reordered = &lines[2]["event"]["data"]["request"];
+        assert_eq!(
+            reordered["tools"],
+            json!([schema_ba]),
+            "the reordered schema is given in full: {reordered}"
+        );
+        let repeating = &lines[4]["event"]["data"]["request"];
+        assert!(
+            repeating.get("tools").is_none(),
+            "the byte-identical repetition leaves the request object: {repeating}"
+        );
+        assert!(
+            repeating["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "tools")),
+            "the byte-identical repetition is named in unchangedFields: {repeating}"
+        );
+        assert_ne!(
+            reordered, repeating,
+            "the reordered and the repeating request render differently"
+        );
+        // Nothing is dropped: both lines rebuild byte for byte.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            assert_eq!(
+                serde_json::to_vec(&request["tools"]).unwrap(),
+                serde_json::to_vec(&original["tools"]).unwrap(),
+                "the request at line {index} rebuilds its tools byte for byte"
+            );
+        }
+    }
+
+    /// A request field that literally holds the unchanged marker's shape is
+    /// data, not a reference (issue #2257): every value the view gives is the
+    /// request's own, and only absence plus the `unchangedFields` list reads
+    /// as a repetition. A request whose metadata literally is `{"unchanged":
+    /// true}` gives it as itself while the request that repeats it byte for
+    /// byte folds the field, the two renderings differ although both metadata
+    /// serialize alike, and both rebuild into the original bytes.
+    #[test]
+    fn a_same_line_request_field_keeps_marker_shaped_literal_metadata_as_data() {
+        let literal = json!({"unchanged": true});
+        let request = |messages: &[&str], metadata: Value| {
+            json!({
+                "messages": messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "metadata": metadata,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            call("main", request(&["one"], literal.clone())),
+            call("main", request(&["one", "two"], literal.clone())),
+            call("plain", request(&["one"], json!({"runId": "r"}))),
+            call("plain", request(&["one", "two"], literal.clone())),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // On `main` the second request repeats the literal byte for byte:
+        // the field is absent and named. On `plain` the literal arrives for
+        // the first time on that line: it is given as itself, not read as a
+        // repetition.
+        let repeating = &lines[2]["event"]["data"]["request"];
+        assert!(
+            repeating.get("metadata").is_none(),
+            "the byte-identical repetition of the literal leaves the request object: {repeating}"
+        );
+        assert!(
+            repeating["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "metadata")),
+            "the repetition is named in unchangedFields: {repeating}"
+        );
+        let introducing = &lines[4]["event"]["data"]["request"];
+        assert_eq!(
+            introducing["metadata"], literal,
+            "the marker-shaped literal is given as the data it is: {introducing}"
+        );
+        assert!(
+            introducing["unchangedFields"]
+                .as_array()
+                .is_none_or(|fields| !fields.iter().any(|field| field == "metadata")),
+            "the marker-shaped literal is no repetition: {introducing}"
+        );
+        assert_ne!(
+            repeating["metadata"], introducing["metadata"],
+            "the repetition and the literal render differently"
+        );
+        assert_ne!(
+            repeating, introducing,
+            "the two requests' renderings differ"
+        );
+        // Nothing is dropped: both lines rebuild byte for byte.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            assert_eq!(
+                serde_json::to_vec(&request["metadata"]).unwrap(),
+                serde_json::to_vec(&original["metadata"]).unwrap(),
+                "the request at line {index} rebuilds its metadata byte for byte"
+            );
+        }
+    }
+
     /// The requests [`judge_view`] rendered, rebuilt from the view alone: the
-    /// line each came from, and the request its export carried. A field
-    /// rendered as `{"unchanged": true}` takes the previous request's value on
-    /// its line, or the previous rebuilt request's when the line has none,
-    /// `addedMessages` continues the previous request's list, and the view's
-    /// message count must be the rebuilt list's.
+    /// line each came from, and the request its export carried. A field the
+    /// request carries is its own; a field named in its `unchangedFields` is
+    /// absent from it and takes the previous request's value on its line, or
+    /// the previous rebuilt request's when the line has none, `addedMessages`
+    /// continues the previous request's list, and the view's message count
+    /// must be the rebuilt list's.
     fn rebuilt_requests(view: &str) -> Vec<(usize, Value)> {
         let mut previous: BTreeMap<String, Value> = BTreeMap::new();
         let mut nearest: Option<Value> = None;
@@ -15098,10 +15682,8 @@ mod tests {
             let mut request = serde_json::Map::new();
             let mut messages = None;
             let mut counted = None;
+            let mut named = Vec::new();
             for (field, value) in rendered {
-                let unchanged = value.as_object().is_some_and(|marker| {
-                    marker.len() == 1 && marker.get("unchanged") == Some(&json!(true))
-                });
                 match field.as_str() {
                     "messageCount" => counted = value.as_u64(),
                     "addedMessages" => {
@@ -15113,14 +15695,14 @@ mod tests {
                         messages = Some(Value::Array(all));
                     }
                     "messages" => messages = Some(value.clone()),
-                    _ if unchanged => {
-                        let reference = earlier.as_ref().or(nearest.as_ref());
-                        request.insert(
-                            field.clone(),
-                            reference
-                                .and_then(|reference| reference.get(field))
-                                .cloned()
-                                .unwrap_or(Value::Null),
+                    "unchangedFields" => {
+                        named.extend(
+                            value
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned),
                         );
                     }
                     _ => {
@@ -15130,6 +15712,20 @@ mod tests {
             }
             if let Some(messages) = messages {
                 request.insert("messages".to_owned(), messages);
+            }
+            for field in &named {
+                assert!(
+                    !request.contains_key(field),
+                    "a field named in unchangedFields is absent from the request at line {index}"
+                );
+                let reference = earlier.as_ref().or(nearest.as_ref());
+                request.insert(
+                    field.clone(),
+                    reference
+                        .and_then(|reference| reference.get(field))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
             }
             assert_eq!(
                 request
@@ -17416,14 +18012,17 @@ mod tests {
             );
             for field in ["system", "tools", "config"] {
                 assert!(
-                    requests
-                        .iter()
-                        .any(|request| request[field] == json!({"unchanged": true})),
-                    "{arm}: an unchanged {field} reads as the marker"
+                    requests.iter().skip(1).any(|request| {
+                        request.get(field).is_none()
+                            && request["unchangedFields"]
+                                .as_array()
+                                .is_some_and(|fields| fields.iter().any(|named| named == field))
+                    }),
+                    "{arm}: a later request's unchanged {field} is absent and named"
                 );
             }
             assert!(
-                requests[0]["system"] != json!({"unchanged": true}),
+                requests[0]["system"].is_string() && requests[0].get("unchangedFields").is_none(),
                 "{arm}: the first request of a line is given in full"
             );
         }
@@ -17521,9 +18120,10 @@ mod tests {
 
     /// Asserts that every `prompt/changed` and `context/configured` event of
     /// the export is rebuilt from the view alone into the one the export
-    /// carried: a field rendered as `{"unchanged": true}` takes the previous
-    /// rebuilt event of the same kind's value, and the first event of a kind
-    /// is given in full. The two files pair by order inside each kind rather
+    /// carried: a field named in the data object's `unchangedFields` takes the
+    /// previous rebuilt event of the same kind's value, every field the data
+    /// carries is its own, and each rebuilt field serializes to the original
+    /// field's bytes. The two files pair by order inside each kind rather
     /// than by line position, because the view joins a request's consecutive
     /// `step/thinking` deltas into one line.
     fn assert_fixed_parts_rebuild(export: &str, view: &str) {
@@ -17555,33 +18155,48 @@ mod tests {
                     rendered["branch_id"], original["branch_id"],
                     "the {kind} event pairs with the same branch's"
                 );
-                let mut data = serde_json::Map::new();
-                for (field, value) in rendered["event"]["data"]
+                let data = rendered["event"]["data"]
                     .as_object()
-                    .expect("the fixed part's data is an object")
-                {
-                    let unchanged = value.as_object().is_some_and(|marker| {
-                        marker.len() == 1 && marker.get("unchanged") == Some(&json!(true))
-                    });
-                    data.insert(
-                        field.clone(),
-                        if unchanged {
-                            rebuilt
-                                .as_ref()
-                                .and_then(|previous| previous.get(field))
-                                .cloned()
-                                .unwrap_or(Value::Null)
-                        } else {
-                            value.clone()
-                        },
-                    );
+                    .expect("the fixed part's data is an object");
+                let mut fields = serde_json::Map::new();
+                for (field, value) in data {
+                    if field != "unchangedFields" {
+                        fields.insert(field.clone(), value.clone());
+                    }
                 }
-                let data = Value::Object(data);
+                for field in rendered["event"]["data"]["unchangedFields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let field = field
+                        .as_str()
+                        .expect("unchangedFields names the folded fields");
+                    let inherited = rebuilt
+                        .as_ref()
+                        .and_then(|previous| previous.get(field))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    assert!(
+                        !fields.contains_key(field),
+                        "a field named in unchangedFields is absent from the data: {rendered}"
+                    );
+                    fields.insert(field.to_owned(), inherited);
+                }
+                let rebuilt_data = Value::Object(fields);
+                let original_data = &original["event"]["data"];
                 assert_eq!(
-                    data, original["event"]["data"],
+                    rebuilt_data, *original_data,
                     "the {kind} fixed part is rebuilt from the view"
                 );
-                rebuilt = Some(data);
+                for (field, value) in original_data.as_object().into_iter().flatten() {
+                    assert_eq!(
+                        serde_json::to_vec(&rebuilt_data[field]).unwrap(),
+                        serde_json::to_vec(value).unwrap(),
+                        "the {kind} fixed part's {field} rebuilds byte for byte"
+                    );
+                }
+                rebuilt = Some(rebuilt_data);
             }
         }
     }
@@ -22687,9 +23302,9 @@ mod tests {
     /// branches whose requests share the same system and tools and whose
     /// `prompt/changed` and `context/configured` initializations carry the
     /// same content, so exactly one carrier of each fixed part is given in
-    /// full, every later one reads `{"unchanged": true}`, and the view still
-    /// rebuilds the export without dropping anything. Both arms render by
-    /// the same rule.
+    /// full, every later repetition is absent from its object and named in
+    /// its `unchangedFields` list, and the view still rebuilds the export
+    /// without dropping anything. Both arms render by the same rule.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_judge_view_carries_each_fixed_part_once() {
         let case =
@@ -22723,7 +23338,6 @@ mod tests {
         let options = fixture.options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         assert!(report.contains("candidate is inconclusive"), "{report}");
-        let marker = json!({"unchanged": true});
         for arm in ["current", "candidate"] {
             let directory = options.out.join("outputs").join(arm).join("case");
             let view = std::fs::read_to_string(directory.join("run-0.judge-view.jsonl")).unwrap();
@@ -22748,9 +23362,15 @@ mod tests {
                 if request["system"].is_string() {
                     full_systems += 1;
                 } else {
-                    assert_eq!(
-                        request["system"], marker,
-                        "{arm}: every other prepare's system reads the marker: {line}"
+                    assert!(
+                        request.get("system").is_none(),
+                        "{arm}: every other prepare's system leaves the request object: {line}"
+                    );
+                    assert!(
+                        request["unchangedFields"]
+                            .as_array()
+                            .is_some_and(|fields| fields.iter().any(|field| field == "system")),
+                        "{arm}: every other prepare's system is named in unchangedFields: {line}"
                     );
                 }
                 if request["tools"].is_array() {
