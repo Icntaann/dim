@@ -8578,17 +8578,29 @@ fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
     terminal.until_anywhere("The reply opens with");
     // Inline `<...>` bytes end their visual row in the markdown rendering,
     // so the reply prints as three contiguous fragments.
+    let mut fragments = Vec::new();
     for fragment in [
         "The reply opens with <thinking>",
         "quoted</thinking>",
         "as an example",
     ] {
-        assert!(
-            terminal.transcript.contains(fragment),
-            "the transcript keeps {fragment:?} verbatim:\n{}",
-            terminal.transcript
+        fragments.push(
+            terminal
+                .transcript
+                .find(fragment)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "the transcript keeps {fragment:?} verbatim:\n{}",
+                        terminal.transcript
+                    )
+                }),
         );
     }
+    assert!(
+        fragments.windows(2).all(|pair| pair[0] < pair[1]),
+        "the fragments print in order:\n{}",
+        terminal.transcript
+    );
     assert!(
         !terminal.transcript.contains("Thought"),
         "nothing groups:\n{}",
