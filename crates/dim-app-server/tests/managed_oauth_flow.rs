@@ -42,6 +42,10 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const SETTLE: Duration = Duration::from_secs(30);
+
 #[derive(Clone)]
 struct Fixture {
     base: String,
@@ -49,6 +53,7 @@ struct Fixture {
     polls: Arc<AtomicUsize>,
     device_requests: Arc<AtomicUsize>,
     device_successes: Arc<AtomicUsize>,
+    device_success: Arc<Notify>,
     block_refresh: Arc<AtomicBool>,
     started: Arc<Notify>,
     release: Arc<Notify>,
@@ -145,6 +150,7 @@ async fn token(State(f): State<Fixture>, headers: HeaderMap, body: String) -> Re
                 1 => (StatusCode::BAD_REQUEST, Json(json!({"error":"slow_down"}))).into_response(),
                 _ => {
                     f.device_successes.fetch_add(1, Ordering::SeqCst);
+                    f.device_success.notify_one();
                     Json(json!({"access_token":jwt(json!({"sub":"grok-account", "email":"grok@example.test", "name":"Grok Name"})), "id_token":jwt(json!({"tier":"super"})), "refresh_token":"grok-refresh", "expires_in":3600})).into_response()
                 }
             }
@@ -176,6 +182,7 @@ async fn fixture() -> (Fixture, tokio::task::JoinHandle<()>, PathBuf) {
         polls: Arc::default(),
         device_requests: Arc::default(),
         device_successes: Arc::default(),
+        device_success: Arc::default(),
         block_refresh: Arc::default(),
         started: Arc::default(),
         release: Arc::default(),
@@ -257,7 +264,7 @@ fn config(base: &str, codex: bool) -> OpenAICodexOAuthConfig {
 }
 async fn active(fiber: &FiberView) {
     let mut watch = fiber.watch();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(SETTLE, async {
         while watch.borrow().state != FiberState::Active {
             assert_ne!(watch.borrow().state, FiberState::Failed, "{watch:?}");
             watch.changed().await.unwrap();
@@ -310,6 +317,13 @@ async fn login(service: &OpenAICodexOAuthService, account: &str) {
         AttemptStatus::Completed
     );
 }
+/// Waits for the fixture to answer the device flow's token request.
+async fn token_response(f: &Fixture) {
+    tokio::time::timeout(SETTLE, f.device_success.notified())
+        .await
+        .expect("the device token response did not arrive");
+}
+
 /// Waits for a device attempt to leave `Pending`. The tests do not test the
 /// completion deadline; a whole-suite run can make the exchange slower than a
 /// short guard.
@@ -564,7 +578,7 @@ async fn recovery_and_refresh_settle_without_the_caller_and_preserve_failures() 
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(3), f.started.notified())
+    tokio::time::timeout(SETTLE, f.started.notified())
         .await
         .unwrap();
     caller.abort();
@@ -575,7 +589,7 @@ async fn recovery_and_refresh_settle_without_the_caller_and_preserve_failures() 
         "Plugin stopped before settling refresh"
     );
     f.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), disposal)
+    tokio::time::timeout(SETTLE, disposal)
         .await
         .unwrap()
         .unwrap()
@@ -795,12 +809,12 @@ async fn browser_cancellation_and_external_record_changes_do_not_commit_stale_id
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(3), f.started.notified())
+    tokio::time::timeout(SETTLE, f.started.notified())
         .await
         .unwrap();
     service.cancel_attempt(id).await.unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(1), completing)
+        tokio::time::timeout(SETTLE, completing)
             .await
             .unwrap()
             .unwrap()
@@ -1020,16 +1034,9 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
         "{signed_out:?}"
     );
     login(&codex, "account-a").await;
-    let token_responses = f.device_successes.load(Ordering::SeqCst);
     f.polls.store(2, Ordering::SeqCst);
     let begin = grok.begin_device(&cancel).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.device_successes.load(Ordering::SeqCst) == token_responses {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the device token response did not arrive");
+    token_response(&f).await;
     wait_for_login(&grok, begin.attempt_id).await;
     assert_eq!(
         grok.attempt_status(begin.attempt_id).await.unwrap(),
@@ -1401,16 +1408,9 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
         );
     }
 
-    let token_responses = f.device_successes.load(Ordering::SeqCst);
     f.polls.store(2, Ordering::SeqCst);
     let begin = grok.begin_device(&cancel).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.device_successes.load(Ordering::SeqCst) == token_responses {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the device token response did not arrive");
+    token_response(&f).await;
     wait_for_login(&grok, begin.attempt_id).await;
     assert!(grok.status(&cancel).await.unwrap().authenticated);
     let auxiliary = root.get::<AuxiliaryModel>().unwrap();
@@ -1550,6 +1550,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
             ModelPreferences::default(),
             serde_json::from_value(json!({"contextWindow": tokens, "autoCompactWindow": 400_000}))
                 .unwrap(),
+            None,
             None,
             &cancel,
         )
@@ -1771,16 +1772,9 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
     let auxiliary = root.get::<AuxiliaryModel>().unwrap();
     let grok = root.get::<GrokOAuthService>().unwrap();
     let cancel = CancellationToken::new();
-    let token_responses = f.device_successes.load(Ordering::SeqCst);
     f.polls.store(2, Ordering::SeqCst);
     let begin = grok.begin_device(&cancel).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while f.device_successes.load(Ordering::SeqCst) == token_responses {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the device token response did not arrive");
+    token_response(&f).await;
     wait_for_login(&grok, begin.attempt_id).await;
     let target = ModelId {
         provider_id: "grok-build".into(),

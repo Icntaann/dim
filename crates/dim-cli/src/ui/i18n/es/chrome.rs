@@ -277,6 +277,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Enlace abierto",
         "Link: {url}" => "Enlace: {url}",
         "Not available" => "No disponible",
+        "Compaction window" => "Ventana de compactación",
+        "Enter edit · r reset" => "Enter editar · r restablecer",
+        "↑↓ move · Esc close" => "↑↓ mover · Esc cerrar",
+        "Compaction window: {error}" => "Ventana de compactación: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter guardar la preferencia guardada · Esc cancelar"
+        }
+        "set at startup" => "establecido al iniciar",
+        "raised to the floor" => "elevado al mínimo",
+        "over capacity" => "sobre la capacidad",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · guardado {literal} ({reason})"
+        }
+        "Compaction settings are not available" => {
+            "Los ajustes de compactación no están disponibles"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Ventana de compactación {configured} elevada al suelo de forma {tokens} para el modelo actual"
+        }
         "files changed  {count}" => "archivos cambiados  {count}",
         "active session" => "sesión activa",
         "new-session draft" => "borrador de nueva sesión",
@@ -337,8 +356,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "Archivos",
         "Searching…" => "Buscando…",
-        "type filter · enter select · esc clear/close" => {
-            "escribe filtro · enter elegir · esc borrar/cerrar"
+        "type filter · enter select · esc back · closes at /" => {
+            "escribe filtro · enter elegir · esc atrás · cierra en /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ elegir · enter/tab insertar · esc cerrar"

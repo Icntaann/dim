@@ -1,7 +1,9 @@
 //! SessionLifecycle follows publication and close admission (AGENTS rule 1,
 //! lifecycle §3): Session parts start deferred work only for a published
 //! Session and end it as soon as close starts. Its activity holds veto an idle
-//! release, never a close (idle unload §5.1, R1).
+//! release, never a close (idle unload §5.1, R1). A fault it records before the
+//! Session publishes fails startup; one recorded after publication closes the
+//! Session (#1955).
 use crate::local_support;
 
 use dim_agent_runtime::*;
@@ -302,4 +304,261 @@ async fn a_closed_child_branch_no_longer_refuses_an_idle_release() {
     assert!(session.unload_if_idle().await.unwrap());
     within("release", session.closed()).await.unwrap();
     env.agent.close().await.unwrap();
+}
+
+/// A fault a required part reports while its Session assembles is settled by
+/// creation, not by the published Session's supervisor: the reply is the
+/// fault, nothing is published, and what creation wrote is rolled back
+/// (#1955).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_reported_during_assembly_fails_creation_and_rolls_back() {
+    let dirs = Dirs::new();
+    let store = Arc::new(MemoryTimelineStore::default());
+    let fault = Arc::new(StartupFault::while_assembling());
+    let env = env(
+        &dirs,
+        Options {
+            store: Some(store.clone()),
+            startup_fault: Some(fault.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let error = env
+        .session(&dirs.dir("work"), "")
+        .await
+        .err()
+        .expect("a fault reported during assembly fails creation");
+    assert!(
+        matches!(&error, AgentError::Fault { component, .. } if component == "StartupFault"),
+        "the creation reply is the reported fault: {error:?}"
+    );
+    assert!(
+        env.agent.sessions().is_empty(),
+        "the faulting Session was published"
+    );
+    let id = fault.session();
+    assert!(
+        store.session_config(&id).await.unwrap().is_none(),
+        "the failed creation left the Session's record"
+    );
+    env.agent.close().await.unwrap();
+}
+
+/// A restore that ends on the same fault releases its stored Session instead
+/// of rolling it back (#1955).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_during_a_restore_releases_the_stored_session() {
+    let dirs = Dirs::new();
+    let store = Arc::new(MemoryTimelineStore::default());
+    let cwd = dirs.dir("work");
+    store
+        .create_session(
+            "restored",
+            &SessionConfig {
+                cwd: cwd.to_string_lossy().into_owned(),
+                ..SessionConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    let fault = Arc::new(StartupFault::while_assembling());
+    let env = env(
+        &dirs,
+        Options {
+            store: Some(store.clone()),
+            startup_fault: Some(fault.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let error = env
+        .agent
+        .restore_session("restored".into(), Default::default())
+        .await
+        .err()
+        .expect("a fault reported during assembly fails the restore");
+    assert!(
+        matches!(&error, AgentError::Fault { component, .. } if component == "StartupFault"),
+        "the restore reply is the reported fault: {error:?}"
+    );
+    assert!(env.agent.sessions().is_empty());
+    assert!(
+        store.session_config("restored").await.unwrap().is_some(),
+        "the failed restore rolled back the stored Session"
+    );
+    env.agent.close().await.unwrap();
+}
+
+/// A fault reported once the Session is published keeps its current behavior:
+/// creation returns the Session, which records the fault and closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_reported_after_publication_closes_the_published_session() {
+    let dirs = Dirs::new();
+    let fault = Arc::new(StartupFault::after_publication());
+    let env = env(
+        &dirs,
+        Options {
+            startup_fault: Some(fault.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let session = env.session(&dirs.dir("work"), "").await.unwrap();
+    within("fault report", fault.reported.notified()).await;
+    within("close", session.closed()).await.unwrap();
+    assert!(
+        matches!(session.failure(), Some(AgentError::Fault { .. })),
+        "the Session recorded the fault"
+    );
+    assert!(env.agent.sessions().is_empty());
+    env.agent.close().await.unwrap();
+}
+
+/// Ready is decided at publication, not at the end of assembly: a fault the
+/// Session records after its assembly returned and before it publishes is a
+/// startup failure — no Session, and its new store row rolled back (#1955).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fault_recorded_before_ready_keeps_the_session_from_publishing() {
+    let dirs = Dirs::new();
+    let store = Arc::new(MemoryTimelineStore::default());
+    let fault = Arc::new(StartupFault::reported_by_hand());
+    let env = env(
+        &dirs,
+        Options {
+            store: Some(store.clone()),
+            startup_fault: Some(fault.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    let config = SessionConfig {
+        cwd: dirs.dir("work").to_string_lossy().into_owned(),
+        ..SessionConfig::default()
+    };
+    let prepared = {
+        let (store, config) = (store.clone(), config.clone());
+        move |id: String| -> dim_agent_runtime::BoxFuture<'static, Result<()>> {
+            let (store, config) = (store.clone(), config.clone());
+            Box::pin(async move { store.create_session(&id, &config).await })
+        }
+    };
+    let mut held = dim_agent_runtime::testing::hold_publication("boundary");
+    let creating = tokio::spawn({
+        let agent = env.agent.agent().clone();
+        async move {
+            agent
+                .create_session(
+                    config,
+                    CreateSessionOptions::default().prepare("boundary", prepared),
+                )
+                .await
+        }
+    });
+    within("publication hold", held.arrived()).await;
+    fault.lifecycle().report_fault(SessionFault::Fault {
+        component: "StartupFault".into(),
+        message: "recorded before Ready".into(),
+    });
+    held.release();
+    let error = within("creation", creating)
+        .await
+        .unwrap()
+        .err()
+        .expect("a fault recorded before Ready fails creation");
+    assert!(
+        matches!(&error, AgentError::Fault { component, .. } if component == "StartupFault"),
+        "the creation reply is the reported fault: {error:?}"
+    );
+    assert!(
+        env.agent.sessions().is_empty(),
+        "the faulting Session was published"
+    );
+    assert!(
+        store.session_config("boundary").await.unwrap().is_none(),
+        "the withheld Session left its record"
+    );
+    env.agent.close().await.unwrap();
+}
+
+/// A fault recorded while the Session assembles survives an initialization
+/// that times out: the caller hears the component that failed, not only the
+/// timeout (#1955).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_fault_survives_an_initialization_timeout() {
+    let dirs = Dirs::new();
+    let hold = Arc::new(BranchHold::default());
+    let fault = Arc::new(StartupFault::while_assembling());
+    let env = env(
+        &dirs,
+        Options {
+            branch_hold: Some(hold.clone()),
+            startup_timeout: Some(Duration::from_millis(300)),
+            startup_fault: Some(fault.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    hold.arm();
+    let release = release_later(&hold, Duration::from_secs(2));
+    let error = within("creation", env.session(&dirs.dir("work"), ""))
+        .await
+        .err()
+        .expect("the held main opening times out");
+    release.await.unwrap();
+    assert!(
+        matches!(&error, AgentError::Fault { component, .. } if component == "StartupFault"),
+        "the recorded fault outlives the timeout: {error:?}"
+    );
+    assert!(env.agent.sessions().is_empty());
+    env.agent.close().await.unwrap();
+}
+
+/// A storage fault recorded before publication still supersedes a component
+/// fault when initialization later times out (#1955).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_storage_fault_still_supersedes_a_component_fault_on_timeout() {
+    let dirs = Dirs::new();
+    let hold = Arc::new(BranchHold::default());
+    let fault = Arc::new(StartupFault::storage_after_component());
+    let env = env(
+        &dirs,
+        Options {
+            branch_hold: Some(hold.clone()),
+            startup_timeout: Some(Duration::from_millis(300)),
+            startup_fault: Some(fault.clone()),
+            ..Options::default()
+        },
+    )
+    .await;
+    hold.arm();
+    let release = release_later(&hold, Duration::from_secs(2));
+    let error = within("creation", env.session(&dirs.dir("work"), ""))
+        .await
+        .err()
+        .expect("the held main opening times out");
+    release.await.unwrap();
+    fn storage(error: &AgentError) -> bool {
+        match error {
+            AgentError::Storage(_) => true,
+            AgentError::Multiple(errors) => errors.iter().any(storage),
+            _ => false,
+        }
+    }
+    assert!(
+        storage(&error),
+        "the storage fault supersedes the component fault: {error:?}"
+    );
+    assert!(env.agent.sessions().is_empty());
+    env.agent.close().await.unwrap();
+}
+
+/// Releases `hold` once `delay` passed, so a creation that waits for the held
+/// assembly can finish after its startup bound expired.
+fn release_later(hold: &Arc<BranchHold>, delay: Duration) -> tokio::task::JoinHandle<()> {
+    let hold = hold.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        hold.release.notify_one();
+    })
 }

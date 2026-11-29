@@ -541,7 +541,9 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             let catalog = if version < 23 {
                 "DROP TABLE session_catalog;"
             } else {
-                ""
+                // The live store is v55; every copy below it lacks the
+                // workspace index that step adds.
+                "DROP INDEX session_catalog_by_workspace;"
             };
             // Every format before v28 lacks the grants table.
             let grants = if version < 28 {
@@ -570,6 +572,13 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             // v45 adds the directory's last-used time; earlier formats lack it.
             let worktree_time = if (33..45).contains(&version) {
                 "ALTER TABLE worktree_directories DROP COLUMN last_used_at_ms;"
+            } else {
+                ""
+            };
+            // v55 records the managed worktree's source workspace; earlier
+            // formats lack the column and the index over it.
+            let worktree_source = if (33..55).contains(&version) {
+                "DROP INDEX session_worktrees_origins; ALTER TABLE session_worktrees DROP COLUMN source_cwd;"
             } else {
                 ""
             };
@@ -602,7 +611,7 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
             let identities = if version < 40 {
                 "DROP TABLE timeline_output_ids; DROP INDEX timeline_events_turns; DROP INDEX timeline_events_scopes; DROP INDEX timeline_events_source_positions;"
             } else { "" };
-            changed(&database, &older, &format!("{catalog} {grants} {output} {dropped} {end_index} {worktrees} {worktree_time} {submission} {members} {text}
+            changed(&database, &older, &format!("{catalog} {grants} {output} {dropped} {end_index} {worktrees} {worktree_time} {worktree_source} {submission} {members} {text}
                 {identities}
                 DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
                 DROP TABLE provider_bases; DROP TABLE provider_sources;

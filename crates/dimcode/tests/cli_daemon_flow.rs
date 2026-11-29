@@ -115,6 +115,84 @@ fn a_build_from_source_reports_its_version_as_source() {
     );
 }
 
+/// Reads the endpoint line the App Server prints once it serves, within
+/// `bound`; an incomplete line or an early exit ends the child, drains its
+/// stderr within the same bound and reports both.
+fn read_endpoint(daemon: &mut Child, bound: Duration) -> Value {
+    let deadline = Instant::now() + bound;
+    let mut line = Vec::new();
+    let complete = {
+        let stdout = daemon.stdout.as_mut().expect("stdout is piped");
+        drain(stdout, deadline, true, &mut line)
+    };
+    if !complete || !line.contains(&b'\n') {
+        let stderr = stop_and_drain(daemon, bound.min(Duration::from_secs(1)));
+        panic!(
+            "the packaged App Server printed no complete endpoint line in {bound:?}: \
+             stdout {:?}; stderr {stderr}",
+            String::from_utf8_lossy(&line)
+        );
+    }
+    serde_json::from_slice(&line).unwrap_or_else(|error| {
+        panic!(
+            "the endpoint line is not JSON ({error}): {:?}",
+            String::from_utf8_lossy(&line)
+        )
+    })
+}
+
+/// Reads from `pipe` into `out` until EOF, a newline (with `to_newline`), or
+/// `deadline`; true when EOF or the newline was reached.
+fn drain(
+    pipe: &mut (impl std::io::Read + AsRawFd),
+    deadline: Instant,
+    to_newline: bool,
+    out: &mut Vec<u8>,
+) -> bool {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let mut poll = libc::pollfd {
+            fd: pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready =
+            unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as libc::c_int) };
+        assert!(
+            ready >= 0,
+            "poll the endpoint: {}",
+            std::io::Error::last_os_error()
+        );
+        if ready == 0 {
+            return false;
+        }
+        let mut buffer = [0u8; 4096];
+        let read = std::io::Read::read(pipe, &mut buffer).expect("read the endpoint");
+        if read == 0 {
+            return true;
+        }
+        out.extend_from_slice(&buffer[..read]);
+        if to_newline && out.contains(&b'\n') {
+            return true;
+        }
+    }
+}
+
+/// Ends the child and reads the stderr it left, without waiting on a
+/// descendant that still holds the pipe.
+fn stop_and_drain(daemon: &mut Child, bound: Duration) -> String {
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let mut stderr = Vec::new();
+    if let Some(mut pipe) = daemon.stderr.take() {
+        drain(&mut pipe, Instant::now() + bound, false, &mut stderr);
+    }
+    String::from_utf8_lossy(&stderr).into_owned()
+}
+
 #[test]
 fn update_uses_the_installed_package_and_prefix_without_a_daemon() {
     let home = Home::new();
@@ -270,24 +348,13 @@ echo 'Installed package'
         .arg("--product-home")
         .arg(&served.0)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let socket = daemon_home.join("daemon.sock");
-    let deadline = Instant::now() + HANG_GUARD;
-    while !socket.exists() {
-        if daemon.try_wait().unwrap().is_some() {
-            let mut stderr = String::new();
-            std::io::Read::read_to_string(daemon.stderr.as_mut().unwrap(), &mut stderr).unwrap();
-            panic!("the packaged App Server exited before it served: {stderr}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the packaged App Server never served"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    let endpoint = read_endpoint(&mut daemon, HANG_GUARD);
+    assert_eq!(endpoint["unixPath"], json!(socket), "{endpoint}");
     let output = refuse(&[]);
     assert!(!output.status.success(), "{output:?}");
     assert!(
@@ -490,15 +557,6 @@ echo 'Installed package'
         let mut terminal = launch(command, 80);
         if redirect == "stdout" {
             terminal.until(&format!("({tag}) · 0s"));
-        } else {
-            let deadline = Instant::now() + HANG_GUARD;
-            while !fs::read_to_string(&log)
-                .unwrap_or_default()
-                .contains("Updating dimcode-alpha")
-            {
-                assert!(Instant::now() < deadline);
-                thread::sleep(Duration::from_millis(10));
-            }
         }
         fs::write(&resume, "continue").unwrap();
         assert!(terminal.wait().success());

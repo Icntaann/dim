@@ -3584,18 +3584,9 @@ fn acp_stdio_lody_config_round_trips_with_the_product_daemon() {
     endpoint.set_nonblocking(true).unwrap();
     let model = thread::spawn(move || {
         let deadline = Instant::now() + PATIENCE;
-        let mut request = loop {
-            match endpoint.accept() {
-                Ok((stream, _)) => break BufReader::new(stream),
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && Instant::now() < deadline =>
-                {
-                    thread::sleep(Duration::from_millis(5))
-                }
-                Err(error) => panic!("no model request: {error}"),
-            }
-        };
+        let stream = accepted(&endpoint, deadline).expect("no model request");
+        stream.set_nonblocking(false).unwrap();
+        let mut request = BufReader::new(stream);
         request.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
         let mut length = 0;
         loop {
@@ -3622,7 +3613,8 @@ fn acp_stdio_lody_config_round_trips_with_the_product_daemon() {
         "session/prompt",
         json!({"sessionId":source,"prompt":[{"type":"text","text":"check startup effort"}]}),
     );
-    assert_eq!(peer.response(3)["result"]["stopReason"], "end_turn");
+    let reply = peer.response(3);
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
     let request = model.join().unwrap();
     assert_eq!(request["reasoning_effort"], "high", "{request}");
     let anchor = peer
@@ -3791,6 +3783,9 @@ fn acp_provider_routes_are_isolated_between_processes_sharing_a_daemon() {
                 Instant::now() < deadline,
                 "missing model call after {seen:?}"
             );
+            // This loop also waits on handler observations, and no portable
+            // select joins a listener with a channel, so accept stays bounded
+            // by a short interval (#2216).
             let (stream, _) = match listener.accept() {
                 Ok(connection) => connection,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -4281,24 +4276,16 @@ fn acp_stdio_temporary_mcp_calls_tools_and_settles_the_child_on_eof() {
         let mut titles = Vec::new();
         while next < 3 || titles.len() < first_inputs.len() {
             let deadline = Instant::now() + PATIENCE;
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "{}",
-                            if next == 3 {
-                                "every new Session's first input must be titled"
-                            } else {
-                                "The model request did not arrive"
-                            }
-                        );
-                        thread::sleep(Duration::from_millis(10));
+            let stream = accepted(&listener, deadline).unwrap_or_else(|| {
+                panic!(
+                    "{}",
+                    if next == 3 {
+                        "every new Session's first input must be titled"
+                    } else {
+                        "The model request did not arrive"
                     }
-                    Err(error) => panic!("{error}"),
-                }
-            };
+                )
+            });
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(PATIENCE)).unwrap();
             let mut wire = BufReader::new(stream);
@@ -4452,24 +4439,16 @@ fn acp_stdio_runs_against_the_production_daemon_and_a_local_model() {
         let mut titles = Vec::new();
         while next < expected.len() || titles.len() < first_inputs.len() {
             let deadline = Instant::now() + PATIENCE;
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "{}",
-                            if next == expected.len() {
-                                "every new Session's first input must be titled"
-                            } else {
-                                "The production daemon did not request the model"
-                            }
-                        );
-                        thread::sleep(Duration::from_millis(10));
+            let stream = accepted(&listener, deadline).unwrap_or_else(|| {
+                panic!(
+                    "{}",
+                    if next == expected.len() {
+                        "every new Session's first input must be titled"
+                    } else {
+                        "The production daemon did not request the model"
                     }
-                    Err(error) => panic!("{error}"),
-                }
-            };
+                )
+            });
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(PATIENCE)).unwrap();
             let mut stream = BufReader::new(stream);

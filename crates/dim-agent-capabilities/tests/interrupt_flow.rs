@@ -276,15 +276,14 @@ async fn interrupt_reaches_every_capability_before_native_cleanup_and_stop_waits
         .unwrap();
         soon(native.started.notified()).await;
         let stopping = session.clone();
-        let mut stop =
+        let stop =
             tokio::spawn(async move { stopping.stop("main", "stop requested".into()).await });
         soon(native.cleaning.notified()).await;
         soon(extension.seen.notified()).await;
         assert!(!native.cleaned.load(Ordering::SeqCst));
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut stop)
-                .await
-                .is_err()
+            !stop.is_finished(),
+            "stop completed while native cleanup was held"
         );
         native.release.notify_one();
         soon(stop).await.unwrap().unwrap();
@@ -717,31 +716,28 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
         .unwrap();
     soon(gate.entered.notified()).await;
     let stopping = session.clone();
-    let mut stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
-    while !chain_events(&session, "main", ..)
-        .await
-        .unwrap()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
-    {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
+    until_events(&session, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+    })
+    .await;
     gate.release.notify_one();
     soon(end_gate.entered.notified()).await;
     assert_eq!(
         session.get::<LoopSnapshot>("main").unwrap().unwrap().phase,
         LoopPhase::Idle
     );
-    let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
+    assert!(
+        !stop.is_finished(),
+        "Idle does not acknowledge turn/end dispatch"
+    );
     session
         .submit("later work".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     end_gate.release.notify_one();
-    assert!(
-        premature.is_err(),
-        "Idle does not acknowledge turn/end dispatch: {premature:?}"
-    );
     soon(next_model.started.notified()).await;
     let returned = soon(stop).await.unwrap().unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();

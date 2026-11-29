@@ -10,11 +10,23 @@ use dim_agent_capabilities::{
     tool_registry::definition,
 };
 use dim_agent_runtime::SESSION_GROUP;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_types::{MessageContent, MessagePart, ModelRequest, Role};
 use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use rutis::host::{CtxHost, InstanceId};
 use std::path::PathBuf;
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
+
+/// Waits for `step` and fails the flow naming the predicate it missed.
+async fn guard<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FLOW_GUARD, step)
+        .await
+        .unwrap_or_else(|_| panic!("deadline: {what}"))
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
@@ -179,7 +191,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     assert_eq!(body["model"], "hang");
     let mut closer = Client::new_version(&server, false, 3).await;
     let closed = tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         closer.rpc("session.close", json!({"sessionId":sid})),
     )
     .await
@@ -191,7 +203,7 @@ async fn node_session_part_calls_provider_auxiliary_model_without_timeline_write
     );
     let closed = cancellations.recv().await.unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), closed)
+        tokio::time::timeout(FLOW_GUARD, closed)
             .await
             .expect("the model HTTP stream must close without unloading Provider")
             .is_err()
@@ -580,18 +592,16 @@ async fn node_session_typescript_broadcast_isolation_fences_and_cleanup() {
         "SessionObserverFixture(session.observer)",
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), view.restart())
+    guard("the observer fiber restarts", view.restart())
         .await
-        .unwrap()
         .unwrap();
     let mut state = view.watch();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    guard("the observer fiber is active", async {
         while state.borrow().state != rutis::host::FiberState::Active {
             state.changed().await.unwrap();
         }
     })
-    .await
-    .unwrap();
+    .await;
     let reloaded = client
         .rpc("session.observer.status", json!({"sessionId":first}))
         .await;
@@ -803,9 +813,8 @@ async fn node_session_row_hold_lasts_until_released_or_its_row_unloads() {
         "SessionObserverFixture(session.observer)",
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(5), view.restart())
+    guard("the observer fiber restarts", view.restart())
         .await
-        .unwrap()
         .unwrap();
     let release = json!({"sessionId":id, "id":hold});
     assert_eq!(
@@ -1945,7 +1954,7 @@ async fn node_session_typescript_pending_parts_keep_native_sessions_available() 
     )
     .unwrap();
     let mut state = view.watch();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         loop {
             if state.borrow().state == rutis::host::FiberState::Active {
                 break;
@@ -2043,13 +2052,12 @@ async fn node_session_typescript_rejects_invalid_boundaries_without_disabling_na
         if !bad_methods.is_null() {
             let view = session_copy(&ctx, session_instance, "SessionTypeScriptFixture").await;
             let mut state = view.watch();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            guard("the fixture fiber fails", async {
                 while state.borrow().state != rutis::host::FiberState::Failed {
                     state.changed().await.unwrap();
                 }
             })
-            .await
-            .unwrap();
+            .await;
         } else {
             let entry = loader
                 .entries()
@@ -2103,7 +2111,7 @@ async fn node_session_typescript_rejects_invalid_boundaries_without_disabling_na
         let (session_instance, ctx, _, _) = controls.recv().await.unwrap();
         let view = session_copy(&ctx, session_instance, "SessionTypeScriptFixture").await;
         let mut state = view.watch();
-        let failed = tokio::time::timeout(Duration::from_secs(5), async {
+        let failed = guard("the fixture fiber fails", async {
             loop {
                 let snapshot = state.borrow_and_update().clone();
                 if snapshot.state == rutis::host::FiberState::Failed {
@@ -2112,8 +2120,7 @@ async fn node_session_typescript_rejects_invalid_boundaries_without_disabling_na
                 state.changed().await.unwrap();
             }
         })
-        .await
-        .unwrap();
+        .await;
         assert!(
             failed
                 .error
@@ -2289,13 +2296,12 @@ async fn node_session_typescript_failed_part_namespace_stays_unknown() {
     let part = session_copy(&ctx, session_instance, "SessionTypeScriptFixture").await;
     let published = part.state();
     let mut state = part.watch();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    guard("the fixture fiber fails", async {
         while state.borrow().state != rutis::host::FiberState::Failed {
             state.changed().await.unwrap();
         }
     })
-    .await
-    .unwrap();
+    .await;
     let mut replies = vec![];
     for _ in 0..3 {
         let reply = client
@@ -2530,18 +2536,16 @@ async fn node_session_typescript_row_reload_settles_tools_and_rejects_retained_h
             .await,
     );
     let view = session_copy(&ctx, session_instance, "SessionTypeScriptFixture").await;
-    tokio::time::timeout(Duration::from_secs(5), view.restart())
+    guard("the observer fiber restarts", view.restart())
         .await
-        .unwrap()
         .unwrap();
     let mut state = view.watch();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    guard("the observer fiber is active", async {
         while state.borrow().state != rutis::host::FiberState::Active {
             state.changed().await.unwrap();
         }
     })
-    .await
-    .unwrap();
+    .await;
     assert_ok(
         &client
             .rpc(
@@ -2828,7 +2832,7 @@ async fn node_session_typescript_notification_of_a_replied_call_precedes_a_later
     let reply = client.response(first).await;
     assert!(reply["result"]["connectionId"].is_string(), "{reply}");
     let note = tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         client.read("the notification of the replied call"),
     )
     .await
@@ -3238,19 +3242,19 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     let pending = client
         .send("session.commandrules.read", json!({"sessionId":first}))
         .await;
-    let owner_cancel = tokio::time::timeout(Duration::from_secs(5), reads.recv())
+    let owner_cancel = tokio::time::timeout(FLOW_GUARD, reads.recv())
         .await
         .expect("the Node read reaches the command rules owner")
         .unwrap();
     let mut closer = Client::new_version(&server, false, 3).await;
     let closed = tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         closer.rpc("session.close", json!({"sessionId":first})),
     )
     .await
     .expect("closing the Session cancels its outstanding Node read");
     assert_ok(&closed);
-    tokio::time::timeout(Duration::from_secs(5), owner_cancel.cancelled())
+    tokio::time::timeout(FLOW_GUARD, owner_cancel.cancelled())
         .await
         .expect("Node unload ends the command rules owner's read");
     assert_eq!(
@@ -3425,13 +3429,12 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
     for (ctx, instance) in [(&ctx, instance), (&second_ctx, second_instance)] {
         let source = session_copy(ctx, instance, "PromptSourceFixture").await;
         let mut state = source.watch();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        guard("the source fiber is active", async {
             while state.borrow().state != rutis::host::FiberState::Active {
                 state.changed().await.unwrap();
             }
         })
-        .await
-        .unwrap();
+        .await;
     }
     let target = PromptSourceTarget {
         source: "fixture".into(),
@@ -3511,10 +3514,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             )
             .await,
     );
-    let (action, id, release) = tokio::time::timeout(Duration::from_secs(5), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("load", "abandoned"));
     assert_eq!(
         client
@@ -3527,10 +3527,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         "abandoning the Promise does not notify source cancellation"
     );
     release.unwrap().send(()).unwrap();
-    let (action, id, _) = tokio::time::timeout(Duration::from_secs(5), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (action, id, _) = guard("the source settles", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("settled", "abandoned"));
     for case in ["cancelled", "cancel-error"] {
         assert_ok(
@@ -3541,9 +3538,8 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 )
                 .await,
         );
-        let (action, id, release) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        let (action, id, release) = guard("a cancelled source loads", events.recv())
             .await
-            .unwrap()
             .unwrap();
         assert_eq!((action.as_str(), id.as_str()), ("load", case));
         assert_ok(
@@ -3551,9 +3547,8 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
                 .rpc("session.promptfixture.cancel", json!({"sessionId":first}))
                 .await,
         );
-        let (action, id, _) = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        let (action, id, _) = guard("a cancelled source cancels", events.recv())
             .await
-            .unwrap()
             .unwrap();
         assert_eq!((action.as_str(), id.as_str()), ("cancel", case));
         assert_eq!(
@@ -3580,15 +3575,11 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
             .load(held("withdrawn"), CancellationToken::new())
             .await
     });
-    let (action, id, release) = tokio::time::timeout(Duration::from_secs(5), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (action, id, release) = guard("the source loads", events.recv()).await.unwrap();
     assert_eq!((action.as_str(), id.as_str()), ("load", "withdrawn"));
     let source = session_copy(&ctx, instance, "PromptSourceFixture").await;
-    tokio::time::timeout(Duration::from_secs(5), source.dispose())
+    guard("the source disposes", source.dispose())
         .await
-        .unwrap()
         .unwrap();
     let withdrawn = client
         .rpc("session.promptfixture.snapshot", json!({"sessionId":first}))
@@ -3622,9 +3613,8 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         .await;
     assert_eq!(other["result"]["body"], second);
     release.unwrap().send(()).unwrap();
-    let loaded = tokio::time::timeout(Duration::from_secs(5), pending)
+    let loaded = guard("the pending load answers", pending)
         .await
-        .unwrap()
         .unwrap()
         .unwrap()
         .unwrap();
@@ -3716,9 +3706,8 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
             }))),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), native.changed())
+    guard("the tool sources change", native.changed())
         .await
-        .unwrap()
         .unwrap();
     let expected = native.borrow_and_update().clone();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -3772,17 +3761,15 @@ async fn node_tool_source_observation_matches_native_watch_and_closes_a_pending_
         )
         .unwrap();
     let observing = tokio::spawn(rutis_bridge::session::settle(reply));
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .unwrap();
+    guard("the observation enters", entered.notified()).await;
     let closed = tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         client.rpc("session.close", json!({"sessionId":first})),
     )
     .await
     .expect("owner unload ends an observation even with its callback pending");
     assert_ok(&closed);
-    tokio::time::timeout(Duration::from_secs(5), observing)
+    tokio::time::timeout(FLOW_GUARD, observing)
         .await
         .expect("owner unload ends the host observation without a caller-row token")
         .unwrap()

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use dim_agent_capabilities::defaults;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::EventKind;
@@ -973,6 +974,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
         .unwrap()
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
+             DROP INDEX session_catalog_by_workspace;
              DROP TABLE provider_name_keys;
              DROP TABLE provider_names;
              DROP TABLE provider_model_state;

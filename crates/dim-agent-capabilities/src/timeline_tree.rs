@@ -7,9 +7,9 @@ use crate::{
 };
 use dim_agent_runtime::{
     AgentError, Branch, BranchDirectoryEntry, BranchDirectoryState, BranchLifecycle, BranchOptions,
-    BranchRefusal, Dispatcher, Names, OpeningKind, OpeningReporter, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Result,
-    SessionIdentity, StoredBranch, StoredEvent, Timeline, TimelineContext, TimelineFactory,
+    BranchRefusal, BranchRuntime, Dispatcher, Names, OpeningKind, OpeningReporter, QueryComparison,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, Result, SessionIdentity, StoredBranch, StoredEvent, Timeline, TimelineFactory,
     TimelineIdentity, TimelineInfo, TimelineKey, TimelineQuery, TimelineQueryReply,
     TimelineQueryScope, TimelineStore, TimelineTreeControl,
 };
@@ -310,7 +310,7 @@ struct Node {
     info: TimelineInfo,
     opening_idle_notice: IdleNotice,
     /// The built branch, before and after publication.
-    context: Option<Arc<TimelineContext>>,
+    context: Option<Arc<BranchRuntime>>,
     ready: watch::Sender<Option<Result<Branch>>>,
     /// The sequence of the line's latest `turn/end`, 0 before the first.
     turn_end: watch::Sender<u64>,
@@ -653,7 +653,7 @@ impl TreeCommands {
     /// The head a read of `id` ends at: fixed once ended, published while
     /// open.
     #[service(skip)]
-    fn head(&self, id: &str) -> Option<u64> {
+    pub fn head(&self, id: &str) -> Option<u64> {
         self.tree.upgrade()?.head(id)
     }
     /// Checks that `sequence` ends an atomic batch of line `id`, forwarding to
@@ -861,6 +861,80 @@ impl TimelineTree {
             )
             .map(|_| ())
     }
+    /// The sequence of the newest `session/forked` on the root through `head`:
+    /// the fact that says every earlier event of the root was copied
+    /// ([S5c §6.5](../../../docs/design/appserver/session-deletion-and-fork.md#65-opening-the-fork)).
+    /// A fork of a fork copied the source's fact too, so the newest is its own.
+    async fn forked_at(&self, head: u64) -> Result<Option<u64>> {
+        let reply = self
+            .store
+            .query(
+                &self.stored_scope(ROOT_BRANCH_ID, 1, head),
+                &QuerySpec {
+                    filter: Some(QueryFilter::In {
+                        value: QueryOperand::Field {
+                            path: "kind".into(),
+                        },
+                        values: vec!["session/forked".into()],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["position.sequence".into()],
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                Some(&QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            )
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("fork fact positions")
+        };
+        Ok(rows.into_iter().next().map(|row| {
+            let [QueryValue::Value { value }] =
+                <[_; 1]>::try_from(row.values).expect("one fork fact position")
+            else {
+                unreachable!("fork fact position")
+            };
+            value.as_u64().expect("event sequence is unsigned")
+        }))
+    }
+    /// Ends a line the fork copied from a line still open at its cut: `branch/end`
+    /// on the line, then the result `complete_end` writes on `main`
+    /// ([S5c §6.3](../../../docs/design/appserver/session-deletion-and-fork.md#63-what-a-fork-copies)).
+    /// A half-written end is completed by its caller's stored-end path, so only
+    /// a line without one reaches here.
+    async fn end_copied(&self, info: &TimelineInfo, head: u64) -> Result<EndedLine> {
+        let head = self
+            .append_stored(
+                &info.id,
+                head,
+                EventKind::BranchEnd(BranchEndData {
+                    source: BranchSource::Host {
+                        operation_id: "session.fork".into(),
+                    },
+                    ancestor: None,
+                    final_message: None,
+                }),
+            )
+            .await?;
+        self.step_finished().await;
+        let Some((end_event, data)) = self.own_end(&info.id, head).await? else {
+            return Err(AgentError::fault(
+                "TimelineTree",
+                "the fork's end was not stored",
+            ));
+        };
+        self.complete_end(info, end_event, data)?;
+        Ok(EndedLine {
+            head,
+            info: info.clone(),
+            end_event: Some(end_event),
+        })
+    }
     async fn child_terminal(
         &self,
         parent: &str,
@@ -998,15 +1072,15 @@ impl TimelineTree {
             };
             let parent_head = stored[&parent].sequence;
             let head = self
-                .append_stored_result(
+                .append_stored(
                     &parent,
                     parent_head,
-                    BranchEndedData {
+                    EventKind::BranchEnded(BranchEndedData {
                         branch: id.clone(),
                         end_event,
                         source: data.source,
                         ancestor: data.ancestor,
-                    },
+                    }),
                 )
                 .await?;
             self.step_finished().await;
@@ -1017,14 +1091,9 @@ impl TimelineTree {
         }
         Ok(())
     }
-    /// Appends one result on a line that restore keeps closed, and returns
+    /// Appends one stored fact on a line that restore keeps closed, and returns
     /// the line's new head.
-    async fn append_stored_result(
-        &self,
-        branch: &str,
-        head: u64,
-        data: BranchEndedData,
-    ) -> Result<u64> {
+    async fn append_stored(&self, branch: &str, head: u64, kind: EventKind) -> Result<u64> {
         let key = TimelineKey {
             session_id: self.session_id.clone(),
             branch_id: branch.into(),
@@ -1036,7 +1105,7 @@ impl TimelineTree {
             create_at: dim_agent_runtime::core::unix_millis(),
             tags: None,
             parent_call_id: None,
-            kind: EventKind::BranchEnded(data),
+            kind,
         });
         let (published, wait) = oneshot::channel();
         self.store.append(
@@ -1182,7 +1251,7 @@ impl TimelineTree {
             admitted: tokio::sync::Notify::new(),
         })
     }
-    fn owned_context(&self, id: &str) -> Option<Arc<TimelineContext>> {
+    fn owned_context(&self, id: &str) -> Option<Arc<BranchRuntime>> {
         self.state
             .lock()
             .unwrap()
@@ -1923,7 +1992,7 @@ impl TimelineTree {
     /// guards are the target's alone: the root, a line that already ended, a
     /// line still opening, the current default branch, and every ancestor of
     /// it, because ending a line ends every line below it (design §10).
-    fn end_admission(&self, id: &str) -> Result<Arc<TimelineContext>> {
+    fn end_admission(&self, id: &str) -> Result<Arc<BranchRuntime>> {
         let state = self.state.lock().unwrap();
         if state.closing {
             return Err(AgentError::Closed("TimelineTree".into()));
@@ -3004,6 +3073,14 @@ impl TimelineTreeControl for TimelineTree {
                 .into_iter()
                 .map(|branch| (branch.info.id.clone(), branch))
                 .collect();
+            let root_head = remaining
+                .get(ROOT_BRANCH_ID)
+                .map_or(0, |root| root.sequence);
+            // The newest fork fact on the root, read only for a copied line the
+            // restore finds without events: such a line was open at the cut when
+            // its creation is older than the fact, and this fork ends it
+            // (S5c §6.3). A restore that meets no such line reads nothing extra.
+            let mut forked: Option<Option<u64>> = None;
             let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut pending = VecDeque::new();
             for branch in remaining.values() {
@@ -3128,10 +3205,36 @@ impl TimelineTreeControl for TimelineTree {
                     let created = self.created(&next.id, stored.sequence).await?;
                     self.step_finished().await;
                     if !created {
-                        let error = AgentError::Build(
-                            "branch creation interrupted by process restart".into(),
-                        );
-                        self.record_create_failed(&next, &error)?;
+                        let forked = match forked {
+                            Some(forked) => forked,
+                            None => {
+                                let read = self.forked_at(root_head).await?;
+                                self.step_finished().await;
+                                *forked.insert(read)
+                            }
+                        };
+                        // A line the fork copied from one still open at its cut is
+                        // over in the fork; anything else is a creation a restart
+                        // interrupted (S5c §6.3).
+                        let open_at_cut = next.parent.as_deref() == Some(ROOT_BRANCH_ID)
+                            && next
+                                .create_anchor
+                                .zip(forked)
+                                .is_some_and(|(anchor, forked)| anchor < forked);
+                        if open_at_cut {
+                            let ended = self.end_copied(&next, stored.sequence).await?;
+                            self.step_finished().await;
+                            self.state
+                                .lock()
+                                .unwrap()
+                                .ended
+                                .insert(next.id.clone(), ended);
+                        } else {
+                            let error = AgentError::Build(
+                                "branch creation interrupted by process restart".into(),
+                            );
+                            self.record_create_failed(&next, &error)?;
+                        }
                         remaining.remove(&next.id);
                         inactive.insert(next.id);
                         continue;

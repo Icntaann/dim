@@ -11,6 +11,21 @@ use rutis::Disposer;
 use std::{collections::VecDeque, sync::Arc};
 use tokio::sync::mpsc;
 
+/// Waits until every line in `lines` has a writer stopped at the test seam.
+pub async fn held_writers(
+    held: &mut dim_agent_capabilities::timeline_tree::testing::HeldWriters,
+    lines: &[&str],
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut seen = std::collections::BTreeSet::new();
+        while !lines.iter().all(|line| seen.contains(*line)) {
+            seen.insert(held.arrived().await);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the writers of {lines:?} never stopped at the test seam"));
+}
+
 pub struct Events {
     history: VecDeque<Arc<AgentEvent>>,
     live: mpsc::UnboundedReceiver<Option<Arc<AgentEvent>>>,

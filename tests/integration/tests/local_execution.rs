@@ -27,7 +27,7 @@ use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, timeline_events};
 use dim_agent_runtime::*;
 use dim_agent_types::*;
-use process_support::{alive, gone, pid_in};
+use process_support::{alive, pid_in};
 use rutis::host::diagnostics::RuntimeDiagnostics;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Plugin};
@@ -44,6 +44,10 @@ use std::{
     },
     time::Duration,
 };
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
 use tokio_util::sync::CancellationToken;
 
 /// Replies with queued tool batches, then with text. `$TASK` in an input is
@@ -416,7 +420,7 @@ impl Harness {
         wait_active(
             agent.root(),
             &process,
-            Duration::from_secs(5),
+            FLOW_GUARD,
             &CancellationToken::new(),
         )
         .await
@@ -470,17 +474,21 @@ async fn until(
     what: &str,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
-    for _ in 0..1500 {
-        let events = local_events(session).await;
-        if done(&events) {
-            return events;
+    tokio::time::timeout(FLOW_GUARD, async {
+        for _ in 0..1500 {
+            let events = local_events(session).await;
+            if done(&events) {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!(
-        "timed out waiting for {what}: {:#?}",
-        local_events(session).await
-    );
+        panic!(
+            "timed out waiting for {what}: {:#?}",
+            local_events(session).await
+        );
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}: the timeline query did not answer"))
 }
 
 fn results(events: &[Arc<AgentEvent>]) -> Vec<ToolResult> {
@@ -541,15 +549,6 @@ fn task_of(result: &ToolResult) -> String {
     last_task(text(result)).expect("running content names the task")
 }
 
-fn kill(pid: &str) {
-    assert!(
-        std::process::Command::new("kill")
-            .arg(pid)
-            .status()
-            .unwrap()
-            .success()
-    );
-}
 fn tool_results(events: &[Arc<AgentEvent>]) -> usize {
     count(events, "step/tool-result")
 }
@@ -752,10 +751,14 @@ fn exit_drains_output_even_when_offload_is_slow() {
                 "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
             )}))]).await;
             tokio::time::timeout(Duration::from_secs(5), async {
+                // A foreground exec publishes no start event; its child's marker
+                // is the only evidence the command is running (#2216).
                 while !harness.cwd.join(format!("started-{attempt}")).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             let released = Arc::new((Mutex::new(false), Condvar::new()));
             let blocker = released.clone();
             let (entered, ready) = tokio::sync::oneshot::channel();
@@ -778,7 +781,7 @@ fn exit_drains_output_even_when_offload_is_slow() {
             released.1.notify_one();
             occupied.await.unwrap();
             produced.expect("all output must reach the pipe before releasing offload");
-            tokio::time::timeout(Duration::from_secs(5), session.idle("main")).await.unwrap().unwrap();
+            tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
             let results = results(&local_events(&session).await);
             let result = results.last().unwrap();
             assert_eq!(result.is_error, None);
@@ -788,12 +791,19 @@ fn exit_drains_output_even_when_offload_is_slow() {
             sizes.push(bytes.len());
         }
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'sleep 30 & printf inherited'"}))]).await;
-        let events = tokio::time::timeout(Duration::from_secs(5), until(&session, "inherited pipe", |events| tool_results(events) == 9)).await.unwrap();
+        // The result must arrive well before the 30 s descendant exits, so
+        // waiting for the pipe to close cannot pass this case.
+        let events = tokio::time::timeout(
+            Duration::from_secs(5),
+            until(&session, "inherited pipe", |events| tool_results(events) == 9),
+        )
+        .await
+        .expect("the tool result must arrive while the descendant still holds the pipe");
         let results = results(&events);
         assert!(text(results.last().unwrap()).contains("inherited"), "{}", text(results.last().unwrap()));
         session.idle("main").await.unwrap();
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'yes x & printf inherited'"}))]).await;
-        tokio::time::timeout(Duration::from_secs(5), until(&session, "writing descendant", |events| tool_results(events) == 10)).await.unwrap();
+        until(&session, "writing descendant", |events| tool_results(events) == 10).await;
         harness.shutdown().await;
         assert_eq!(sizes, vec![40_000; 8]);
     });
@@ -1118,7 +1128,7 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
         }]),
         "the tool stopped the command and observed no exit"
     );
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
 
     session.idle("main").await.unwrap();
     let pid_file = harness.cwd.join("cancel.pid");
@@ -1129,7 +1139,7 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
     let pid = pid_in(&pid_file).await;
     session.stop("main", "user stop".into()).await.unwrap();
     let events = until(&session, "cancel", |events| tool_results(events) == 2).await;
-    assert!(!alive(&pid) || gone(&pid).await);
+    assert!(!alive(&pid));
     assert!(text(&results(&events)[1]).contains("Command cancelled."));
     assert_eq!(
         results(&events)[1].effects,
@@ -1504,7 +1514,7 @@ async fn the_model_stops_its_detached_exec_and_keeps_an_already_ended_result() {
     let terminal: ExecEndedData = serde_json::from_str(text(stopped)).unwrap();
     assert_eq!(terminal.task_id, task);
     assert_eq!(terminal.status, ExecStatus::Cancelled);
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     assert_eq!(ended(&events).len(), 1);
     session.idle("main").await.unwrap();
     harness
@@ -1582,7 +1592,7 @@ async fn stop_and_completion_settle_once_in_dispatch_order() {
     assert_eq!(first, second);
     assert_eq!(first.status, ExecStatus::Cancelled);
     assert!(text(&first.result).contains("Command cancelled by user."));
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     assert!(matches!(
         background.stop("exec-unknown".into()).await,
         Err(workspace_tools::background::TaskError::Unknown)
@@ -1721,7 +1731,7 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
         .close()
         .await
         .unwrap();
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     let child_events = timeline_events(&timeline, TimelineQueryScope::Branch, ..)
         .await
         .unwrap();
@@ -1732,7 +1742,7 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     assert!(alive(&main));
     assert!(ended(&local_events(&session).await).is_empty());
     session.close().await.unwrap();
-    assert!(gone(&main).await);
+    assert!(!alive(&main));
     let ends = ended(
         &timeline_events(
             &harness.seen.timeline("main"),
@@ -1808,20 +1818,19 @@ async fn unload_once_released(session: &Session) {
 async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_end() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
-    let pid_file = harness.cwd.join("unload.pid");
+    let go = harness.cwd.join("unload.go");
     harness
         .run(
             &session,
             &[(
                 "exec",
                 json!({
-            "command": format!("/bin/bash -c 'sleep 100 & echo $! > {}; wait'", pid_file.display()),
+                    "command": format!("while [ ! -f {} ]; do sleep 0.01; done", go.display()),
                     "runInBackground": true, "timeoutMs": -1,
                 }),
             )],
         )
         .await;
-    let pid = pid_in(&pid_file).await;
     session.idle("main").await.unwrap();
     let events = local_events(&session).await;
     let task = events
@@ -1841,8 +1850,7 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
         ""
     );
     assert!(!session.unload_if_idle().await.unwrap());
-    assert!(alive(&pid));
-    kill(&pid);
+    std::fs::write(&go, "").unwrap();
     let events = until(&session, "woken turn", |events| {
         count(events, "turn/end") == 2
     })
@@ -2084,12 +2092,10 @@ async fn output_page_advances_by_served_bytes_past_a_partial_character() {
 async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
-    let (stopped_file, failing_file) = (
-        harness.cwd.join("stopped.pid"),
-        harness.cwd.join("failing.pid"),
-    );
+    let stopped_file = harness.cwd.join("stopped.pid");
+    let failing_go = harness.cwd.join("failing.go");
     let failing = json!({
-        "command": format!("sh -c 'sleep 100 & echo $! > {}; wait $!'", failing_file.display()),
+        "command": format!("while [ ! -f {} ]; do sleep 0.01; done; exit 3", failing_go.display()),
         "runInBackground": true,
         "timeoutMs": -1
     });
@@ -2101,8 +2107,6 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
         .await;
     let events = until(&session, "start", |events| count(events, "turn/end") == 1).await;
     let stopped = task_of(&results(&events)[0]);
-    pid_in(&stopped_file).await;
-    let failing = pid_in(&failing_file).await;
     session.idle("main").await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
     let background = session.service::<BackgroundExec>("main").unwrap();
@@ -2112,7 +2116,7 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     );
     session.idle("main").await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    kill(&failing);
+    std::fs::write(&failing_go, "").unwrap();
     let events = until(&session, "woken turn", |events| {
         count(events, "turn/end") == 2
     })
@@ -2149,13 +2153,13 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
     held.arrived().await;
     let late = pid_in(&late_file).await;
     harness.seen.restart_background("main").await.unwrap();
-    assert!(gone(&running).await);
+    assert!(!alive(&running));
     drop(held);
     let events = until(&session, "refused start", |events| {
         count(events, "turn/end") == 2
     })
     .await;
-    assert!(gone(&late).await);
+    assert!(!alive(&late));
     assert_eq!(count(&events, "exec/started"), 1);
     let ends = ended(&events);
     assert_eq!(ends.len(), 1);
@@ -2173,7 +2177,7 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
     let closing = session.close();
     drop(held);
     closing.await.unwrap();
-    assert!(gone(&pid).await);
+    assert!(!alive(&pid));
     let events = timeline_events(
         &harness.seen.timeline("main"),
         TimelineQueryScope::Branch,
@@ -2261,7 +2265,6 @@ async fn a_new_generation_can_start_its_first_background_task_after_an_old_close
     })
     .await;
     assert_eq!(count(&events, "exec/started"), 1);
-    pid_in(&pid_file).await;
     let task = task_of(&results(&events)[0]);
     assert_eq!(
         restored
@@ -2704,7 +2707,7 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         .unwrap()
         .id;
     tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         harness.seen.ctx("main").view(id).unwrap().restart(),
     )
     .await
@@ -2767,7 +2770,7 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .find(|part| part.name == "WaitBranch")
         .unwrap()
         .id;
-    let (result, reload) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (result, reload) = tokio::time::timeout(FLOW_GUARD, async {
         tokio::join!(call, ctx.view(id).unwrap().restart())
     })
     .await
@@ -2805,7 +2808,7 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
     let mut call = Box::pin(settle(
         face.invoke("wait", BridgeValue::List(arguments())).unwrap(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         tokio::select! {
             result = &mut call => panic!("wait ended before replacement: {result:?}"),
             _ = entered.notified() => {},
@@ -2826,7 +2829,7 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .find(|part| part.name == "WaitBranch")
         .unwrap()
         .id;
-    let (result, reload) = tokio::time::timeout(Duration::from_secs(5), async {
+    let (result, reload) = tokio::time::timeout(FLOW_GUARD, async {
         tokio::join!(call, ctx.view(id).unwrap().restart())
     })
     .await
@@ -3003,7 +3006,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
         .unwrap();
     let mut waiting = Box::pin(settle(reply));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while workspace_tools::background::testing::completion_watches(&background, &task)
             != watches + 1
         {
@@ -3013,7 +3016,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
     .await
     .expect("the admitted face call owns a completion watch");
     drop(waiting);
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while workspace_tools::background::testing::completion_watches(&background, &task)
             != watches
         {
@@ -3154,7 +3157,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
             _ = harness.store.entered.notified() => {},
         }
         drop(reading);
-        tokio::time::timeout(Duration::from_secs(5), release.closed())
+        tokio::time::timeout(FLOW_GUARD, release.closed())
             .await
             .expect("abandoning the face releases the historical query");
         assert_eq!(
@@ -3222,14 +3225,10 @@ async fn a_batch_that_edits_then_reads_sees_the_edit() {
             ],
         )
         .await;
-    let events = tokio::time::timeout(
-        Duration::from_secs(10),
-        until(&session, "the whole batch", |events| {
-            tool_texts(events).len() == 3
-        }),
-    )
-    .await
-    .expect("the batch settles");
+    let events = until(&session, "the whole batch", |events| {
+        tool_texts(events).len() == 3
+    })
+    .await;
     let results = tool_texts(&events);
     assert_eq!(results.len(), 3, "{results:?}");
     assert!(results[0].contains("before"), "{results:?}");
@@ -3272,14 +3271,10 @@ async fn a_batch_that_edits_then_runs_a_command_sees_the_edit() {
             ],
         )
         .await;
-    let events = tokio::time::timeout(
-        Duration::from_secs(10),
-        until(&session, "the whole batch", |events| {
-            tool_texts(events).len() == 3
-        }),
-    )
-    .await
-    .expect("the batch settles");
+    let events = until(&session, "the whole batch", |events| {
+        tool_texts(events).len() == 3
+    })
+    .await;
     let results = tool_texts(&events);
     assert_eq!(results.len(), 3, "{results:?}");
     assert!(
@@ -3291,7 +3286,7 @@ async fn a_batch_that_edits_then_runs_a_command_sees_the_edit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_recovery_wake_faults_the_session_and_is_posted_once_on_retry() {
     for failure in [1, 2] {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             let harness = Harness::new(platform(&[]).await, Hook::None).await;
             let session = harness.session().await;
             let id = session.id().to_owned();

@@ -12,7 +12,7 @@ export type ModelIdentification = {
 export type ModelEntry = {
   modelId: string; displayName: string; status: string
   capabilities: { modalities: string[]; toolCalling: boolean; streaming: boolean; structuredOutput: boolean; vision: boolean; audio: boolean; reasoning: boolean; contextWindow?: number; maxOutputTokens?: number }
-  metadata?: { reasoning?: { supported: boolean; effortOptions?: string[] }; serviceTier?: { supported: boolean; options: string[] }; identification?: ModelIdentification; matchedProviderId?: string; matchedModelId?: string }
+  metadata?: { reasoning?: { supported: boolean; effortOptions?: string[] }; serviceTier?: { supported: boolean; default?: string; options: string[] }; identification?: ModelIdentification; matchedProviderId?: string; matchedModelId?: string; raw?: Json }
 }
 export type ManagementModel = { model: ModelEntry; source: string; enabled: boolean; endpoint: string | null; endpointOverride?: string; alias?: string; catalogName?: string; unavailableReason: string | null; missingLimits: string[]; actions: string[] }
 export type ManagementInfo = {
@@ -84,7 +84,8 @@ export function readModelEntry(value: unknown): ModelEntry {
     const m = object(item)
     return {
       reasoning: optional(m.reasoning, (item) => { const r = object(item); return { supported: boolean(r.supported), effortOptions: optional(r.effortOptions, (v) => list(v, string)) } }),
-      serviceTier: optional(m.serviceTier, (item) => { const s = object(item); return { supported: boolean(s.supported), options: s.options === undefined ? [] : list(s.options, string) } }),
+      serviceTier: optional(m.serviceTier, (item) => { const s = object(item); return { supported: boolean(s.supported), default: optional(s.default, string), options: s.options === undefined ? [] : list(s.options, string) } }),
+      raw: optional(m.raw, (item) => object(item)),
       matchedProviderId: optional(m.matchedProviderId, string),
       matchedModelId: optional(m.matchedModelId, string),
       identification: optional(m.identification, (item) => {

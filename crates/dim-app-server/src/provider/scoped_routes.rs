@@ -193,6 +193,25 @@ impl ProviderService {
         Ok(sets_route || before.is_none_or(|previous| previous.is_some()))
     }
 
+    /// The base URL of this connection's enabled temporary route for the
+    /// provider, when one exists. Selection admits the model against this
+    /// destination: the bundled statement applies only when it names the same
+    /// one.
+    pub(crate) fn scoped_route_destination(
+        &self,
+        scope: &str,
+        provider_id: &str,
+    ) -> Option<String> {
+        self.startup
+            .lock()
+            .unwrap()
+            .routes
+            .get(scope)
+            .and_then(|routes| routes.get(provider_id))
+            .and_then(|route| route.as_ref())
+            .map(|route| route.source.base_url.clone())
+    }
+
     pub(crate) fn scoped_connection_owner(
         &self,
         scope: &str,

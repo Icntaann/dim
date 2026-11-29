@@ -4,6 +4,7 @@ Issue: [#556](https://github.com/arcships/dim/issues/556), whose required outcom
 `/resume` first page and catalog metadata without decoding full effective-context replacements.
 [#557](https://github.com/arcships/dim/issues/557) adds the classification filters this contract reserves a place for;
 the fields they select are [Session classification](session-classification.md)'s.
+[#2245](https://github.com/arcships/dim/issues/2245) adds the workspace aggregate a project list reads (§3.7).
 Overview: [Appendix B.2](../overview.md#b2-app-server-process-plugins), Rpc and SessionStore rows. Scope:
 [ADR 002](../../adr/002-plugin-scope.md) process scope, in the existing Agents and Rpc built-ins, with one new Rpc
 built-in. Consumers: clients through `session.catalog` and `session.summaries`, first the CLI's `/resume` picker.
@@ -27,7 +28,11 @@ boundary. `session.summaries` keeps its contract and reads the same projection, 
 - **Projection.** SessionStore's, written with its batches and from creation; this page owns only how the catalog is
   read (§4).
 - **Method.** `session.catalog` with `limit`, `cursor`, `query`, `cwd`, `withPreview` and `includeClosed` (§3.1).
+- **Workspace aggregate.** `session.workspace.summaries` pages workspaces by latest activity with their Session and
+  non-ACP counts and earliest creation time, so a project list does not walk the catalog's Session rows (§3.7).
 - **Lease-free.** A listing loads no Session, restores none, and starts no model, tool or MCP server (§3.4).
+- **Worktree source.** A row of a Session created in a managed worktree names the source workspace it was created
+  from (`sourceCwd`, §3.1), so a client groups worktrees with their project without stripping `.git` or running Git.
 - **Clients.** The picker pages, searches on the server and drops a pending read (§6).
 
 For a computer's active-session picker, `session.active {}` returns an array of
@@ -54,28 +59,30 @@ It does not own:
 
 ### 3.1 `session.catalog`
 
-`session.catalog {limit?, cursor?, query?, cwd?, withPreview?, withInternal?, withAcpSessions?, withAcpHistory?, withAutomationSessions?, includeClosed?} -> {sessions: SessionSummary[], nextCursor?: string}`
+`session.catalog {limit?, cursor?, query?, cwd?, sessionIds?, withPreview?, withInternal?, withAcpSessions?, withAcpHistory?, withAutomationSessions?, includeClosed?} -> {sessions: SessionSummary[], nextCursor?: string}`
 
 | Item | Rule |
 | --- | --- |
 | Kind | Rpc built-in. Agents answers it from the catalog projection, joined with the `agent_sessions` rows and the title metadata; Rpc validates the envelope |
 | Protocol | v3. v1 and v2 reply `unknown_method` ("Method requires protocol v3"), as they do for `session.summaries` |
-| Discovery | `hello.features` lists it only while a native store is open, the condition `session.fork` uses, so a client that does not see it keeps using `session.summaries`. Without a store there is no projection to page, and `session.summaries` answers from the loaded Sessions as today (§3.3). `session.catalog.workspaces` and `session.catalog.includeClosed` are listed beside it, under the same condition: the first tells a client that `cwd` accepts a set, the second that it accepts `includeClosed`, and `session.catalog.automation` that it accepts `withAutomationSessions` |
+| Discovery | `hello.features` lists it only while a native store is open, the condition `session.fork` uses, so a client that does not see it keeps using `session.summaries`. Without a store there is no projection to page, and `session.summaries` answers from the loaded Sessions as today (§3.3). `session.catalog.workspaces` and `session.catalog.includeClosed` are listed beside it, under the same condition: the first tells a client that `cwd` accepts a set, the second that it accepts `includeClosed`, `session.catalog.automation` that it accepts `withAutomationSessions`, and `session.catalog.sessionIds` that it accepts `sessionIds` |
 | `limit` | 1 to 200, default 50. A larger one is rejected, not clamped, as `history`'s `limit` is |
-| `cursor` | Opaque. It encodes the last returned row's `(updatedAt, sessionId)` and a digest of the request's `query`, `cwd`, `withPreview`, `withInternal`, `withAcpSessions`, `withAcpHistory`, `withAutomationSessions` and `includeClosed`; it pages by keyset, and a client echoes it back unchanged. `cwd` enters the digest as its canonical set: `"a"` and `["a"]` are one filter, and so are `["a","b"]` and `["b","a"]`. It is not a Session id |
+| `cursor` | Opaque. It encodes the last returned row's `(updatedAt, sessionId)` and a digest of the request's `query`, `cwd`, `withPreview`, `withInternal`, `withAcpSessions`, `withAcpHistory`, `withAutomationSessions` and `includeClosed`; it pages by keyset, and a client echoes it back unchanged. `cwd` enters the digest as its canonical set: `"a"` and `["a"]` are one filter, and so are `["a","b"]` and `["b","a"]`. `sessionIds` enters it as its set too, so a list, the same list in another order and the same list with a repeated id are one filter. It is not a Session id |
 | Order | `updatedAt` descending, then `sessionId` ascending |
 | `query` | Case-insensitive, literal substring match over the four fields the picker searches today — the Session id, the workspace, the model id and the preview — plus the title and the provider id, which its search text never holds. At query time a SQL function the store registers on its connection lowercases the query and each field with `str::to_lowercase`, the picker's fold; the match is `instr(fold(field), fold(query)) > 0` field by field, so it is literal and `%` and `_` match only themselves. It is applied in the catalog query before the page boundary. The model is read from the stored Session config, the value `session.summaries` reports, so the query decodes no event |
 | `cwd` | Exact match on the workspace, applied before the page boundary. A string selects one workspace; a non-empty array of strings selects any of them, deduplicated and held in path order. An empty array, or an element that is not a string, is refused `invalid_params` |
+| `sessionIds` | A non-empty array of at most 200 entries, deduplicated into the set the read filters by. It selects the Sessions it names and no others, as one more condition of the same catalog query before the page boundary: an id the store does not hold is absent, an id another filter hides stays hidden, and a closed id is absent unless `includeClosed` is set. It is a filter, not an order — the page keeps the order of §3.2 and a client applies its own order to the rows it receives. `limit` still bounds the page, so a read of N ids sends `limit: N` when N is above the default. The read seeks the set by the catalog's primary key and sorts at most the page it returns instead of walking the activity or preview index, so its cost follows the set and the page rather than the catalog's size, and it takes no per-id read and no second query. An array of more than 200 entries, duplicates counted, is refused `invalid_params` rather than clamped, as is an empty array or an element that is not a string |
 | `withPreview` | Boolean, default `false`. `true` keeps only rows whose preview is not NULL, applied before the page boundary, so a client that hides preview-less rows receives a full page of rows it shows; the projection's partial index over previews keeps that read bounded ([native storage format](native-storage-format.md#556-v23-格式决定)) |
 | `withInternal` | Boolean, default `false`. `true` lists the Sessions whose origin is `internal`; `false` drops them, applied before the page boundary. What the class means and who writes it: [Session classification](session-classification.md#35-catalog-visibility) |
 | `withAcpSessions` | Boolean, default `false`. `true` lists the Sessions whose origin is `acp`; `false` drops them, applied before the page boundary. A Session of an unknown origin (`unknown`) is always listed |
 | `withAcpHistory` | Boolean, default `false`, advertised by `session.catalog.acpHistory`. With `withAcpSessions: true`, ACP rows bypass both `withPreview` and the process-local closed exclusion, so ACP visibility is independent of Session state. All other origins keep those filters. With `withAcpSessions: false`, ACP rows remain excluded. Applied before pagination, included in the cursor digest, and never loads or reopens a Session. Existing callers that omit it are unchanged |
 | `withAutomationSessions` | Boolean, default `false`. `true` lists the Sessions whose origin is `automation` — work a saved configuration launched with no person present; `false` drops them, applied before the page boundary. It selects that class alone: it lists neither `internal` rows nor the ACP class, and `withInternal` does not list `automation` rows. What the class means and who writes it: [Session classification §3.5](session-classification.md#35-catalog-visibility) |
 | `includeClosed` | Boolean, default `false`, with the meaning `session.summaries` gives it (§3.3): `true` removes the process-local closed filter and marks a closed Session's row `closed: true`. It is part of the cursor's filter set |
-| Reply | `SessionSummary` entries, the shape `session.summaries` returns: a `SessionInfo` record — `origin` and `parentSessionId` among its fields ([Session classification](session-classification.md#33-reported-fields)) — with `preview`, `updatedAt` and `closed`, false for a Session this daemon did not close (§3.3). `nextCursor` is absent on the last page |
+| Reply | `SessionSummary` entries, the shape `session.summaries` returns: a `SessionInfo` record — `origin` and `parentSessionId` among its fields ([Session classification](session-classification.md#33-reported-fields)) — with `preview`, `updatedAt` and `closed`, false for a Session this daemon did not close (§3.3), and `sourceCwd` for a Session created in a managed worktree (§3.1 below). `nextCursor` is absent on the last page |
 
-A `cursor` that does not decode, or whose digest does not match the request's `query`, `cwd`, `withPreview`,
-`withInternal`, `withAcpSessions`, `withAcpHistory`, `withAutomationSessions` and `includeClosed`, is rejected as `invalid_params` rather than treated as the
+A `cursor` that does not decode, or whose digest does not match the request's `query`, `cwd`, `sessionIds`,
+`withPreview`, `withInternal`, `withAcpSessions`, `withAcpHistory`, `withAutomationSessions` and `includeClosed`, is
+rejected as `invalid_params` rather than treated as the
 first page, so a client cannot silently read the catalog from the start again, or continue one filter set by the key
 of another. `cwd`
 compares there as its canonical set: a one-element list and a single workspace are the same filter, and so are two
@@ -93,16 +100,34 @@ past its limit, so a filtered page costs one page plus the rows it hides, and vi
 already joins. They add no index: the cost and the reason are
 [Session classification §3.6](session-classification.md#36-cost-of-a-listing).
 
+**A row of a managed worktree names its source workspace.** A Session created through `session.create`'s or
+`sessions.launch`'s `worktree` option carries `sourceCwd`: the canonical source workspace that creation started from,
+recorded by the creation transaction as [Managed worktrees §4.1](../worktree-management.md#41-来源工作区sourcecwd)
+defines it. The field is read, not derived: the association's `source_cwd` column holds the canonical source the
+creation resolved, so a repository with a separate Git directory named `.git` cannot produce a wrong path. One extra
+store read answers the whole page with the page's Session ids over the partial index of rows that recorded a source;
+it honors the catalog's cancellation, and it visits only those creation associations, not each Session's other
+associations. A Session with no such association — created outside a managed worktree, its creating Session deleted,
+or an association written before the source was recorded — has no `sourceCwd`; a client then falls back to the row's
+workspace, as it does for every Session today. `session.summaries` returns the same rows and so the same field. The
+enrichment is optional: an unavailable managed worktree root or a failed read leaves ordinary rows unenriched rather
+than failing the listing.
+
+The field is additive and needs no `hello.features` entry: a feature names a method or a request member an older
+daemon would refuse, while a client that does not read `sourceCwd` ignores it, and one that reads it sees an absent
+field on every daemon that does not answer it.
+
 ### 3.2 Order, cursor and paging
 
 The order is the projection's activity time, newest first, with the Session id breaking a tie, so a page is a
 contiguous run of one total order and the same store always pages the same way. The cursor is the last row's key, not
 a position: a Session that becomes active between two pages moves to the first page, and the later pages neither
 repeat nor skip any other Session. It also carries the filters it was taken under (§3.1), so a page boundary can be
-continued only by the same `query`, `cwd`, `withPreview`, `withInternal`, `withAcpSessions`,
+continued only by the same `query`, `cwd`, `sessionIds`, `withPreview`, `withInternal`, `withAcpSessions`,
 `withAcpHistory`, `withAutomationSessions` and `includeClosed`. A set
 of workspaces pages across its Sessions in that one order; its cursor continues under the same set in any order, and
 under no other set or single workspace. A single workspace's cursor continues under that workspace written as a one-element list.
+A set of Session ids pages under no other set; its cursor continues under the same set in any order.
 
 **The activity time is the Session's own activity on its default branch.** It is the `create_at` of the newest event
 on the line the Session's conversation is on that is the Session's own activity: a user `input/message`, a
@@ -177,12 +202,79 @@ Backfilled and live rows are therefore column-identical
 ([native storage format](native-storage-format.md#556-v23-格式决定)). Dropping or narrowing the window would be a
 separate, visible change to what `session.summaries` lists.
 
+**Both supported host configurations serve `session.summaries`.** Every daemon this repository's executables start in
+a product or configured profile opens native storage: `serve` refuses a product home without one, and configured
+execution is refused without `--home` or `--database`, so these two profiles always list with the projection. A host
+without a native store (`ServerConfig.database_path: None`) is equally supported, not a degenerate one: an embedded
+host of the App Server library may start with no store, and a mock daemon started without `--home` or `--database`
+runs the same configuration, where the tests exercise the storeless row reads. No native Session is persisted or
+restored there: every Session such a host knows was created in the same process, `session.catalog`, `session.fork`
+and the `session.history` turn window are not advertised, and no idle unload pass runs, because a Session that
+could unload could never be restored — the runtime cannot restore an in-memory Session without a store
+([idle unload §1](idle-unload.md#1-summary), [session history window §5.3](session-history-window.md#53-where-the-reads-live)).
+The data files of plugins are no part of that persistence: an embedded host can still configure the plugin files
+root (`ServerConfig.plugin_files`), and a plugin then writes under the data directory it is given below the root.
+So the storeless read path above is first-class contract, not a fallback to be deleted.
+
+**The pieces of the storeless read.** Each row captures one cutoff snapshot for both of its reads: the preview reads
+the root through the root's sequence, and the activity and opening time read the default branch through that line's
+sequence. When a concurrent move ends that line under the read, the row is read again from the Session's new default,
+at most once: the attempt counter of two covers the first read and one re-read, and a line that ends again answers
+its error. On a host with a store none of this runs, because the projection answers the listing instead of reading
+line facts. The same host answer serves the publish path: a publish whose target omits its branch resolves the
+Session's default once per Session per request, failure included, so a Session whose read fails is written up with
+one `failed` receipt entry however many entries named it ([EventHub](../plugins/EventHub.md)). On a host without a
+store that failure is terminal for the request — a Session the process does not hold is not restorable — and nothing
+is cached beyond the request: the next publish resolves again.
+
 ### 3.4 Lease-free
 
 A catalog read never loads, restores or starts a Session: the projection answers the stored fields, so a listing costs
 no model, tool or MCP startup. `running` and `attachedClients` come from the process's in-memory state, as
 `session.summaries` reads them: an unloaded Session reads as not running, and neither field is stored, so reading them
 takes no lease and loads nothing.
+
+When `hello.features` includes `session.summaries.attention`, each row of
+`session.summaries` and `session.catalog` includes two live counts across all
+branches. `pendingApprovalCount` counts unanswered approvals whose request has been published, and
+`pendingQuestionCount` counts answerable `ask_user` calls whose tool-call batch is published. One call can ask
+several questions and takes one response. `lastAttentionAt` is the oldest
+start time among those requests, in Unix milliseconds. With no pending requests
+both counts are zero and the timestamp is absent. This includes unloaded Sessions.
+
+A fresh read samples the live owners even if the client has never attached.
+Each page samples its own rows. Changes to the counts do not move a row, change
+its activity timestamp, or invalidate its pagination cursor. To inspect a
+request, open the Session and use the existing approval replay or question read.
+
+### 3.4.1 Watching attention and locating branches
+
+A v3 or later client can opt in once per control connection with
+`session.attention.watch {}`. Its empty reply acknowledges registration. The
+connection then receives `session.attention.changed` with `sessionId` and the
+three summary fields above, including a zero-count update when the last request
+settles. Each notice samples the current owners. Rapid changes can coalesce,
+and repeated snapshots are valid. Registration takes no Session lease. Each
+connection opts in independently and disconnecting ends its subscription.
+Approval and Questions emit the process bus signal `agent/session-attention-changed {sessionId}`
+when their live state changes. Agents reads their data faces for the snapshot.
+
+`session.attention.list {limit?, cursor?}` returns `{branches, nextCursor?}`.
+Each row names a `sessionId` and `branchId` and carries the same three fields
+for that branch. Only branches with pending requests are listed. Pages span
+all loaded Sessions visible to the negotiated protocol version, including
+background Sessions, matching the scope of unfiltered summaries. The default
+limit is 50 and the allowed range is 1–200. Rows are ordered by the pair of
+IDs. Pass the returned cursor back unchanged to continue strictly after that
+pair. Each page is a fresh owner read and the last page omits the cursor.
+
+Install the notice handler before calling watch. On registration or reconnect,
+page from the beginning to discover work already pending. Treat notices during
+a read as invalidations of the affected Sessions and refresh their displayed
+rows. A `session.attention.reset {}` requests a fresh read from the beginning
+when a change could not be delivered individually. There is no durable notice
+cursor. Clients can discover both methods by name in `hello.features`. A client
+opens the identified Session and branch when it needs the approval or question.
 
 ### 3.5 Catalog filters (#557)
 
@@ -194,7 +286,8 @@ A row's position, the cursor and the client's row count stay consistent across r
 
 ### 3.6 Cancelling a read
 
-`session.catalog.cancel {requestId} -> {}` cancels an in-flight `session.catalog` or `session.summaries` read on the
+`session.catalog.cancel {requestId} -> {}` cancels an in-flight `session.catalog`, `session.summaries` or
+`session.workspace.summaries` read on the
 same connection. An absent, completed or non-catalog request is a no-op. Protocol v3 advertises this method with
 the native catalog. Cancellation never addresses another connection or a mutating request. The cancelled read
 returns `cancelled`; a result already completed remains completed.
@@ -203,13 +296,62 @@ Closing a connection also cancels its reads. SessionStore checks cancellation be
 interrupts an executing SQLite catalog query. It removes the query's cancellation hook before releasing the shared
 connection, so cancellation cannot interrupt a later write. RPC ownership lasts until the SQL operation settles.
 
+### 3.7 `session.workspace.summaries`
+
+`session.workspace.summaries {cwds?, limit?, cursor?} -> {workspaces: WorkspaceSummary[], nextCursor?: string}`
+
+`WorkspaceSummary = {cwd: string, sessionCount: number, nonAcpSessionCount: number, createdAt: number, latestUpdatedAt: number}`
+
+| Item | Rule |
+| --- | --- |
+| Kind | Rpc built-in. Agents answers it from the catalog projection and the stored Session records, through SessionStore; Rpc validates the envelope |
+| Protocol | v3. v1 and v2 reply `unknown_method` ("Method requires protocol v3"), as they do for `session.catalog` |
+| Discovery | `hello.features` lists it only while a native store is open, beside `session.catalog` and under the same condition; a client that does not see it keeps walking the catalog. The method is its own capability: there is no separate flag |
+| `cwds` | Exact workspace paths, applied before the page boundary, with the shape and the canonical set `cwd` has for the catalog (§3.1): a string selects one workspace; a non-empty array of strings selects any of them, deduplicated and held in path order. An empty array, or an element that is not a string, is refused `invalid_params`. Without it a page lists workspaces from the whole catalog |
+| `limit` | 1 to 200, default 50. A larger one is rejected, not clamped, as `history`'s `limit` is |
+| `cursor` | Opaque. It encodes the last returned workspace's `(latestUpdatedAt, cwd)`, a digest of the request's `cwds`, and a digest of the ordering it was taken under: every listed workspace's `(latestUpdatedAt, cwd)` in order. It pages by keyset, and a client echoes it back unchanged. `cwds` enters the digest as its canonical set. It is not a workspace path and not a Session id |
+| Order | `latestUpdatedAt` descending, then `cwd` ascending |
+| Counted Sessions | The origins `client`, `unknown`, `acp` and `automation`, and no other: `internal` Sessions belong to another Session and are not counted. A Session this daemon closed is not counted either, because the default catalog read omits it (§3.3); this method has no `includeClosed`, and a client that needs closed rows reads `session.catalog {includeClosed: true}`. The row must also be one the catalog can decode: its stored config names a model provider and model id as text, the fields a `SessionSummary` requires. A row whose config is not JSON or lacks either field is skipped by the catalog and not counted here, so it moves no count, time or position |
+| `sessionCount` | The counted Sessions whose workspace is exactly `cwd` |
+| `nonAcpSessionCount` | Those of them whose origin is not `acp`, so `sessionCount - nonAcpSessionCount` is the ACP count; a client that hides ACP work needs no second read |
+| `createdAt` | The earliest `createdAt` among the counted Sessions, the value `session.catalog` reports |
+| `latestUpdatedAt` | The newest `updatedAt` among them, the catalog's activity time (§3.2) |
+| Reply | `WorkspaceSummary` entries, one per workspace with at least one counted Session, and `nextCursor`, absent on the last page. No Session id, title, preview or other content beyond these fields |
+
+A `cursor` that does not decode, or whose digest does not match the request's `cwds`, is rejected as `invalid_params`
+rather than treated as the first page. A continuation also compares the ordering digest: when any listed workspace's
+`latestUpdatedAt` changes — new activity, a default-branch switch to an older line, a close, a delete or a host
+leaving — a workspace can fall behind the boundary and be returned twice. The read refuses such a cursor as
+`invalid_params` with a message telling the client to restart from the first page, so the earlier page is never
+repeated. The digest is computed from the same read as the page, so a concurrent commit cannot slip between the check
+and the page. Ties alone do not change it and continue in ascending path order. A cursor taken under a set of
+workspaces continues under the same set in any order, and under no other set or single workspace; a cursor taken under
+a single workspace is accepted under that workspace written as a one-element list.
+
+The read never loads or restores a Session, as the catalog read does not (§3.4): it groups the projection's rows and
+the stored creation and origin records. A read with `cwds` is bounded by those workspaces: `session_catalog_by_workspace`
+indexes `(cwd, updated_at_ms DESC, session_id)`, so it visits the counted Sessions of the requested workspaces and no
+other ([native storage format](native-storage-format.md#2245-v56工作区聚合索引)). A read without `cwds` walks the projection
+once to group it, then pages the sorted workspace list. Either way the reply carries one row per workspace, not one per
+Session, so a project list's cost no longer grows with the number of Sessions it groups.
+
+**Project scope (#1956).** A project list groups the Sessions of one source workspace, worktrees included. That
+identity is `sourceCwd`, the managed worktree's canonical source workspace, which
+[#1956](https://github.com/arcships/dim/issues/1956) adds to the catalog row; this method does not derive it a second
+time. When #1956 is available this method gains `projectCwd?: string`: it selects Sessions whose project is exactly
+that workspace — a Session's project is its `sourceCwd` when it has one and its own `cwd` otherwise — and each item
+reports the `projectCwd` it was grouped under. It is an exact workspace path, not a prefix: a worktree's own
+workspace does not match its project, and no path matches by prefix. Until then the method has no project dimension
+and lists workspaces by `cwd` alone.
+
 ## 4. Events and state
 
 This part writes no event and owns no state. The projection is derived state: every column follows from events the
 Timeline already holds, and the upgrade rebuilds it once for the whole store from them
 ([native storage format](native-storage-format.md#556-v23-格式决定)). The creation class and the parent are not taken
 from the projection: they are creation input, recorded on the stored Session record and read from the row this query
-already joins ([Session classification §4](session-classification.md#4-events-and-state)). Nothing here enters the
+already joins ([Session classification §4](session-classification.md#4-events-and-state)). The workspace aggregate
+(§3.7) only groups the same rows; its new index is derived state and holds no fact of its own. Nothing here enters the
 Timeline: the catalog is display data for a picker, which
 [design rules §4 rule 9](../../architecture/rust-agent/principles.md) keeps out of it.
 
@@ -222,9 +364,14 @@ Timeline: the catalog is display data for a picker, which
 | [Title metadata](session-title-metadata.md) | The stored title of a Session, joined for display and for `query`, never read from a Session |
 | `hello.features` (App Server) | The method list a client discovers the catalog through: the catalog is listed under the conditions that list `session.summaries`, plus the native-store condition `session.fork` also requires |
 | Agents' catalog read | The agent filtering, and the protocol-version bound: a Session is listed when its recorded version does not exceed the connection's, as `session.summaries` applies it |
-| Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them |
+| Agents' index and the connection hub | The live `running` and `attachedClients` of the listed Sessions, read from the process's state without a lease, as `session.summaries` reads them; the process-local closed set the aggregate leaves out of its counts (§3.7) |
+| [Managed worktrees](../worktree-management.md#41-来源工作区sourcecwd) | The managed worktree root, and each listed Session's recorded creation source (`session_worktrees.source_cwd`, set by the creation transaction). Read after the page, for the page's Session ids, through the partial index over rows that recorded a source; cancellation is honored, and absent where the process has no managed root or the read fails. |
+| SessionStore workspace index | `session_catalog_by_workspace` over `(cwd, updated_at_ms DESC, session_id)`, written and maintained with the projection's table ([native storage format](native-storage-format.md#2245-v56工作区聚合索引)); it bounds a requested-workspace aggregate to those workspaces |
+| [Approval](../../architecture/rust-agent/plugins/Permission.md#approval-data-face) and [Questions](../plugins/Questions.md#2-data-and-state) | Agents reads each live owner's pending summary through the loaded Session to count requests and select the oldest start. |
 
-No Session facade call, no lease and no other plugin service is used.
+The page read takes no lease and no other plugin service. After it, Agents reads the recorded `sourceCwd` of the
+page's Sessions from the ManagedWorktrees part, and reads each loaded Session's pending approvals and questions
+for the attention fields; both reach the row as reply data, not as another catalog query.
 
 ## 6. Clients
 
@@ -243,12 +390,21 @@ own design owns its interaction.
 - **Cancellation.** Closing, refreshing or replacing a search sends `session.catalog.cancel` for the pending read
   when advertised, then drops its local request identity. A command entered afterwards does not wait for the obsolete
   query. An older daemon without cancellation discovery retains its existing behavior.
+- **Pinned rows.** A client that lists a known set of Sessions sends them as `sessionIds`, when
+  `session.catalog.sessionIds` is advertised, instead of walking the pages and filtering them: one bounded read answers
+  the set in the catalog's own order, and the client applies its pin order to the rows it receives. It sends a `limit`
+  at least the size of the set, and reads another page only when the reply carries `nextCursor`.
 - **Visibility.** The picker asks for conversations: `withInternal` off, and `withAcpSessions` from its persisted
   "Show ACP sessions" preference, off by default. It sends either only when `session.catalog.origins` is advertised,
   labels a row by the origin it reports, and shows the parent of an internal row it lists
   ([Session classification §3.8](session-classification.md#38-client-requirements)). The automation class is a filter
   this picker does not send in this change: a client that lists it sends `withAutomationSessions: true` only when
   `session.catalog.automation` is advertised.
+- **Project lists.** A client that draws a workspace or project list asks the owner for its counts and latest activity
+  instead of walking the catalog: one `session.workspace.summaries` page covers a batch of declared workspaces, and the
+  cursor pages the rest. It reads the method only when advertised and keeps its own archive or pin state, which the
+  owner does not know. A daemon without the method is served by paging `session.catalog` for the requested workspaces,
+  as such a client does today.
 - **Fallback.** A daemon that does not advertise the method is listed through `session.summaries`.
 
 ```text
@@ -277,6 +433,9 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
 | C8 | `withPreview` drops preview-less rows in the catalog query, over the projection's partial index | A client that fetches pages until it holds enough rows it shows | A cold launch creates a Session that may never get a message, so the newest rows are often preview-less and that loop reads an unbounded run of them; the partial index keeps the server read bounded |
 | C9 | `query` folds both sides with Unicode `str::to_lowercase` at query time, as the picker does | ASCII-only matching through SQLite's `LIKE`, which folds ASCII alone | It would silently miss accented and non-Latin case pairs the picker finds today |
 | C10 | The default page lists `client` and `unknown` origins; `internal` and `acp` are opt-in through the two filters | Filtering every non-`client` origin out by default | An imported or otherwise unmapped Session must not disappear from the only list a user has; the crowding this issue fixes comes from the two classes whose records exist |
+| C11 | `sessionIds` is one more condition of the catalog query, bounded at 200 entries and looked up by the catalog's primary key | A read per Session id, or a client index built from the pages it fetched | A known set would cost one owner read per id, and an index over pages the client already holds reads rows the set never names and still misses a pin on a page it never fetched; the filter answers the set in one read, in the catalog's own order, and the primary-key lookup keeps that read's cost on the set rather than the catalog |
+| C12 | Workspace counts are one grouped read of the same projection, served by a new `(cwd, updated_at_ms DESC, session_id)` index; no workspace table | A workspace summary table kept by every catalog write, or a client that walks the catalog per requested workspace | The counts derive from the rows the catalog already maintains; a second table would need the same write transactions and could disagree with them, and a client walk costs every Session's row per refresh in every window. The index bounds a requested set's read to those workspaces |
+| C13 | The counts include `client`, `unknown`, `acp` and `automation`, and exclude `internal` and Sessions this daemon closed | One user-only count, a separate count per origin class, or an `includeClosed` flag | A project list shows the Sessions a resume list shows plus the ACP and automation work that appears in it today, while an `internal` Session belongs to another Session's work. The ACP split is one subtraction, so a client that hides ACP work needs no second read; closed Sessions are not attachable in this process, and a client that must see them reads the catalog with `includeClosed` |
 
 ## 8. Changes to other documents
 
@@ -286,6 +445,8 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
 - [Native storage format](native-storage-format.md#557-v30-格式决定): the `agent_sessions.origin` column and its upgrade
   step, beside the catalog table, its two indexes, the same-transaction write from creation on, delete and fork
   maintenance, and the upgrade's backfill and its one-time cost.
+- [Native storage format](native-storage-format.md#2245-v56工作区聚合索引): the `(cwd, updated_at_ms DESC, session_id)`
+  index the workspace aggregate reads, and the v56 step that adds it to an existing store.
 - [Session deletion and fork](session-deletion-and-fork.md#32-sequence): its delete and fork row lists name
   `session_catalog` beside the other rows they remove and write.
 - [Documentation index](../../INDEX.md) lists this page.
@@ -304,7 +465,7 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
 | §4 rule 5 (batch) | The row is written in SessionStore's existing batch transaction; the catalog adds no batch and no event |
 | §4 rule 6 (model context) | Unchanged: no event, so no context path |
 | §4 rule 7 (public events and services) | Agents answers from SessionStore's stored rows, as `session.summaries` does; Rpc reaches neither the store nor another plugin's state directly |
-| §4 rule 8 (infrastructure unchanged) | The Timeline, Dispatcher, event envelope and format, assembly and the Session facade are unchanged. The store gains a derived table and no event, by the storage page's own format decision |
+| §4 rule 8 (infrastructure unchanged) | The Timeline, Dispatcher, event envelope and format, assembly and the Session facade are unchanged. The store gains a derived table and its indexes, and no event, by the storage page's own format decisions |
 | §4 rule 9 (only facts later decisions use enter the Timeline) | The catalog is picker display data, so it stays out of the Timeline; no event is added |
 | ADR 002 D2 (no wiring module) | No new plugin: Rpc's built-in and Agents' existing directory answer it |
 | ADR 002 D5 (language-neutral contracts) | §3 is the contract as data; the Rust spelling is the implementation's |
@@ -327,6 +488,19 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
 - A cursor taken under a `cwd` set is accepted under the same set in another order, and refused under any other set or
   single workspace; a cursor taken under a single workspace is accepted under that workspace written as a one-element
   list.
+- A read that names `sessionIds` in an order other than the catalog's replies the rows it finds in catalog order, leaves
+  out an id the store does not hold, and answers a row that lies past the first page of the catalog.
+- A requested id another filter hides stays hidden: an `internal` id is absent from a `sessionIds` read without
+  `withInternal` and listed with it, and a requested id this daemon closed is absent without `includeClosed` and
+  listed with `closed: true` under it.
+- A read of 200 entries is accepted, and one of 201 entries — 201 copies of one id included — an empty array or an
+  element that is not a string is refused `invalid_params` rather than clamped; a repeated id within the bound is one
+  filter entry.
+- A named read costs the set and the page, not the catalog: at 100,000 stored Sessions a one-id miss, a hit on the
+  oldest row and a cursor continuation take the same statement steps as at 100 rows, and the plan seeks
+  `session_catalog` by its primary key instead of scanning the activity index.
+- A cursor taken under a set of Session ids is accepted under the same set written in another order, and refused under
+  another set; a daemon with a native store advertises `session.catalog.sessionIds` beside `session.catalog`.
 - An empty `cwd` array, and an array with an element that is not a string, are refused `invalid_params`.
 - A daemon with a native store advertises `session.catalog.workspaces`, `session.catalog.includeClosed` and
   `session.catalog.automation` beside `session.catalog`.
@@ -348,6 +522,36 @@ page boundary. The CLI's `/resume` owns its scopes and the key that cycles them
   Sessions as today.
 - A Session whose `main` ends in a full `context/compaction` is listed with its stored preview without decoding that
   event.
+- A Session created in a managed worktree lists with `sourceCwd` equal to the canonical source workspace, and
+  `session.summaries` and `worktree.list` report the same value; a worktree of a repository subdirectory reports that
+  subdirectory, one launched through a symlinked path reports its real path, and one created from a repository whose
+  Git directory is a separate `.git` directory reports the real source, not the Git directory's parent. A Session
+  with no managed worktree association has no `sourceCwd`, and an unavailable managed root leaves ordinary rows
+  listed rather than failing the read.
 - A listing taken while the Session is idle unloaded replies the same stored fields as while it is loaded, reads it
   as not running, and starts no model, tool or MCP server.
 - `session.summaries` keeps its reply shape for protocol v3; its contents widen to the Sessions of every recorded version at or below the connection's.
+- A workspace page of 50 by default, an explicit `limit` within 1 to 200, and a last page without `nextCursor`;
+  paging by the cursor returns every remaining workspace exactly once in `latestUpdatedAt`-then-`cwd` order.
+- A workspace holding one Session of each origin reports `sessionCount` for `client`, `unknown`, `acp` and
+  `automation` and excludes `internal`, and `nonAcpSessionCount` is that count minus the ACP Sessions; `createdAt` is
+  the earliest creation and `latestUpdatedAt` the newest activity time the catalog reports for the same workspace.
+- A Session this daemon closed leaves the counts and does not move `latestUpdatedAt`, as it leaves the default catalog
+  page; after a restart it is counted again. A workspace listed on a page whose newest Session closes before the next
+  page is not listed again: the cursor is refused with a message telling the client to restart from the first page,
+  including when another workspace's rising activity would cancel the close's effect on any count.
+- Four workspaces with one activity time page in ascending path order and the cursor continues to the fourth, without
+  a restart.
+- A workspace whose latest activity changes between pages — new activity or a default-branch switch to an older line —
+  invalidates the cursor, which is refused with a message telling the client to restart from the first page.
+- A stored Session whose config lacks the model provider or model id the catalog decodes is absent from the catalog
+  and does not change a count, `createdAt`, `latestUpdatedAt` or the workspace order, including a workspace that only
+  holds such rows.
+- `cwds` selects exactly the named workspaces; an empty array and an element that is not a string are refused
+  `invalid_params`; a cursor taken under one canonical set is refused under another, and accepted under the same set in
+  any order and under a single workspace written as a one-element list.
+- A workspace summary agrees with the `session.catalog` rows of the same workspace: the counted rows, the earliest
+  `createdAt` and the newest `updatedAt` are the same facts.
+- The query for a requested `cwds` set reads through `session_catalog_by_workspace` and does not scan the whole
+  catalog.
+- A daemon without a native store does not advertise `session.workspace.summaries`.

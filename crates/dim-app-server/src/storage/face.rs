@@ -1,9 +1,9 @@
-use super::{PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory};
+use super::{PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory, WorktreeOrigin};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{WorktreeDirectoryRecord, WorktreeUsage};
@@ -43,6 +43,17 @@ impl Store {
     ) -> impl Future<Output = Result<crate::protocol::CatalogResult>> {
         self.0
             .catalog(request, agent, version, hosts, closed, cancel)
+    }
+    pub fn workspace_summaries(
+        &self,
+        request: crate::protocol::WorkspaceSummaries,
+        version: u32,
+        hosts: Vec<String>,
+        closed: Vec<String>,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = Result<crate::protocol::WorkspaceSummariesResult>> {
+        self.0
+            .workspace_summaries(request, version, hosts, closed, cancel)
     }
     pub fn add_grant(
         &self,
@@ -154,6 +165,14 @@ impl Store {
     ) -> impl Future<Output = Result<Vec<WorktreeUsage>>> {
         self.0.worktree_usages(directory)
     }
+    pub fn worktree_origins(
+        &self,
+        sessions: Vec<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> impl Future<Output = Result<Vec<WorktreeOrigin>>> {
+        let store = self.0.clone();
+        async move { store.worktree_origins(&sessions, &cancel).await }
+    }
     pub fn remove_worktree(
         &self,
         directory: WorktreeDirectory,
@@ -210,6 +229,7 @@ enum Request {
     SessionsUnderWorkspace(Root),
     RemoveWorktreeDirectory(Directory),
     WorktreeUsages(Directory),
+    WorktreeOrigins(Sessions),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -265,6 +285,7 @@ struct Worktree {
     repository: String,
     root: String,
     subtree: String,
+    source: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -276,6 +297,19 @@ struct Directory {
 #[serde(deny_unknown_fields)]
 struct Root {
     root: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Sessions {
+    session_ids: Vec<String>,
+}
+
+/// The `worktreeOrigins` reply: the managed-worktree creation of each Session
+/// that recorded one, with the directory and canonical source as stored.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeOriginsReply {
+    origins: Vec<WorktreeOrigin>,
 }
 
 #[derive(Deserialize)]
@@ -323,7 +357,7 @@ impl HostDispatch for Store {
             "hasRecords":"async", "delete":"async", "fork":"async",
             "sessionConfigText":"async", "createOwnedSession":"async",
             "worktreeDirectories":"async", "sessionsUnderWorkspace":"async",
-            "removeWorktreeDirectory":"async", "worktreeUsages":"async", "removeWorktree":"async",
+            "removeWorktreeDirectory":"async", "worktreeUsages":"async", "worktreeOrigins":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
         }))
     }
@@ -472,6 +506,7 @@ impl HostDispatch for Store {
                                 root: worktree.root.into(),
                             },
                             subtree: worktree.subtree.into(),
+                            source: worktree.source.into(),
                         });
                         owner
                             .create_owned_session(
@@ -529,6 +564,13 @@ impl HostDispatch for Store {
                             })
                             .collect();
                         json!({"usages":usages})
+                    }
+                    Request::WorktreeOrigins(p) => {
+                        let cancel = tokio_util::sync::CancellationToken::new();
+                        serde_json::to_value(WorktreeOriginsReply {
+                            origins: owner.worktree_origins(p.session_ids, cancel).await?,
+                        })
+                        .map_err(|error| AgentError::Storage(error.to_string()))?
                     }
                 })
             }

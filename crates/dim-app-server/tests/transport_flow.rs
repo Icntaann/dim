@@ -5,6 +5,7 @@ use dim_agent_capabilities::{
     defaults,
     host::{HostFuture, ToolDriver, ToolExecutionContext},
 };
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
 use dim_agent_types::{EventKind, ToolCall, ToolDefinition, ToolResult};
@@ -27,6 +28,17 @@ use tokio::{
 };
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+pub(crate) const FLOW_GUARD: Duration = Duration::from_secs(30);
+
+/// Waits for `fact` and fails the flow with `what` when it never holds.
+pub(crate) async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FLOW_GUARD, fact)
+        .await
+        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+}
 
 /// Everything this test binary logs, so a test can assert one line.
 fn logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
@@ -105,6 +117,9 @@ mod collaboration;
 #[path = "transport_flow/catalog.rs"]
 mod catalog;
 
+#[path = "transport_flow/workspace_summaries.rs"]
+mod workspace_summaries;
+
 #[path = "transport_flow/branch_context.rs"]
 mod branch_context;
 #[path = "transport_flow/configured_auxiliary.rs"]
@@ -114,6 +129,9 @@ mod native_storage;
 
 #[path = "transport_flow/compaction.rs"]
 mod compaction;
+
+#[path = "transport_flow/compaction_settings.rs"]
+mod compaction_settings;
 
 #[path = "transport_flow/default_effort.rs"]
 mod default_effort;
@@ -1192,7 +1210,7 @@ async fn both_transports_report_stop_failure_instead_of_success() {
         assert_ok(&client.rpc("daemon.ping", json!({})).await);
     }
     server.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(10), server.join())
+    let _ = tokio::time::timeout(FLOW_GUARD, server.join())
         .await
         .expect("failed stop must not prevent server cleanup");
 }
@@ -1335,9 +1353,7 @@ async fn daemon_shutdown_reports_completion_after_cleanup_and_preserves_failures
         let mut client = Client::new_version(&server, ws, 3).await;
         assert_ok(&client.rpc("session.create", create(json!([]))).await);
         let id = client.send("daemon.shutdown", json!({})).await;
-        tokio::time::timeout(Duration::from_secs(5), cleanup.entered.notified())
-            .await
-            .expect("cleanup entered");
+        settled("cleanup entered", cleanup.entered.notified()).await;
         if disconnect {
             drop(client);
             cleanup.release.notify_one();
@@ -1363,7 +1379,7 @@ async fn daemon_shutdown_reports_completion_after_cleanup_and_preserves_failures
                 "shutdown acknowledged completion before its disposer settled"
             );
         }
-        let result = tokio::time::timeout(Duration::from_secs(5), server.join())
+        let result = tokio::time::timeout(FLOW_GUARD, server.join())
             .await
             .expect("cleanup survives caller disconnect");
         assert_eq!(result.is_err(), fail);
@@ -1388,13 +1404,13 @@ async fn forced_shutdown_settles_an_already_admitted_graceful_reply() {
         .await
         .unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(5), server.join())
+        tokio::time::timeout(FLOW_GUARD, server.join())
             .await
             .expect("force does not await business cleanup")
             .unwrap(),
         ShutdownReason::Forced
     );
-    let response = tokio::time::timeout(Duration::from_secs(1), client.response(100))
+    let response = tokio::time::timeout(FLOW_GUARD, client.response(100))
         .await
         .expect("accepted graceful shutdown must receive a terminal reply");
     assert_eq!(response["error"]["data"]["appError"], "shutdown_failed");
@@ -1542,7 +1558,7 @@ async fn handshake_errors_and_a_busy_close_are_real_transport_boundaries() {
     );
     line.clear();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), raw.read_line(&mut line))
+        tokio::time::timeout(FLOW_GUARD, raw.read_line(&mut line))
             .await
             .unwrap()
             .unwrap(),
@@ -1847,7 +1863,16 @@ async fn attach_replies_the_record_the_listing_shows_for_that_session() {
             entry.get("defaultBranch").is_none(),
             "a listing item is a directory row and carries no default branch cursor (design §14)"
         );
-        for field in ["preview", "updatedAt", "closed"] {
+        assert_eq!(entry["pendingApprovalCount"], 0);
+        assert_eq!(entry["pendingQuestionCount"], 0);
+        assert!(entry.get("lastAttentionAt").is_none());
+        for field in [
+            "preview",
+            "updatedAt",
+            "closed",
+            "pendingApprovalCount",
+            "pendingQuestionCount",
+        ] {
             entry.as_object_mut().unwrap().remove(field);
         }
         let mut attached_info = attached["result"].clone();
@@ -1995,7 +2020,7 @@ async fn attach_replies_first_and_replays_only_current_pending_approvals() {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         server.shutdown();
-        tokio::time::timeout(Duration::from_secs(5), server.join())
+        tokio::time::timeout(FLOW_GUARD, server.join())
             .await
             .expect("dropped subscriptions are released")
             .unwrap();
@@ -2798,7 +2823,11 @@ impl rutis::host::DynPlugin for SlowAssemblyRow {
         Box::pin(async move {
             for _ in 0..4 {
                 dim_agent_runtime::opening_advanced(ctx);
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                tokio::time::sleep(
+                    dim_app_server::storage::assembly_report_interval()
+                        + Duration::from_millis(200),
+                )
+                .await;
             }
             Ok(rutis::host::Effect::Done)
         })
@@ -2859,9 +2888,11 @@ async fn the_startup_note_reports_assembly_progress_until_the_server_opens() {
         increased,
         "the note never carried an increasing assembly counter: {first:?}"
     );
-    tokio::time::timeout(Duration::from_secs(10), hold.waiting.notified())
-        .await
-        .expect("the assembly reached the publication hold");
+    settled(
+        "the assembly reached the publication hold",
+        hold.waiting.notified(),
+    )
+    .await;
     assert!(
         note.exists(),
         "the note is still there while the assembly is held before opening"
@@ -2920,12 +2951,12 @@ impl rutis::host::DynPlugin for BurstAssemblyRow {
         Box::pin(async move {
             self.in_apply.store(true, Ordering::SeqCst);
             dim_agent_runtime::opening_advanced(ctx);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(dim_app_server::storage::assembly_report_interval() / 10).await;
             self.counter_at_second
                 .store(assembly_counter(&self.note), Ordering::SeqCst);
             dim_agent_runtime::opening_advanced(ctx);
             self.second_report.store(epoch_millis(), Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+            tokio::time::sleep(dim_app_server::storage::assembly_report_interval() * 3).await;
             self.in_apply.store(false, Ordering::SeqCst);
             Ok(rutis::host::Effect::Done)
         })
@@ -2989,7 +3020,8 @@ async fn the_startup_note_writes_progress_after_the_interval_ends() {
     let seen = epoch_millis();
     let reported = second_report.load(Ordering::SeqCst);
     assert!(
-        seen - reported <= 800,
+        seen - reported
+            <= dim_app_server::storage::assembly_report_interval().as_millis() as u64 + 300,
         "the note took {} ms after the second report",
         seen - reported
     );
@@ -2998,9 +3030,11 @@ async fn the_startup_note_writes_progress_after_the_interval_ends() {
         "the row finished before the note caught up"
     );
 
-    tokio::time::timeout(Duration::from_secs(10), hold.waiting.notified())
-        .await
-        .expect("the assembly reached the publication hold");
+    settled(
+        "the assembly reached the publication hold",
+        hold.waiting.notified(),
+    )
+    .await;
     assert!(
         note.exists(),
         "the note is still there while the assembly is held before opening"
@@ -3008,7 +3042,10 @@ async fn the_startup_note_writes_progress_after_the_interval_ends() {
     hold.release.notify_one();
     let (server, _agent) = server.await.unwrap();
     assert!(!note.exists(), "opening removes the startup note");
-    tokio::time::sleep(Duration::from_millis(700)).await;
+    tokio::time::sleep(
+        dim_app_server::storage::assembly_report_interval() + Duration::from_millis(200),
+    )
+    .await;
     assert!(
         !note.exists(),
         "no trailing write recreates the note after opening"

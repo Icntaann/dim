@@ -122,6 +122,36 @@ impl Client {
     }
 }
 
+#[tokio::test]
+async fn a_lagging_attention_watch_can_refresh_without_attaching() {
+    let store = Store::new();
+    let server = store.serve(builder()).await;
+    let mut client = Client::new(&server).await;
+    let id = client.create(&store).await;
+    client.ok("session.attention.watch", json!({})).await;
+    let index = server.root.get::<AgentIndex>().unwrap();
+    for _ in 0..=crate::agents::ATTENTION_CHANGE_CAPACITY {
+        index.directory.attention_changes.send(id.clone()).unwrap();
+    }
+    let frame = tokio::time::timeout(DEADLINE, client.0.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let notice: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(
+        notice,
+        json!({"jsonrpc":"2.0","method":"session.attention.reset","params":{}})
+    );
+    assert_eq!(
+        client.ok("session.attention.list", json!({})).await,
+        json!({"branches":[]})
+    );
+    assert_eq!(uses(&index, &id), Some(0));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// The slots the index keeps, and how many of them are closed.
 fn slots(index: &AgentIndex) -> (usize, usize) {
     let inner = index.directory.inner.lock().unwrap();

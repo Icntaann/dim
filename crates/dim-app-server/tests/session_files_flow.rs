@@ -5,6 +5,7 @@ use dim_agent_capabilities::{
     host::{SessionFileErrorCode, SessionFiles, StoredSessionFile},
 };
 use dim_agent_runtime::SessionConfig;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{TimelineStore, testing::chain_events};
 use dim_app_server::storage::{SessionStore, SessionStorePlugin, SqliteStoragePlugin};
 use rusqlite::Connection;
@@ -749,7 +750,19 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
     }
     connection
         .execute_batch(
-            "DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
+            // The store was written at the current format; a v49 copy predates
+            // the v55 recorded worktree source and the v56 workspace index, so
+            // both come out before the format gate classifies it.
+            "DROP INDEX session_catalog_by_workspace;
+             DROP INDEX session_worktrees_origins;
+             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
+             DROP TABLE session_worktrees;
+             CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root));
+             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
+             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
+             DROP TABLE worktrees_before_v55;
+
+             DROP TABLE provider_name_keys; DROP TABLE provider_names; DROP TABLE provider_model_state;
              DROP TABLE provider_bases; DROP TABLE provider_sources;
              DROP TABLE provider_models;
 

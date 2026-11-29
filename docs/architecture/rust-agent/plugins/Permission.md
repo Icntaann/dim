@@ -324,6 +324,7 @@ re-evaluate every waiting call on that branch, without a new client response.
 | `B:StateCell<PermissionState>` | Observe the policy after Permission dispatches a change. |
 | `B:Dispatcher` | Recover abandoned requests, then receive approval responses. |
 | `B:Timeline` | Commit requests/cancellations. |
+| `B:TimelineIdentity` | Identify the Session whose live approval count changed. |
 
 ### Approval data face
 
@@ -332,12 +333,16 @@ re-evaluate every waiting call on that branch, without a new client response.
 
 ```text
 approval.pending() -> ApprovalRequestData[]
+approval.pendingSummary() -> {count, oldestAt?}
 approval.decide(requestId: string, decision: "allow" | "deny") -> {}
   -> error {code: "Unknown" | "Cancelled" | "Closed", message}
 ```
 
 `pending` lists the committed requests no answer or cancellation ended, in
-request order, as their `approval/request` payloads. `decide` is
+request order, as their `approval/request` payloads. `pendingSummary` counts requests once their
+batch is published and gives the earliest creation time among those still
+awaiting a decision, in Unix milliseconds. When the set changes, Approval signals its Session ID for the
+[control connection attention watch](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches). `decide` is
 [`Approval::respond`](../../../../crates/dim-agent-capabilities/src/approval.rs):
 it commits `approval/respond` and answers once the branch dispatched it, so an
 `Unknown` refusal means the request is absent or already resolved. `admit`

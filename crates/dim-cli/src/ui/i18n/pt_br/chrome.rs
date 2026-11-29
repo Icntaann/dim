@@ -275,6 +275,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Link aberto",
         "Link: {url}" => "Link: {url}",
         "Not available" => "Indisponível",
+        "Compaction window" => "Janela de compactação",
+        "Enter edit · r reset" => "Enter editar · r redefinir",
+        "↑↓ move · Esc close" => "↑↓ mover · Esc fechar",
+        "Compaction window: {error}" => "Janela de compactação: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter salvar a preferência salva · Esc cancelar"
+        }
+        "set at startup" => "definido na inicialização",
+        "raised to the floor" => "elevado ao mínimo",
+        "over capacity" => "acima da capacidade",
+        "{effective} · saved {literal} ({reason})" => "{effective} · salvo {literal} ({reason})",
+        "Compaction settings are not available" => {
+            "As configurações de compactação não estão disponíveis"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Janela de compactação {configured} elevada ao piso de forma {tokens} para o modelo atual"
+        }
         "files changed  {count}" => "arquivos alterados  {count}",
         "active session" => "sessão ativa",
         "new-session draft" => "rascunho de nova sessão",
@@ -333,8 +350,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "Arquivos",
         "Searching…" => "Pesquisando…",
-        "type filter · enter select · esc clear/close" => {
-            "digite filtro · enter selecionar · esc limpar/fechar"
+        "type filter · enter select · esc back · closes at /" => {
+            "digite filtro · enter selecionar · esc voltar · fecha em /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ selecionar · enter/tab inserir · esc fechar"

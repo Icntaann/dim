@@ -271,6 +271,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Tautan dibuka",
         "Link: {url}" => "Tautan: {url}",
         "Not available" => "Tak tersedia",
+        "Compaction window" => "Jendela pemadatan",
+        "Enter edit · r reset" => "Enter ubah · r reset",
+        "↑↓ move · Esc close" => "↑↓ pindah · Esc tutup",
+        "Compaction window: {error}" => "Jendela pemadatan: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter simpan preferensi tersimpan · Esc batal"
+        }
+        "set at startup" => "ditetapkan saat mulai",
+        "raised to the floor" => "dinaikkan ke batas bawah",
+        "over capacity" => "melebihi kapasitas",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · tersimpan {literal} ({reason})"
+        }
+        "Compaction settings are not available" => "Pengaturan pemadatan tak tersedia",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Jendela pemadatan {configured} dinaikkan ke batas minimum pembentukan {tokens} untuk model saat ini"
+        }
         "files changed  {count}" => "file diubah  {count}",
         "active session" => "sesi aktif",
         "new-session draft" => "draf sesi baru",
@@ -327,8 +344,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "File",
         "Searching…" => "Mencari…",
-        "type filter · enter select · esc clear/close" => {
-            "ketik filter · enter pilih · esc hapus/tutup"
+        "type filter · enter select · esc back · closes at /" => {
+            "ketik filter · enter pilih · esc kembali · tutup di /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ pilih · enter/tab sisip · esc tutup"

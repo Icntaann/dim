@@ -1,6 +1,7 @@
 //! `dimcode hooks list|enable|disable`: the effective catalog and this
 //! workspace's enablement over the public wire (Hooks design A.7).
 use super::*;
+use dim_agent_runtime::SessionLines;
 
 fn hello(wire: &mut Wire) {
     wire.hello(&["hooks.catalog", "hooks.set_enabled", "hooks.save"]);
@@ -365,8 +366,7 @@ fn hooks_toggle_conflict_reads_the_area_again() {
         "the refused toggle writes nothing: {}",
         terminal.transcript
     );
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1133,8 +1133,7 @@ fn tui_hooks_panel_lists_the_sources_and_toggles_the_project() {
     terminal.until("Enabled project.");
     terminal.raw(b"\x1b[B");
     terminal.until("Owned by plugin kit.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1201,8 +1200,7 @@ fn a_missing_source_shows_its_path_and_says_there_is_no_hooks_file() {
         "a missing source is not invalid: {}",
         terminal.transcript
     );
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1283,8 +1281,7 @@ fn tui_hooks_panel_edits_the_user_document() {
         terminal.until("The user's own document; always in effect.");
         terminal.raw(b"\x05");
         terminal.until("Saved.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1344,8 +1341,7 @@ fn tui_hooks_panel_offers_no_edit_without_a_user_document() {
         assert!(!opened.contains("Ctrl+E"), "no edit is offered: {opened}");
         terminal.raw(b"\x05");
         thread::sleep(Duration::from_millis(200));
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1573,8 +1569,7 @@ fn tui_hooks_panel_settles_a_write_whose_read_fails() {
         terminal.until("hooks catalog unavailable");
         let settled = terminal.transcript.clone();
         assert!(!settled.contains("Disabled project."), "{settled}");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1665,8 +1660,7 @@ fn tui_hooks_panel_settles_a_write_whose_read_fails() {
         terminal.until("plugin:kit");
         terminal.raw(b"\x05");
         terminal.until("Saved.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1766,8 +1760,7 @@ fn tui_hooks_panel_drops_the_draft_when_the_conflict_read_fails() {
         terminal.until("plugin:kit");
         terminal.raw(b"\x05");
         terminal.until("Saved.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1864,8 +1857,7 @@ fn tui_hooks_panel_keeps_the_users_text_when_the_write_is_refused() {
         // Ctrl+E again writes the current document, so it can be written.
         terminal.raw(b"\x05");
         terminal.until("Saved.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1954,8 +1946,7 @@ fn tui_hooks_panel_reopens_the_users_text_after_a_refusal() {
     terminal.raw(b"\x1b[A");
     terminal.raw(b"\x05");
     terminal.until("Saved.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2001,8 +1992,7 @@ fn tui_hooks_panel_writes_nothing_when_the_editor_exits_non_zero() {
     terminal.raw(b"\x05");
     terminal.until("The editor exited with status 1. Nothing was written.");
     terminal.until("Your text is kept");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2134,8 +2124,7 @@ fn tui_hooks_panel_says_when_the_daemon_cannot_manage_them() {
     shown.send(()).unwrap();
     terminal.write(b"/hooks\r");
     terminal.until("This daemon cannot manage hooks.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());

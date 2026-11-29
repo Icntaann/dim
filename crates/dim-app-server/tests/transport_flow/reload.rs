@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_types::{SystemPrompt, SystemPromptPart};
 use rutis::host::CtxHost;
@@ -148,9 +149,7 @@ async fn process_plugin_reloads_keep_sessions() {
             )
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(5), started.notified())
-        .await
-        .expect("tool started");
+    settled("the tool started", started.notified()).await;
     let stop = client
         .send("session.stop", json!({"sessionId":sid,"branchId":"main"}))
         .await;
@@ -208,8 +207,7 @@ async fn process_plugin_reloads_keep_sessions() {
     let mut ready = [0];
     parent.read_exact(&mut ready).unwrap();
     assert_eq!(ready, [1]);
-    let reloaded =
-        tokio::time::timeout(Duration::from_secs(10), server.restart("Connection")).await;
+    let reloaded = tokio::time::timeout(FLOW_GUARD, server.restart("Connection")).await;
     parent.write_all(&[1]).unwrap();
     assert!(spawning.join().unwrap().success());
     reloaded
@@ -250,6 +248,9 @@ async fn process_plugin_reloads_keep_sessions() {
 
 #[test]
 fn process_initialization_is_covered_by_the_startup_deadline() {
+    // The startup deadline is the subject: process initialization must fail
+    // after 50 ms even when the blocking pool holds its only thread, so this
+    // case keeps a real clock. Virtual time never reaches that deadline here.
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
@@ -313,7 +314,7 @@ async fn dropping_serve_during_startup_releases_the_listener() {
         AgentBuilder::new(AgentConfig::default()),
         config.clone(),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !path.exists() {
             assert!(
                 futures_util::poll!(&mut starting).is_pending(),
@@ -325,7 +326,7 @@ async fn dropping_serve_during_startup_releases_the_listener() {
     .await
     .expect("transport bound the socket");
     drop(starting);
-    let server = tokio::time::timeout(Duration::from_secs(5), async {
+    let server = tokio::time::timeout(FLOW_GUARD, async {
         loop {
             match serve(AgentBuilder::new(AgentConfig::default()), config.clone()).await {
                 Ok(server) => return server,
@@ -460,9 +461,7 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
             .rpc("session.submit", json!({"sessionId":sid,"text":"held"}))
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .expect("model request in flight");
+    settled("the model request is in flight", entered.notified()).await;
 
     tools.restart().await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -474,8 +473,9 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
     })
     .await
     .expect("Loop reloaded");
+    let mut published = session.publication("main").unwrap().watch();
     release.notify_one();
-    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+    let ended = settled("the turn ended", async {
         loop {
             let end = chain_events(&session, "main", ..)
                 .await
@@ -488,11 +488,10 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
             if let Some(outcome) = end {
                 return outcome;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            published.changed().await.unwrap();
         }
     })
-    .await
-    .expect("turn ended");
+    .await;
     assert_eq!(
         ended,
         TurnOutcome::Failed {
@@ -771,42 +770,40 @@ async fn a_stop_while_loop_reloads_waits_for_its_successor() {
             .rpc("session.submit", json!({"sessionId":sid,"text":"held"}))
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .expect("model request in flight");
+    settled("the model request is in flight", entered.notified()).await;
     let gate = tools.hold_next();
+    let mut unloaded = session.watch("main").unwrap();
     let restart = tokio::spawn({
         let tools = tools.clone();
         async move { tools.restart().await }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    settled("the Loop unloaded", async {
         while session.state("main").is_ok() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            unloaded.changed().await.unwrap();
         }
     })
-    .await
-    .expect("Loop unloaded");
+    .await;
     let stop = tokio::spawn({
         let session = session.clone();
         async move { session.stop("main", "stopped while reloading".into()).await }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let mut published = session.publication("main").unwrap().watch();
+    settled("the interrupt is written", async {
         while !chain_events(&session, "main", ..)
             .await
             .unwrap()
             .iter()
             .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
         {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            published.changed().await.unwrap();
         }
     })
-    .await
-    .expect("interrupt written");
+    .await;
     assert!(!stop.is_finished(), "stop waits for the reloading Loop");
     gate.notify_one();
     restart.await.unwrap();
     release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), stop)
+    tokio::time::timeout(FLOW_GUARD, stop)
         .await
         .expect("stop returned")
         .unwrap()
@@ -880,21 +877,19 @@ async fn state_notifications_follow_a_loop_reload() {
             .rpc("session.submit", json!({"sessionId":sid,"text":"held"}))
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .expect("model request in flight");
+    settled("the model request is in flight", entered.notified()).await;
     let gate = tools.hold_next();
+    let mut unloaded = session.watch("main").unwrap();
     let restart = tokio::spawn({
         let tools = tools.clone();
         async move { tools.restart().await }
     });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    settled("the Loop unloaded", async {
         while session.state("main").is_ok() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            unloaded.changed().await.unwrap();
         }
     })
-    .await
-    .expect("Loop unloaded");
+    .await;
     let mut watcher = Client::new(&server, false).await;
     assert_ok(
         &watcher

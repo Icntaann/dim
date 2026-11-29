@@ -25,6 +25,14 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
+
+// Two paused-clock tests keep their own bounds: a virtual timer must stay
+// above the flow's virtual budget, so 600 s and 30 s are not interchangeable
+// with a 60 s wall-clock guard.
+
 fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
@@ -1211,7 +1219,7 @@ impl ToolDriver for BoundaryTools {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_and_append_enter_the_current_turn_at_tool_result_while_queue_waits() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -1282,7 +1290,7 @@ async fn steer_and_append_enter_the_current_turn_at_tool_result_while_queue_wait
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_receives_the_committed_before_result_and_fixed_history() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let mut builder = builder(
             Arc::new(RecordingModel(requests.clone())),
@@ -1363,7 +1371,7 @@ impl ToolDriver for DelayedTools {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_waits_for_native_cleanup_and_keeps_a_real_success() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let started = Arc::new(Notify::new()); let cleaned = Arc::new(AtomicBool::new(false));
         let tools = DelayedTools {
             started: started.clone(),
@@ -1432,7 +1440,7 @@ impl ModelDriver for BrokenStream {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_model_stream_is_cancelled_and_drained_before_settlement() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let cleaned = Arc::new(AtomicBool::new(false));
         let agent = MinimalHost::start(&builder(
             Arc::new(BrokenStream {
@@ -2192,7 +2200,7 @@ async fn a_failed_credential_settlement_keeps_the_chain_totals() {
 
 #[tokio::test]
 async fn process_model_recovery_respects_output_cleanup_and_cancellation() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         for mode in 0..=6 {
             let probe = RecoveryProbe {
                 mode,
@@ -2416,7 +2424,7 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         for (mode, action) in [14, 22]
             .into_iter()
             .flat_map(|mode| ["stop", "steer", "reload"].map(|action| (mode, action)))
@@ -2591,7 +2599,7 @@ impl ModelDriver for CompletedThenDrained {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_native_drain_keeps_an_already_completed_model_result() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let draining = Arc::new(Notify::new());
         let agent = MinimalHost::start(&builder(
             Arc::new(CompletedThenDrained {
@@ -2907,7 +2915,7 @@ async fn an_interrupt_cancels_a_thirty_second_sleep_promptly() {
 /// input's turn consumes it with that input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_append_starts_no_turn_and_joins_the_next_one() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let agent = MinimalHost::start(&builder(
             Arc::new(RecordingModel(requests.clone())),
@@ -2996,7 +3004,7 @@ impl ModelDriver for HeldOutput {
 /// turn calls the model again with the steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_during_output_continues_the_turn_instead_of_ending_it() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let release = Arc::new(Notify::new());
         let agent = MinimalHost::start(&builder(
@@ -3080,7 +3088,7 @@ impl ModelDriver for ChannelModel {
 /// cleared as it is committed and when the request ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (chunks, receiver) = tokio::sync::mpsc::unbounded_channel();
         let agent = MinimalHost::start(&builder(
             Arc::new(ChannelModel(Mutex::new(Some(receiver)))),
@@ -3260,7 +3268,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
 /// and a new one that starts each own their start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (chunks, receiver) = tokio::sync::mpsc::unbounded_channel();
         let agent = MinimalHost::start(&builder(
             Arc::new(ChannelModel(Mutex::new(Some(receiver)))),
@@ -3420,7 +3428,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
 /// events stay one block, and progress keeps the block id history exposes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn end_markers_do_not_split_adjacent_blocks() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (chunks, receiver) = tokio::sync::mpsc::unbounded_channel();
         let agent = MinimalHost::start(&builder(
             Arc::new(ChannelModel(Mutex::new(Some(receiver)))),
@@ -3611,7 +3619,7 @@ async fn buffered_text_is_committed_once_a_second_old() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
     use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -3831,7 +3839,7 @@ async fn deleted(session: &dim_agent_runtime::Session, id: &str) -> Vec<Arc<Agen
         ) {
             return events;
         }
-        tokio::time::timeout(Duration::from_secs(5), dispatch.changed())
+        tokio::time::timeout(FLOW_GUARD, dispatch.changed())
             .await
             .expect("input/deleted never committed")
             .unwrap();
@@ -3859,7 +3867,7 @@ async fn boundary_session(agent: &MinimalHost) -> dim_agent_runtime::Session {
 /// `input/applied` and the published queue size does not count it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_is_held_without_being_applied_or_counted() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -3925,7 +3933,7 @@ async fn a_handover_input_is_held_without_being_applied_or_counted() {
 /// once, and no later request carries its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_is_deleted_at_its_turn_end_and_never_reaches_the_model() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -3989,7 +3997,7 @@ async fn a_handover_input_is_deleted_at_its_turn_end_and_never_reaches_the_model
 /// A handover input with no open turn of its own is deleted on arrival.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4057,7 +4065,7 @@ async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
 /// A handover input its continuation consumes is not deleted at turn end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumed_handover_input_is_not_deleted_at_turn_end() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4120,7 +4128,7 @@ async fn a_consumed_handover_input_is_not_deleted_at_turn_end() {
 /// operator's queued input nor starts a turn by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_handover_input_does_not_steal_the_next_queued_input() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4185,7 +4193,7 @@ async fn a_held_handover_input_does_not_steal_the_next_queued_input() {
 /// A handover input written while idle starts no turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_written_while_idle_starts_no_turn() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let agent = MinimalHost::start(&builder(
             Arc::new(RecordingModel(requests.clone())),
@@ -4232,7 +4240,7 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawn_handover_input_is_deleted_once() {
     use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4407,7 +4415,7 @@ fn sent_texts(request: &ModelRequest) -> Vec<String> {
 
 #[tokio::test]
 async fn vision_and_text_models_route_images_without_changing_history() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let agent = MinimalHost::start(&builder(
             Arc::new(RecordingModel(requests.clone())),

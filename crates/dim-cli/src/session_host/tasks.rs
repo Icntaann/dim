@@ -2330,4 +2330,97 @@ mod tests {
             "a repeated failure schedules no second snapshot"
         );
     }
+
+    /// The end `main` records for `branch`, as a fork writes it.
+    fn line_ended(sequence: u64, branch: &str, end_event: u64) -> serde_json::Value {
+        json!({
+            "id": format!("ended-{branch}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "branch",
+            "name": "ended",
+            "data": {
+                "branch": branch,
+                "endEvent": end_event,
+                "source": {"kind": "host", "operation_id": "session.fork"}
+            }
+        })
+    }
+
+    /// A Session's attach read the directory, then replays `main`'s history.
+    /// A creation fact for a line the directory lists as ended stays ended and
+    /// starts no turn read; one the directory lists as open keeps its waiting
+    /// row and its read; a `branch/create-failed` still shows its terminal row
+    /// (S5c §6.3, #1978).
+    #[tokio::test]
+    async fn a_replayed_creation_follows_the_directory_the_attach_read() {
+        let (mut fork, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        fork.session_id = "f1".into();
+        fork.discover_branch("main");
+        {
+            let history = fork.task_history.get_mut("main").unwrap();
+            history.done = true;
+            history.window.through = Some(6);
+        }
+        let mut tombstone = listed_line("b-c1", "main", 2);
+        tombstone.state = "ended".into();
+        fork.projection.directory(&tombstone);
+        {
+            let history = fork.task_history.entry("b-c1".to_owned()).or_default();
+            history.ended = true;
+            history.done = true;
+        }
+        fork.task_history_queue.clear();
+        fork.replay("main", tell(line_created(4, "b-c1", 2)));
+        assert_eq!(
+            listed(&fork, "b-c1").state,
+            LineState::Ended,
+            "the directory's ended row survives the copied creation"
+        );
+        assert!(
+            !fork.task_history_queue.contains(&"b-c1".to_owned()),
+            "the fork lists the line as ended, so the replay reads no turn"
+        );
+        fork.replay("main", tell(line_ended(5, "b-c1", 1)));
+        assert_eq!(
+            listed(&fork, "b-c1").state,
+            LineState::EndedByOperation,
+            "the fork's own end names its operation"
+        );
+        assert!(
+            !fork.task_history_queue.contains(&"b-c1".to_owned()),
+            "the end queues no read either"
+        );
+        fork.replay("main", create_failed(6, "b-cf"));
+        fork.replay("main", tell(line_created(7, "b-cf", 2)));
+        assert_eq!(
+            listed(&fork, "b-cf").state,
+            LineState::CreationFailed,
+            "a failed creation still shows its terminal row"
+        );
+
+        let (mut source, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        source.session_id = "s1".into();
+        source.discover_branch("main");
+        {
+            let history = source.task_history.get_mut("main").unwrap();
+            history.done = true;
+            history.window.through = Some(6);
+        }
+        source.projection.directory(&listed_line("b-c1", "main", 2));
+        source.discover_branch("b-c1");
+        assert!(
+            source.task_history_queue.contains(&"b-c1".to_owned()),
+            "the source lists the line, so its read starts"
+        );
+        source.task_history_queue.clear();
+        source.replay("main", tell(line_created(4, "b-c1", 2)));
+        assert_eq!(
+            listed(&source, "b-c1").state,
+            LineState::Waiting,
+            "the source's line is still open"
+        );
+    }
 }

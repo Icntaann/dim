@@ -83,6 +83,37 @@ impl Source {
     }
 }
 
+#[cfg(feature = "testing")]
+pub(super) type HeldApprovalForward = (String, tokio::sync::oneshot::Sender<()>);
+
+impl Collaboration {
+    /// Pauses the next forwarded request before it is submitted to the leader.
+    /// The receiver names the member and supplies the sender that releases the write.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_approval_forward(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<HeldApprovalForward> {
+        let (hold, reached) = tokio::sync::oneshot::channel();
+        *self.approval_forward_hold.lock().unwrap() = Some(hold);
+        reached
+    }
+
+    async fn write_approval_end(&self, session_id: &str, line: String, source: Source) {
+        let write = LeaderWrite {
+            session_id: session_id.to_owned(),
+            line,
+            input: source.input(true),
+        };
+        let key = source.approval_id;
+        self.directory
+            .leader_writes
+            .lock()
+            .unwrap()
+            .insert(key.clone(), write);
+        self.carry_out_leader_write(&key).await;
+    }
+}
+
 impl dim_agent_runtime::PublicService for CollaborationSession {}
 
 /// The active delegation destination and its immutable approval capability flags.
@@ -197,7 +228,7 @@ impl CollaborationSession {
     }
 
     fn forward_approval(self: &Arc<Self>, branch_id: &str, request: &ApprovalRequestData) {
-        let tasks = {
+        {
             let state = self.state.lock().unwrap();
             let Some(branch) = state
                 .branches
@@ -212,8 +243,7 @@ impl CollaborationSession {
             {
                 return;
             }
-            branch.tasks.clone()
-        };
+        }
         let leader = self
             .collaboration
             .directory
@@ -244,7 +274,7 @@ impl CollaborationSession {
             let owner = self.clone();
             let branch_id = branch_id.to_owned();
             let request_id = request.approval_id.clone();
-            tasks.spawn(async move {
+            self.collaboration.tasks.spawn(async move {
                 if let Ok(sender) = leader_service.sender() {
                     let input = leader_service.message_input(
                         &sender,
@@ -254,7 +284,13 @@ impl CollaborationSession {
                     );
                     if let Some((_, member)) = owner.collaboration.index.session(&owner.session_id)
                     {
-                        let _ = member.input(input, &branch_id).await;
+                        let _ = super::line_input(
+                            owner.collaboration.sessions.as_ref(),
+                            &member,
+                            &branch_id,
+                            input,
+                        )
+                        .await;
                     }
                 }
                 owner.deny(&branch_id, &request_id);
@@ -290,13 +326,33 @@ impl CollaborationSession {
         };
         let owner = self.clone();
         let branch_id = branch_id.to_owned();
-        tasks.spawn(async move {
+        self.collaboration.tasks.spawn(async move {
+            #[cfg(feature = "testing")]
+            {
+                let hold = owner
+                    .collaboration
+                    .approval_forward_hold
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(hold) = hold {
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    let _ = hold.send((owner.session_id.clone(), release));
+                    let _ = released.await;
+                }
+            }
             let input = source.input(false);
-            let committed = leader.input(input.clone(), &leader_branch).await;
+            let committed = super::line_input(
+                owner.collaboration.sessions.as_ref(),
+                &leader,
+                &leader_branch,
+                input.clone(),
+            )
+            .await;
             let accepted = matches!(
                 committed,
                 Ok(ref event)
-                    if matches!(&event.kind, EventKind::InputMessage(data) if data == &input)
+                    if matches!(&event.kind, EventKind::InputMessage(data) if *data == input)
             );
             if !accepted {
                 owner.end_approval(&branch_id, &source.descriptor.request_id);
@@ -307,7 +363,10 @@ impl CollaborationSession {
                 _ = ended.cancelled() => {},
                 _ = abort.cancelled() => {},
             }
-            let _ = leader.input(source.input(true), &leader_branch).await;
+            owner
+                .collaboration
+                .write_approval_end(leader.id(), leader_branch, source)
+                .await;
         });
     }
 

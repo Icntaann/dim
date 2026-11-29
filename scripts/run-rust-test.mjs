@@ -13,6 +13,13 @@ assert(Number.isSafeInteger(timeout)&&timeout>0,'DIM_TEST_TIMEOUT_MS must be a p
 const defaultJobs=Math.max(3,Math.min(8,Math.floor(availableParallelism()/3)));
 const jobs=workspace?Number(process.env.DIM_TEST_JOBS??defaultJobs):1;
 assert(Number.isSafeInteger(jobs)&&jobs>0,'DIM_TEST_JOBS must be a positive integer');
+/** The caller's arguments with libtest output capture off, keeping the caller's arguments and test selection as they are. */
+function captureOff(args){
+  const separator=args.indexOf('--');
+  const options=separator<0?args:args.slice(0,separator);
+  if(options.includes('--nocapture')) return args;
+  return separator<0?[...options,'--nocapture']:[...options,'--nocapture',...args.slice(separator)];
+}
 const matches=readFileSync(artifacts,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))
   .filter(record=>record.reason==='compiler-artifact'&&record.profile.test&&record.executable&&(workspace||record.target.name===target));
 if(workspace){
@@ -74,7 +81,7 @@ await Promise.all(Array.from({length:Math.min(jobs,matches.length)},async()=>{
     const started=performance.now();
     const label=`${record.target.name} (${dirname(record.manifest_path)})`;
     console.error(`[test] START ${label}`);
-    const child=spawn(record.executable,args,{cwd:dirname(record.manifest_path),stdio:workspace?['ignore','inherit','inherit']:'inherit',detached:process.platform!=='win32'});
+    const child=spawn(record.executable,captureOff(args),{cwd:dirname(record.manifest_path),stdio:workspace?['ignore','inherit','inherit']:'inherit',detached:process.platform!=='win32'});
     active.add(child);
     let timedOut=false;
     const timer=setTimeout(()=>{

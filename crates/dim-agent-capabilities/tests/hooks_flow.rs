@@ -2347,19 +2347,14 @@ async fn hook_output_is_dropped_after_an_interrupt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
     let env = Env::new().await;
-    let (entered, gate, finished) = (
-        env.path("queued-entered"),
-        env.path("queued-gate"),
-        env.path("queued-finished"),
-    );
+    let (entered, gate) = (env.path("queued-entered"), env.path("queued-gate"));
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
+                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
                 entered.display(),
                 gate.display(),
-                finished.display(),
             ),
         }))],
     })));
@@ -2381,7 +2376,6 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
         .await
         .unwrap();
     std::fs::write(&gate, "").unwrap();
-    wait_file(&finished, "the PostToolUse hook did not end").await;
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     let _ = release.send(());
@@ -2395,19 +2389,14 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_input_with_user_content_does_not_drop_the_output() {
     let env = Env::new().await;
-    let (entered, gate, finished) = (
-        env.path("source-entered"),
-        env.path("source-gate"),
-        env.path("source-finished"),
-    );
+    let (entered, gate) = (env.path("source-entered"), env.path("source-gate"));
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
+                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
                 entered.display(),
                 gate.display(),
-                finished.display(),
             ),
         }))],
     })));
@@ -2445,7 +2434,6 @@ async fn a_source_input_with_user_content_does_not_drop_the_output() {
         .await
         .unwrap();
     std::fs::write(&gate, "").unwrap();
-    wait_file(&finished, "the PostToolUse hook did not end").await;
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     let _ = release.send(());

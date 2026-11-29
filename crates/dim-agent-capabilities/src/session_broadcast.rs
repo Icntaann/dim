@@ -121,6 +121,39 @@ impl<'de> Deserialize<'de> for SessionBroadcastEvent {
     }
 }
 
+/// Invalidates a Session's live approval/question summary on the process bus.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionChanged {
+    pub session_id: String,
+}
+
+impl Event for AttentionChanged {
+    const NAME: &'static str = "agent/session-attention-changed";
+    type Value = ();
+}
+
+#[derive(Clone)]
+pub struct AttentionSource {
+    ctx: Ctx,
+    event: AttentionChanged,
+}
+
+impl AttentionSource {
+    pub fn new(ctx: &Ctx, session_id: &str) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            event: AttentionChanged {
+                session_id: session_id.into(),
+            },
+        }
+    }
+
+    pub fn changed(&self) {
+        let _ = self.ctx.emit(self.event.clone());
+    }
+}
+
 /// The rutis channel shared by the broadcaster and every listener.
 pub fn session_channel(session_id: &str) -> String {
     format!("session/{session_id}")

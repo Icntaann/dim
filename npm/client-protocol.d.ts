@@ -27,8 +27,24 @@ export type HelloResult = {
   features: string[]
 }
 
+/** Counts of live, answerable requests. Times are Unix milliseconds. */
+export type SessionAttention = {
+  pendingApprovalCount: number
+  pendingQuestionCount: number
+  lastAttentionAt?: number
+}
+
+/** Params of session.attention.changed on a subscribed control connection. */
+export type SessionAttentionChanged = SessionAttention & { sessionId: string }
+
+export type AttentionCursor = { sessionId: string; branchId: string }
+export type AttentionPage = {
+  branches: (AttentionCursor & SessionAttention)[]
+  nextCursor?: AttentionCursor
+}
+
 /** `session.summaries`: SessionInfo flattened with the summary fields. */
-export type SessionSummary = SessionTitle & {
+export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   sessionId: string
   cwd: string
   model: ModelId
@@ -43,6 +59,8 @@ export type SessionSummary = SessionTitle & {
   updatedAt: number
   /** Whether this daemon closed the Session, reported by a read that asked for closed rows. */
   closed?: boolean
+  /** The canonical source workspace of the managed worktree this Session was created in; absent outside one. */
+  sourceCwd?: string
 }
 
 export type CreateResult = { sessionId: string; model: ModelId; sequence: number }
@@ -338,6 +356,8 @@ export type SubmitResult = { event: AgentEvent; warnings?: SubmitWarning[] }
 export type InterruptResult = { sequence: number }
 
 export type Notification =
+  | ({ method: "session.attention.changed" } & SessionAttentionChanged)
+  | { method: "session.attention.reset" }
   | { method: "ui.extensions.changed"; revision: number }
   | { method: "session.event" | "session.display"; sessionId: string; branchId: string; event: SessionEvent }
   | ({ method: "session.state" } & StateNotice)

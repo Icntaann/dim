@@ -11,6 +11,7 @@ use dim_agent_capabilities::{
     workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::Feature;
+use dim_agent_runtime::SessionLines;
 use dim_app_server::{
     managed_provider::{
         AccountSnapshot, AccountView, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError,
@@ -53,6 +54,9 @@ enum Limited {
     /// The same account's catalog stops listing the fixture model at all, the
     /// way a model upstream retires for one listing reads (#2189).
     Delisted,
+    /// The account's catalog carries the empty `modalities` array a record
+    /// written before #1980 keeps for a live descriptor (#1980).
+    EmptyModalities,
 }
 
 /// A signed-in managed account whose first credential the relay rejects.
@@ -214,6 +218,29 @@ impl ManagedProvider for Provider {
         }
         match *self.0.limited.lock().unwrap() {
             Limited::Absent | Limited::Evolved | Limited::Stripped => {}
+            Limited::EmptyModalities => {
+                let empty = |id: &str, vision: bool| -> ManagedModel {
+                    let entry: ModelEntry = serde_json::from_value(json!({
+                        "modelId": id, "displayName": id, "status": "active",
+                        "capabilities": dim_agent_types::CatalogCapabilities {
+                            vision,
+                            ..dim_agent_types::CatalogCapabilities::with_limits(1_048_576, 65_536)
+                        }
+                    }))
+                    .unwrap();
+                    let mut entry = entry;
+                    entry.capabilities.modalities.clear();
+                    ManagedModel {
+                        entry,
+                        protocol: ModelProtocol::OpenaiCompatible,
+                        unavailable_reason: None,
+                        zdr: false,
+                    }
+                };
+                models.push(empty("gemini-2.5-flash", true));
+                models.push(empty("zzzz-managed-vision", true));
+                models.push(empty("zzzz-managed-text", false));
+            }
             Limited::Delisted => models.clear(),
             Limited::ProviderUnavailable => return ready(Err(ManagedError::Transient)),
             Limited::Available => {
@@ -1679,6 +1706,100 @@ async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
         managed["model"]["capabilities"]["contextWindow"],
         json!(100000)
     );
+    assert_ok(&client.rpc("daemon.shutdown", json!({})).await);
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A managed catalog written before #1980 keeps the empty array the relay
+/// projection saved for a live descriptor. Every read resolves it the way a
+/// fresh projection does — the identified row's set, else the stored `vision`
+/// flag — so the account's models stop serving `vision: true` with no input
+/// modality (#1980).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
+    let home = std::env::temp_dir().join(format!(
+        "dm-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let home = home.canonicalize().unwrap();
+    let fixture = Arc::new(Fixture {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        account: StdMutex::new(AccountSnapshot {
+            credential_epoch: "epoch".into(),
+            generation: 1,
+            account: Some(AccountView {
+                issuer: "https://accounts.example".into(),
+                subject: "fixture".into(),
+                email: Some("fixture@example.com".into()),
+                name: Some("Fixture".into()),
+                granted_scopes: vec!["model".into()],
+            }),
+        }),
+        limited: StdMutex::new(Limited::EmptyModalities),
+        recovered: AtomicUsize::new(0),
+        released: StdMutex::new(vec![]),
+        watch: watch::channel(Some(true)).0,
+    });
+    let provider = fixture.clone();
+    let server = launch(
+        Arc::new(MockTools),
+        ServerConfig {
+            product_home: Some(home.clone()),
+            target_home: Some(home.join("rust")),
+            managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
+                let provider = provider.clone();
+                builtins
+                    .builtins
+                    .register::<Value, _, _>("ManagedFixture", move |_| {
+                        Ok(FixturePlugin(provider.clone()))
+                    });
+                "ManagedFixture".to_owned()
+            }))),
+            session_defaults: dim_agent_runtime::SessionConfig {
+                tools: Some(["read"].map(String::from).to_vec()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let refreshed = client
+        .rpc("provider.refresh", json!({"providerId":"managed-fixture"}))
+        .await;
+    assert_ok(&refreshed);
+    let assert_modalities = |models: &Vec<Value>| {
+        let model = |id: &str| {
+            models
+                .iter()
+                .find(|model| model["id"] == json!(id))
+                .unwrap_or_else(|| panic!("the catalog lists {id}"))
+        };
+        assert_eq!(
+            model("gemini-2.5-flash")["capabilities"]["modalities"],
+            json!(["text", "image", "audio", "video"]),
+            "the identified row's set, not only the vision fallback"
+        );
+        assert_eq!(
+            model("zzzz-managed-vision")["capabilities"]["modalities"],
+            json!(["text", "image"])
+        );
+        assert_eq!(
+            model("zzzz-managed-text")["capabilities"]["modalities"],
+            json!(["text"])
+        );
+    };
+    assert_modalities(refreshed["result"]["models"].as_array().unwrap());
+    // The stored record serves the same entries on a later read.
+    let catalog = client
+        .rpc("provider.catalog", json!({"providerId":"managed-fixture"}))
+        .await;
+    assert_ok(&catalog);
+    assert_modalities(catalog["result"]["catalog"]["models"].as_array().unwrap());
     assert_ok(&client.rpc("daemon.shutdown", json!({})).await);
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

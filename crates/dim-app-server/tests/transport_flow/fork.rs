@@ -3,6 +3,7 @@
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
 use dim_agent_runtime::Session;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_types::AgentEvent;
 
@@ -47,6 +48,34 @@ fn forked(reply: &Value) -> String {
 async fn history(session: &Session, branch: &str) -> Vec<Arc<AgentEvent>> {
     chain_events(session, branch, ..).await.unwrap()
 }
+/// A line's stored events as a client reads them: an ended line has no live
+/// history, so the read goes through `session.history`.
+async fn line_events(client: &mut Client, session: &str, branch: &str) -> Vec<Value> {
+    let page = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":session,"branchId":branch,"after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&page);
+    page["result"]["events"].as_array().unwrap().clone()
+}
+/// The end the stored `branch/end` records for a copied line.
+fn line_end(events: &[Value]) -> dim_agent_types::BranchEndData {
+    let end = events
+        .iter()
+        .find(|event| event["type"] == "branch" && event["name"] == "end")
+        .unwrap_or_else(|| panic!("the line holds its end: {events:?}"));
+    serde_json::from_value(end["data"].clone()).expect("a stored end")
+}
+/// The sequence of the stored `branch/end`, as the directory names it.
+fn end_sequence(events: &[Value]) -> Value {
+    events
+        .iter()
+        .find(|event| event["type"] == "branch" && event["name"] == "end")
+        .unwrap_or_else(|| panic!("the line holds its end: {events:?}"))["sequence"]
+        .clone()
+}
 fn keys(events: &[Arc<AgentEvent>]) -> Vec<&str> {
     events.iter().map(|event| event.kind.key()).collect()
 }
@@ -86,10 +115,10 @@ fn error(reply: &Value) -> (String, String) {
 }
 
 /// Acceptance 3, 4 and 5: a fork at a rest point copies `main` through the
-/// cut byte for byte with the content rows its events reference, copies the
-/// branches `main` created by then as directories without events, and runs
-/// nothing until a client sends it input, while the source's children go
-/// on unaffected. A restart reloads it without a second failed creation.
+/// cut byte for byte with the content rows its events reference, copies no
+/// line still open at the cut, and runs nothing until a client sends it
+/// input, while the source's children go on unaffected. A restart reloads it
+/// without a second failed creation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
     let store = Store::new();
@@ -141,24 +170,16 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
             .unwrap(),
         "first"
     );
-    let mut children = vec![done.clone(), running.clone(), steered.clone()];
-    children.sort();
+    let children = vec![done.clone(), running.clone(), steered.clone()];
     let fork = agent.get_session(&fid).unwrap();
     let reply_sequence = reply["result"]["sequence"].as_u64().unwrap();
-    // The reply is read from the published fork after its build returns, so a copied child's
-    // branch/create-failed may already be published; branch/resume at at + 2 is the floor.
+    // The reply is read from the published fork after its build returns; branch/resume at at + 2
+    // is the floor, and nothing else follows it.
     assert!(
         (at + 2..=fork.sequence("main").unwrap()).contains(&reply_sequence),
         "the reply names the fork's main head when it is read: {reply_sequence}"
     );
-    let mut copied = vec![];
-    for _ in 0..500 {
-        copied = history(&fork, "main").await;
-        if failed_creations(&copied) == children {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    let copied = history(&fork, "main").await;
     let prefix = chain_events(&source, "main", ..=at).await.unwrap();
     let encode = |events: &[Arc<AgentEvent>]| -> Vec<Value> {
         events
@@ -167,31 +188,6 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
             .collect()
     };
     assert_eq!(encode(&copied[..at as usize]), encode(&prefix));
-    let tail = &copied[at as usize..];
-    assert_eq!(tail[0].kind.key(), "session/forked");
-    assert_eq!(
-        tail.iter()
-            .filter(|event| matches!(event.kind, EventKind::BranchResume(_)))
-            .count(),
-        1
-    );
-    assert_eq!(failed_creations(tail), children, "{:?}", keys(tail));
-    assert_eq!(
-        tail.iter()
-            .filter(|event| {
-                !matches!(&event.kind, EventKind::InputMessage(data) if data.user.is_none())
-                    && !matches!(event.kind, EventKind::InputApplied(_))
-                    && !matches!(
-                        event.kind.key(),
-                        "input-queue/node" | "input-queue/recovered" | "prompt-state/recovered"
-                    )
-            })
-            .count(),
-        2 + children.len(),
-        "the fork only initializes state: {:?}",
-        keys(tail)
-    );
-    assert_eq!(fork.branches().len(), 1, "only main is active in the fork");
 
     let rows = |sql: &str| count(&store, sql, [&fid, &sid]);
     assert_eq!(
@@ -207,24 +203,23 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
             rusqlite::params![sid, at as i64],
         )
     );
-    let directories: Vec<(String, i64)> = store
-        .connection()
-        .prepare("SELECT branch_id, sequence FROM timeline_branches WHERE session_id=?1 ORDER BY branch_id")
-        .unwrap()
-        .query_map([&fid], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    let mut expected: Vec<(String, i64)> = children.iter().map(|id| (id.clone(), 0)).collect();
-    expected.push(("main".into(), fork.sequence("main").unwrap() as i64));
-    expected.sort();
-    assert_eq!(directories, expected);
-    assert!(!directories.iter().any(|(id, _)| *id == after));
     assert_eq!(
-        rows(
-            "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND branch_id<>'main' AND ?2<>''"
+        count(
+            &store,
+            "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND branch_id<>'main'",
+            [&fid]
         ),
-        0
+        children.len() as i64,
+        "a copied line holds its end and nothing of its work"
+    );
+    assert_eq!(
+        count(
+            &store,
+            "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND branch_id<>'main' \
+             AND kind='branch/end'",
+            [&fid]
+        ),
+        children.len() as i64
     );
     assert_eq!(
         rows(
@@ -285,16 +280,139 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
                 [dim_agent_types::ContentBlock::Text { text }] if text == "steer after the cut")))
     }));
     assert!(source.state(&running).unwrap().running);
-    let tail = history(&fork, "main").await.split_off(at as usize);
-    assert!(
-        !keys(&tail).iter().any(|key| WORK.contains(key)),
-        "{:?}",
-        keys(&tail)
+    // A turn the fork accepts is ordered after everything its opening wrote, so
+    // reading once the turn ends settles the opening.
+    turn(&mut client, &fid, "in the fork").await;
+    let settled = history(&fork, "main").await;
+    let tail = &settled[at as usize..];
+    assert_eq!(tail[0].kind.key(), "session/forked");
+    let own = tail
+        .iter()
+        .position(
+            |event| matches!(&event.kind, EventKind::InputMessage(data) if data.user.is_some()),
+        )
+        .expect("the fork's own input");
+    let opening = &tail[..own];
+    assert_eq!(
+        opening
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchResume(_)))
+            .count(),
+        1
     );
+    assert_eq!(
+        failed_creations(opening),
+        Vec::<String>::new(),
+        "{:?}",
+        keys(opening)
+    );
+    // Every copied child was open at the cut, so the fork ends it: `branch/ended`
+    // on main names the child and the source's own end fact, with no final message.
+    let mut ends: Vec<&str> = opening
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchEnded(data) => Some(data.branch.as_str()),
+            _ => None,
+        })
+        .collect();
+    ends.sort();
+    let mut named: Vec<&str> = children.iter().map(String::as_str).collect();
+    named.sort();
+    assert_eq!(ends, named, "{:?}", keys(opening));
+    for event in opening {
+        if let EventKind::BranchEnded(data) = &event.kind {
+            assert_eq!(
+                data.source,
+                dim_agent_types::BranchSource::Host {
+                    operation_id: "session.fork".into()
+                },
+                "the fork's own end names its operation"
+            );
+        }
+    }
+    assert_eq!(
+        opening
+            .iter()
+            .filter(|event| {
+                !matches!(&event.kind, EventKind::InputMessage(data) if data.user.is_none())
+                    && !matches!(event.kind, EventKind::InputApplied(_))
+                    && !matches!(
+                        event.kind.key(),
+                        "input-queue/node" | "input-queue/recovered" | "prompt-state/recovered"
+                    )
+            })
+            .count(),
+        2 + children.len(),
+        "the fork only initializes state and ends the lines it copied: {:?}",
+        keys(opening)
+    );
+    assert!(
+        !keys(opening).iter().any(|key| WORK.contains(key)),
+        "the fork starts nothing: {:?}",
+        keys(opening)
+    );
+    assert_eq!(fork.branches().len(), 1, "only main is active in the fork");
+    let directories: Vec<(String, i64)> = store
+        .connection()
+        .prepare("SELECT branch_id, sequence FROM timeline_branches WHERE session_id=?1 ORDER BY branch_id")
+        .unwrap()
+        .query_map([&fid], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let mut expected: Vec<String> = children.clone();
+    expected.push("main".into());
+    expected.sort();
+    assert_eq!(
+        directories
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>(),
+        expected,
+        "a fork keeps every copied line's directory"
+    );
+    assert_eq!(
+        directories
+            .iter()
+            .find(|(id, _)| id == "main")
+            .expect("main's directory row")
+            .1,
+        fork.sequence("main").unwrap() as i64
+    );
+    assert!(
+        directories
+            .iter()
+            .filter(|(id, _)| id != "main")
+            .all(|(_, head)| *head == 1),
+        "a copied line holds only its end: {directories:?}"
+    );
+    assert!(!directories.iter().any(|(id, _)| *id == after));
+    let listed = client
+        .rpc("session.branches", json!({"sessionId":fid}))
+        .await;
+    assert_ok(&listed);
+    let rows = listed["result"]["branches"].as_array().unwrap();
     for child in &children {
+        let row = rows
+            .iter()
+            .find(|row| row["branchId"] == child.as_str())
+            .unwrap_or_else(|| panic!("{child} is listed: {listed}"));
+        assert_eq!(row["state"], "ended", "the fork ends the copied line");
+        let end = line_end(&line_events(&mut client, &fid, child).await);
+        assert_eq!(
+            end.source,
+            dim_agent_types::BranchSource::Host {
+                operation_id: "session.fork".into()
+            }
+        );
+        assert_eq!(end.final_message, None);
+        assert_eq!(
+            row["endEvent"],
+            end_sequence(&line_events(&mut client, &fid, child).await)
+        );
         assert!(
             fork.state(child).is_err(),
-            "{child} is not part of the fork"
+            "{child} is not an open line of the fork"
         );
     }
 
@@ -305,16 +423,301 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
     let mut client = Client::new_version(&server, false, 3).await;
     assert_ok(&client.rpc("session.attach", json!({"sessionId":fid})).await);
     let fork = agent.get_session(&fid).unwrap();
+    // As above, a turn accepted after the reload is ordered after everything the
+    // reload wrote.
+    turn(&mut client, &fid, "after the reload").await;
     let reloaded = history(&fork, "main").await;
-    assert_eq!(failed_creations(&reloaded), children);
-    assert!(
-        !keys(&reloaded[at as usize..])
-            .iter()
-            .any(|key| WORK.contains(key))
+    assert_eq!(
+        failed_creations(&reloaded),
+        Vec::<String>::new(),
+        "a reload records no creation failure"
     );
-    turn(&mut client, &fid, "in the fork").await;
-    assert!(keys(&history(&fork, "main").await).contains(&"turn/start"));
+    for child in &children {
+        assert_eq!(
+            line_events(&mut client, &fid, child).await.len(),
+            1,
+            "a reload writes no second end for {child}"
+        );
+    }
+    assert_eq!(
+        reloaded
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::BranchEnded(_)))
+            .count(),
+        children.len(),
+        "a reload repeats no end on main"
+    );
+    let resumed = reloaded
+        .iter()
+        .rposition(|event| matches!(event.kind, EventKind::BranchResume(_)))
+        .expect("the reload resumes the fork's main");
+    let input = reloaded
+        .iter()
+        .rposition(
+            |event| matches!(&event.kind, EventKind::InputMessage(data) if data.user.is_some()),
+        )
+        .expect("the fork's own input");
+    assert!(
+        !keys(&reloaded[resumed..input])
+            .iter()
+            .any(|key| WORK.contains(key)),
+        "the reload starts nothing: {:?}",
+        keys(&reloaded[resumed..input])
+    );
+    assert!(
+        keys(&reloaded).contains(&"turn/start"),
+        "the fork runs the turn a client sends it"
+    );
     drop((client, fork, agent));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A fork copies every child line `main` created by its cut and ends the ones
+/// still open there, so nothing is reported as a failed creation and the source
+/// keeps its work (S5c §6.3, #1978).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut params = create(json!(["wait", "branch"]));
+    params["interactive"] = json!(false);
+    let sid = forked(&client.rpc("session.create", params).await);
+    turn(&mut client, &sid, "first").await;
+    let source = agent.get_session(&sid).unwrap();
+    let head = source.sequence("main").unwrap();
+    let open = branch(&mut client, &sid, head, "tool:wait {\"millis\":1}").await;
+    let ended = branch(&mut client, &sid, head, "tool:wait {\"millis\":1}").await;
+    for line in [&open, &ended] {
+        assert_ok(
+            &client
+                .rpc("session.idle", json!({"sessionId":sid,"branchId":line}))
+                .await,
+        );
+        assert!(!history(&source, line).await.is_empty(), "{line} ran");
+    }
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":sid,"branchId":ended}),
+            )
+            .await,
+    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !history(&source, "main").await.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == ended),
+        ) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the tree records the ended line on main");
+    let recorded = ended_source(&history(&source, "main").await, &ended);
+    let at = source.sequence("main").unwrap();
+
+    let fid = forked(&fork(&mut client, &sid, at).await);
+    let fork = agent.get_session(&fid).unwrap();
+    // The fork's opening writes its facts before it accepts input, so a turn
+    // that ends here settles everything the opening wrote.
+    turn(&mut client, &fid, "in the fork").await;
+    let copied = history(&fork, "main").await;
+    assert_eq!(
+        failed_creations(&copied),
+        Vec::<String>::new(),
+        "opening a fork records no creation failure: {:?}",
+        keys(&copied)
+    );
+    let opening = &copied[at as usize..];
+    assert_eq!(opening[0].kind.key(), "session/forked");
+    // The line open at the cut is ended by the fork itself; the line already over
+    // keeps the end the source recorded.
+    assert_eq!(
+        ended_source(opening, &open),
+        dim_agent_types::BranchSource::Host {
+            operation_id: "session.fork".into()
+        }
+    );
+    assert_eq!(ended_source(&copied, &ended), recorded);
+    let own = line_events(&mut client, &fid, &open).await;
+    assert_eq!(own.len(), 1, "the copied line holds its end: {own:?}");
+    let data = line_end(&own);
+    assert_eq!(
+        data.source,
+        dim_agent_types::BranchSource::Host {
+            operation_id: "session.fork".into()
+        }
+    );
+    assert_eq!(data.final_message, None, "a fork owes no final message");
+    assert!(
+        line_events(&mut client, &fid, &ended).await.is_empty(),
+        "the line that was over has no events in the fork"
+    );
+    let listed = client
+        .rpc("session.branches", json!({"sessionId":fid}))
+        .await;
+    assert_ok(&listed);
+    let row = |line: &str| -> Value {
+        listed["result"]["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["branchId"] == line)
+            .cloned()
+            .unwrap_or_else(|| panic!("{line} is listed: {listed}"))
+    };
+    assert_eq!(row(&open)["state"], "ended", "{listed}");
+    assert_eq!(row(&ended)["state"], "ended", "{listed}");
+    assert_eq!(
+        row(&open)["endEvent"],
+        end_sequence(&own),
+        "the directory names the fork's end: {listed}"
+    );
+    assert_eq!(
+        listed["result"]["branches"].as_array().unwrap().len(),
+        3,
+        "every copied line is listed: {listed}"
+    );
+
+    // The source keeps its work: its line is still open, has no end, and takes
+    // input after the fork.
+    assert!(
+        source.state(&open).is_ok_and(|state| !state.running),
+        "the source's line is still open"
+    );
+    assert!(!keys(&history(&source, &open).await).contains(&"branch/end"));
+    let before = history(&source, &open).await.len();
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":sid,"branchId":open,"text":"after the fork"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":open}))
+            .await,
+    );
+    let grown = history(&source, &open).await;
+    assert!(grown.len() > before, "the source's line runs its input");
+    assert!(!keys(&grown).contains(&"branch/end"));
+
+    // A reload keeps the ends it wrote and writes no second one.
+    drop((client, fork, source, agent));
+    server.shutdown();
+    server.join().await.unwrap();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":fid})).await);
+    let fork = agent.get_session(&fid).unwrap();
+    turn(&mut client, &fid, "after the reload").await;
+    let reloaded = history(&fork, "main").await;
+    assert_eq!(
+        failed_creations(&reloaded),
+        Vec::<String>::new(),
+        "a reload records no creation failure"
+    );
+    assert_eq!(
+        line_events(&mut client, &fid, &open).await.len(),
+        1,
+        "a reload writes no second end"
+    );
+    assert_eq!(
+        reloaded
+            .iter()
+            .filter(
+                |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == open)
+            )
+            .count(),
+        1,
+        "a reload repeats no end on main"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// The source `main` recorded for `line`'s end.
+fn ended_source(events: &[Arc<AgentEvent>], line: &str) -> dim_agent_types::BranchSource {
+    events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::BranchEnded(data) if data.branch == line => Some(data.source.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{line} has an end on main"))
+}
+
+/// A fork of a fork copies the ends the first fork wrote: the line stays over
+/// with the same `endEvent` and neither fork writes a second one (S5c §6.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_of_a_fork_keeps_the_ends_it_copied() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let mut params = create(json!(["wait", "branch"]));
+    params["interactive"] = json!(false);
+    let sid = forked(&client.rpc("session.create", params).await);
+    turn(&mut client, &sid, "first").await;
+    let source = agent.get_session(&sid).unwrap();
+    let head = source.sequence("main").unwrap();
+    let child = branch(&mut client, &sid, head, "tool:wait {\"millis\":1}").await;
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":sid,"branchId":child}))
+            .await,
+    );
+    let at = source.sequence("main").unwrap();
+    let fid = forked(&fork(&mut client, &sid, at).await);
+    let first = agent.get_session(&fid).unwrap();
+    turn(&mut client, &fid, "in the fork").await;
+    let first_end = history(&first, "main")
+        .await
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::BranchEnded(data) if data.branch == child => Some(data.end_event),
+            _ => None,
+        })
+        .expect("the fork ends the copied line");
+
+    let at = first.sequence("main").unwrap();
+    let gid = forked(&fork(&mut client, &fid, at).await);
+    let second = agent.get_session(&gid).unwrap();
+    turn(&mut client, &gid, "in the fork of the fork").await;
+    let copied = history(&second, "main").await;
+    assert_eq!(
+        failed_creations(&copied),
+        Vec::<String>::new(),
+        "a fork of a fork records no creation failure: {:?}",
+        keys(&copied)
+    );
+    let ends: Vec<u64> = copied
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchEnded(data) if data.branch == child => Some(data.end_event),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [first_end], "the copies agree on the end");
+    assert!(
+        line_events(&mut client, &gid, &child).await.is_empty(),
+        "the ended line keeps no events in either fork"
+    );
+    let listed = client
+        .rpc("session.branches", json!({"sessionId":gid}))
+        .await;
+    assert_ok(&listed);
+    let row = listed["result"]["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["branchId"] == child.as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("the line is listed: {listed}"));
+    assert_eq!(row["state"], "ended", "{listed}");
+    assert_eq!(row["endEvent"], first_end, "{listed}");
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1210,36 +1613,43 @@ async fn a_fork_waits_for_background_work_and_keeps_preset_and_model() {
             .await["result"],
         policy["result"]
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while failed_creations(&history(&fork, "main").await[at as usize..]).is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the fork records the child's creation as failed");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // A turn the fork accepts is ordered after everything its opening wrote, so
+    // the tail read once the turn ends settles the opening.
+    turn(&mut client, &fid, "in the fork").await;
     let tail = history(&fork, "main").await.split_off(at as usize);
-    assert!(
-        !keys(&tail).iter().any(|key| WORK.contains(key)),
-        "{:?}",
+    assert!(!store.output(&fid).exists(), "the fork ran no command");
+    assert_eq!(
+        failed_creations(&tail),
+        Vec::<String>::new(),
+        "the fork records no creation failure: {:?}",
         keys(&tail)
     );
-    assert!(!store.output(&fid).exists(), "the fork ran no command");
-    assert_eq!(failed_creations(&tail), std::slice::from_ref(&child));
-    assert!(fork.state(&child).is_err());
+    let opening = tail
+        .iter()
+        .position(
+            |event| matches!(&event.kind, EventKind::InputMessage(data) if data.user.is_some()),
+        )
+        .map_or(&tail[..], |own| &tail[..own]);
+    assert!(
+        !keys(opening).iter().any(|key| WORK.contains(key)),
+        "the fork starts nothing: {:?}",
+        keys(opening)
+    );
+    assert!(
+        fork.state(&child).is_err(),
+        "the child is not an open line of the fork"
+    );
     assert_eq!(
-        count(
-            &store,
-            "SELECT COUNT(*) FROM timeline_events WHERE session_id=?1 AND branch_id=?2",
-            [&fid, &child]
-        ),
-        0
+        line_end(&line_events(&mut client, &fid, &child).await).source,
+        dim_agent_types::BranchSource::Host {
+            operation_id: "session.fork".into()
+        },
+        "the fork ends the copied line and copies none of its work"
     );
     assert!(
         !keys(&branch_events(&source, &child, ..).await.unwrap()).contains(&"exec/ended"),
         "the source's task still runs"
     );
-    turn(&mut client, &fid, "in the fork").await;
     let calls: Vec<String> = history(&fork, "main")
         .await
         .iter()

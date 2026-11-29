@@ -104,15 +104,11 @@ impl<'de> Deserialize<'de> for CompactPercent {
     }
 }
 
-/// The least compaction window a configuration may shape with
-/// (#2235): 32k tokens, capped at a tenth of the model's capacity.
-fn compact_window_floor(context_window: u64) -> u64 {
-    32_000.min(context_window / 10)
-}
+use dim_agent_types::compaction_settings::{compact_window_floor, compact_window_percent_tokens};
 
 /// The tokens a compaction window of `percent` of the capacity is.
 fn compact_window_tokens(percent: CompactPercent, context_window: u64) -> u64 {
-    (percent.0 * context_window as f64 / 100.0).floor() as u64
+    compact_window_percent_tokens(percent.0, context_window)
 }
 
 pub(super) struct Binding {
@@ -250,13 +246,21 @@ impl StartupConnectionInput {
 
 impl ProviderService {
     /// Resolves a startup model and validates its Session-only declarations.
-    /// No Provider, preference or credential record is written.
+    /// No Provider, preference or credential record is written. A startup
+    /// without a direct connection binds the connection's configured temporary
+    /// route, so the first request uses the route the selection was admitted
+    /// on.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a startup call carries its target, limits, current configuration and route together"
+    )]
     pub async fn startup_configuration(
         self: &Arc<Self>,
         target: crate::protocol::ModelSelection,
         cwd: &Path,
         preferences: ModelPreferences,
         input: StartupInput,
+        selection_scope: Option<&str>,
         current: Option<&ModelConfiguration>,
         cancel: &CancellationToken,
     ) -> Result<StartupSelection, HostError> {
@@ -341,10 +345,11 @@ impl ProviderService {
                     .collect(),
                 ..Default::default()
             };
-            let entry = self
+            let mut entry = self
                 .bundled
                 .project(&projection, &descriptor)
                 .map_err(failure)?;
+            entry.resolve_service_tier(Some(source.api_format));
             let mut snapshot = match previous {
                 Some(model) => model.capability_snapshot.clone().ok_or_else(|| failure("Model capabilities are not adopted"))?,
                 None => ModelCapabilitySnapshot {
@@ -421,6 +426,7 @@ impl ProviderService {
                         &model_id,
                         cwd,
                         (input.context_window, input.max_output_tokens),
+                        selection_scope,
                         cancel,
                     )
                     .await?,
@@ -434,6 +440,7 @@ impl ProviderService {
                 preferences,
                 Saved::ALL,
                 (input.context_window, input.max_output_tokens),
+                selection_scope,
                 cancel,
             )
             .await?
@@ -463,8 +470,29 @@ impl ProviderService {
         let metadata = model.metadata.get_or_insert_default();
         let startup = metadata.startup.get_or_insert_default();
         let capacity = snapshot.capabilities.context_window;
+        // A resume or a model-only startup adoption names no window: the
+        // adopted configuration's own choice carries over (#2235 PR 1b), so
+        // `--resume <id> --model B` without `--autocompact` keeps the
+        // explicit value or explicit auto the session already ran with. A
+        // startup without either gains no fields here, and the window input
+        // below overwrites whatever carried over.
+        if input.auto_compact_window.is_none()
+            && let Some(adopted) = current
+                .and_then(|model| model.metadata.as_ref())
+                .and_then(|metadata| metadata.startup.as_ref())
+            && (adopted.auto_compact_window.is_some() || adopted.auto_compact_window_explicit)
+        {
+            startup.auto_compact_window = adopted.auto_compact_window;
+            startup.auto_compact_window_explicit = adopted.auto_compact_window_explicit;
+        }
         match input.auto_compact_window {
-            Some(AutoCompactWindow::Auto(_)) => startup.auto_compact_window = None,
+            Some(AutoCompactWindow::Auto(_)) => {
+                // An explicit `auto` holds no window, yet it is a choice: the
+                // explicit fact keeps persisted compaction settings off this
+                // session (#2235 PR 1b).
+                startup.auto_compact_window = None;
+                startup.auto_compact_window_explicit = true;
+            }
             Some(AutoCompactWindow::Tokens(tokens)) => {
                 if tokens == 0 || tokens > snapshot.capabilities.context_window {
                     return Err(failure(
@@ -472,9 +500,11 @@ impl ProviderService {
                     ));
                 }
                 startup.auto_compact_window = Some(tokens);
+                startup.auto_compact_window_explicit = false;
             }
             Some(AutoCompactWindow::Percent(percent)) => {
                 startup.auto_compact_window = Some(compact_window_tokens(percent, capacity));
+                startup.auto_compact_window_explicit = false;
             }
             None => {}
         }
@@ -506,6 +536,7 @@ impl ProviderService {
                 });
             }
         }
+        let direct_connection = admitted.is_some();
         let pending = if let Some((mut source, connection)) = admitted {
             if let Some(previous) = current
                 .and_then(|model| model.metadata.as_ref())
@@ -540,6 +571,19 @@ impl ProviderService {
             }
             None
         };
+        if !direct_connection
+            && pending.is_none()
+            && let Some(scope) = selection_scope
+            && self
+                .scoped_route_destination(scope, &model.provider_id)
+                .is_some()
+            && let Some(mut admission) = self.scoped_model(scope, &model).map_err(|_| {
+                failure("The configured model route does not match the selected model")
+            })?
+        {
+            admission.auto_compact_window_elevation = elevation;
+            return Ok(admission);
+        }
         Ok(StartupSelection {
             model,
             owner: self.clone(),
@@ -553,6 +597,7 @@ impl ProviderService {
         model_id: &str,
         cwd: &Path,
         limits: (Option<u64>, Option<u64>),
+        selection_scope: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelId, HostError> {
         let effective = self
@@ -562,6 +607,7 @@ impl ProviderService {
                 ModelPreferences::default(),
                 Saved::Withhold,
                 limits,
+                selection_scope,
                 cancel,
             )
             .await;
@@ -572,7 +618,14 @@ impl ProviderService {
         }
         if let Ok(effective) = effective {
             let catalog = self
-                .catalog_target(effective.provider_id.clone(), model_id.to_owned(), cancel)
+                .catalog_target(
+                    effective.provider_id.clone(),
+                    model_id.to_owned(),
+                    selection_scope.and_then(|scope| {
+                        self.scoped_route_destination(scope, &effective.provider_id)
+                    }),
+                    cancel,
+                )
                 .await;
             self.check(cancel)?;
             match catalog {
@@ -596,7 +649,13 @@ impl ProviderService {
             .await?;
         for provider_id in providers {
             let catalog = self
-                .catalog_target(provider_id.clone(), model_id.to_owned(), cancel)
+                .catalog_target(
+                    provider_id.clone(),
+                    model_id.to_owned(),
+                    selection_scope
+                        .and_then(|scope| self.scoped_route_destination(scope, &provider_id)),
+                    cancel,
+                )
                 .await;
             self.check(cancel)?;
             let mut catalog = match catalog {

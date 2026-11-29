@@ -615,7 +615,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         })
         .unwrap();
     let history = HistoryRenderer::default()
-        .context_in(&session, "main", source)
+        .context(session.line_of("main").unwrap().timeline(), source)
         .await
         .unwrap();
     assert_eq!(
@@ -911,7 +911,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             EventKind::ContextCompaction(data) if matches!(data.outcome, ContextCompactionResult::Completed { .. }))));
         }
         let history = HistoryRenderer::default()
-            .context_in(&session, "main", first.through)
+            .context(session.line_of("main").unwrap().timeline(), first.through)
             .await
             .unwrap();
         let rendered = project_context_history(&history).unwrap();
@@ -1056,7 +1056,7 @@ impl ContextModel for CompleteRequestOnly {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_during_usage_result_publication_is_not_a_statistics_fault() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut pending) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -1478,7 +1478,7 @@ async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
     session.idle("main").await.unwrap();
     hold.store(true, Ordering::SeqCst);
     session.interrupt("main", "usage read".into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), in_flight.notified())
+    tokio::time::timeout(FLOW_GUARD, in_flight.notified())
         .await
         .expect("a fact is in flight");
     let preparation = session
@@ -1526,7 +1526,7 @@ async fn recovery_reads_a_fixed_committed_prefix_before_publication() {
         let through = timeline.committed();
         timeline.append(input()).unwrap();
         let recovered = tokio::time::timeout(
-            Duration::from_secs(1),
+            FLOW_GUARD,
             timeline_events(&timeline, TimelineQueryScope::Branch, ..=through),
         )
         .await
@@ -1569,7 +1569,7 @@ async fn recovery_reads_a_fixed_committed_prefix_before_publication() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_reload_recovers_the_old_terminal_before_its_publication() {
     for preparation in [false, true] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut publications) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let terminal_committed = Arc::new(tokio::sync::Notify::new());
@@ -1700,7 +1700,7 @@ async fn model_reload_recovers_the_old_terminal_before_its_publication() {
 
 #[tokio::test]
 async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut publications) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let (ended, mut ends) = tokio::sync::mpsc::unbounded_channel();
@@ -1773,7 +1773,10 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
         drop(old_loop);
         let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         release.notify_one();
-        assert!(premature.is_err(), "stop returned before turn/end {end} publication: {premature:?}");
+        assert!(
+            premature.is_err(),
+            "stop returned before turn/end {end} publication: {premature:?}"
+        );
         let returned = stop.await.unwrap().unwrap();
         assert!(returned >= end, "stop returned {returned} before turn/end {end}");
         assert_eq!(chain_events(&session, "main", ..).await.unwrap().iter()
@@ -2154,7 +2157,7 @@ async fn stop_is_dispatched_while_either_context_read_is_waiting() {
             .submit("read then stop".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), store.entered.notified())
+        tokio::time::timeout(FLOW_GUARD, store.entered.notified())
             .await
             .unwrap();
         let stopping = session.clone();
@@ -2164,7 +2167,7 @@ async fn stop_is_dispatched_while_either_context_read_is_waiting() {
                 .await
         });
         let mut dispatch = session.dispatch_watch("main").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             loop {
                 let interrupt = chain_events(&session, "main", ..)
                     .await
@@ -2184,7 +2187,7 @@ async fn stop_is_dispatched_while_either_context_read_is_waiting() {
         .await
         .expect("the cold read must not block stop dispatch");
         store.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), stop)
+        tokio::time::timeout(FLOW_GUARD, stop)
             .await
             .unwrap()
             .unwrap()
@@ -2364,7 +2367,7 @@ async fn concurrent_system_adoptions_include_previous_unpublished_updates() {
             }],
             model: None,
         };
-        let (alpha, beta) = tokio::time::timeout(Duration::from_secs(3), async {
+        let (alpha, beta) = tokio::time::timeout(FLOW_GUARD, async {
             tokio::join!(
                 session.configure(update("alpha"), "main"),
                 session.configure(update("beta"), "main")
@@ -2514,12 +2517,12 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), store.entered.notified())
+        tokio::time::timeout(FLOW_GUARD, store.entered.notified())
             .await
             .unwrap();
         let stopping = session.clone();
         let stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
-        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+        tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
             .await
             .unwrap();
         if session.state("main").unwrap().stopping {
@@ -2534,7 +2537,7 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     }
     let (session, stop) = setup.expect("a Session where the gate held the interrupt from Loop");
     store.release.notify_one();
-    let prepare = tokio::time::timeout(Duration::from_secs(10), async {
+    let prepare = tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
             if let Some(event) = events
@@ -2549,7 +2552,7 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     .await
     .unwrap();
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), stop)
+    tokio::time::timeout(FLOW_GUARD, stop)
         .await
         .unwrap()
         .unwrap()
@@ -2612,7 +2615,7 @@ impl ModelDriver for HeldTextModel {
 /// client always sees it in one of the two (ADR agent-029, decision 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_keeps_committed_output_until_it_is_published() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut publications) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let held = Arc::new(tokio::sync::Notify::new());
@@ -2718,14 +2721,14 @@ async fn a_steer_during_the_context_read_ends_the_request_before_it_is_handed_ov
         .submit("first".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), store.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, store.entered.notified())
         .await
         .unwrap();
     session
         .submit("STEER-MARKER".into(), InputMode::Steer, "main")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+    tokio::time::timeout(FLOW_GUARD, session.idle("main"))
         .await
         .unwrap()
         .unwrap();
@@ -2808,7 +2811,7 @@ async fn a_below_threshold_preparation_reads_no_growing_turn_order() {
         let calls = store.query_kinds.lock().unwrap()[before..].to_vec();
         per_turn.push(calls);
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while store
             .query_kinds
             .lock()
@@ -3565,7 +3568,10 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
         .await
         .unwrap();
     let context = HistoryRenderer::default()
-        .context_in(&restored, "main", reading.through)
+        .context(
+            restored.line_of("main").unwrap().timeline(),
+            reading.through,
+        )
         .await
         .unwrap();
     let rendered = project_context_history(&context).unwrap();
@@ -4122,7 +4128,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .await
                 .unwrap();
             let context = HistoryRenderer::default()
-                .context_in(&session, "main", usage.through)
+                .context(session.line_of("main").unwrap().timeline(), usage.through)
                 .await
                 .unwrap();
             let messages = dim_agent_capabilities::history::context_messages(
@@ -4321,7 +4327,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .await
         .unwrap();
     let context = HistoryRenderer::default()
-        .context_in(&session, "main", usage.through)
+        .context(session.line_of("main").unwrap().timeline(), usage.through)
         .await
         .unwrap();
     let messages = dim_agent_capabilities::history::context_messages(
@@ -5531,7 +5537,7 @@ impl ModelDriver for PreparingAcrossReload {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_only_reload_hands_off_a_running_preparation_at_its_recovery_cut() {
     for window in ["before-cut", "after-cut", "query-failure"] {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             let (publication, mut publications) =
                 tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
             let call_written = Arc::new(tokio::sync::Notify::new());
@@ -5908,7 +5914,7 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
             }),
         )]);
     let view = session.session_service::<ToolSourcesView>().unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         loop {
             if view
                 .get()

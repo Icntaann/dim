@@ -74,7 +74,7 @@ fn home_browsing_and_exit_need_no_session_in_both_tui_modes() {
             terminal.until("Welcome to DIM");
             terminal.write(b"/permissions\r");
             terminal.until("Full access");
-            terminal.write(b"\x1b[27u");
+            terminal.leave_command_bar();
             terminal.write(b"/exit\r");
             terminal.until("Bye!");
             assert!(terminal.wait().success());
@@ -184,7 +184,7 @@ fn home_previews_the_model_without_creating_a_session_and_survives_preview_error
             }
             terminal.write(b"/permissions\r");
             terminal.until("Full access");
-            terminal.write(b"\x1b[27u");
+            terminal.leave_command_bar();
             terminal.write(b"/exit\r");
             terminal.until("Bye!");
             assert!(terminal.wait().success());
@@ -243,7 +243,7 @@ fn bare_effort_at_home_lists_the_preview_models_choices() {
         terminal.write(b"/effort\r");
         terminal.until("Current: high");
         terminal.until("low");
-        terminal.write(b"\x1b[27u");
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -268,7 +268,7 @@ fn bare_effort_at_home_without_a_model_says_what_to_do() {
     terminal.write(b"/effort\r");
     terminal.until("No model to configure");
     terminal.until("choose a model with /models");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2263,7 +2263,7 @@ fn a_first_prompt_that_names_a_command_runs_it() {
     command.args(["tui", "--scrollback", "-p", "/permissions"]);
     let mut terminal = Terminal::launch_tui(command);
     terminal.until("Full access");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     let status = terminal.wait();

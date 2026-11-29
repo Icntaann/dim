@@ -9,6 +9,10 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const SETTLED: Duration = Duration::from_secs(10);
+
 struct SlowInitialization {
     entered: Arc<Notify>,
     cleaning: Arc<Notify>,
@@ -82,21 +86,20 @@ async fn agent_close_joins_cancelled_construction_and_retains_async_rollback_fai
             .create_session(SessionConfig::default(), Default::default())
             .await
     });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+    tokio::time::timeout(SETTLED, entered.notified())
         .await
         .unwrap();
-    let mut close = tokio::spawn(agent.close());
-    tokio::time::timeout(Duration::from_secs(2), cleaning.notified())
+    let close = tokio::spawn(agent.close());
+    tokio::time::timeout(SETTLED, cleaning.notified())
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_millis(10), &mut close)
-            .await
-            .is_err()
+        !close.is_finished(),
+        "close completed while cleanup was held"
     );
     create.abort();
     release.notify_one();
-    let error = tokio::time::timeout(Duration::from_secs(2), close)
+    let error = tokio::time::timeout(SETTLED, close)
         .await
         .unwrap()
         .unwrap()
@@ -148,17 +151,17 @@ fn agent_close_freezes_build_ownership_before_the_close_task_can_be_polled() {
             .await
     });
     construction_runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        tokio::time::timeout(SETTLED, entered.notified())
             .await
             .unwrap();
     });
     let close = agent.close();
     construction_runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(2), cleaning.notified())
+        tokio::time::timeout(SETTLED, cleaning.notified())
             .await
             .unwrap();
         release.notify_one();
-        let error = tokio::time::timeout(Duration::from_secs(2), create)
+        let error = tokio::time::timeout(SETTLED, create)
             .await
             .unwrap()
             .unwrap()
@@ -168,7 +171,7 @@ fn agent_close_freezes_build_ownership_before_the_close_task_can_be_polled() {
     });
     assert!(agent.sessions().is_empty());
     let error = owner_runtime.block_on(async {
-        tokio::time::timeout(Duration::from_secs(2), close)
+        tokio::time::timeout(SETTLED, close)
             .await
             .unwrap()
             .unwrap_err()

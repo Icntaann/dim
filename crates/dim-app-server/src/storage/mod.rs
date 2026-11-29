@@ -43,7 +43,7 @@ pub use sqlite::{
 };
 pub(crate) use sqlite::{ImportUser, ReplaceUser, UserDecision, UserDocument, UserWriteError};
 #[cfg(feature = "testing")]
-pub use sqlite::{set_upgrade_report_delay, take_upgrade_steps};
+pub use sqlite::{assembly_report_interval, set_upgrade_report_delay, take_upgrade_steps};
 pub use text::initialize_session_text_index;
 #[cfg(feature = "testing")]
 pub use timeline::testing as timeline_testing;
@@ -57,7 +57,7 @@ pub fn rebuild_text_index(connection: &rusqlite::Connection) -> dim_agent_runtim
 pub(crate) use timeline::WorktreeCreation;
 pub use timeline::{
     PreparedWorktree, SessionStore, SessionStorePlugin, SqliteTimelineStore, TurnWindow,
-    WorktreeDirectoryRecord, WorktreeUsage,
+    WorktreeDirectoryRecord, WorktreeOrigin, WorktreeUsage,
 };
 
 /// The directory below the database directory where WorkspaceTools keeps each

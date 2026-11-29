@@ -247,11 +247,17 @@ impl ProviderService {
             .is_some_and(|c| c.credential_configured)
             || record.credential_authority == CredentialAuthority::Static;
         let entries = static_entries(&self.bundled, &provider_id, &record);
-        let catalog = static_models_from_entries(&record, available, entries.clone());
+        let catalog = static_models_from_entries(
+            &record,
+            available,
+            entries.clone(),
+            &bundled_chat_unavailable(&self.bundled, &provider_id, &record, None),
+        );
         let models = entries
             .into_iter()
             .zip(catalog)
-            .map(|(model, effective)| {
+            .map(|(mut model, effective)| {
+                model.resolve_service_tier(effective.endpoint);
                 let user = record
                     .user_models
                     .iter()

@@ -12,6 +12,7 @@ mod property_queries;
 
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::history::HistoryRenderer;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
@@ -54,6 +55,9 @@ mod prompt_migration;
 
 #[path = "storage_flow/reclaim.rs"]
 mod reclaim;
+
+#[path = "storage_flow/admission.rs"]
+mod admission;
 
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
@@ -194,6 +198,9 @@ fn queue(
 /// How long a flow waits for the Session fact it asserts on, such as a close,
 /// before it fails instead of hanging.
 const SETTLED: Duration = Duration::from_secs(10);
+/// Bounds a whole flow that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
 /// Waits for `fact` and fails the flow with `what` when it never holds.
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
     tokio::time::timeout(SETTLED, fact)
@@ -413,9 +420,11 @@ const V33_ADDITIONS: &[&str] = &[
 ];
 /// The same tables from v42, whose `worktree_directories` carries the
 /// last-used time; `schema_of` returns the schema a format actually has.
+const SESSION_WORKTREES_V45: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
+const SESSION_WORKTREES_V55: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, source_cwd TEXT, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
 const V33_ADDITIONS_V45: &[&str] = &[
     "CREATE TABLE worktree_directories (repository TEXT NOT NULL, root TEXT NOT NULL, last_used_at_ms INTEGER, PRIMARY KEY (repository, root))",
-    "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
+    SESSION_WORKTREES_V45,
     "CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id)",
 ];
 const V35_ADDITIONS: &[&str] = &[
@@ -477,7 +486,47 @@ const V52_ADDITIONS: &[&str] = &[
     "CREATE TABLE provider_name_keys (provider_id TEXT NOT NULL, key TEXT NOT NULL, model_id TEXT NOT NULL, PRIMARY KEY(provider_id,key,model_id), FOREIGN KEY(provider_id,model_id) REFERENCES provider_names(provider_id,model_id) ON DELETE CASCADE)",
 ];
 
+const V56_ADDITIONS: &[&str] = &[
+    "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
+];
+
+/// Takes a live store back to before v55: the worktree table without the
+/// recorded source and without the index over it.
+fn drop_v55(connection: &Connection) {
+    let has_source = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('session_worktrees') WHERE name='source_cwd'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some();
+    if !has_source {
+        return;
+    }
+    connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
+             DROP TABLE session_worktrees;
+             {SESSION_WORKTREES_V45};
+             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
+             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
+             DROP TABLE worktrees_before_v55;
+             PRAGMA foreign_keys=ON;"
+        ))
+        .unwrap();
+}
+
+/// Removes the provider tables v51 added, the worktree source v55 added and
+/// the workspace index v56 added; fixtures that take a live store back to an
+/// earlier format call this.
 fn drop_v51(connection: &Connection) {
+    drop_v55(connection);
+    connection
+        .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
+        .unwrap();
     for table in [
         "provider_model_state",
         "provider_name_keys",
@@ -571,6 +620,8 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V40_ADDITIONS.iter().filter(|_| version >= 40))
         .chain(V51_ADDITIONS.iter().filter(|_| version == 51))
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
+        .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
+        .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -618,6 +669,13 @@ fn schema_of(version: u32) -> Vec<String> {
                 sql
             } else {
                 sql.replace(AGENT_SESSIONS_V30, AGENT_SESSIONS_V42)
+            }
+        })
+        .map(|sql| {
+            if version >= 55 && sql == SESSION_WORKTREES_V45 {
+                SESSION_WORKTREES_V55.to_owned()
+            } else {
+                sql
             }
         })
         .collect();
@@ -686,7 +744,8 @@ fn schema(connection: &Connection) -> Vec<String> {
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
              AND name NOT IN ('timeline_history_anchors', 'timeline_events_by_kind', \
-                              'timeline_policy_turns')
+                              'timeline_policy_turns', 'agent_sessions_session_id_nocase', \
+                              'agent_sessions_session_id_non_ascii_word')
              AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow' AND name LIKE 'timeline_text_fts_%')",
         )
         .unwrap()
@@ -697,6 +756,16 @@ fn schema(connection: &Connection) -> Vec<String> {
     statements.sort();
     statements
 }
+/// Whether the store holds the named index.
+fn indexed(connection: &Connection, name: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
 /// Every row of `table`, rendered and sorted.
 fn rows(connection: &Connection, table: &str) -> Vec<String> {
     let projection = match table {
@@ -706,6 +775,9 @@ fn rows(connection: &Connection, table: &str) -> Vec<String> {
         // v45 adds the nullable last-used time; the identity rows are the
         // facts these upgrade tests compare.
         "worktree_directories" => "repository, root",
+        // v55 adds the nullable source workspace; the association facts these
+        // upgrade tests compare are the Session, directory and subtree.
+        "session_worktrees" => "session_id, repository, root, subtree",
         _ => "*",
     };
     let mut query = connection
@@ -5895,7 +5967,7 @@ async fn readers_open_on_demand_and_only_one_stays_idle() {
         std::fs::rename(&moved, &database.0).unwrap();
         assert!(store.session_config("missing").await.unwrap().is_none());
         store.close().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), db.close())
+        tokio::time::timeout(SETTLED, db.close())
             .await
             .expect("a failed reader open must not prevent shutdown")
             .unwrap();
@@ -5939,7 +6011,8 @@ async fn concurrent_and_cancelled_close_waits_for_the_same_durable_round() {
     assert!(
         tokio::time::timeout(Duration::from_millis(10), close.as_mut())
             .await
-            .is_err()
+            .is_err(),
+        "close answered while the durable round was held"
     );
     store.release_session("session").await.unwrap();
     transaction.commit().unwrap();
@@ -6951,7 +7024,7 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_read_failure_preserves_the_record_and_other_session_progress() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let database = Database::new();
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
@@ -7810,7 +7883,8 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
             .iter()
             .map(|branch| (branch.info.id.as_str(), branch.sequence))
             .collect::<Vec<_>>(),
-        [("child", 0), ("main", 5)]
+        [("child", 0), ("main", 5)],
+        "every copied line keeps its directory"
     );
     assert_eq!(
         store
@@ -8522,6 +8596,11 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
     upgrades_in_place_once(&database, connection, 41).await;
     let connection = Connection::open(&database.0).unwrap();
     for (name, sql) in &referencing {
+        let expected = if name == "session_worktrees" {
+            SESSION_WORKTREES_V55
+        } else {
+            sql.as_str()
+        };
         assert_eq!(
             connection
                 .query_row(
@@ -8530,7 +8609,7 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
                     |row| { row.get::<_, String>(0) }
                 )
                 .unwrap(),
-            *sql,
+            expected,
             "the rebuild leaves the referencing table {name} as it was"
         );
     }
@@ -8543,7 +8622,14 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(indexed, ["agent_sessions_by_leader"]);
+    assert_eq!(
+        indexed,
+        [
+            "agent_sessions_by_leader",
+            "agent_sessions_session_id_nocase",
+            "agent_sessions_session_id_non_ascii_word"
+        ]
+    );
     for (session, expected) in [("s1", "client"), ("member", "internal")] {
         let origin: String = connection
             .query_row(
@@ -9056,15 +9142,6 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
-    let indexed = |connection: &Connection, name: &str| -> bool {
-        connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
-                [name],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
     assert!(indexed(&connection, "timeline_history_anchors"));
     assert!(indexed(&connection, "timeline_policy_turns"));
     assert!(indexed(&connection, "timeline_events_by_kind"));
@@ -10179,9 +10256,10 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
     db.close().await.unwrap();
 }
 
-/// A `FORMAT` 52 store is migrated in place by the marker-only step, so this
-/// daemon opens it and rewrites only the marker; an older daemon refuses the
-/// store a newer one wrote, which is what the bump is for (design §15, §20.28).
+/// A `FORMAT` 52 store is migrated in place by the v53 marker step and the
+/// v55 index step, so this daemon opens it and rewrites no business row; an
+/// older daemon refuses the store a newer one wrote, which is what each bump
+/// is for (design §15, §20.28).
 #[tokio::test]
 async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let database = Database::new();
@@ -10217,6 +10295,249 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     drop(connection);
     let future = STORE_FORMAT + 1;
     let newer = Database::new();
+    Connection::open(&newer.0)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    assert!(
+        SqliteStorage::open(newer.0.clone()).is_err(),
+        "a store a newer daemon wrote is refused"
+    );
+}
+
+/// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
+/// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
+/// business row moves (design §15, §20.28).
+#[tokio::test]
+async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(53);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (53)", [])
+        .unwrap();
+    assert_eq!(marker(&connection), [53]);
+    let catalog = rows(&connection, "session_catalog");
+    let branches = rows(&connection, "timeline_branches");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(53), "the marker step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(
+        (
+            rows(&connection, "session_catalog"),
+            rows(&connection, "timeline_branches")
+        ),
+        (catalog, branches),
+        "a marker-only step rewrites no business row"
+    );
+    drop(connection);
+}
+
+/// Asserts the requested-workspace aggregate reaches `session_catalog`
+/// through the workspace index as a search, not a scan.
+fn assert_workspace_index_plan(connection: &Connection) {
+    let plan: Vec<String> = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
+             SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
+             SUM(CASE WHEN s.origin!='acp' THEN 1 ELSE 0 END) AS non_acp_session_count, \
+             MIN(s.created_at_ms) AS created_at, MAX(c.updated_at_ms) AS latest_updated_at \
+             FROM session_catalog c INDEXED BY session_catalog_by_workspace \
+             CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+             CROSS JOIN session_owners o ON o.session_id=c.session_id \
+             WHERE o.protocol_version<=3 \
+             AND o.agent_id IN (SELECT value FROM json_each('[\"agent\"]')) \
+             AND s.origin!='internal' \
+             AND c.session_id NOT IN (SELECT value FROM json_each('[]')) \
+             AND (json_valid(s.config) AND json_type(s.config,'$.model.providerId')='text' \
+                  AND json_type(s.config,'$.model.modelId')='text') \
+             AND c.cwd IN (SELECT value FROM json_each('[\"/workspace/kept\",\"/workspace/missing\"]')) \
+             GROUP BY c.cwd) ORDER BY latest_updated_at DESC, cwd LIMIT 51",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.contains("SEARCH")
+            && step.contains("session_catalog_by_workspace")
+            && step.contains("(cwd=?")),
+        "a requested-workspace read searches the workspace index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.trim_start().starts_with("SCAN")
+            && step.contains("session_catalog_by_workspace")),
+        "the read reaches the catalog by workspace search, not a scan: {plan:?}"
+    );
+}
+
+/// #2245: a store written by main's v55 (the #1956 worktree source) opens at
+/// this format and gains the workspace catalog index in place. Sessions,
+/// settings, catalog data and both recorded and unknown worktree origins are
+/// preserved; the index is available and the aggregate searches it.
+#[tokio::test]
+async fn a_format_55_store_gains_the_workspace_index_in_place() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(55);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (55)", [])
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms) VALUES ('catalog-v55', '{}', 1);
+             INSERT INTO session_catalog VALUES ('catalog-v55', 7, 'kept', '/workspace/kept');
+             INSERT INTO settings_documents (source, version, document, imported_revision) VALUES ('user/kept', 3, '{\"kept\":true}', 'r3');
+             INSERT INTO worktree_directories (repository, root, last_used_at_ms) VALUES ('/source/.git', '/worktrees/kept', 5);
+             INSERT INTO session_worktrees (session_id, repository, root, subtree, source_cwd) VALUES ('catalog-v55', '/source/.git', '/worktrees/kept', '/worktrees/kept', '/source');
+             INSERT INTO worktree_directories (repository, root, last_used_at_ms) VALUES ('/source/.git', '/worktrees/unknown', 6);
+             INSERT INTO session_worktrees (session_id, repository, root, subtree, source_cwd) VALUES ('catalog-v55', '/source/.git', '/worktrees/unknown', '/worktrees/unknown', NULL);",
+        )
+        .unwrap();
+    assert_eq!(marker(&connection), [55]);
+    assert!(
+        !indexed(&connection, "session_catalog_by_workspace"),
+        "a main-v55 store predates the workspace index"
+    );
+    let catalog = rows(&connection, "session_catalog");
+    let settings = rows(&connection, "settings_documents");
+    let worktrees = rows(&connection, "session_worktrees");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(55), "the index step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(rows(&connection, "session_catalog"), catalog);
+    assert_eq!(rows(&connection, "settings_documents"), settings);
+    assert_eq!(
+        rows(&connection, "session_worktrees"),
+        worktrees,
+        "recorded and unknown worktree origins keep their values"
+    );
+    let source = |root: &str| -> Option<String> {
+        connection
+            .query_row(
+                "SELECT source_cwd FROM session_worktrees WHERE root=?1",
+                [root],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(source("/worktrees/kept").as_deref(), Some("/source"));
+    assert_eq!(
+        source("/worktrees/unknown"),
+        None,
+        "an unknown historical source stays NULL"
+    );
+    assert!(
+        indexed(&connection, "session_worktrees_origins"),
+        "the worktree-source index survives the step"
+    );
+    assert!(
+        indexed(&connection, "session_catalog_by_workspace"),
+        "the opened store makes the workspace index available"
+    );
+    assert_workspace_index_plan(&connection);
+    drop(connection);
+}
+
+/// #2245: a v54 store passes through main's v55 step and this format's index
+/// step and arrives at the same schema; its rows are preserved and the
+/// worktree source stays NULL where the old row had none.
+#[tokio::test]
+async fn a_format_54_store_reaches_the_same_schema_as_v55() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(54);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (54)", [])
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms) VALUES ('catalog-v54', '{}', 1);
+             INSERT INTO session_catalog VALUES ('catalog-v54', 7, 'kept', '/workspace/kept');
+             INSERT INTO worktree_directories (repository, root, last_used_at_ms) VALUES ('/source/.git', '/worktrees/kept', 5);
+             INSERT INTO session_worktrees (session_id, repository, root, subtree) VALUES ('catalog-v54', '/source/.git', '/worktrees/kept', '/worktrees/kept');",
+        )
+        .unwrap();
+    assert_eq!(marker(&connection), [54]);
+    let catalog = rows(&connection, "session_catalog");
+    let worktrees = rows(&connection, "session_worktrees");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(54), "both steps ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(
+        schema(&connection),
+        schema_of(STORE_FORMAT),
+        "v54 and v55 stores reach the same schema"
+    );
+    assert_eq!(rows(&connection, "session_catalog"), catalog);
+    assert_eq!(
+        rows(&connection, "session_worktrees"),
+        worktrees,
+        "the old row is preserved"
+    );
+    let source: Option<String> = connection
+        .query_row(
+            "SELECT source_cwd FROM session_worktrees WHERE session_id='catalog-v54'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(source, None, "the upgraded row has no recorded source");
+    assert!(
+        indexed(&connection, "session_catalog_by_workspace"),
+        "the opened store makes the workspace index available"
+    );
+    assert_workspace_index_plan(&connection);
+    drop(connection);
+}
+
+/// A v53 daemon must not read the store a v54 one wrote (#2235 PR 1b): the
+/// v54 rows' `auto_compact_window_explicit` fields fail its strict decode,
+/// so the marker boundary — a store whose format is beyond the daemon's —
+/// is what keeps the admission refusal ahead of the first business read.
+#[tokio::test]
+async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
+    // The refusal contract is the daemon's compile-time format boundary: a
+    // store whose marker is beyond it is refused without a business row
+    // being touched. The v54 boundary this daemon opens at is
+    // `STORE_FORMAT`; one beyond it stands for what a v53 daemon sees when
+    // it meets v54 rows.
+    let newer = Database::new();
+    let future = STORE_FORMAT + 1;
     Connection::open(&newer.0)
         .unwrap()
         .execute_batch(&format!(

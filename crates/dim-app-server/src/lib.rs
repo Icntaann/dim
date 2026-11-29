@@ -5,6 +5,7 @@ pub mod cli;
 pub mod codex_oauth;
 pub mod collaboration;
 mod collaboration_model_policy;
+pub mod compaction_settings;
 mod connection;
 mod control;
 mod exec_shell_settings;
@@ -82,6 +83,14 @@ pub struct ServerConfig {
     pub pipe_name: Option<String>,
     pub websocket_address: Option<SocketAddr>,
     pub database_path: Option<PathBuf>,
+    /// The root Session output directories join under, when it is not
+    /// `<database directory>/command-output` (session files §3.1): a host
+    /// whose command-output layout moves away from the database — the CLI's
+    /// split home, the xtask harness — names it here so the Session-id
+    /// admission compares resolved output directories against the root the
+    /// writing side actually uses (#2204). Rust-internal: it stays out of
+    /// every serialized configuration and protocol surface.
+    pub output_root: Option<PathBuf>,
     pub target_home: Option<PathBuf>,
     pub product_home: Option<PathBuf>,
     /// The user home the process reports, `$HOME` by default. A host that
@@ -98,6 +107,11 @@ pub struct ServerConfig {
     /// as `session.tool_mode.<mode>`.
     pub tool_modes: Vec<dim_agent_types::ToolMode>,
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
+    /// The late binding between the process's model stacks, wired while the
+    /// host builds them, and the compaction port the `compaction` settings
+    /// row publishes (#2235 PR 1b). A process serving no compaction-reading
+    /// model stack leaves the cell empty and its resolutions are unchanged.
+    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
     /// The override `DIM_USER_AGENT` names, read and validated once by the
     /// process that hosts models and passed to this Server's Aimux part.
     /// `None` leaves dim's built-in User-Agent, subject to the `provider`
@@ -147,6 +161,7 @@ impl Default for ServerConfig {
             pipe_name: None,
             websocket_address: Some(([127, 0, 0, 1], 0).into()),
             database_path: None,
+            output_root: None,
             target_home: None,
             product_home: None,
             platform_home: None,
@@ -156,6 +171,7 @@ impl Default for ServerConfig {
             session_execution: true,
             tool_modes: vec![],
             model_catalog: None,
+            compaction_settings: Default::default(),
             user_agent: None,
             file_roots: vec![],
             session_defaults: SessionConfig::default(),
@@ -363,15 +379,6 @@ impl RunningServer {
     ) {
         dim_agent_capabilities::session_broadcast::notify(&self.root, session_id, notice);
     }
-    /// The `sessions.idle` admission signal of the current Agents
-    /// generation, notified once a call is waiting on its branch. Feature
-    /// `testing` only.
-    #[cfg(feature = "testing")]
-    pub fn idle_admitted(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.root
-            .get::<AgentIndex>()
-            .map(|index| index.idle_admitted())
-    }
     /// Holds the next unregistered worktree removal after its content check,
     /// so a test can create a Session before the store's final check. Feature
     /// `testing` only.
@@ -420,6 +427,15 @@ impl RunningServer {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_rollback())
+    }
+    /// Holds the next catalog enrichment before it reads the managed worktree
+    /// root, so a test can cancel the read while that lookup is pending.
+    /// Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_source(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_source())
     }
     /// Holds the next subscription's `follow` task open until `release`, so a
     /// test can keep an attach or detach in flight at a known point. Feature
@@ -955,14 +971,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let (Some(path), Some(files_root)) = (&config.database_path, session_files_root) {
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
+        let output_root = config.output_root.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |_| {
-                Ok(Box::new(match &assembly_progress {
-                    Some(assembly_progress) => storage::SqliteStoragePlugin::new(path.clone())
-                        .with_assembly_progress(assembly_progress.clone()),
+                let plugin = match &output_root {
+                    Some(output_root) => storage::SqliteStoragePlugin::new(path.clone())
+                        .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
+                };
+                Ok(Box::new(match &assembly_progress {
+                    Some(assembly_progress) => {
+                        plugin.with_assembly_progress(assembly_progress.clone())
+                    }
+                    None => plugin,
                 }))
             },
         )?);
@@ -1156,6 +1179,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
             ))
         })?);
+        {
+            let cell = config.compaction_settings.clone();
+            rows.push(register_part(
+                &mut builtins,
+                builder.catalog(),
+                move |names| {
+                    Ok(Box::new(
+                        compaction_settings::CompactionSettingsPlugin::new(names, cell.clone())?,
+                    ))
+                },
+            )?);
+        }
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);

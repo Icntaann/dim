@@ -337,7 +337,14 @@ impl Job {
         if let Some(reason) = &self.disabled_reason
             && (!matches!(
                 reason.code.as_str(),
-                "session_closed" | "branch_missing" | "branch_ended"
+                "session_closed"
+                    | "branch_missing"
+                    | "branch_ended"
+                    | "no_session"
+                    | "no_line"
+                    | "Closed"
+                    | "UnknownBranch"
+                    | "BranchEnded"
             ) || canonical_instant(&reason.at).is_none())
         {
             return Err(SettingsError::Invalid(
@@ -353,7 +360,8 @@ impl Job {
     }
 
     /// The job as an owner reports it (A.1, A.3): the normalised record
-    /// shape with its target, and none of the legacy fields.
+    /// shape with its target, its derived schedule text, and none of the
+    /// legacy fields.
     pub fn reported(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,
@@ -366,6 +374,7 @@ impl Job {
             "enabled_at": self.enabled_at,
             "revision": self.revision,
             "created_by": self.created_by,
+            "schedule_text": self.schedule.canonical_text(),
         })
     }
 
@@ -431,6 +440,28 @@ impl Job {
 }
 
 impl Schedule {
+    /// The canonical display text reported beside the structured schedule
+    /// (A.1): fixed English, derived, never stored. A cron expression's
+    /// whitespace-separated fields are joined with single spaces, so the
+    /// documented one-line text cannot inherit a control character from the
+    /// stored expression.
+    fn canonical_text(&self) -> String {
+        match self {
+            Self::Cron(CronSchedule { cron, tz }) => {
+                let fields = cron.split_whitespace().collect::<Vec<_>>().join(" ");
+                match tz {
+                    Some(zone) => format!("cron {fields} in {zone}"),
+                    None => format!("cron {fields}"),
+                }
+            }
+            Self::Every(EverySchedule { every_minutes: 1 }) => "every 1 minute".to_owned(),
+            Self::Every(EverySchedule { every_minutes }) => {
+                format!("every {every_minutes} minutes")
+            }
+            Self::At(at) => format!("at {}", dim_agent_capabilities::timestamp::format(at.at)),
+        }
+    }
+
     fn validate(&self) -> Result<(), SettingsError> {
         match self {
             Self::Cron(cron) => cron_for(cron).map(|_| ()).map_err(SettingsError::Invalid),

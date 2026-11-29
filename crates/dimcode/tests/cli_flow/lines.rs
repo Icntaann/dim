@@ -199,7 +199,7 @@ fn tui_lines_panel_marks_the_default_branch_and_p_moves_it() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("⑂ main ▸ line-1 work");
     terminal.write(b"hello\r");
     home.kill(&terminal);
@@ -655,7 +655,7 @@ fn tui_p_shows_the_moved_lines_own_model_permission_and_usage() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("⑂ main ▸ line-1 work");
     terminal.until_anywhere("test / replacement · high");
     terminal.until_anywhere("⏵⏵ Full access");
@@ -757,7 +757,7 @@ fn tui_a_line_without_a_readable_configuration_carries_no_model_and_the_root_res
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         move_seen.recv_timeout(PATIENCE).unwrap();
-        terminal.write(b"\x1b");
+        terminal.leave_command_bar();
         terminal.until("line window");
         terminal.write(b"probe");
         terminal.until("probe");
@@ -1025,7 +1025,7 @@ fn tui_continuing_on_a_line_without_a_configuration_read_reports_it_once() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("line window");
     terminal.write(b"probe");
     terminal.until("probe");
@@ -1247,7 +1247,7 @@ fn tui_a_moved_line_with_a_refused_policy_read_shows_no_outgoing_preset() {
     move_seen.recv_timeout(PATIENCE).unwrap();
     // The panel keeps its selection across the move; Esc returns the keyboard
     // to the composer.
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("permission: unavailable");
     // A keystroke repaints every row from the state the failed read left.
     terminal.write(b"probe");
@@ -1389,7 +1389,7 @@ fn tui_send_now_keeps_its_draft_when_a_queued_move_reaches_the_centre_first() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel can close before the move replies: Esc returns the keys to
         // the composer while the move is still in flight.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"carry on");
         terminal.until("carry on");
         terminal.write(b"\x1b[13;5u");
@@ -1522,7 +1522,7 @@ fn tui_a_draft_typed_before_a_queued_move_does_not_go_to_the_new_centre() {
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         moved.recv_timeout(PATIENCE).unwrap();
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"hello");
         terminal.until("hello");
         terminal.write(b"\r");
@@ -1630,8 +1630,11 @@ fn tui_resuming_into_a_refused_policy_read_shows_no_outgoing_preset() {
         !panel.contains("(*)"),
         "the panel marks no outgoing preset as current: {panel}"
     );
-    terminal.write(b"\x1b[27u");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
     terminal.write(b"/settings\r");
+    for _ in 0..13 {
+        terminal.raw(b"\x1b[B");
+    }
     terminal.until_row("Permission", "Unavailable");
     home.kill(&terminal);
     terminal.wait();
@@ -1733,7 +1736,7 @@ fn tui_compact_typed_before_a_queued_move_compacts_nothing() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel closes while the move is still in flight, so the command
         // is typed and submitted before the centre changes.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/compact");
         terminal.until("/compact");
         terminal.write(b"\r");
@@ -1844,7 +1847,7 @@ fn tui_usage_typed_before_a_queued_move_reads_no_new_centre() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel closes while the move is still in flight, so the command
         // is typed and submitted before the centre changes.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/usage");
         terminal.until("/usage");
         terminal.write(b"\r");
@@ -1954,7 +1957,7 @@ fn tui_earlier_typed_before_a_queued_move_loads_no_new_centre() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel closes while the move is still in flight, so the command
         // is typed and submitted before the centre changes.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/earlier");
         terminal.until("/earlier");
         terminal.write(b"\r");
@@ -2066,7 +2069,8 @@ fn tui_a_permission_change_typed_before_a_queued_move_changes_nothing() {
     moved.recv_timeout(PATIENCE).unwrap();
     // The panel closes before the move replies, so the keys that follow act on
     // the view that still shows the outgoing default line.
-    terminal.write(b"\x1b[27u");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    thread::sleep(Duration::from_millis(200));
     terminal.write(b"\x1b[Z");
     release_move.send(()).unwrap();
     terminal.until("The session or line moved before the permission change ran");

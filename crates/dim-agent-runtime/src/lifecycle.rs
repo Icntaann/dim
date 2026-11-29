@@ -4,7 +4,7 @@ use std::{
     future::Future,
     panic::AssertUnwindSafe,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -59,23 +59,49 @@ impl<T: Clone + Send + Sync + 'static> CloseOnce<T> {
 pub const CAPABILITY_RELOADING: &str = "capability reloading";
 
 #[derive(Clone, Default)]
-pub struct FaultReporter(Arc<watch::Sender<Option<AgentError>>>);
+pub struct FaultReporter(Arc<Faults>);
+/// The fault this reporter holds. `report` takes `current` and then the
+/// channel's lock to publish the same value; no path takes them in the other
+/// order while holding a read of the channel.
+#[derive(Default)]
+struct Faults {
+    current: Mutex<Option<AgentError>>,
+    changed: watch::Sender<Option<AgentError>>,
+}
 impl FaultReporter {
     pub fn report(&self, error: AgentError) {
-        self.0.send_modify(|v| {
-            if v.is_none()
-                || matches!(&error, AgentError::Storage(_))
-                    && !matches!(v, Some(AgentError::Storage(_)))
-            {
-                *v = Some(error)
+        let mut current = self.0.current.lock().unwrap();
+        let taken = match &*current {
+            None => true,
+            Some(held) => {
+                matches!(&error, AgentError::Storage(_)) && !matches!(held, AgentError::Storage(_))
             }
-        });
+        };
+        if !taken {
+            return;
+        }
+        *current = Some(error);
+        self.0.changed.send_replace(current.clone());
     }
     pub fn watch(&self) -> watch::Receiver<Option<AgentError>> {
-        self.0.subscribe()
+        self.0.changed.subscribe()
     }
     pub fn failure(&self) -> Option<AgentError> {
-        self.0.borrow().clone()
+        self.0.current.lock().unwrap().clone()
+    }
+    /// Holds what this reporter records, so a report either completed before
+    /// this returns or waits for the guard to drop. A publication decision
+    /// reads the fault and publishes under the guard: a report ordered before
+    /// the decision is a startup failure, one ordered after it is a fault of
+    /// the published Session (#1955).
+    pub(crate) fn hold(&self) -> HeldFaults<'_> {
+        HeldFaults(self.0.current.lock().unwrap())
+    }
+}
+pub(crate) struct HeldFaults<'a>(MutexGuard<'a, Option<AgentError>>);
+impl HeldFaults<'_> {
+    pub(crate) fn failure(&self) -> Option<&AgentError> {
+        self.0.as_ref()
     }
 }
 
@@ -87,4 +113,54 @@ pub(crate) async fn guarded<T>(
         .catch_unwind()
         .await
         .unwrap_or_else(|_| Err(AgentError::fault(component, "operation panicked")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::mpsc, thread, time::Duration};
+
+    /// A report that has not landed when the decision starts waits for it: the
+    /// decision reads no fault and publishes, and the report is ordered after
+    /// it, as a fault of the published Session (#1955).
+    #[test]
+    fn a_report_waits_for_the_decision_that_reads_the_faults() {
+        let faults = FaultReporter::default();
+        let held = faults.hold();
+        assert!(held.failure().is_none());
+        let changed = faults.watch();
+        let (started, arriving) = mpsc::channel();
+        let reporter = faults.clone();
+        let report = thread::spawn(move || {
+            started.send(()).unwrap();
+            reporter.report(AgentError::fault("probe", "reported during the decision"));
+        });
+        arriving.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            changed.borrow().is_none(),
+            "a report landed while the decision held the faults"
+        );
+        drop(held);
+        report.join().unwrap();
+        assert!(matches!(faults.failure(), Some(AgentError::Fault { .. })));
+    }
+
+    /// A report ordered before the decision is what the decision reads, with
+    /// the reporter's precedence kept.
+    #[test]
+    fn the_decision_reads_a_report_that_completed_first() {
+        let faults = FaultReporter::default();
+        faults.report(AgentError::fault("probe", "first"));
+        faults.report(AgentError::Storage("store failed".into()));
+        assert!(matches!(
+            faults.hold().failure(),
+            Some(AgentError::Storage(_))
+        ));
+        faults.report(AgentError::fault("probe", "later"));
+        assert!(
+            matches!(faults.hold().failure(), Some(AgentError::Storage(_))),
+            "the storage fault stays the winner"
+        );
+    }
 }

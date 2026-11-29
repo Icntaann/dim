@@ -1,5 +1,6 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +52,13 @@ pub struct ModelStartup {
     pub connection: Option<StartupConnectionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_window: Option<u64>,
+    /// The startup window was adopted from an explicit `--autocompact auto`:
+    /// it holds no value, yet it is a deliberate choice a persisted
+    /// compaction setting may not override (#2235 PR 1b). False for explicit
+    /// token and percentage values, which `auto_compact_window` already
+    /// carries, so their serialization stays unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_compact_window_explicit: bool,
 }
 
 /// The adopted capabilities of a model: an exact value a Session carries and
@@ -246,6 +254,46 @@ pub struct ModelServiceTier {
     pub default: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+}
+
+impl ModelServiceTier {
+    /// A declaration that offers nothing: no tiers, and no default.
+    pub fn unavailable() -> Self {
+        Self {
+            supported: false,
+            default: None,
+            options: Vec::new(),
+        }
+    }
+
+    /// The capability this declaration states: `supported` means a usable set.
+    /// An option is a tier name, so surrounding space is dropped and an empty
+    /// one is no tier; a declaration left with none is unavailable. A default
+    /// the options do not offer is dropped, because it names no tier the model
+    /// offers and another value would be a choice nobody declared, and a
+    /// declaration that names no default keeps none.
+    pub fn usable(self) -> Self {
+        let Self {
+            supported,
+            default,
+            options,
+        } = self;
+        let mut seen = HashSet::new();
+        let options: Vec<String> = options
+            .into_iter()
+            .map(|option| option.trim().to_owned())
+            .filter(|option| !option.is_empty() && seen.insert(option.clone()))
+            .collect();
+        if !supported || options.is_empty() {
+            return Self::unavailable();
+        }
+        let default = default.map(|default| default.trim().to_owned());
+        Self {
+            supported: true,
+            default: default.filter(|default| options.contains(default)),
+            options,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

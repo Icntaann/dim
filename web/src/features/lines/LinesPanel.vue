@@ -122,8 +122,12 @@ function onKeydown(event: KeyboardEvent): void {
 
     <div class="lines-body">
       <div v-if="!view || view.status === 'loading'" class="lines-loading" role="status">{{ t("common.loading") }}</div>
-      <LinesTree v-else-if="active === undefined" :session-id="sessionId" />
-      <LineConversation v-else :key="active" :session-id="sessionId" :branch-id="active" />
+      <template v-else>
+        <KeepAlive>
+          <LineConversation v-if="active !== undefined" :key="active" :session-id="sessionId" :branch-id="active" />
+        </KeepAlive>
+        <LinesTree v-if="active === undefined" :session-id="sessionId" />
+      </template>
     </div>
   </div>
 </template>

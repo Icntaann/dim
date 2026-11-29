@@ -1037,14 +1037,6 @@ async fn an_appended_note_before_the_evaluated_pause_returns_the_conclusion_to_i
     );
     writer.release();
 
-    let recorded = tokio::time::timeout(Duration::from_millis(750), pause.arrived())
-        .await
-        .is_ok();
-    assert!(
-        !recorded,
-        "the Append at {} takes the limit pause back, but the record at {conclusion} reached its append",
-        note.sequence
-    );
     let continuation = env
         .wait_for(
             "main",
@@ -1053,6 +1045,11 @@ async fn an_appended_note_before_the_evaluated_pause_returns_the_conclusion_to_i
             ),
         )
         .await;
+    assert!(
+        pause.taken().is_none(),
+        "the Append at {} takes the limit pause back, but the record at {conclusion} reached its append",
+        note.sequence
+    );
     assert_eq!(
         continuation.text,
         texts::evaluated_continuation("main", 1, Some(1), 0, evaluation, evaluation),

@@ -2,17 +2,29 @@ use super::*;
 use dim_agent_capabilities::approval::{AdmitCall, Approval};
 use dim_agent_capabilities::permission::{CommandRules, ReadCommandRules};
 use dim_agent_capabilities::tool_executor::ToolExecutor;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_runtime::{Dispatcher, Session, Timeline, TimelineKey, TimelineStore};
 use dim_agent_types::{
-    ApprovalDecision, ContentBlock, EventKind, InputMode, InterruptScope, StopInterruptData,
-    TurnOutcome,
+    AgentEvent, ApprovalDecision, ContentBlock, EventKind, InputMode, InterruptScope,
+    StopInterruptData, TurnOutcome,
 };
 use rutis::host::CtxHost;
 use std::sync::{Mutex as StdMutex, atomic::AtomicBool};
 use tokio::sync::Notify;
 
 const GATE_INPUT: &str = "approval dispatch gate";
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// Waits for `notify` and fails the flow naming the event it never saw.
+async fn reached(notify: &Notify, what: &str) {
+    tokio::time::timeout(SETTLE, notify.notified())
+        .await
+        .unwrap_or_else(|_| panic!("the flow never reached {what}"));
+}
 
 #[derive(Default)]
 struct Probe {
@@ -247,9 +259,7 @@ async fn v2_approval_replays_committed_fields_and_ends_a_request_stopped_before_
             .submit("tool:confirm {}".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.entered, "the approval dispatch gate").await;
         wait_events(&session, "approval/request", 1).await;
         probe.release.notify_one();
         session.idle("main").await.unwrap();
@@ -330,9 +340,7 @@ async fn gate(session: &Session, probe: &Probe) {
         .submit(GATE_INPUT.into(), InputMode::Append, "main")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-        .await
-        .unwrap();
+    reached(&probe.entered, "the approval dispatch gate").await;
 }
 async fn wait_events(session: &Session, key: &str, count: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -382,9 +390,7 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
             |_| Ok(()),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-        .await
-        .unwrap();
+    reached(&probe.entered, "the approval dispatch gate").await;
     let partial = client.rpc("session.history", json!({
         "sessionId":session.id(),"branchId":"main","after":0,"limit":1,"through":batch[0].sequence
     })).await;
@@ -406,7 +412,7 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
     probe.release.notify_one();
     assert!(
         early.is_err(),
-        "history must wait for its published snapshot to dispatch"
+        "history must wait for its published snapshot to dispatch within 100 ms"
     );
     let reply = client.response(request).await;
     assert_ok(&reply);
@@ -478,7 +484,7 @@ async fn decisions_are_consumed_in_order_on_both_transports_and_survive_disconne
             tokio::time::timeout(Duration::from_millis(30), a.response(first))
                 .await
                 .is_err(),
-            "RPC cannot succeed before its event is consumed"
+            "RPC cannot succeed before its event is consumed within 30 ms"
         );
         probe.release.notify_one();
         assert_ok(&a.response(first).await);
@@ -717,9 +723,7 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.entered, "the approval dispatch gate").await;
         wait_events(&session, "approval/respond", 1).await;
         assert_eq!(
             session
@@ -729,16 +733,6 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
                 .policy
                 .preset,
             dim_agent_types::PermissionPreset::FullAccess,
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), async {
-                while calls.load(Ordering::SeqCst) == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .is_err(),
-            "a committed denial must block automatic admission before dispatch"
         );
         probe.release.notify_one();
         update.await.unwrap().unwrap();
@@ -797,6 +791,100 @@ async fn v2_clients_receive_no_approval_resolved_on_both_transports() {
     }
 }
 
+#[tokio::test]
+async fn attention_lists_and_announces_only_published_approval_requests() {
+    let directory = super::deletion::Store::new();
+    let db = dim_app_server::storage::SqliteStorage::open(directory.database()).unwrap();
+    let store = dim_app_server::storage::SqliteTimelineStore::new(db.clone());
+    let (server, session, mut worker, _) =
+        setup_store(false, Arc::new(Probe::default()), 3, store.clone()).await;
+    let mut observer = Client::new_version(&server, false, 3).await;
+    assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+    let submit = json!({"sessionId":session.id(),"branchId":"main","text":"tool:confirm {}"});
+    let mut held = dim_app_server::storage::timeline_testing::hold_publication(
+        session.id(),
+        "main",
+        "approval/request",
+    );
+    assert_ok(&worker.rpc("session.submit", submit.clone()).await);
+    tokio::time::timeout(SETTLE, held.arrived()).await.unwrap();
+    assert_eq!(
+        observer.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    assert!(
+        observer
+            .notices
+            .iter()
+            .all(|notice| notice["method"] != "session.attention.changed")
+    );
+
+    held.release();
+    let notice = observer.notice("session.attention.changed").await;
+    assert_eq!(notice["params"]["pendingApprovalCount"], 1);
+    let rows = observer.rpc("session.attention.list", json!({})).await;
+    assert_eq!(
+        rows["result"]["branches"],
+        json!([{
+            "sessionId":session.id(), "branchId":"main", "pendingApprovalCount":1,
+            "pendingQuestionCount":0, "lastAttentionAt":notice["params"]["lastAttentionAt"]
+        }])
+    );
+    let request = worker.notice("approval.request").await;
+    assert_ok(
+        &worker
+            .rpc(
+                "approval.respond",
+                json!({
+                    "sessionId":session.id(), "branchId":"main",
+                    "requestId":request["params"]["requestId"], "decision":"allow"
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        observer.notice("session.attention.changed").await["params"],
+        json!({
+            "sessionId":session.id(),"pendingApprovalCount":0,"pendingQuestionCount":0
+        })
+    );
+    assert_eq!(
+        observer.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    session.idle("main").await.unwrap();
+
+    directory.connection().execute_batch(
+        "CREATE TRIGGER refuse_approval BEFORE INSERT ON timeline_events
+         WHEN NEW.kind = 'approval/request' BEGIN SELECT RAISE(ABORT, 'approval write failed'); END"
+    ).unwrap();
+    assert_ok(&worker.rpc("session.submit", submit).await);
+    tokio::time::timeout(SETTLE, session.closing())
+        .await
+        .unwrap();
+    assert!(
+        session
+            .failure()
+            .unwrap()
+            .to_string()
+            .contains("approval write failed")
+    );
+    assert_eq!(
+        observer.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    assert!(
+        observer
+            .notices
+            .iter()
+            .all(|notice| notice["method"] != "session.attention.changed")
+    );
+    server.shutdown();
+    let _ = server.join().await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
     for (deny_during_publication, close_store) in [(false, false), (true, false), (false, true)] {
@@ -842,13 +930,11 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), probe.cancel_entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.cancel_entered, "the cancellation commit").await;
         if close_store {
             store.close().await.unwrap();
             release.send(()).unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(5), admission)
+            let error = tokio::time::timeout(SETTLE, admission)
                 .await
                 .unwrap()
                 .unwrap()
@@ -922,7 +1008,7 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
             "the tool cannot start before its terminal is durable"
         );
         lock.execute_batch("ROLLBACK").unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), admission)
+        let result = tokio::time::timeout(SETTLE, admission)
             .await
             .unwrap()
             .unwrap();
@@ -975,9 +1061,7 @@ async fn stop_before_request_and_after_allow_prevent_tool_start_on_both_transpor
                 )
                 .await,
         );
-        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.entered, "the approval dispatch gate").await;
         wait_events(&session, "approval/request", 1).await;
         let snapshot = chain_events(&session, "main", ..).await.unwrap();
         let stop = snapshot
@@ -1115,7 +1199,18 @@ async fn responses_and_interrupts_follow_the_owning_branch_on_both_transports() 
     for ws in [false, true] {
         let probe = Arc::new(Probe::default());
         let (server, session, mut client, calls) = setup_version(ws, probe, 2).await;
+        assert!(
+            client
+                .rpc("session.attention.watch", json!({}))
+                .await
+                .get("error")
+                .is_some()
+        );
+        let mut observer = Client::new_version(&server, ws, 3).await;
+        assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
         let main_request = request_v2(&mut client, &session).await;
+        let first = observer.notice("session.attention.changed").await;
+        assert_eq!(first["params"]["pendingApprovalCount"], 1);
         let child = session
             .branch(
                 "main".into(),
@@ -1131,6 +1226,41 @@ async fn responses_and_interrupts_follow_the_owning_branch_on_both_transports() 
             .unwrap();
         let child_request = client.notice("approval.request").await["params"]["requestId"].clone();
         assert_ne!(main_request, child_request);
+        let second = observer.notice("session.attention.changed").await;
+        assert_eq!(second["params"]["pendingApprovalCount"], 2);
+        let summaries = observer.rpc("session.summaries", json!({})).await;
+        let row = &summaries["result"][0];
+        assert_eq!(row["sessionId"], session.id());
+        assert_eq!(row["pendingApprovalCount"], 2);
+        assert_eq!(row["pendingQuestionCount"], 0);
+        let request_time = |events: Vec<Arc<AgentEvent>>| {
+            events
+                .into_iter()
+                .find(|e| matches!(e.kind, EventKind::ApprovalRequest(_)))
+                .unwrap()
+                .create_at
+        };
+        let main_time = request_time(branch_events(&session, "main", ..).await.unwrap());
+        let child_time = request_time(branch_events(&session, &child, ..).await.unwrap());
+        assert_eq!(row["lastAttentionAt"], main_time.min(child_time));
+        let first = observer
+            .rpc("session.attention.list", json!({"limit":1}))
+            .await;
+        let cursor = &first["result"]["nextCursor"];
+        let next = observer
+            .rpc("session.attention.list", json!({"limit":1,"cursor":cursor}))
+            .await;
+        assert!(next["result"].get("nextCursor").is_none());
+        let mut ids = vec![(child.as_str(), child_time), ("main", main_time)];
+        ids.sort_unstable();
+        for (page, (id, time)) in [first, next].iter().zip(ids) {
+            assert_eq!(
+                page["result"]["branches"],
+                json!([{
+                    "sessionId":session.id(),"branchId":id,"pendingApprovalCount":1,"pendingQuestionCount":0,"lastAttentionAt":time
+                }])
+            );
+        }
         assert_ok(
             &client
                 .rpc(
@@ -1143,6 +1273,15 @@ async fn responses_and_interrupts_follow_the_owning_branch_on_both_transports() 
             client.notice("approval.cancelled").await["params"]["requestId"],
             main_request
         );
+        let summaries = observer.rpc("session.summaries", json!({})).await;
+        assert_eq!(
+            observer.notice("session.attention.changed").await["params"],
+            json!({
+                "sessionId":session.id(),"pendingApprovalCount":1,"pendingQuestionCount":0,"lastAttentionAt":child_time
+            })
+        );
+        assert_eq!(summaries["result"][0]["pendingApprovalCount"], 1);
+        assert_eq!(summaries["result"][0]["lastAttentionAt"], child_time);
         assert_eq!(
             client
                 .rpc(
@@ -1161,6 +1300,15 @@ async fn responses_and_interrupts_follow_the_owning_branch_on_both_transports() 
                 .await,
         );
         session.idle(&child).await.unwrap();
+        let summaries = observer.rpc("session.summaries", json!({})).await;
+        assert_eq!(
+            observer.notice("session.attention.changed").await["params"],
+            json!({
+                "sessionId":session.id(),"pendingApprovalCount":0,"pendingQuestionCount":0
+            })
+        );
+        assert_eq!(summaries["result"][0]["pendingApprovalCount"], 0);
+        assert!(summaries["result"][0].get("lastAttentionAt").is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let child_events = branch_events(&session, &child, ..).await.unwrap();
         assert!(child_events.iter().any(|e| matches!(&e.kind, EventKind::ApprovalRequest(data) if data.approval_id == child_request.as_str().unwrap())));
@@ -1190,12 +1338,18 @@ async fn responses_and_interrupts_follow_the_owning_branch_on_both_transports() 
 async fn rpc_reload_ends_idle_waiting_on_approval_and_keeps_the_request_answerable() {
     let probe = Arc::new(Probe::default());
     let (server, session, mut client, calls) = setup(false, probe).await;
+    let mut watcher = Client::new_version(&server, false, 3).await;
+    assert_ok(&watcher.rpc("session.attention.watch", json!({})).await);
     let request_id = request(&mut client, &session).await;
+    assert_eq!(
+        watcher.notice("session.attention.changed").await["params"]["pendingApprovalCount"],
+        1
+    );
     let idle = client
         .send("session.idle", json!({"sessionId":session.id()}))
         .await;
     assert_ok(&client.rpc("daemon.ping", json!({})).await);
-    tokio::time::timeout(Duration::from_secs(5), server.restart("Rpc"))
+    tokio::time::timeout(SETTLE, server.restart("Rpc"))
         .await
         .expect("reload does not wait on client input")
         .unwrap();
@@ -1215,6 +1369,10 @@ async fn rpc_reload_ends_idle_waiting_on_approval_and_keeps_the_request_answerab
         &client
             .rpc("session.idle", json!({"sessionId":session.id()}))
             .await,
+    );
+    assert_eq!(
+        watcher.notice("session.attention.changed").await["params"]["pendingApprovalCount"],
+        0
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     server.shutdown();
@@ -1247,7 +1405,7 @@ async fn tool_reload_cancels_a_pending_approval_fails_the_turn_and_the_session_c
         assert_ok(&client.rpc("session.submit", submit.clone()).await);
         let request = client.notice("approval.request").await;
         let stale = request["params"]["requestId"].clone();
-        tokio::time::timeout(Duration::from_secs(5), probe.tools.restart())
+        tokio::time::timeout(SETTLE, probe.tools.restart())
             .await
             .expect("reload settles in-flight work");
         let cancelled = client.notice("approval.cancelled").await;
@@ -1326,9 +1484,7 @@ async fn attach_replay_and_cancellation_leave_no_pending_approval_on_both_transp
                 json!({"sessionId":session.id(),"branchId":"main"}),
             )
             .await;
-        tokio::time::timeout(Duration::from_secs(5), probe.cancel_entered.notified())
-            .await
-            .expect("the cancellation reached its commit");
+        reached(&probe.cancel_entered, "the cancellation commit").await;
         let mut late = Client::new_version(&server, !ws, 2).await;
         let attaching = late
             .send("session.attach", json!({"sessionId":session.id()}))

@@ -64,10 +64,8 @@ pub(super) fn glob_definition() -> Value {
                     "description": "Optional file or directory path to search in. Relative paths resolve against the current working directory.",
                 },
                 "limit": {
-                    "type": "number",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "description": "Optional preview record limit from 1 to 100.",
+                    "type": "integer",
+                    "description": "Optional preview record limit from 1 to 100. A value outside that range is clamped, and the result states the limit it used.",
                 },
             },
             "required": ["pattern"],
@@ -121,10 +119,8 @@ pub(super) fn grep_definition() -> Value {
                 },
                 "-n": { "type": "boolean", "description": "Alias for lineNumbers." },
                 "limit": {
-                    "type": "number",
-                    "minimum": 1,
-                    "maximum": 100,
-                    "description": "Optional preview record limit from 1 to 100.",
+                    "type": "integer",
+                    "description": "Optional preview record limit from 1 to 100. A value outside that range is clamped, and the result states the limit it used.",
                 },
                 "multiline": {
                     "type": "boolean",
@@ -197,14 +193,24 @@ fn safe_integer(value: &Value) -> Option<i64> {
     (number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_991.0).then_some(number as i64)
 }
 
-fn preview_limit(value: Option<&Value>) -> Result<usize, SearchError> {
+/// Effective preview limit and the integer that had to be clamped into
+/// `1..=SEARCH_MAX_RESULTS` to get it.
+fn preview_limit(value: Option<&Value>) -> Result<(usize, Option<i64>), SearchError> {
     let Some(value) = value else {
-        return Ok(SEARCH_MAX_RESULTS as usize);
+        return Ok((SEARCH_MAX_RESULTS as usize, None));
     };
-    match safe_integer(value) {
-        Some(limit) if (1..=SEARCH_MAX_RESULTS as i64).contains(&limit) => Ok(limit as usize),
-        _ => Err(input_error("limit must be an integer from 1 to 100")),
-    }
+    let requested = safe_integer(value).ok_or_else(|| input_error("limit must be an integer"))?;
+    let limit = requested.clamp(1, SEARCH_MAX_RESULTS as i64);
+    Ok((limit as usize, (limit != requested).then_some(requested)))
+}
+
+/// Leading line for a result whose requested limit was clamped into range.
+fn limit_notice(clamped: Option<i64>, limit: usize) -> String {
+    clamped.map_or_else(String::new, |requested| {
+        format!(
+            "Requested limit {requested} is outside 1 to {SEARCH_MAX_RESULTS}; using {limit}.\n\n"
+        )
+    })
 }
 
 fn optional_path(input: &JsonObject) -> Result<Option<String>, SearchError> {
@@ -405,7 +411,7 @@ fn run_glob(
             ));
         }
     };
-    let limit = preview_limit(field(input, "limit"))?;
+    let (limit, clamped) = preview_limit(field(input, "limit"))?;
     let scope = resolve_scope(cwd, home, boundary, optional_path(input)?.as_deref())?;
     let started = Instant::now();
     let active = Active {
@@ -429,7 +435,6 @@ fn run_glob(
             .is_ok_and(|canonical| inside(boundary, &canonical, Access::Read)),
     };
     let mut files = Vec::new();
-    let mut truncated = false;
     match &scope {
         Scope::File(path) => {
             let matcher = globset::GlobBuilder::new(&pattern)
@@ -455,7 +460,6 @@ fn run_glob(
                     continue;
                 }
                 if files.len() >= limit {
-                    truncated = true;
                     break;
                 }
                 files.push(record(entry.path()));
@@ -463,6 +467,7 @@ fn run_glob(
         }
     }
     active.check()?;
+    let truncated = files.len() >= limit;
     let paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
     let content = if truncated {
         format!(
@@ -480,7 +485,7 @@ fn run_glob(
         )
     };
     Ok(succeeded(
-        content,
+        format!("{}{content}", limit_notice(clamped, limit)),
         json!({
             "files": files,
             "truncated": truncated,
@@ -624,6 +629,8 @@ struct GrepRequest {
     multiline: bool,
     literal: bool,
     limit: usize,
+    /// The integer the caller asked for when `limit` was clamped into range.
+    clamped_limit: Option<i64>,
     timeout_ms: u64,
 }
 
@@ -683,7 +690,7 @@ fn normalize_grep_input(input: &JsonObject) -> Result<GrepRequest, SearchError> 
     let line_numbers = flag(first(&["lineNumbers", "-n"]), "lineNumbers")?;
     let multiline = flag(field(input, "multiline"), "multiline")?;
     let literal = flag(field(input, "literal"), "literal")?;
-    let limit = preview_limit(field(input, "limit"))?;
+    let (limit, clamped_limit) = preview_limit(field(input, "limit"))?;
     let timeout_ms = match field(input, "timeoutMs") {
         None => GREP_DEFAULT_TIMEOUT_MS,
         Some(value) => match safe_integer(value) {
@@ -706,6 +713,7 @@ fn normalize_grep_input(input: &JsonObject) -> Result<GrepRequest, SearchError> 
         multiline,
         literal,
         limit,
+        clamped_limit,
         timeout_ms,
     })
 }
@@ -821,6 +829,7 @@ struct Results {
     files: Vec<FileCount>,
     skipped: Vec<SkippedFile>,
     sizes: [ArraySize; 3],
+    /// The list reached the limit, so more records may exist.
     truncated: bool,
     /// Stop the whole search.
     frozen: bool,
@@ -1005,10 +1014,16 @@ fn run_grep(
         }
     }
     active.check()?;
+    results.truncated |=
+        results.matches.len() >= request.limit || results.files.len() >= request.limit;
     let duration = started.elapsed().as_millis() as u64;
+    let notice = limit_notice(request.clamped_limit, request.limit);
     Ok(match request.mode {
         OutputMode::Content => succeeded(
-            format_content(&results.matches, request.line_numbers, results.truncated),
+            format!(
+                "{notice}{}",
+                format_content(&results.matches, request.line_numbers, results.truncated)
+            ),
             json!({
                 "matches": results.matches,
                 "truncated": results.truncated,
@@ -1017,7 +1032,10 @@ fn run_grep(
             }),
         ),
         OutputMode::Files => succeeded(
-            format_files(&results.files, results.truncated),
+            format!(
+                "{notice}{}",
+                format_files(&results.files, results.truncated)
+            ),
             json!({
                 "files": results.files,
                 "truncated": results.truncated,

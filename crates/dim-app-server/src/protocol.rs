@@ -102,8 +102,11 @@ pub enum Call {
     ModelPreview(ModelPreview),
     Summaries(Summaries),
     ActiveSessions,
+    AttentionWatch,
+    AttentionList(AttentionList),
     Catalog(Catalog),
     CatalogCancel(CatalogCancel),
+    WorkspaceSummaries(WorkspaceSummaries),
     Attach(Attach),
     Detach(SessionId),
     Submit(Submit),
@@ -464,6 +467,18 @@ pub struct ModelConfigurationView {
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    /// The adopted startup compaction window in tokens, when one carries
+    /// over the configuration (#2235 PR 1b): clients resolve the effective
+    /// window of the session they read without re-deriving the startup
+    /// exemption.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u64>,
+    /// The window was adopted from an explicit `auto` (#2235 PR 1b): it
+    /// holds no value, yet it is a deliberate choice a persisted setting
+    /// may not override. Absent when false, since a token or percentage
+    /// window already carries its own explicitness.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto_compact_window_explicit: bool,
 }
 /// The `session.methods` reply: the declared methods of the namespaces the
 /// Session lists whose providers are active, each `{name, mutating}`.
@@ -616,6 +631,10 @@ pub struct Catalog {
     pub query: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub cwd: Option<Workspaces>,
+    /// The Sessions this read selects, as a set of ids (#2246). The set is
+    /// part of the cursor's filter set.
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub session_ids: Option<SessionIds>,
     #[serde(default)]
     pub with_preview: bool,
     /// Whether Sessions whose origin is `internal` are listed (#557).
@@ -636,6 +655,66 @@ pub struct Catalog {
     /// keep their stored rows. The flag is part of the cursor's filter set.
     #[serde(default)]
     pub include_closed: bool,
+}
+
+/// The Sessions a catalog read selects (#2246): the non-empty set of ids it
+/// filters by, with the number of entries the request submitted. The set is the
+/// filter and the cursor value, so a list, the same list reordered and the same
+/// list with a repeated id are one filter; the submitted count is what the read
+/// bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIds {
+    ids: std::collections::BTreeSet<String>,
+    submitted: usize,
+}
+
+/// The largest id array one catalog read accepts, the maximum `limit` the method
+/// already allows. A longer array is refused, not clamped.
+pub const CATALOG_SESSION_IDS_MAX: usize = 200;
+
+impl SessionIds {
+    /// The entries the request submitted, before deduplication.
+    pub fn submitted(&self) -> usize {
+        self.submitted
+    }
+}
+
+impl Serialize for SessionIds {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.ids.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SessionIds {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let Value::Array(items) = Value::deserialize(deserializer)? else {
+            return Err(serde::de::Error::custom(
+                "sessionIds must be a list of Session ids",
+            ));
+        };
+        let submitted = items.len();
+        let mut ids = std::collections::BTreeSet::new();
+        for item in items {
+            match item {
+                Value::String(session) => {
+                    ids.insert(session);
+                }
+                _ => return Err(serde::de::Error::custom("sessionIds must hold Session ids")),
+            }
+        }
+        if ids.is_empty() {
+            return Err(serde::de::Error::custom(
+                "sessionIds must name at least one Session",
+            ));
+        }
+        Ok(Self { ids, submitted })
+    }
 }
 
 /// The workspaces a catalog read selects: one workspace, or any of a set.
@@ -687,6 +766,34 @@ pub struct CatalogResult {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CatalogCancel {
     pub request_id: RequestId,
+}
+/// `session.workspace.summaries`: the workspace aggregate a project list
+/// reads (session catalog §3.7).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceSummaries {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cwds: Option<Workspaces>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummariesResult {
+    pub workspaces: Vec<WorkspaceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummary {
+    pub cwd: String,
+    pub session_count: u64,
+    pub non_acp_session_count: u64,
+    pub created_at: u64,
+    pub latest_updated_at: u64,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -862,7 +969,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 43] = [
+const BUILTIN_METHODS: [&str; 46] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -881,8 +988,11 @@ const BUILTIN_METHODS: [&str; 43] = [
     "session.model.get",
     "session.summaries",
     "session.active",
+    "session.attention.watch",
+    "session.attention.list",
     "session.catalog",
     "session.catalog.cancel",
+    "session.workspace.summaries",
     "session.attach",
     "session.detach",
     "session.submit",
@@ -962,12 +1072,18 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "session.model.preview" => Call::ModelPreview(params(raw_params)?),
             "session.model.get" => Call::ModelGet(params(raw_params)?),
             "session.summaries" => Call::Summaries(params(raw_params)?),
+            "session.attention.list" => Call::AttentionList(params(raw_params)?),
+            "session.attention.watch" => {
+                let _: Empty = params(raw_params)?;
+                Call::AttentionWatch
+            }
             "session.active" => {
                 let _: Empty = params(raw_params)?;
                 Call::ActiveSessions
             }
             "session.catalog" => Call::Catalog(params(raw_params)?),
             "session.catalog.cancel" => Call::CatalogCancel(params(raw_params)?),
+            "session.workspace.summaries" => Call::WorkspaceSummaries(params(raw_params)?),
             "session.attach" => Call::Attach(params(raw_params)?),
             "session.detach" => Call::Detach(params(raw_params)?),
             "session.submit" => Call::Submit(params(raw_params)?),
@@ -1364,10 +1480,73 @@ pub struct AttachResult {
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(rename = "modelPreferences", skip_serializing_if = "Option::is_none")]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    /// The adopted startup compaction window in tokens, when the Session
+    /// carries one (#2235 PR 1b); `autoCompactWindowExplicit` marks the
+    /// explicit `auto` adoption that holds no value. Both absent when the
+    /// adopted configuration has no startup compaction choice.
+    #[serde(rename = "autoCompactWindow", skip_serializing_if = "Option::is_none")]
+    pub auto_compact_window: Option<u64>,
+    #[serde(
+        rename = "autoCompactWindowExplicit",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub auto_compact_window_explicit: bool,
 }
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAttention {
+    pub pending_approval_count: usize,
+    pub pending_question_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_attention_at: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttentionList {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cursor: Option<AttentionCursor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AttentionCursor {
+    pub session_id: String,
+    pub branch_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchAttention {
+    #[serde(flatten)]
+    pub key: AttentionCursor,
+    #[serde(flatten)]
+    pub attention: SessionAttention,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionPage {
+    pub branches: Vec<BranchAttention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<AttentionCursor>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionNotice {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub attention: SessionAttention,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionSummary {
+    #[serde(flatten)]
+    pub attention: Option<SessionAttention>,
     #[serde(flatten)]
     pub session: SessionInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1376,6 +1555,12 @@ pub struct SessionSummary {
     /// Whether this daemon closed the Session; its rows stay stored, and
     /// only a read that asked for closed Sessions lists it.
     pub closed: bool,
+    /// The canonical source workspace of the managed worktree this Session
+    /// was created in; absent when it was created outside one, or when the
+    /// stored repository does not name a working tree, as the association
+    /// records it. See [managed worktrees §4.1](../../../docs/design/worktree-management.md#41-来源工作区sourcecwd).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_cwd: Option<String>,
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1434,6 +1619,8 @@ pub enum Reply {
     Summaries(Vec<SessionSummary>),
     ActiveSessions(Vec<ActiveSession>),
     Catalog(CatalogResult),
+    WorkspaceSummaries(WorkspaceSummariesResult),
+    Attention(AttentionPage),
     Submit(SubmitResult),
     InputLookup(InputLookupResult),
     History(crate::tree_protocol::HistoryResult),
@@ -1544,6 +1731,8 @@ macro_rules! notifications {
     };
 }
 notifications! {
+    AttentionChanged(AttentionNotice) = "session.attention.changed",
+    AttentionReset(Empty) = "session.attention.reset",
     UiExtensionsChanged { revision: u64 } = "ui.extensions.changed",
     McpState(McpStateResult) = "session.mcp.state",
     UiShutdown(UiShutdownNotice) = "ui.shutdown",

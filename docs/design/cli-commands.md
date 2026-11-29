@@ -201,6 +201,18 @@ picking an earlier message and scrolling to the top or bottom are also omitted;
 `Tab`, `Home` and `End` keep their fullscreen message-picker and scroll bindings
 outside the menu.
 
+`Esc` steps back one level. On a filtered list it clears the filter and shows
+the unfiltered list. On the root of a panel opened from the list it closes the
+panel and returns to the list, restoring that list's query and selected row
+without closing the bar. On a child page inside such a panel it returns to the
+panel's previous page with that page's query, selection and list position. A
+panel a command opens later, such as `/update`'s dialog, returns to the same
+list and row. Only `Esc` on the unfiltered list closes the bar and gives back
+the draft it replaced; `Esc` during a run interrupts, and an overlay the list
+did not open keeps its own `Esc` behavior. The Web composer follows the same
+levels
+([Web workspace §4.2](web-workspace.md#42-model-discovery-and-slash-commands)).
+
 A Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
 user-invocable Skill whose name the token can carry is listed: a name holding a character outside
 `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, or ending with a full stop, cannot be referenced, so it is
@@ -1070,6 +1082,144 @@ with `source: "prompts"` and `scope: "user"`: every write reads the revision and
 first, changes one field and writes the whole document back, so a concurrent change is reported
 rather than overwritten. `edit` needs a terminal; a failed write keeps the draft and names it.
 The command menu is unchanged: the entry lives inside `/settings`, not as a new slash command.
+
+## Compaction window settings
+
+`/settings` lists the `Compaction window` row at the tail of the Interface
+rows, before the Prompts section (#2235 PR 1b). The row is one line, and its main value is the
+window in force for this session's current model. The resolution reads the daemon's `compaction`
+settings source with the runtime's own order — the exact `<provider>/<model>` key first, then the
+bare `<model>` key, then `default`, and a default the document never sets is `auto` — shaped by the
+model's capacity, and a startup `--autocompact` adoption outranks the saved preference. When the
+window in force is not the saved preference, the same line follows the main value with the saved
+value and why they differ: `set at startup` (an explicit startup window or the explicit `auto`),
+`raised to the floor` (the saved window sits below the shaping floor) or `over capacity` (the saved
+window exceeds the model's capacity, so the window falls back to the model's default shaping); when
+they agree the line shows the one value. Without a model in force, or when the daemon
+serves no `settings.read`/`settings.update` or the read itself fails, the row shows
+`Not available` like every unreadable row in the panel, the hint offers no edit keys,
+and edits are refused; a successful read restores the row and its edit keys. The
+window in force follows every configuration event of the session's default branch,
+not only a model switch: another client resuming the session with a different
+`--autocompact` is one, and the open row repaints with the adoption and re-reads the
+source at once. One boundary of the default branch belongs to the panel: `p` on
+`/lines` continues the session from that line and makes it the default branch, and
+the row follows it; inspecting another line with Enter does not. While a non-default
+line is on display the row keeps showing the main line's facts.
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter opens the row's inline single-line editor, whose draft is the saved preference of the exact
+key — the editor never edits the startup override, and the startup priority is unchanged. The draft
+scrolls horizontally within the detail column and the caret sits at the draft's editing position;
+the hint row reads `Enter save the saved preference · Esc cancel` for the edit's duration. The text
+is `auto`, a token count such as `128000` or `400k`, or a percentage such as `40%`. Enter validates
+before saving: a malformed value is refused in place, the draft and the caret stay where they are
+and the rejection is reported under the list until the next keystroke. A valid Enter saves to the
+exact key, an empty submission removes it when it exists, `r` on the row does the same, and Esc
+leaves the editor for the panel list without closing the panel. A model switch while the editor is
+open discards the draft and reverts the row to the new model's value: saving it would write one
+model's entry into another model's key. The same model's configuration keeps the draft, because
+the exact key the editor writes is unchanged. A removal never touches
+`default` or another model's entries. The panel reads the document and its revision when
+the panel opens and when a configuration event of the default branch arrives. Saving passes the
+revision that read produced to `settings.update` and writes the whole document back, so a
+concurrent change is reported rather than overwritten; a conflict only reports the error and
+never overwrites, and a refused write does not refresh the row: the source is read again only
+when the panel is closed and reopened or the next configuration event arrives, while the row
+stays editable on the value it read, because the refusal is not a failed read
+([ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b)).
+One boundary belongs to the panel as a whole: the settings service keeps no push toward clients,
+so changing the settings source from another client or an external editor does not by itself
+refresh the open row, exactly like the panel's other settings rows.
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    45▌
+  Prompts
+  ...
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
+```
+
+## Settings documents
+
+The declared Settings documents hold the operator's server-shared configuration: the execution
+switches, the compaction window, the prompt and prompt-suggestion overrides, the provider
+preferences and the workflow, goal, model-log, web and session-title documents (#2235). Every
+document lives in the daemon's settings store in the user scope and applies to every client of
+the daemon; this surface manages no files. The user's client-local preferences in
+`<home>/config.json` — the terminal mode, the language, the update channel — stay outside it:
+they govern this machine's clients only and have no schema, revision or store, so they keep
+their own `/settings` rows and `dimcode default-terminal-mode` command. The documents are not a
+management area either: the command speaks only the settings service's `settings.sources`,
+`settings.read` and `settings.update`, the interface the service declares for exactly this
+discovery and revision-checked writing, and every document's owner keeps its validation.
+
+`dimcode settings` is the documents' line-command surface:
+
+- `dimcode settings` or `dimcode settings list` lists every source the daemon declares through
+  `settings.sources`, one `SOURCE STATE` line each in the reply's order, where STATE is `custom`
+  when the stored document diverges from the default document the source's schema makes and
+  `at defaults` otherwise.
+- `dimcode settings get SOURCE` prints the stored document as the server reports it, with the
+  schema defaults already filled.
+- `dimcode settings edit SOURCE` opens the document pretty-printed in `$VISUAL` or `$EDITOR`
+  (falling back to `vi` or `notepad`) and writes what the editor leaves.
+- `dimcode settings set SOURCE PATH` writes the document from `PATH`, or from standard input
+  for `-`.
+- `dimcode settings reset SOURCE` writes back the default document the source's schema makes.
+
+A write is always the whole document as a compare-and-swap: the revision read with the document
+passes as `expectedRevision`, so a concurrent change is a conflict the command reports and never
+silently overwrites. `edit` reads the document and its revision before the editor opens, and the
+update passes that same revision, so what another client writes while the editor runs is a
+conflict; `set` reads the revision after the input is read, and `reset` immediately before
+`settings.update`. Every validation is the server's: the command sends the document as given,
+and a refused write reports the server's refusal. A document that already says what is stored
+writes nothing and answers `No change.`; the comparison fills the input's missing members with
+their schema defaults — the same rule the server's own fill applies — so writing back a document
+that only omits defaults is no change. A reset whose document already is the defaults answers
+`<source>: already at defaults` and writes nothing.
+
+`edit` needs a terminal on both standard input and output; without one the command is refused
+before anything is read, and `set` is the scripting answer. Whatever the user typed survives a
+refusal: a draft of the edit, or of `set`'s standard input, is kept in a file the error names,
+while a file input needs no copy. A draft of a successful write is removed. For `set`'s
+standard input the draft is the first thing the input meets: the source is checked locally and
+in `settings.sources` before the draft opens, the draft opens under the private `<home>/edit`
+with a name the command makes before a byte is read, and the bytes land in it as piped before
+any decoding. A refusal before that point — the malformed source, the undeclared source or a
+draft that cannot be created — reads no input at all; everything after it — input that is not
+UTF-8 or JSON, `settings.read` failing, the write's refusal or conflict — reports the file the
+input is in, byte for byte.
+
+The dead file of a first import: a native user-scope import reads `<home>/<source>.json` once
+and never syncs the file again ([settings
+service](appserver/settings-service.md)), so after the import the file says nothing the store
+does not. `settings.sources` does not expose the registered file name, so a command that reads a
+document warns on standard error exactly when three facts all hold: the client serves the local
+daemon rather than a sharing endpoint, the read revision is a native one (`native:user/...`) and
+a file of the conventional name `<home>/<source>.json` — the one every built-in source registers
+— exists. With any of the three missing, the file is either live or not this machine's, and the
+command stays quiet.
+
+A daemon that does not serve `settings.sources`, `settings.read` and `settings.update` refuses
+every settings command before any input is read or any editor opens: `This daemon does not
+provide settings management`. `edit`, `set` and `reset` look the source up in `settings.sources`
+before touching the stored document, because the write needs the source's schema: an undeclared
+source is `unknown settings source: SOURCE`, and a malformed one — anything but lowercase
+letters, digits, `-` and `_`, the namespace rule the store applies — is `invalid settings
+source: SOURCE` before the lookup. `get` instead calls `settings.read` directly, and
+the service answers its own `settings_unknown_source`.
 
 ## Management surfaces
 

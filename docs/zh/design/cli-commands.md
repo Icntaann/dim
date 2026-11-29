@@ -35,6 +35,14 @@ Skill 行补全 `/skill:<name> ` 标记。没有匹配项时草稿保持不变�
 菜单不列出运行、排队和 steer 的按键，它们只由按键触发。菜单列出斜杠命令与 Skill：选择较早消息、滚动到顶部或底部等视图操作也不列出；
 `Tab`、`Home`、`End` 在菜单之外保留各自的 fullscreen 消息选择和滚动绑定。
 
+`Esc` 一次后退一级。筛选后的列表先清除筛选并显示完整列表。从列表打开的面板在其根页按 `Esc`
+关闭面板并回到该列表，恢复列表的查询与选中行，命令栏不关闭。面板内的子页先回到上一页，
+连同该页的查询、选中项和列表位置一起恢复。命令稍后才打开的面板（如 `/update` 的对话框）
+也回到同一列表和选中行。只有未筛选列表根部的 `Esc` 关闭命令栏，并把
+打开命令栏前的草稿还回输入框；运行中按 `Esc` 仍是中断，不是由该列表打开的浮层保持自己的
+`Esc` 行为。Web 输入框遵循同样的层级
+（[Web 工作区 §4.2](../../design/web-workspace.md#42-model-discovery-and-slash-commands)）。
+
 Skill 行读作 `/skill:<name>`，带其描述。只列出已启用、未被其他来源遮蔽、且可被用户调用、名称可被 token 承载的 Skill：名称含 `A-Z`、`a-z`、`0-9`、`_`、`-`、`.` 之外字符，或以句点结尾的 Skill 无法被引用，因此也不列出。列表跟随会话的目录：
 Home 在启动时和从会话返回时读取启动工作区的 Skill 目录。进入或切换会话则读取该会话工作区的目录；`/reload-skills` 和 `/skills` 的状态变更也会刷新目录。不提供 `skills.catalog` 的守护进程只显示命令，不报错。
 选中 Skill 行时，Tab 和 Enter 都只填入 `/skill:<name> ` 以便继续输入，不发送。
@@ -618,6 +626,108 @@ Reset 要求确认后把两个布尔值都写为 false。Off 可保留无效的�
 
 获准写入该来源的模型可以像用户操作此控件一样改变下次进程的边界；写入不创建授权，也不改变运行中的
 进程（[ADR 011 D2](../../adr/011-execution-settings.md)）。File access 不是 shell 代码的 OS 隔离。
+
+## 压缩窗口设置
+
+`/settings` 在 Interface 行尾部、Prompts 分组之前提供 `Compaction window` 行（#2235 PR 1b）。
+行只有一条，主值是本会话当前模型生效的窗口。解析按运行时自己的顺序读取守护进程 `compaction`
+设置源——先精确的 `<provider>/<model>` 键，再裸 `<model>` 键，再 `default`；文档未设置 `default`
+时为 `auto`——并按模型容量塑形；启动的 `--autocompact` 采用优先于已保存偏好。生效窗口与已保存
+偏好不同时，同一行在主值后附上已保存的值与原因：`set at startup`（启动时显式给了值，包括显式
+auto）、`raised to the floor`（已保存窗口低于塑形下限）或 `over capacity`（已保存窗口超出模型容量，
+回退模型默认塑形）；两者相同则只显一个值。没有模型生效时，或守护进程不提供
+`settings.read`/`settings.update` 时，或读取本身失败时，行显示 `Not available`（与面板中其他读不出的行
+相同），提示行不再提供编辑键，编辑被拒绝；读取成功后行与编辑键恢复。生效窗口跟随会话默认分支的每一个
+configuration 事件，而不只是模型切换：另一客户端用不同的 `--autocompact` 恢复本会话就是其中之一，
+打开着的行立即随采用重绘并重读该源。默认分支的一个边界属于面板：`/lines` 上用 `p` 从此继续一条线，
+它就成为默认分支，行随之跟上；用 Enter 查看另一条线则不会，显示非默认线期间，行显示的仍是主线的事实。
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter 打开该行的行内单行编辑器，编辑的是精确键的已保存偏好——编辑器不改启动覆盖，启动优先级不变。
+草稿在详情列内横向滚动，光标停在草稿的编辑位置；编辑期间提示行为
+`Enter save the saved preference · Esc cancel`。文本为 `auto`、token 数（如 `128000`、`400k`）或
+百分比（如 `40%`）。Enter 先校验再保存：畸形值就地拒绝，草稿与光标原样保留，拒绝原因显示在列表下方，
+下一次击键时消失。合法时 Enter 保存到精确键，空提交在键存在时删除它，行上按 `r` 同样删除，Esc
+只退出编辑器回到面板列表而不关闭面板。编辑中途模型切换时草稿作废，行恢复为新模型的值：
+保存草稿会把一个模型的条目写进另一个模型的键。同一模型的 configuration 保留草稿，因为编辑器写入的
+精确键未变。删除从不动 `default` 或其他模型的条目。面板打开时、默认分支的 configuration 事件到达时，
+面板读取文档与其 revision。保存时用这次读到的 revision 调 `settings.update` 写回整份文档，
+所以并发修改是被报告的，而不是被覆盖的；写冲突只报告错误、绝不覆盖，且写被拒不会刷新这一行：
+只有重开面板或下一次 configuration 事件到达时才会重读该源，行保持其所读的值且仍可编辑，
+因为写被拒不等于读不出
+（[ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-持久化窗口2235-pr-1b)）。
+另一个边界属于整个面板：设置服务不向客户端推送，所以另一个客户端或外部编辑改动设置源，
+本身不会让打开着的行刷新，面板里其他设置行同样如此。
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    45▌
+  Prompts
+  ...
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
+```
+
+## Settings 文档
+
+声明式 Settings 文档装着操作者的服务器共享配置：进程隔离开关、压缩窗口、prompt 与
+prompt-suggestion 覆盖、提供方偏好以及 workflow、goal、model-log、web 与 session-title
+文档（#2235）。每份文档都存放在守护进程 settings 存储的用户范围，对守护进程的每个客户端
+生效；本界面不管理任何文件。`<home>/config.json` 里客户端本机的用户偏好——终端模式、语言、
+更新通道——不在其中：它们只管本机的客户端，没有 schema、revision 或存储，所以仍走各自的
+`/settings` 行与 `dimcode default-terminal-mode` 命令。这些文档也不是管理领域：命令只说
+settings 服务的 `settings.sources`、`settings.read` 与 `settings.update`——服务正是为这种
+发现与按 revision 写入而声明的接口，每份文档的校验仍属其所有者。
+
+`dimcode settings` 是这些文档的行命令界面：
+
+- `dimcode settings` 或 `dimcode settings list` 列出守护进程经 `settings.sources` 声明的
+  每个源，每源一行 `SOURCE STATE`，顺序与回复一致；STATE 在存储文档与源 schema 生成的默认
+  文档分歧时为 `custom`，否则为 `at defaults`。
+- `dimcode settings get SOURCE` 按服务器报告的原样打印存储文档，schema 默认值已经填入。
+- `dimcode settings edit SOURCE` 在 `$VISUAL` 或 `$EDITOR`（回退到 `vi` 或 `notepad`）中以
+  pretty-print 形式打开文档，写入编辑器留下的内容。
+- `dimcode settings set SOURCE PATH` 从 `PATH` 写入文档，`-` 表示标准输入。
+- `dimcode settings reset SOURCE` 写回源的 schema 生成的默认文档。
+
+写入永远是整份文档的比较并交换：随文档读到的 revision 作为 `expectedRevision` 传入，所以并发
+修改是命令报告的冲突，绝不静默覆盖。`edit` 在编辑器打开之前读取文档与其 revision，update 传入的
+仍是同一个 revision，所以编辑器运行期间别的客户端的写入是冲突；`set` 在读完输入之后读取 revision，
+`reset` 在 `settings.update` 紧邻之前读取。一切校验都在服务端：命令照原样发送文档，写入被拒时报告
+的是服务端的拒绝。与存储内容相同的文档什么都不写，回答 `No change.`；比较时把输入缺失的成员按
+schema 默认值填充——与服务端自己的填充同一条规则——所以只省略默认值的文档写回去不算改动。文档
+已是默认值的 reset 回答 `<source>: already at defaults`，什么都不写。
+
+`edit` 要求标准输入与输出都是终端；不满足时在读取任何东西之前拒绝，脚本应当用 `set`。用户已键入
+的内容在拒绝后存续：编辑的草稿，或 `set` 标准输入的草稿，留在错误指名的文件里；文件输入则无需
+副本。写入成功的草稿会被删除。对 `set` 的标准输入，草稿是输入遇到的第一件事：先本地再在
+`settings.sources` 里检查源，然后在读取一个字节之前以命令生成的名字在私有的 `<home>/edit` 里打开
+草稿，字节按原样先落进草稿再做解码。这之前的拒绝——名字不合法的源、未声明的源、建不出来的
+草稿——一个字节都不读；这之后的一切——不是 UTF-8 或 JSON 的输入、`settings.read` 失败、写入
+被拒或冲突——都报出输入逐字节所在的文件。
+
+首次导入的死文件：native 用户范围导入只读取一次 `<home>/<source>.json`，之后再也不同步该文件
+（[settings 服务](appserver/settings-service.md)），所以导入之后文件说的东西存储里都有了。
+`settings.sources` 不暴露注册的文件名，所以读取文档的命令在三个事实同时成立时向标准错误写警告：
+客户端连的是本地守护进程而不是 sharing 端点、读到的 revision 是 native 的（`native:user/...`）、
+惯例文件名 `<home>/<source>.json`——每个内置源注册的都是这个名——的文件存在。缺任何一条，文件
+要么还活着，要么不是本机的，命令保持安静。
+
+不 serving `settings.sources`、`settings.read` 与 `settings.update` 的守护进程在任何输入被读取或
+编辑器打开之前拒绝每个 settings 命令：`This daemon does not provide settings management`。`edit`、
+`set` 与 `reset` 在读取存储文档之前先查 `settings.sources`，因为写入需要源的 schema：守护进程没有
+声明的源是 `unknown settings source: SOURCE`；不合法的源——小写字母、数字、`-` 与 `_` 以外的字符，
+存储对 namespace 的同一条规则——在查询之前就是 `invalid settings source: SOURCE`。`get` 则直接调
+`settings.read`，报的是服务自己的 `settings_unknown_source`。
 
 ## 管理界面
 
