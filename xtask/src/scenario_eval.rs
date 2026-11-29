@@ -429,7 +429,7 @@ fn judge_phase_budget(given_ms: Option<u64>) -> Duration {
     given_ms.map_or(JUDGE_PHASE_BUDGET, Duration::from_millis)
 }
 
-const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. The header's viewFormat names the view's folding format and reads as a name, not as session data. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed. A field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. The header's viewFormat names the view's folding format and reads as a name, not as session data. Any request event carrying data.request carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed. A field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
 
 /// The format marker a view's header line carries: the folded-fields
 /// representation this renderer writes — a folded field absent from its
@@ -1341,12 +1341,14 @@ async fn rejudge_with(
 
 /// What one rendered request line tells the conversion about the raw
 /// request it came from: the keys the raw request carried as far as the
-/// view can tell, and whether the renderer's message fold makes a
-/// synthesized key indistinguishable from a literal one.
+/// view can tell, whether its raw messages array could feed a following
+/// fold, and whether the renderer's message fold makes a synthesized key
+/// indistinguishable from a literal one.
 struct RenderedRequest {
     keys: std::collections::BTreeSet<String>,
     count_uncertain: bool,
     added_uncertain: bool,
+    has_messages_array: bool,
 }
 
 impl RenderedRequest {
@@ -1368,11 +1370,27 @@ impl RenderedRequest {
     /// or under a literal of the same name — the serialized order decides,
     /// and the view does not say which way it went — so the key's presence
     /// in the raw request is uncertain exactly when the fold's shape is
-    /// present.
-    fn read(core: bool, object: &serde_json::Map<String, Value>) -> Self {
+    /// present. A literal `addedMessages` without the fold's shape is no
+    /// fold at all, though: the writer runs its fold only for a raw request
+    /// that carries a messages array, and only when the same branch's
+    /// previous request carried one, so an `addedMessages` and
+    /// `messageCount` pair marks a possible fold only against such a
+    /// predecessor — which `previous` carries in `has_messages_array`. Only
+    /// a fold that could have happened puts `messages` into an extension
+    /// request's keys, since a literal pair keeps its meaning either way.
+    fn read(
+        core: bool,
+        object: &serde_json::Map<String, Value>,
+        previous: Option<&RenderedRequest>,
+    ) -> Self {
         let has_messages = object.contains_key("messages");
         let has_added = object.contains_key("addedMessages");
         let has_count = object.contains_key("messageCount");
+        let fold_possible = !core
+            && !has_messages
+            && has_added
+            && has_count
+            && previous.is_some_and(|predecessor| predecessor.has_messages_array);
         let mut keys: std::collections::BTreeSet<String> = object.keys().cloned().collect();
         if core {
             keys.remove("addedMessages");
@@ -1380,11 +1398,18 @@ impl RenderedRequest {
             if has_messages || has_added {
                 keys.insert("messages".to_owned());
             }
+        } else if has_messages || fold_possible {
+            keys.insert("messages".to_owned());
         }
         RenderedRequest {
             keys,
-            count_uncertain: !core && (has_messages || (has_added && has_count)),
-            added_uncertain: !core && !has_messages && has_added && has_count,
+            count_uncertain: !core && (has_messages || fold_possible),
+            added_uncertain: !core && fold_possible,
+            has_messages_array: object
+                .get("messages")
+                .is_some_and(Value::is_array)
+                || (core && has_added)
+                || fold_possible,
         }
     }
 
@@ -1439,6 +1464,7 @@ impl RenderedRequest {
 fn legacy_request_upgraded(
     object: &serde_json::Map<String, Value>,
     core: bool,
+    rendered: &RenderedRequest,
     previous: Option<&RenderedRequest>,
     nearest: Option<&std::collections::BTreeSet<String>>,
     number: usize,
@@ -1485,7 +1511,11 @@ fn legacy_request_upgraded(
             let names = names
                 .iter()
                 .filter_map(Value::as_str)
-                .filter(|name| !object.contains_key(*name))
+                .filter(|name| {
+                    !object.contains_key(*name)
+                        || *name == "unchangedFields"
+                        || rendered.uncertain(name)
+                })
                 .filter(|name| {
                     previous.is_some_and(|request| request.keys.contains(*name))
                         || (previous.is_none()
@@ -1568,10 +1598,11 @@ fn view_to_judge(view: &str, path: &Path) -> Result<String> {
             let object = line["event"]["data"]["request"].as_object().unwrap();
             let core = (line["event"]["type"] == "context" && line["event"]["name"] == "prepare")
                 || (line["event"]["type"] == "model" && line["event"]["name"] == "call");
-            let rendered = RenderedRequest::read(core, object);
+            let rendered = RenderedRequest::read(core, object, previous.get(&branch));
             let object = legacy_request_upgraded(
                 object,
                 core,
+                &rendered,
                 previous.get(&branch),
                 nearest.as_ref(),
                 number,
@@ -16054,24 +16085,26 @@ mod tests {
                 }
                 request.insert(field.clone(), value.clone());
             }
-            if object.get("messages").is_some_and(|value| value.is_array()) {
-                request.remove("messageCount");
-            } else if object
-                .get("addedMessages")
-                .is_some_and(|value| value.is_array())
-                && object.contains_key("messageCount")
+            if object.contains_key("messages")
+                && object.get("messageCount").and_then(Value::as_u64)
+                    == Some(object["messages"].as_array().map_or(0, Vec::len) as u64)
             {
-                let predecessor = previous
-                    .get(&branch)
-                    .expect("the fold only ever follows a request with messages");
-                let mut messages = predecessor["messages"]
-                    .as_array()
-                    .expect("the fold's predecessor carries its messages")
-                    .clone();
-                messages.extend(object["addedMessages"].as_array().unwrap().iter().cloned());
-                request.insert("messages".to_owned(), json!(messages));
                 request.remove("messageCount");
-                request.remove("addedMessages");
+            } else if let Some(added) = object.get("addedMessages").and_then(Value::as_array) {
+                let predecessor_messages = previous
+                    .get(&branch)
+                    .and_then(|predecessor| predecessor.get("messages"))
+                    .and_then(Value::as_array);
+                if let Some(predecessor_messages) = predecessor_messages
+                    && object.get("messageCount").and_then(Value::as_u64)
+                        == Some((predecessor_messages.len() + added.len()) as u64)
+                {
+                    let mut messages = predecessor_messages.clone();
+                    messages.extend(added.iter().cloned());
+                    request.insert("messages".to_owned(), json!(messages));
+                    request.remove("messageCount");
+                    request.remove("addedMessages");
+                }
             }
             let mut copied_any = false;
             if let Some(names) = object.get("unchangedFields").and_then(Value::as_array) {
@@ -16173,6 +16206,18 @@ mod tests {
         let e5 = json!({"messageCount": {"unchanged": true}, "probe": "after-core"});
         let e8 = json!({"addedMessages": [user("gamma")], "note": "c2"});
         let e9 = json!({"addedMessages": [user("gamma")], "note": "c2", "more": true});
+        let p2 = json!({"note": "lit", "addedMessages": [user("z")], "messageCount": 3});
+        let p3a = json!({"messages": [user("a")], "note": "pa"});
+        let p3b = json!({"addedMessages": [user("z")], "messageCount": 7, "note": "pb"});
+        let p4 = json!({
+            "system": {"unchanged": true}, "tools": {"unchanged": true},
+            "note": {"unchanged": true}, "messages": {"unchanged": true},
+        });
+        let p25 = json!({"messages": {"unchanged": true}, "note": "m"});
+        let p28a = json!({"note": "a", "addedMessages": [user("z")], "messageCount": 5});
+        let p28b = json!({"note": "b", "addedMessages": [user("z")], "messageCount": 5});
+        let pn = json!({"addedMessages": [user("delta")], "note": "naked"});
+        let pnn = json!({"unchangedFields": ["messages"], "note": "roster"});
         [
             r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
                 .to_owned(),
@@ -16206,6 +16251,15 @@ mod tests {
             legacy_export_line("main", "xpkg", "did", json!({"request": e7})),
             legacy_export_line("main", "xpkg", "did", json!({"request": e8})),
             legacy_export_line("main", "xpkg", "did", json!({"request": e9})),
+            legacy_export_line("q2", "xpkg", "did", json!({"request": p2})),
+            legacy_export_line("q3", "xpkg", "did", json!({"request": p3a})),
+            legacy_export_line("q3", "xpkg", "did", json!({"request": p3b})),
+            legacy_export_line("q4", "xpkg", "did", json!({"request": p4})),
+            legacy_export_line("q25", "xpkg", "did", json!({"request": p25})),
+            legacy_export_line("q28", "xpkg", "did", json!({"request": p28a})),
+            legacy_export_line("q28", "xpkg", "did", json!({"request": p28b})),
+            legacy_export_line("qn", "xpkg", "did", json!({"request": pn})),
+            legacy_export_line("qn", "xpkg", "did", json!({"request": pnn})),
             r#"{"kind":"end","branches":2,"events":13}"#.to_owned(),
         ]
         .join("\n")
@@ -16547,6 +16601,150 @@ mod tests {
                 )],
                 2,
                 fits_neither.clone(),
+            ),
+            (
+                "a literal roster names messages after one extension message fold",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "note": "0"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a"), user("b")], "note": "1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"unchangedFields": ["messages"], "note": "2"}}),
+                    ),
+                ],
+                4,
+                "literal unchangedFields names messages".to_owned(),
+            ),
+            (
+                "a literal roster names messages right after a request carrying them",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "note": "0"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"unchangedFields": ["messages"], "note": "2"}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names messages".to_owned(),
+            ),
+            (
+                "a literal roster names messages after two extension message folds in a row",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "note": "0"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a"), user("b")], "note": "1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a"), user("b"), user("c")], "note": "2"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"unchangedFields": ["messages"], "note": "3"}}),
+                    ),
+                ],
+                5,
+                "literal unchangedFields names messages".to_owned(),
+            ),
+            (
+                "a literal roster names a messageCount the request's own fold shape makes uncertain",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x")], "note": "n1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z")], "note": "n2"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z"), user("w")], "note": "n3", "unchangedFields": ["messageCount"]}}),
+                    ),
+                ],
+                4,
+                "literal unchangedFields names messageCount".to_owned(),
+            ),
+            (
+                "a literal roster names an addedMessages the request's own fold shape makes uncertain",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x")], "note": "n1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z")], "note": "n2"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z"), user("w")], "note": "n3", "unchangedFields": ["addedMessages"]}}),
+                    ),
+                ],
+                4,
+                "literal unchangedFields names addedMessages".to_owned(),
+            ),
+            (
+                "a literal roster names the roster key itself",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n1", "unchangedFields": ["x"]}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n2", "unchangedFields": ["unchangedFields"]}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names unchangedFields".to_owned(),
             ),
         ];
         for (index, (name, entries, number, fragment)) in cases.iter().enumerate() {
