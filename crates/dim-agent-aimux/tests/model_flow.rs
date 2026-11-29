@@ -172,6 +172,8 @@ fn responses_tag_script(scenario: &str, usage: Value) -> String {
         "convert" => &["<thinking>\nINNER-THOUGHT\n</think", "ing>\n\nFINAL-ANSWER"],
         "inline" => &["inline <thinking>not a tag</thinking> INLINE-ANSWER"],
         "only" => &["<thinking>EVERYTHING-INSIDE</thinking>"],
+        "thin" => &["<thi", "n\nSTILL-TEXT"],
+        "unclosed" => &["<thinkin", "g>\nNEVER-CLOSED"],
         _ => panic!("unknown tag scenario: {scenario}"),
     };
     responses_text_events(deltas, usage)
@@ -1873,150 +1875,6 @@ async fn a_wait_for_response_headers_past_the_idle_allowance_fails_as_a_network_
     root.shutdown().await.unwrap();
 }
 
-/// The managed codex account's connection for the test server, answered
-/// through the process's connection port. The development model
-/// configuration cannot express this pairing on purpose: `compatible.preset`
-/// requires openai-compatible (models.rs) while the driver requires
-/// openai-codex connections to speak the Responses protocol (driver.rs), so
-/// only the managed account path carries the preset in production.
-struct CodexConnection {
-    base_url: String,
-    generation: CancellationToken,
-}
-impl ResolveModalityConnection for CodexConnection {
-    fn resolve_for_modality(
-        &self,
-        target: ModalityTarget,
-        _cancel: CancellationToken,
-    ) -> HostFuture<'_, ModalityConnection> {
-        Box::pin(async move { Err(undeclared_modality_operation(&target.operation)) })
-    }
-}
-impl ResolveModelConnection for CodexConnection {
-    fn resolve(
-        &self,
-        _request: Arc<ModelRequest>,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, ResolvedModelConnection> {
-        Box::pin(async move {
-            if self.generation.is_cancelled() {
-                return Err(HostError::classified(
-                    HostErrorKind::OwnerClosed,
-                    "Model catalog owner is closed",
-                ));
-            }
-            if cancel.is_cancelled() {
-                return Err(HostError::Cancelled(
-                    "Connection resolution cancelled".into(),
-                ));
-            }
-            Ok(ResolvedModelConnection {
-                failure_policy: None,
-                recovery: None,
-                connection: ModelConnection::Http(HttpModelConnection {
-                    protocol: ModelProtocol::OpenaiResponses,
-                    base_url: self.base_url.clone(),
-                    network: Default::default(),
-                    headers: Default::default(),
-                    bearer: Some("codex-test-token".into()),
-                    api_key: None,
-                    preset: Some("openai-codex".into()),
-                }),
-            })
-        })
-    }
-}
-
-/// The same process services ConfiguredModelsPlugin provides, with the
-/// managed account's connection behind the shared resolver.
-struct CodexModelsPlugin {
-    base_url: String,
-    models: Arc<AimuxModels>,
-}
-impl rutis::Plugin for CodexModelsPlugin {
-    type Deps = (Arc<ModelHost>,);
-    fn name(&self) -> &str {
-        "CodexModels"
-    }
-    async fn apply(&self, ctx: &rutis::Ctx, _: Self::Deps) -> rutis::Result {
-        ctx.provide_as::<AimuxModels>(self.models.clone())?;
-        let resolver = Arc::new(CodexConnection {
-            base_url: self.base_url.clone(),
-            generation: ctx.cancellation_token(),
-        });
-        ctx.provide(ProviderConnectionResolver(resolver.clone()))?;
-        let selection = resolver.clone();
-        dim_agent_capabilities::host::provide_model_selection(
-            ctx,
-            &ModelSelectionHost::new(Arc::new(move |explicit, _cwd, _cancel| {
-                let generation = selection.generation.clone();
-                Box::pin(async move {
-                    if generation.is_cancelled() {
-                        return Err(HostError::classified(
-                            HostErrorKind::OwnerClosed,
-                            "Model catalog owner is closed",
-                        ));
-                    }
-                    let id = explicit.unwrap_or_else(|| ModelId {
-                        provider_id: "local".into(),
-                        model_id: "test-model".into(),
-                    });
-                    Ok(ModelSelection {
-                        provider_id: id.provider_id,
-                        model_id: id.model_id,
-                        capability_snapshot: None,
-                        config: Some(ModelConfig {
-                            max_tokens: Some(4096.),
-                            temperature: Some(0.),
-                            ..Default::default()
-                        }),
-                        metadata: Some(RequestMetadata {
-                            extensions: serde_json::Map::from_iter([(
-                                "providerProtocol".into(),
-                                json!("openai-responses"),
-                            )]),
-                            ..Default::default()
-                        }),
-                    })
-                })
-            })),
-        )?;
-        ctx.provide(ModalityConnectionHost(resolver.clone()))?;
-        dim_agent_capabilities::host::provide_selectable_models(
-            ctx,
-            &SelectableModelsHost::new(
-                Arc::new(move |_cancel| Box::pin(async move { Ok(Vec::new()) })),
-                Arc::new(move |_cancel| Box::pin(async move { Ok(Vec::new()) })),
-            ),
-        )?;
-        Ok(())
-    }
-}
-
-/// A Session whose model requests resolve to the managed codex account's
-/// connection against the test server.
-async fn codex_session(server: &TestServer) -> (MinimalHost, dim_agent_runtime::Session) {
-    let models = Arc::new(AimuxModels::from_config(configuration(&server.url)).unwrap());
-    let mut builder = builder(models.clone(), Arc::new(MockTools));
-    builder
-        .plugin(|_| Ok(Box::new(AimuxPlugin::default())))
-        .plugin({
-            let url = server.url.clone();
-            move |_| {
-                Ok(Box::new(CodexModelsPlugin {
-                    base_url: url.clone(),
-                    models: models.clone(),
-                }))
-            }
-        });
-    let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent
-        .create_session(session_config(), Default::default())
-        .await
-        .unwrap();
-    (agent, session)
-}
-
 /// The flattened thinking and text deltas of the main branch, in order.
 async fn thinking_text_flow(session: &dim_agent_runtime::Session) -> Vec<(String, String)> {
     chain_events(session, "main", ..)
@@ -2031,51 +1889,29 @@ async fn thinking_text_flow(session: &dim_agent_runtime::Session) -> Vec<(String
         .collect()
 }
 
+/// A reply that opens with `<thinking>` stays the text it is on the wire:
+/// the recorded step/text holds the original bytes, and the next request
+/// carries the same bytes as its assistant message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn codex_thinking_tags_leave_text_as_thinking_and_the_next_request() {
+async fn tagged_replies_stream_verbatim_and_reach_the_next_request() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
-        let (agent, session) = codex_session(&server).await;
+        let (agent, session) = protocol_session(&server, "openai-responses").await;
         session
             .submit("tags:convert".into(), InputMode::Queue, "main")
             .await
             .unwrap();
         session.idle("main").await.unwrap();
         let flow = thinking_text_flow(&session).await;
-        let thinking: String = flow
-            .iter()
-            .filter(|(kind, _)| kind == "thinking")
-            .map(|(_, delta)| delta.clone())
-            .collect();
-        let text: String = flow
-            .iter()
-            .filter(|(kind, _)| kind == "text")
-            .map(|(_, delta)| delta.clone())
-            .collect();
         assert!(
-            thinking.contains("INNER-THOUGHT"),
-            "the tag's content streams as thinking: {flow:?}"
+            flow.iter().all(|(kind, _)| kind == "text"),
+            "nothing is thinking: {flow:?}"
         );
-        assert!(
-            !thinking.contains("<thinking") && !thinking.contains("</thinking"),
-            "the tags never reach the stream: {flow:?}"
-        );
-        assert!(
-            text.contains("FINAL-ANSWER"),
-            "what follows the close tag is the answer's text: {flow:?}"
-        );
-        assert!(
-            !text.contains("INNER-THOUGHT")
-                && !text.contains("<thinking")
-                && !text.contains("</think"),
-            "the tag never reaches the text: {flow:?}"
-        );
-        let first_text = flow.iter().position(|(kind, _)| kind == "text").unwrap();
-        assert!(
-            flow[..first_text]
-                .iter()
-                .all(|(kind, _)| kind == "thinking"),
-            "the stream yields thinking before the first text: {flow:?}"
+        let text: String = flow.iter().map(|(_, delta)| delta.clone()).collect();
+        assert_eq!(
+            text,
+            "<thinking>\nINNER-THOUGHT\n</thinking>\n\nFINAL-ANSWER",
+            "the recorded text is the reply byte for byte: {flow:?}"
         );
 
         session
@@ -2089,18 +1925,18 @@ async fn codex_thinking_tags_leave_text_as_thinking_and_the_next_request() {
         for request in &requests {
             assert_eq!(request["store"].as_bool(), Some(false), "{request}");
         }
-        let second = requests[1].to_string();
-        assert!(
-            !second.contains("<thinking") && !second.contains("</thinking"),
-            "the next request must not carry the tags: {second}"
-        );
-        assert!(
-            !second.contains("INNER-THOUGHT"),
-            "unsigned thinking stays out of the next request: {second}"
-        );
-        assert!(
-            second.contains("FINAL-ANSWER"),
-            "the answer itself is the assistant message of the next request: {second}"
+        let assistant: Vec<&str> = requests[1]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["role"] == "assistant")
+            .filter_map(|item| item["content"].as_str())
+            .collect();
+        assert_eq!(
+            assistant,
+            ["<thinking>\nINNER-THOUGHT\n</thinking>\n\nFINAL-ANSWER"],
+            "the assistant message of the next request is the reply byte for byte: {}",
+            requests[1]
         );
         let events = chain_events(&session, "main", ..).await.unwrap();
         let inline: String = events
@@ -2110,9 +1946,10 @@ async fn codex_thinking_tags_leave_text_as_thinking_and_the_next_request() {
                 _ => None,
             })
             .collect();
-        assert!(
-            inline.contains("<thinking>not a tag</thinking> INLINE-ANSWER"),
-            "a tag inside the text is not converted at this level either: {inline}"
+        assert_eq!(
+            inline,
+            "<thinking>\nINNER-THOUGHT\n</thinking>\n\nFINAL-ANSWERinline <thinking>not a tag</thinking> INLINE-ANSWER",
+            "every reply is its literal text, a tag inside it like any other: {inline}"
         );
         agent.close().await.unwrap();
         server.close().await;
@@ -2121,27 +1958,38 @@ async fn codex_thinking_tags_leave_text_as_thinking_and_the_next_request() {
     .unwrap();
 }
 
-/// The same scripted reply over a connection without the preset streams the
-/// tags as the text they are for every other provider.
+/// Incomplete tags stay the literal text they are: the split open token of
+/// `<thin` and a `<thinking>` section the reply never closes both reach the
+/// Timeline unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_without_the_codex_preset_streams_tags_verbatim() {
+async fn incomplete_tag_replies_stream_verbatim() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
         let (agent, session) = protocol_session(&server, "openai-responses").await;
-        session
-            .submit("tags:convert".into(), InputMode::Queue, "main")
-            .await
-            .unwrap();
-        session.idle("main").await.unwrap();
-        let flow = thinking_text_flow(&session).await;
+        for scenario in ["thin", "unclosed"] {
+            session
+                .submit(format!("tags:{scenario}"), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            session.idle("main").await.unwrap();
+        }
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let texts: Vec<String> = events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                EventKind::Text(data) => Some(data.delta.clone()),
+                _ => None,
+            })
+            .collect();
         assert!(
-            flow.iter().all(|(kind, _)| kind == "text"),
-            "without the preset nothing is thinking: {flow:?}"
+            texts.iter().any(|delta| delta.contains("<thin\nSTILL-TEXT")),
+            "the split open token is its letters: {texts:?}"
         );
-        let text: String = flow.iter().map(|(_, delta)| delta.clone()).collect();
         assert!(
-            text.contains("<thinking>") && text.contains("INNER-THOUGHT"),
-            "the reply streams verbatim: {flow:?}"
+            texts
+                .iter()
+                .any(|delta| delta.contains("<thinking>\nNEVER-CLOSED")),
+            "an unclosed section keeps its tag: {texts:?}"
         );
         agent.close().await.unwrap();
         server.close().await;
@@ -2150,11 +1998,13 @@ async fn responses_without_the_codex_preset_streams_tags_verbatim() {
     .unwrap();
 }
 
+/// A reply that is nothing but the tag is still a text answer: the turn
+/// completes on the first reply and the whole literal text is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn codex_thinking_tags_only_reply_completes_the_turn() {
+async fn tag_only_replies_complete_as_their_verbatim_text() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
-        let (agent, session) = codex_session(&server).await;
+        let (agent, session) = protocol_session(&server, "openai-responses").await;
         session
             .submit("tags:only".into(), InputMode::Queue, "main")
             .await
@@ -2164,9 +2014,9 @@ async fn codex_thinking_tags_only_reply_completes_the_turn() {
         assert!(
             events.iter().any(|event| matches!(
                 &event.kind,
-                EventKind::Thinking(data) if data.delta.contains("EVERYTHING-INSIDE")
+                EventKind::Text(data) if data.delta == "<thinking>EVERYTHING-INSIDE</thinking>"
             )),
-            "the whole reply is its thinking: {events:?}"
+            "the whole reply is recorded byte for byte: {events:?}"
         );
         assert!(
             matches!(
