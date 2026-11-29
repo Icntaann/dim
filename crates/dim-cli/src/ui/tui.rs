@@ -19100,37 +19100,6 @@ mod tests {
     }
 
     #[test]
-    fn zprobe_append() {
-        let blocks: Vec<String> = (1..=12)
-            .map(|n| format!("Step{n:02}: check the **lock** and `guard` ordering"))
-            .collect();
-        let mut drawn = Drawn::new((50, 22), Some(0), true);
-        drawn.app.thinking_detail = Detail::Expanded;
-        let mut thought = (*message(false)).clone();
-        thought.row_id = "thought".into();
-        thought.kind = RowKind::Thinking;
-        thought.streaming = true;
-        for end in 1..=blocks.len() {
-            thought.text = blocks[..end].join("\n\n");
-            show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
-            if end == 5 {
-                eprintln!("at end=5 transcript:\n{}", drawn.transcript());
-                eprintln!("at end=5 scrollback: {:?}", drawn.emu.scrollback);
-                eprintln!(
-                    "at end=5 written: {:?}",
-                    drawn.app.thoughts.get("thought").map(|t| t.written)
-                );
-            }
-        }
-        eprintln!("final transcript:\n{}", drawn.transcript());
-        eprintln!("final scrollback len: {}", drawn.emu.scrollback.len());
-        eprintln!(
-            "written: {:?}",
-            drawn.app.thoughts.get("thought").map(|t| t.written)
-        );
-    }
-
-    #[test]
     fn streaming_thinking_commits_are_append_only_through_settlement() {
         let blocks: Vec<String> = (1..=30)
             .map(|n| format!("Step{n:02}: check the **lock** and `guard` ordering"))
