@@ -8576,11 +8576,19 @@ fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
     let mut terminal = Terminal::launch_tui(command);
     terminal.until("as an example");
     terminal.until_anywhere("The reply opens with");
-    assert!(
-        terminal.transcript.contains("<thinking>quoted"),
-        "the delta's tag prints like any other byte:\n{}",
-        terminal.transcript
-    );
+    // Inline `<...>` bytes end their visual row in the markdown rendering,
+    // so the reply prints as three contiguous fragments.
+    for fragment in [
+        "The reply opens with <thinking>",
+        "quoted</thinking>",
+        "as an example",
+    ] {
+        assert!(
+            terminal.transcript.contains(fragment),
+            "the transcript keeps {fragment:?} verbatim:\n{}",
+            terminal.transcript
+        );
+    }
     assert!(
         !terminal.transcript.contains("Thought"),
         "nothing groups:\n{}",
