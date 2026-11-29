@@ -1339,6 +1339,73 @@ async fn rejudge_with(
     Ok((records, model, judge.clone(), limits))
 }
 
+/// What one rendered request line tells the conversion about the raw
+/// request it came from: the keys the raw request carried as far as the
+/// view can tell, and whether the renderer's message fold makes a
+/// synthesized key indistinguishable from a literal one.
+struct RenderedRequest {
+    keys: std::collections::BTreeSet<String>,
+    count_uncertain: bool,
+    added_uncertain: bool,
+}
+
+impl RenderedRequest {
+    /// One rendered request object read for the conversion of the requests
+    /// that follow it on the same branch. The renderer renders every
+    /// request-bearing line the same way, core event or not, so a core and
+    /// an extension request chain into one predecessor line per branch. A
+    /// core request cannot carry `addedMessages` or `messageCount` of its
+    /// own — the request type denies unknown fields — so those names stay
+    /// out of a core request's keys: a marker-shaped literal of either name
+    /// on a later extension request is then read as the data it is instead
+    /// of folding into a repetition the raw core request never carried.
+    /// `messages` is recorded whenever the raw request carried it — when
+    /// the object carries `messages` or the fold's `addedMessages` — while
+    /// every other key maps one to one onto the raw request's. An extension
+    /// request carries whatever keys its producer chose, so its keys are
+    /// the object's own, synthesized names included: the fold can have
+    /// written `messageCount` (or `addedMessages` and `messageCount`) over
+    /// or under a literal of the same name — the serialized order decides,
+    /// and the view does not say which way it went — so the key's presence
+    /// in the raw request is uncertain exactly when the fold's shape is
+    /// present.
+    fn read(core: bool, object: &serde_json::Map<String, Value>) -> Self {
+        let has_messages = object.contains_key("messages");
+        let has_added = object.contains_key("addedMessages");
+        let has_count = object.contains_key("messageCount");
+        let mut keys: std::collections::BTreeSet<String> = object.keys().cloned().collect();
+        if core {
+            keys.remove("addedMessages");
+            keys.remove("messageCount");
+            if has_messages || has_added {
+                keys.insert("messages".to_owned());
+            }
+        }
+        RenderedRequest {
+            keys,
+            count_uncertain: !core && (has_messages || (has_added && has_count)),
+            added_uncertain: !core && !has_messages && has_added && has_count,
+        }
+    }
+
+    /// Whether the field's marker can fold against this predecessor: the
+    /// legacy renderer wrote a marker only for a field the previous raw
+    /// request carried, and never on `messages`, which it folded itself.
+    fn folds(&self, field: &str) -> bool {
+        field != "messages" && self.keys.contains(field)
+    }
+
+    /// Whether a marker on the field is genuinely ambiguous against this
+    /// predecessor: the renderer never wrote a marker for a field the raw
+    /// predecessor did not carry, and the fold hides whether it carried
+    /// either synthesized name, so the marker reads as a repetition only
+    /// for one of the two raw requests the view fits.
+    fn uncertain(&self, field: &str) -> bool {
+        (field == "messageCount" && self.count_uncertain)
+            || (field == "addedMessages" && self.added_uncertain)
+    }
+}
+
 /// One legacy view request's inline markers upgraded to the roster form:
 /// a field whose value is exactly the legacy `{"unchanged": true}` object
 /// leaves the object and is named in its `unchangedFields` list when the
@@ -1346,23 +1413,38 @@ async fn rejudge_with(
 /// writer's meaning under the legacy semantics — so the judge reads one
 /// representation whichever era wrote the view. The renderer wrote a marker
 /// only inside a request object, only for a field the line's previous
-/// request carried, and never for `messages`, `addedMessages` or
-/// `messageCount`, which it folded or wrote itself; a marker-shaped value
-/// anywhere else — another event's payload, one of those fields, or a
-/// request field with no possible same-branch source — is literal data and
-/// passes through unchanged, because it is the only reading the writer's
-/// rules allow. `previous` is the keys of the line's previous request as
-/// the view carried it, keyed by the branch alone: a branch's conversion
-/// never borrows another branch's request, parent or not. A field the
-/// legacy renderer never dropped stays present in the rendered form, so a
-/// field absent there was absent in the raw request.
+/// request carried, and never on `messages`, which it folded itself; a
+/// marker-shaped value anywhere else — another event's payload, `messages`,
+/// or a request field with no possible same-branch source — is literal data
+/// and passes through unchanged, because it is the only reading the
+/// writer's rules allow. An extension event's request is arbitrary data the
+/// renderer treated like any other request, so a repetition of its own
+/// `addedMessages` or `messageCount` upgrades like any other field's, while
+/// a core event's request cannot carry either name and treats both as the
+/// renderer's own keys. `previous` is what the line's previous request
+/// tells about the raw one, keyed by the branch alone: a branch's
+/// conversion never borrows another branch's request, parent or not.
+/// `nearest` is the previous request in the view whatever its branch: the
+/// reference the judge's instructions give a line's first request for
+/// system and tools. Three shapes cannot be read faithfully and refuse the
+/// view before judging: genuine repetitions in a request that also carries
+/// a literal `unchangedFields` key, because one object cannot hold both the
+/// list and the data; a literal list naming a field the object does not
+/// carry when the reference the judge restores it from does, because the
+/// judge would read the reference's value where data was meant; and a
+/// repetition marker on a synthesized name whose presence in the raw
+/// predecessor the fold hides, because the view fits both readings. A
+/// field the legacy renderer never dropped stays present in the rendered
+/// form, so a field absent there was absent in the raw request.
 fn legacy_request_upgraded(
     object: &serde_json::Map<String, Value>,
-    previous: Option<&std::collections::BTreeSet<String>>,
+    core: bool,
+    previous: Option<&RenderedRequest>,
+    nearest: Option<&std::collections::BTreeSet<String>>,
     number: usize,
     path: &Path,
 ) -> Result<serde_json::Map<String, Value>> {
-    if object.contains_key("unchangedFields") {
+    if core && object.contains_key("unchangedFields") {
         return Err(format!(
             "{}: line {number}: this judge view fits neither view format; re-run the evaluation or \
              re-judge it with the tool that wrote it",
@@ -1374,13 +1456,54 @@ fn legacy_request_upgraded(
     let mut upgraded = serde_json::Map::new();
     let mut folded: Vec<String> = Vec::new();
     for (field, value) in object {
-        if *value == marker
-            && !["messages", "addedMessages", "messageCount"].contains(&field.as_str())
-            && previous.is_some_and(|keys| keys.contains(field))
-        {
+        if *value == marker && previous.is_some_and(|request| request.folds(field)) {
+            if previous.is_some_and(|request| request.uncertain(field)) {
+                return Err(format!(
+                    "{}: line {number}: the previous request's message fold hides whether it \
+                     carried {field}, so this judge view cannot be read faithfully; re-run the \
+                     evaluation or re-judge it with the tool that wrote it",
+                    path.display()
+                )
+                .into());
+            }
             folded.push(field.clone());
         } else {
             upgraded.insert(field.clone(), value.clone());
+        }
+    }
+    if !core && object.contains_key("unchangedFields") {
+        if !folded.is_empty() {
+            return Err(format!(
+                "{}: line {number}: this request carries genuine repetitions and an \
+                 unchangedFields key, so this judge view cannot be read faithfully; re-run the \
+                 evaluation or re-judge it with the tool that wrote it",
+                path.display()
+            )
+            .into());
+        }
+        if let Some(names) = object["unchangedFields"].as_array() {
+            let names = names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| !object.contains_key(*name))
+                .filter(|name| {
+                    previous.is_some_and(|request| request.keys.contains(*name))
+                        || (previous.is_none()
+                            && (*name == "system" || *name == "tools")
+                            && nearest.is_some_and(|keys| keys.contains(*name)))
+                })
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                return Err(format!(
+                    "{}: line {number}: this request's literal unchangedFields names {}, which the \
+                     judge would restore from a request it was never repeated from, so this judge \
+                     view cannot be read faithfully; re-run the evaluation or re-judge it with \
+                     the tool that wrote it",
+                    path.display(),
+                    names.join(", ")
+                )
+                .into());
+            }
         }
     }
     if !folded.is_empty() {
@@ -1396,14 +1519,18 @@ fn legacy_request_upgraded(
 /// form the judge's instructions explain. The legacy renderer folded
 /// nothing outside request objects, so a marker-shaped value in any other
 /// payload is data and passes through unchanged. A view that fits neither
-/// format is refused: a roster entry in a request of a view that never
-/// declared the marker, or a header carrying the key without a format name,
-/// cannot come from either renderer faithfully, and judging it under a
-/// guessed reading would report verdicts for the guess. Lines that are not
-/// JSON pass through as they stand, as the judge always read them.
+/// format is refused: a roster entry in a core event's request or in a
+/// prompt/changed or context/configured event's data of a view that never
+/// declared the marker — none of those payloads can carry the key, and the
+/// legacy renderer wrote none there — or a header carrying the key without
+/// a format name cannot come from either renderer faithfully, and judging
+/// it under a guessed reading would report verdicts for the guess. Lines
+/// that are not JSON pass through as they stand, as the judge always read
+/// them.
 fn view_to_judge(view: &str, path: &Path) -> Result<String> {
     let mut upgraded = String::new();
-    let mut previous: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut previous: BTreeMap<String, RenderedRequest> = BTreeMap::new();
+    let mut nearest: Option<std::collections::BTreeSet<String>> = None;
     for (index, raw) in view.lines().enumerate() {
         let number = index + 1;
         let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
@@ -1439,13 +1566,31 @@ fn view_to_judge(view: &str, path: &Path) -> Result<String> {
         } else if line["event"]["data"]["request"].is_object() {
             let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
             let object = line["event"]["data"]["request"].as_object().unwrap();
-            let keys = object
-                .keys()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
-            let object = legacy_request_upgraded(object, previous.get(&branch), number, path)?;
-            previous.insert(branch, keys);
+            let core = (line["event"]["type"] == "context" && line["event"]["name"] == "prepare")
+                || (line["event"]["type"] == "model" && line["event"]["name"] == "call");
+            let rendered = RenderedRequest::read(core, object);
+            let object = legacy_request_upgraded(
+                object,
+                core,
+                previous.get(&branch),
+                nearest.as_ref(),
+                number,
+                path,
+            )?;
+            nearest = Some(rendered.keys.clone());
+            previous.insert(branch, rendered);
             line["event"]["data"]["request"] = Value::Object(object);
+        } else if ((line["event"]["type"] == "prompt" && line["event"]["name"] == "changed")
+            || (line["event"]["type"] == "context" && line["event"]["name"] == "configured"))
+            && line["event"]["data"].is_object()
+            && !line["event"]["data"]["unchangedFields"].is_null()
+        {
+            return Err(format!(
+                "{}: line {number}: this judge view fits neither view format; re-run the \
+                 evaluation or re-judge it with the tool that wrote it",
+                path.display()
+            )
+            .into());
         }
         upgraded.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
         upgraded.push('\n');
@@ -10222,6 +10367,138 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The export as the judge reads it (issue #635): every line in order, with
+/// each request-bearing event's request rendered against the previous request
+/// of the same line, so a run does not carry a request's unchanged history
+/// once per model call. A request's consecutive `step/thinking` deltas render
+/// as one line with their text joined, because a delta line carries mostly an
+/// id and field names and the judge reads the run as a whole (issue #2139).
+#[cfg(all(test, feature = "eval-tests"))]
+#[rustfmt::skip]
+fn legacy_judge_view(export: &str) -> String {
+    /// A request's open `step/thinking` line and its deltas' text so far.
+    struct Thinking {
+        key: (String, String, String),
+        line: Value,
+        text: String,
+    }
+    let flush = |view: &mut String, thinking: &mut Option<Thinking>| {
+        if let Some(mut thinking) = thinking.take() {
+            thinking.line["event"]["data"]["delta"] = json!(thinking.text);
+            view.push_str(
+                &serde_json::to_string(&thinking.line).expect("a parsed line serializes"),
+            );
+            view.push('\n');
+        }
+    };
+    let mut view = String::new();
+    let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+    let mut thinking: Option<Thinking> = None;
+    for raw in export.lines() {
+        let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
+            flush(&mut view, &mut thinking);
+            view.push_str(raw);
+            view.push('\n');
+            continue;
+        };
+        if line["event"]["data"]["request"].is_object() {
+            let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+            let request = line["event"]["data"]["request"].clone();
+            line["event"]["data"]["request"] = legacy_rendered_request(&request, previous.get(&branch));
+            previous.insert(branch, request);
+        }
+        let Some(key) = legacy_thinking_key(&line) else {
+            flush(&mut view, &mut thinking);
+            view.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
+            view.push('\n');
+            continue;
+        };
+        let delta = line["event"]["data"]["delta"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(open) = thinking.as_mut()
+            && open.key == key
+        {
+            open.text.push_str(&delta);
+            continue;
+        }
+        flush(&mut view, &mut thinking);
+        thinking = Some(Thinking {
+            key,
+            line,
+            text: delta,
+        });
+    }
+    flush(&mut view, &mut thinking);
+    view
+}
+
+/// The request a `step/thinking` line belongs to: the line, the turn and the
+/// request. A delta joins the open thinking line only when all three match.
+#[cfg(all(test, feature = "eval-tests"))]
+#[rustfmt::skip]
+fn legacy_thinking_key(line: &Value) -> Option<(String, String, String)> {
+    (line["event"]["type"] == "step" && line["event"]["name"] == "thinking").then(|| {
+        (
+            line["branch_id"].as_str().unwrap_or_default().to_owned(),
+            line["event"]["data"]["turn_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            line["event"]["data"]["request_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    })
+}
+
+/// One request as [`legacy_judge_view`] renders it, starting from the request object
+/// itself so that nothing is dropped: the messages added since the line's
+/// previous request, when that request's messages are a prefix of this one's,
+/// or all of them otherwise; every other field in full when it differs from
+/// the previous request's, or a marker when it does not. Every request can be
+/// rebuilt from the view, whatever fields the request type gains later.
+#[cfg(all(test, feature = "eval-tests"))]
+#[rustfmt::skip]
+fn legacy_rendered_request(request: &Value, previous: Option<&Value>) -> Value {
+    let messages = request["messages"].as_array();
+    let added = messages.and_then(|messages| {
+        let previous = previous?["messages"].as_array()?;
+        let added = messages.get(previous.len()..)?;
+        messages[..previous.len()]
+            .iter()
+            .zip(previous)
+            .all(|(message, earlier)| message == earlier)
+            .then_some(added)
+    });
+    let mut rendered = serde_json::Map::new();
+    for (field, value) in request.as_object().into_iter().flatten() {
+        if field == "messages" {
+            match added {
+                Some(added) => rendered.insert("addedMessages".to_owned(), json!(added)),
+                None => rendered.insert("messages".to_owned(), request["messages"].clone()),
+            };
+            rendered.insert(
+                "messageCount".to_owned(),
+                json!(messages.map_or(0, Vec::len)),
+            );
+            continue;
+        }
+        let unchanged = previous.is_some_and(|previous| previous.get(field) == Some(value));
+        rendered.insert(
+            field.clone(),
+            if unchanged {
+                json!({"unchanged": true})
+            } else {
+                value.clone()
+            },
+        );
+    }
+    Value::Object(rendered)
+}
+
 #[cfg(all(test, feature = "eval-tests"))]
 mod tests {
     use super::*;
@@ -15726,6 +16003,571 @@ mod tests {
             json!(VIEW_FORMAT),
             "the header declares the format the renderer writes: {header}"
         );
+    }
+
+    /// One original unfurled export line for the differential fixtures.
+    fn legacy_export_line(branch: &str, event_type: &str, name: &str, data: Value) -> String {
+        json!({
+            "kind": "event",
+            "branch_id": branch,
+            "event": {"type": event_type, "name": name, "data": data},
+        })
+        .to_string()
+    }
+
+    /// The view lines the judge read, as text.
+    fn legacy_judged_lines(asked: &str) -> Vec<String> {
+        judge_content(asked)
+            .split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every request in a roster-form view restored by the judge's rules:
+    /// the message fold reversed, then every `unchangedFields` entry copied
+    /// from the same branch's previous restored request — or, for the
+    /// line's first request, from the nearest earlier request whatever its
+    /// branch, for system and tools alone. A roster key that copies nothing
+    /// is data the request carried and stays in the restored object.
+    /// Requests arrive in view order.
+    fn legacy_restored_requests(lines: &[String]) -> Vec<Value> {
+        let mut restored = Vec::new();
+        let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+        let mut nearest: Option<Value> = None;
+        for raw in lines {
+            let Ok(line) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            if !line["event"]["data"]["request"].is_object() {
+                continue;
+            }
+            let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+            let object = line["event"]["data"]["request"].as_object().unwrap();
+            let mut request = serde_json::Map::new();
+            for (field, value) in object {
+                if field == "unchangedFields" {
+                    continue;
+                }
+                request.insert(field.clone(), value.clone());
+            }
+            if object.get("messages").is_some_and(|value| value.is_array()) {
+                request.remove("messageCount");
+            } else if object
+                .get("addedMessages")
+                .is_some_and(|value| value.is_array())
+                && object.contains_key("messageCount")
+            {
+                let predecessor = previous
+                    .get(&branch)
+                    .expect("the fold only ever follows a request with messages");
+                let mut messages = predecessor["messages"]
+                    .as_array()
+                    .expect("the fold's predecessor carries its messages")
+                    .clone();
+                messages.extend(object["addedMessages"].as_array().unwrap().iter().cloned());
+                request.insert("messages".to_owned(), json!(messages));
+                request.remove("messageCount");
+                request.remove("addedMessages");
+            }
+            let mut copied_any = false;
+            if let Some(names) = object.get("unchangedFields").and_then(Value::as_array) {
+                for name in names.iter().filter_map(Value::as_str) {
+                    if request.contains_key(name) {
+                        continue;
+                    }
+                    if let Some(predecessor) = previous.get(&branch) {
+                        if let Some(value) = predecessor.get(name) {
+                            request.insert(name.to_owned(), value.clone());
+                            copied_any = true;
+                        }
+                    } else if name == "system" || name == "tools" {
+                        if let Some(value) = nearest.as_ref().and_then(|line| line.get(name)) {
+                            request.insert(name.to_owned(), value.clone());
+                            copied_any = true;
+                        }
+                    }
+                }
+            }
+            if !copied_any {
+                if let Some(roster) = object.get("unchangedFields") {
+                    request.insert("unchangedFields".to_owned(), roster.clone());
+                }
+            }
+            let request = Value::Object(request);
+            nearest = Some(request.clone());
+            previous.insert(branch, request.clone());
+            restored.push(request);
+        }
+        restored
+    }
+
+    /// The differential's one comparison: every request the judge read,
+    /// restored by the judge's own rules, is the export's original request
+    /// byte for byte.
+    fn legacy_export_matches(export: &str, asked: &str) {
+        let lines = legacy_judged_lines(asked);
+        let restored = legacy_restored_requests(&lines);
+        let originals: Vec<Value> = export
+            .lines()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|line| line["event"]["data"]["request"].is_object())
+            .map(|line| line["event"]["data"]["request"].clone())
+            .collect();
+        assert_eq!(
+            restored.len(),
+            originals.len(),
+            "the judge reads one request line per export request line"
+        );
+        for (index, (restored, original)) in restored.iter().zip(&originals).enumerate() {
+            assert_eq!(restored, original, "request {index} round-trips");
+        }
+    }
+
+    /// The scenario every differential fixture runs.
+    fn legacy_scenario() -> Value {
+        json!({
+            "message": "Say hello.",
+            "budget": {"turns": 4, "seconds": 120, "window": 24000},
+            "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+        })
+    }
+
+    /// One legacy view re-judged through the real re-judge path: the saved
+    /// run's view file, the mock judge, and the evaluation's own records.
+    async fn legacy_rejudge(label: &str, view: &str) -> (Fixture, Result<String>, PathBuf) {
+        let fixture = Fixture::start(label, judged, legacy_scenario(), &[]).await;
+        let source = rejudge_source(&fixture.directory, "legacy-source", view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        let outcome = fixture.rejudge(&options).await;
+        (fixture, outcome, out)
+    }
+
+    /// The differential corpus as its original unfurled export: a fixed
+    /// sequence with one of every shape the legacy renderer meets — core
+    /// request events, extension events carrying requests of any shape,
+    /// literal rosters, the message fold over extension requests, marker
+    /// literals, branch interleavings, a first request on its branch, and
+    /// payloads that are not requests at all. `legacy_judge_view`'s render
+    /// of this export is the legacy view the re-judge reads.
+    fn legacy_corpus_export() -> String {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let c1 = json!({
+            "providerId": "p", "modelId": "m", "messages": [user("one")],
+            "system": "S", "tools": [{"name": "read"}], "config": {"maxTokens": 8},
+        });
+        let mut c2 = c1.clone();
+        c2["messages"] = json!([user("one"), user("two")]);
+        let e1 = json!({"note": "n1", "messageCount": 5, "late": {"unchanged": true}});
+        let e2 = json!({"note": "n2", "messageCount": 5, "late": {"unchanged": true}});
+        let e3 = json!({
+            "note": "child", "unchangedFields": ["nothingHere"],
+            "system": "S", "tools": [{"name": "read"}],
+        });
+        let e4 = json!({"note": "e4", "extra": 1, "unchangedFields": ["other"]});
+        let e6 = json!({"messages": [user("x")], "note": "c1"});
+        let e7 = json!({"messages": [user("x"), user("y")], "note": "c1"});
+        let e5 = json!({"messageCount": {"unchanged": true}, "probe": "after-core"});
+        let e8 = json!({"addedMessages": [user("gamma")], "note": "c2"});
+        let e9 = json!({"addedMessages": [user("gamma")], "note": "c2", "more": true});
+        [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            legacy_export_line("main", "model", "call", json!({"request": c1})),
+            legacy_export_line(
+                "main",
+                "step",
+                "thinking",
+                json!({"turn_id": "t1", "request_id": "r1", "delta": "thin"}),
+            ),
+            legacy_export_line(
+                "main",
+                "step",
+                "thinking",
+                json!({"turn_id": "t1", "request_id": "r1", "delta": "king"}),
+            ),
+            "this line is not json and passes through as written".to_owned(),
+            legacy_export_line(
+                "main",
+                "tool",
+                "finished",
+                json!({"result": {"unchanged": true}}),
+            ),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e1})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e2})),
+            legacy_export_line("child", "xpkg", "did", json!({"request": e3})),
+            legacy_export_line("child", "xpkg", "did", json!({"request": e4})),
+            legacy_export_line("main", "model", "call", json!({"request": c2})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e5})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e6})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e7})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e8})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e9})),
+            r#"{"kind":"end","branches":2,"events":13}"#.to_owned(),
+        ]
+        .join("\n")
+    }
+
+    /// The render the legacy writer produced from the corpus: the fixture
+    /// generator is the writer's own logic copied unchanged but for its
+    /// names, so its output is byte for byte what a saved run carried.
+    fn legacy_corpus_view() -> String {
+        legacy_judge_view(&legacy_corpus_export())
+    }
+
+    /// A re-judged legacy view reads back as the export it was rendered
+    /// from: the corpus's every shape — extension requests repeating their
+    /// own messageCount, marker-shaped literals, a literal roster, the
+    /// message fold over extension requests, the first request on a
+    /// branch, a field that appears later and non-request payloads —
+    /// reaches the judge in the roster form, and each request restored
+    /// from it by the judge's rules is the original export's request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_round_trips_every_legacy_view_shape() {
+        let view = legacy_corpus_view();
+        assert!(
+            view.contains(r#"{"unchanged":true}"#),
+            "the corpus carries the legacy inline markers it was rendered with"
+        );
+        let (fixture, outcome, out) = legacy_rejudge("legacy-round-trip", &view).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = legacy_judged_lines(&asked[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "this line is not json and passes through as written"),
+            "a line that is not JSON passes through as it stands"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|line| {
+                    line["event"]["type"] == "step" && line["event"]["data"]["delta"] == "thinking"
+                })
+            }),
+            "the legacy writer's joined thinking lines pass through"
+        );
+        legacy_export_matches(&legacy_corpus_export(), &asked[0]);
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+    }
+
+    /// An extension request's genuine repetition of its own messageCount
+    /// reads as a repetition, not as the renderer's fold machinery (review
+    /// 6102238519): the writer folded it like any other field because the
+    /// request type an extension event carries is arbitrary data, so the
+    /// roster names it and the original value restores.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_upgrades_a_repeated_extension_message_count() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "a", "messageCount": 5}}),
+            ),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "b", "messageCount": 5}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""messageCount":{"unchanged":true}"#),
+            "the legacy writer folded the repeated count inline: {view}"
+        );
+        let (fixture, outcome, _out) = legacy_rejudge("legacy-extension-count", &view).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let lines = judge_timeline(&asked[0]);
+        let second = &lines[2]["event"]["data"]["request"];
+        assert!(
+            second.get("messageCount").is_none(),
+            "the repeated count is folded out: {second}"
+        );
+        assert_eq!(
+            second["unchangedFields"],
+            json!(["messageCount"]),
+            "the roster names the repetition: {second}"
+        );
+        assert!(
+            !judge_content(&asked[0]).contains(r#"{"unchanged":true}"#),
+            "no legacy marker reaches the judge as data: {}",
+            judge_content(&asked[0])
+        );
+        legacy_export_matches(&export, &asked[0]);
+    }
+
+    /// A literal `unchangedFields` key in a first extension request is the
+    /// request's own data, not the roster the upgrade writes (review
+    /// 6102238519): the legacy writer never wrote the key, so the view
+    /// carries it only because the request did, and refusing the view over
+    /// it would reject the data the run recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_a_first_extension_requests_literal_roster_key() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "a", "unchangedFields": ["nothingHere"]}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":1}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        let (fixture, outcome, _out) = legacy_rejudge("legacy-literal-roster", &view).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let lines = judge_timeline(&asked[0]);
+        assert_eq!(
+            lines[1]["event"]["data"]["request"]["unchangedFields"],
+            json!(["nothingHere"]),
+            "the literal key is the request's own data and passes through"
+        );
+        legacy_export_matches(&export, &asked[0]);
+    }
+
+    /// The shapes a re-judge refuses before its first judge call: genuine
+    /// repetitions in a request that also carries a literal roster key,
+    /// because one object cannot hold both the list and the data; a literal
+    /// roster naming a field the object does not carry when the reference
+    /// the judge restores it from does, because the judge would read the
+    /// reference's value where data was meant; a repetition marker on a
+    /// synthesized name whose presence in the raw predecessor the message
+    /// fold hides, because the view fits both readings; and a roster key
+    /// where the writer never wrote one — a core event's request, or a
+    /// prompt/changed or context/configured event's data. Every refusal
+    /// names the view file and the line, and the judge is never called.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_refuses_the_legacy_views_it_cannot_read() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let core = json!({
+            "providerId": "p", "modelId": "m", "messages": [user("one")],
+            "system": "S", "tools": [{"name": "read"}],
+        });
+        let events = |entries: Vec<(&str, &str, &str, Value)>| -> String {
+            [
+                vec![r#"{"kind":"header","export":1}"#.to_owned()],
+                entries
+                    .iter()
+                    .map(|(branch, event_type, name, data)| {
+                        legacy_export_line(branch, event_type, name, data.clone())
+                    })
+                    .collect(),
+                vec![r#"{"kind":"end","branches":1,"events":2}"#.to_owned()],
+            ]
+            .concat()
+            .join("\n")
+        };
+        let fits_neither =
+            "this judge view fits neither view format; re-run the evaluation or re-judge it with \
+             the tool that wrote it"
+                .replace('\n', " ");
+        let cases: Vec<(&str, Vec<(&str, &str, &str, Value)>, usize, String)> = vec![
+            (
+                "the roster key folds away and the repetitions lose their list",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"x": 1, "unchangedFields": ["z"]}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"x": 1, "unchangedFields": {"unchanged": true}}}),
+                    ),
+                ],
+                3,
+                "carries genuine repetitions and an unchangedFields key".to_owned(),
+            ),
+            (
+                "a literal roster collides with a folded field's repetition",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"memo": "a", "unchangedFields": 0}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"memo": "a", "unchangedFields": ["zzz"]}}),
+                    ),
+                ],
+                3,
+                "carries genuine repetitions and an unchangedFields key".to_owned(),
+            ),
+            (
+                "a literal roster names an absent field the same-branch predecessor carries",
+                vec![
+                    ("main", "model", "call", json!({"request": core.clone()})),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n", "unchangedFields": ["system"]}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names system".to_owned(),
+            ),
+            (
+                "a literal roster names an absent field the nearest request carries",
+                vec![
+                    ("main", "model", "call", json!({"request": core.clone()})),
+                    (
+                        "child",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n", "unchangedFields": ["tools"]}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names tools".to_owned(),
+            ),
+            (
+                "the fold hides whether the predecessor carried messageCount",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messageCount": 7, "messages": [user("a")], "note": 1}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messageCount": 7, "note": 2}}),
+                    ),
+                ],
+                3,
+                "the previous request's message fold hides whether it carried messageCount"
+                    .to_owned(),
+            ),
+            (
+                "the fold hides the count whatever order the keys arrived in",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "messageCount": 7, "note": 1}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messageCount": 7, "note": 2}}),
+                    ),
+                ],
+                3,
+                "the previous request's message fold hides whether it carried messageCount"
+                    .to_owned(),
+            ),
+            (
+                "the fold hides whether the predecessor carried addedMessages",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x")], "note": 0}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("y")], "addedMessages": [user("z")], "note": 1}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"addedMessages": [user("z")], "note": 2}}),
+                    ),
+                ],
+                4,
+                "the previous request's message fold hides whether it carried addedMessages"
+                    .to_owned(),
+            ),
+            (
+                "a core event's request cannot carry the roster key",
+                vec![(
+                    "main",
+                    "model",
+                    "call",
+                    json!({"request": {"providerId": "p", "unchangedFields": ["a"]}}),
+                )],
+                2,
+                fits_neither.clone(),
+            ),
+            (
+                "a prompt/changed event cannot carry the roster key",
+                vec![(
+                    "main",
+                    "prompt",
+                    "changed",
+                    json!({"text": "t", "unchangedFields": ["a"]}),
+                )],
+                2,
+                fits_neither.clone(),
+            ),
+            (
+                "a context/configured event cannot carry the roster key",
+                vec![(
+                    "main",
+                    "context",
+                    "configured",
+                    json!({"config": {}, "unchangedFields": ["a"]}),
+                )],
+                2,
+                fits_neither.clone(),
+            ),
+        ];
+        for (index, (name, entries, number, fragment)) in cases.iter().enumerate() {
+            let export = events(entries.clone());
+            let view = legacy_judge_view(&export);
+            let label = format!("legacy-refuse-{index}");
+            let (fixture, outcome, _out) = legacy_rejudge(&label, &view).await;
+            let error = outcome.unwrap_err().to_string();
+            assert!(
+                error.contains(fragment),
+                "{name}: the refusal says why: {error}"
+            );
+            assert!(
+                error.contains("run-0.judge-view.jsonl"),
+                "{name}: the refusal names the view file: {error}"
+            );
+            assert!(
+                error.contains(&format!("line {number}")),
+                "{name}: the refusal names the line: {error}"
+            );
+            assert!(
+                fixture.judge().is_empty(),
+                "{name}: the judge is never called for a view refused before judging"
+            );
+        }
     }
 
     /// A field that literally holds the unchanged marker's shape is data, not
