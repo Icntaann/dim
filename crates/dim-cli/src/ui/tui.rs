@@ -61,7 +61,7 @@ use crate::ui::terminal::{
     InputEvent, KeyCode, KeyEvent, Modifiers, Terminal, TerminalError, Wait,
 };
 use crate::ui::text::{
-    RUNNING_MARK, STATUS_MARK, display_width, truncate_cells, truncate_cells_start,
+    RUNNING_MARK, STATUS_MARK, display_width, gutter_width, truncate_cells, truncate_cells_start,
 };
 use crate::ui::theme::ansi::{Paint, fg, paint};
 use crate::ui::theme::{Palette, Theme, detect};
@@ -71,7 +71,8 @@ use crate::ui::title::WindowTitle;
 use crate::ui::transcript::block::{Block, Tone, group_rows, opens_group, project_row};
 use crate::ui::transcript::blocks::{
     SHELL_PREVIEW_LINES, boundary_line, gutter_text, live_thinking, render_block, render_shell,
-    streamed_thinking, thinking_prefix, width_of,
+    thinking_body_rows, thinking_elapsed_rows, thinking_markdown_row, thinking_open_rows,
+    thinking_tail_rows, width_of,
 };
 #[cfg(test)]
 use crate::ui::transcript::blocks::{THINKING_ROWS, settled_thinking};
@@ -127,8 +128,10 @@ enum Placement {
     Continue,
     Thought {
         id: String,
-        stream: ThoughtStream,
         finished: bool,
+        /// Rows of the thought's rendering this frame counts as written; the
+        /// entry's watermark moves only when the commit carrying them goes out.
+        written: usize,
     },
 }
 
@@ -1233,14 +1236,18 @@ impl ModelLabel {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+/// How far one thought block went into scrollback: the Markdown rows the
+/// stream planner already wrote (plus the one blank before the first batch),
+/// the source text they came from, and where the block sits in history.
+#[derive(Default)]
 struct ThoughtStream {
+    planner: StreamPlanner,
     written: usize,
     block: Option<usize>,
 }
 
 struct ThoughtFrame {
-    stream: ThoughtStream,
+    written: usize,
     commit: String,
     source: Block,
     tail: Vec<String>,
@@ -6675,9 +6682,14 @@ impl App {
                 Placement::Continue => self.rewrite_stream_block(source),
                 Placement::Thought {
                     id,
-                    mut stream,
                     finished,
+                    written,
                 } => {
+                    let stream = self.thoughts.entry(id.clone()).or_default();
+                    // The rows counted this frame went out with this commit;
+                    // before they do (an answer ahead still revealing holds
+                    // the whole tail), the watermark stays where it was.
+                    stream.written = written;
                     if let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped)) {
                         self.history[index] = source;
                     } else {
@@ -6686,8 +6698,6 @@ impl App {
                     }
                     if finished {
                         self.thoughts.remove(&id);
-                    } else {
-                        self.thoughts.insert(id, stream);
                     }
                 }
             }
@@ -7619,7 +7629,22 @@ impl App {
         true
     }
 
-    fn thought_frames(&mut self, width: usize) -> HashMap<String, ThoughtFrame> {
+    /// The frames of the thoughts the stream planner serves: reasoning
+    /// commits as whole Markdown blocks (a fence line by line while it stays
+    /// open), and the live tail is only what is not committed yet, so a row
+    /// never changes shape when it moves into scrollback. The title row, the
+    /// blank row under it and the elapsed line are chrome around the body;
+    /// they ride in the commit stream with the first batch (or the elapsed
+    /// rows with the settlement) but never come from the planner, whose
+    /// batches are body rows only.
+    /// `hold_floor` is the index of the first row a still-revealing answer
+    /// ahead holds back; rows at or past it are not written this frame, so
+    /// the planner and the watermark must not see them either.
+    fn thought_frames(
+        &mut self,
+        width: usize,
+        hold_floor: usize,
+    ) -> HashMap<String, ThoughtFrame> {
         let mut frames = HashMap::new();
         let Some(snapshot) = &self.snapshot else {
             return frames;
@@ -7628,7 +7653,20 @@ impl App {
             return frames;
         }
         let expanded = self.thinking_detail == Detail::Expanded;
-        for row in snapshot.rows.iter().skip(self.window_floor) {
+        let markdown = &self.markdown;
+        let p = &self.palette;
+        let content = width.saturating_sub(gutter_width(width)).max(1);
+        let render = |source: &str, content: usize| {
+            markdown
+                .render(source, content, 0)
+                .into_iter()
+                .map(|row| thinking_markdown_row(&row, width, p))
+                .collect()
+        };
+        for (index, row) in snapshot.rows.iter().enumerate().skip(self.window_floor) {
+            if index >= hold_floor {
+                break;
+            }
             if row.kind != RowKind::Thinking || row.text.trim().is_empty() {
                 continue;
             }
@@ -7643,49 +7681,158 @@ impl App {
             if row.streaming && !expanded {
                 continue;
             }
-            let mut stream = *self.thoughts.entry(row.row_id.clone()).or_default();
-            let text = crate::sanitize::safe(&row.text).replace("**", "");
-            let source_text = if row.streaming {
-                thinking_prefix(&text, width)
-            } else {
-                text.clone()
-            };
+            let text = crate::sanitize::safe(&row.text);
             let elapsed_ms = if row.streaming { None } else { row.elapsed_ms };
+            if !expanded {
+                // A settled thought whose detail is collapsed commits in the
+                // collapsed shape: the summary row is the whole rendering, so
+                // a thought that already wrote expanded rows has nothing new,
+                // and the rewrite that follows the collapse replaces them.
+                // The entry retires with this frame; re-expanding re-renders
+                // the full text from the history block instead.
+                let stream = self.thoughts.entry(row.row_id.clone()).or_default();
+                let source = Block::Thinking {
+                    source_id: row.row_id.clone(),
+                    text: text.clone(),
+                    excerpt: row.display.clone().unwrap_or_default(),
+                    elapsed_ms,
+                    expanded: false,
+                    streamed: true,
+                };
+                let rows = render_block(&source, width, p, markdown, false);
+                let stable = rows.len();
+                let new = &rows[stream.written.min(stable)..stable];
+                let commit = if new.is_empty() {
+                    String::new()
+                } else if stream.written > 0 {
+                    pad_block(new)
+                } else {
+                    chunk(new)
+                };
+                // The rows this thought owns in scrollback, including the
+                // blank row `chunk` leads the first commit with.
+                let written = stable
+                    + usize::from(stream.written == 0 && !new.is_empty());
+                frames.insert(
+                    row.row_id.clone(),
+                    ThoughtFrame {
+                        written,
+                        commit,
+                        source,
+                        tail: Vec::new(),
+                    },
+                );
+                continue;
+            }
+            let stream = self.thoughts.entry(row.row_id.clone()).or_default();
+            let block = TextBlock {
+                id: row.row_id.as_str(),
+                text: text.as_str(),
+            };
+            let plan = if row.streaming {
+                stream.planner.plan(SESSION_REVISION, &[block], &[], content, &render)
+            } else {
+                stream.planner.plan(SESSION_REVISION, &[], &[block], content, &render)
+            };
+            let pending = stream.planner.pending(&row.row_id);
+            let (pending_text, pending_written, pending_fence) = match pending {
+                Some(pending) => (
+                    pending.text.to_owned(),
+                    pending.written,
+                    pending.open_fence.is_some(),
+                ),
+                // No active stream: the row settled and the planner gave the
+                // whole text to the settlement batch, so nothing is pending.
+                None => (String::new(), 0, false),
+            };
+            let mut batches: Vec<&crate::ui::transcript::stream::Batch> =
+                plan.active.iter().collect();
+            if !row.streaming
+                && let Some(batch) = plan.finalized.get(&row.row_id)
+            {
+                batches.push(batch);
+            }
+            let mut body: Vec<String> = Vec::new();
+            for batch in batches.into_iter().filter(|batch| !batch.lines.is_empty()) {
+                body.extend(batch.lines.iter().cloned());
+            }
+            if !row.streaming && stream.written == 0 && body.is_empty() {
+                // A thought whose stream never committed anything is not in
+                // the planner (unwritten streams are not parked), so the
+                // settlement carries no batch: the whole body goes out in one
+                // commit, in the same shape the block renderer gives it.
+                body = thinking_body_rows(&text, width, p, markdown);
+            }
+            // The first write of a thought opens with the title row and the
+            // blank row under it, as the settled block's own layout does;
+            // the settlement appends the elapsed line the same way. Neither
+            // comes from the planner, whose batches are body rows only, and
+            // neither needs the body rendered to be built.
+            let mut lines: Vec<String> = Vec::new();
+            let opens = stream.written == 0 && (!body.is_empty() || !row.streaming);
+            if opens {
+                lines.extend(thinking_open_rows(width, p));
+            }
+            lines.append(&mut body);
+            if !row.streaming
+                && let Some(ms) = row.elapsed_ms
+            {
+                lines.extend(thinking_elapsed_rows(ms, width, p));
+            }
+            let commit = if lines.is_empty() {
+                String::new()
+            } else if stream.written == 0 {
+                chunk(&lines)
+            } else {
+                pad_block(&lines)
+            };
+            // `written` counts the rows this thought owns in scrollback,
+            // including the blank row `chunk` leads the first commit with.
+            let written = stream.written
+                + lines.len()
+                + usize::from(stream.written == 0 && !lines.is_empty());
+            // The history block carries the source text of the rows already
+            // in scrollback: the closed blocks, plus the finished lines of a
+            // fence still open. A settled row carries its whole text. The
+            // rest re-renders live, so the rewrite never repeats a row.
+            let committed = {
+                let base = text.len().saturating_sub(pending_text.len());
+                let stable = if pending_fence {
+                    text.rfind('\n').map_or(base, |at| (at + 1).max(base))
+                } else {
+                    base
+                };
+                text[..stable.min(text.len())].to_owned()
+            };
             let source = Block::Thinking {
                 source_id: row.row_id.clone(),
-                text: source_text.clone(),
+                text: committed,
                 excerpt: row.display.clone().unwrap_or_default(),
                 elapsed_ms,
                 expanded,
                 streamed: true,
             };
-            let rows = if expanded {
-                streamed_thinking(&text, elapsed_ms, width, &self.palette)
+            let tail = if !row.streaming {
+                Vec::new()
             } else {
-                render_block(&source, width, &self.palette, &self.markdown, false)
+                let mut tail_rows: Vec<String> = Vec::new();
+                if written == 0 {
+                    tail_rows.extend(thinking_open_rows(width, p));
+                }
+                tail_rows.extend(
+                    thinking_tail_rows(&pending_text, width, p, markdown)
+                        .into_iter()
+                        .skip(pending_written),
+                );
+                tail_rows
             };
-            let stable = if row.streaming && source_text.is_empty() {
-                0
-            } else {
-                render_block(&source, width, &self.palette, &self.markdown, false).len()
-            };
-            let continues = stream.written > 0;
-            let new = &rows[stream.written.min(stable)..stable];
-            let commit = if new.is_empty() {
-                String::new()
-            } else if continues {
-                pad_block(new)
-            } else {
-                chunk(new)
-            };
-            stream.written = stable;
             frames.insert(
                 row.row_id.clone(),
                 ThoughtFrame {
-                    stream,
+                    written,
                     commit,
                     source,
-                    tail: rows.into_iter().skip(stable).collect(),
+                    tail,
                 },
             );
         }
@@ -7705,11 +7852,13 @@ impl App {
         if !self.arm_window() {
             return (Vec::new(), Vec::new(), Vec::new());
         }
-        let thought_frames = self.thought_frames(width);
         let Some(snapshot) = &self.snapshot else {
             return (Vec::new(), Vec::new(), Vec::new());
         };
-        let p = &self.palette;
+        let rows_view: Vec<std::sync::Arc<ViewRow>> = snapshot.rows.clone();
+        let window_error = snapshot.window_error.clone();
+        let session_id = snapshot.session_id.clone();
+        let focus = snapshot.focus.clone();
 
         let is_message = |row: &ViewRow| row.kind.is_message();
         let floor = self.window_floor;
@@ -7731,7 +7880,8 @@ impl App {
         // The messages this pass put in the tail, which their hook rows follow.
         let mut tail_messages: HashSet<String> = HashSet::new();
         let mut held = false;
-        for (index, row) in snapshot.rows.iter().enumerate() {
+        let mut hold_index = rows_view.len();
+        for (index, row) in rows_view.iter().enumerate() {
             if index < floor || held {
                 continue;
             }
@@ -7749,9 +7899,9 @@ impl App {
                 RowKind::Thinking if row.streaming => {
                     live_items.push(LiveItem::Thinking(index));
                 }
-                RowKind::ToolCall if !opens_group(&snapshot.rows, index) => {}
+                RowKind::ToolCall if !opens_group(&rows_view, index) => {}
                 RowKind::ToolCall
-                    if group_rows(&snapshot.rows, index)
+                    if group_rows(&rows_view, index)
                         .iter()
                         .any(|call| call.pending) =>
                 {
@@ -7794,6 +7944,7 @@ impl App {
                         });
                         live_items.push(LiveItem::Text(row.row_id.clone()));
                         held = true;
+                        hold_index = hold_index.min(index + 1);
                     }
                     _ => {
                         settled_assistant.push(TextBlock {
@@ -7830,6 +7981,8 @@ impl App {
         live_items.retain(|item| !matches!(item, LiveItem::Row(at) if forced.contains(at)));
         settled.sort_by_key(|(index, _)| *index);
         let settled_ids: Vec<String> = settled.into_iter().map(|(_, id)| id).collect();
+        let thought_frames = self.thought_frames(width, hold_index);
+        let p = &self.palette;
 
         let markdown = &self.markdown;
         let render = |source: &str, width: usize| markdown.render(source, width, 0);
@@ -7850,7 +8003,7 @@ impl App {
         let choices = self.tool_choices.get(&self.tool_scope());
         let thinking_choices = self.thinking_choices.get(&self.tool_scope());
         let detail_of = |index: usize| {
-            if snapshot.rows[index].kind == RowKind::Thinking {
+            if rows_view[index].kind == RowKind::Thinking {
                 return self.thinking_detail;
             }
             global
@@ -7872,26 +8025,26 @@ impl App {
         let draw = |index: usize,
                     finalized: Option<crate::ui::transcript::stream::Batch>|
          -> (String, Option<(Block, Placement)>) {
-            if let Some(thought) = thought_frames.get(&snapshot.rows[index].row_id) {
+            if let Some(thought) = thought_frames.get(&rows_view[index].row_id) {
                 return (
                     thought.commit.clone(),
                     Some((
                         thought.source.clone(),
                         Placement::Thought {
-                            id: snapshot.rows[index].row_id.clone(),
-                            stream: thought.stream,
+                            id: rows_view[index].row_id.clone(),
                             finished: true,
+                            written: thought.written,
                         },
                     )),
                 );
             }
-            match (snapshot.rows[index].kind, finalized) {
+            match (rows_view[index].kind, finalized) {
                 (RowKind::AssistantMessage, Some(batch)) if batch.lines.is_empty() => {
                     (String::new(), None)
                 }
                 (RowKind::AssistantMessage, Some(batch)) => streamed(batch),
                 _ => {
-                    let mut block = project_row(&snapshot.rows, index, detail_of(index));
+                    let mut block = project_row(&rows_view, index, detail_of(index));
                     if self.fullscreen
                         && let Block::Thinking {
                             source_id,
@@ -7903,9 +8056,9 @@ impl App {
                     {
                         *expanded = *choice;
                     }
-                    if self.fullscreen && snapshot.rows[index].kind == RowKind::ToolCall {
+                    if self.fullscreen && rows_view[index].kind == RowKind::ToolCall {
                         block = Block::ToolGroup(project_fullscreen_group(
-                            &group_rows(&snapshot.rows, index),
+                            &group_rows(&rows_view, index),
                             global,
                             choices,
                         ));
@@ -7924,9 +8077,9 @@ impl App {
             }
         };
         if let Some((start, end)) = self.history_request.take() {
-            let len = snapshot.rows.len();
+            let len = rows_view.len();
             let (start, end) = (start.min(len), end.min(len));
-            let count = snapshot.rows[start..end]
+            let count = rows_view[start..end]
                 .iter()
                 .filter(|r| is_message(r))
                 .count();
@@ -7940,8 +8093,8 @@ impl App {
             commits.push(chunk(&[fg(&truncate_cells(&header, width), &p.muted)]));
             sources.push((Block::Note(header), Placement::New));
             for index in start..end {
-                if snapshot.rows[index].kind == RowKind::ToolCall
-                    && !opens_group(&snapshot.rows, index)
+                if rows_view[index].kind == RowKind::ToolCall
+                    && !opens_group(&rows_view, index)
                 {
                     continue;
                 }
@@ -7952,7 +8105,7 @@ impl App {
             }
         }
         for id in fresh {
-            let Some(index) = snapshot.rows.iter().position(|r| r.row_id == id) else {
+            let Some(index) = rows_view.iter().position(|r| r.row_id == id) else {
                 continue;
             };
             if let (text, Some(source)) = draw(index, plan.finalized.remove(&id)) {
@@ -8007,7 +8160,7 @@ impl App {
                     _ => Vec::new(),
                 },
                 LiveItem::Thinking(index) => {
-                    let row = &snapshot.rows[*index];
+                    let row = &rows_view[*index];
                     if let Some(thought) = thought_frames.get(&row.row_id) {
                         if !thought.commit.is_empty() {
                             commits.push(thought.commit.clone());
@@ -8015,12 +8168,12 @@ impl App {
                                 thought.source.clone(),
                                 Placement::Thought {
                                     id: row.row_id.clone(),
-                                    stream: thought.stream,
                                     finished: false,
+                                    written: thought.written,
                                 },
                             ));
                         }
-                        if thought.stream.written > 0 {
+                        if thought.written > 0 {
                             tail.extend(thought.tail.iter().map(|r| format!("{pad}{r}")));
                             continue;
                         }
@@ -8035,16 +8188,17 @@ impl App {
                             if expanded {
                                 &row.text
                             } else {
-                                self.excerpt(&snapshot.session_id, &snapshot.focus, row)
+                                self.excerpt(&session_id, &focus, row)
                             },
                             expanded,
                             width,
                             p,
+                            markdown,
                         )
                     }
                 }
                 LiveItem::Tool(index) => {
-                    let rows = group_rows(&snapshot.rows, *index);
+                    let rows = group_rows(&rows_view, *index);
                     let group = if self.fullscreen {
                         project_fullscreen_group(&rows, global, choices)
                     } else {
@@ -8060,7 +8214,7 @@ impl App {
                     rendered
                 }
                 LiveItem::Row(index) => render_block(
-                    &project_row(&snapshot.rows, *index, detail_of(*index)),
+                    &project_row(&rows_view, *index, detail_of(*index)),
                     width,
                     p,
                     markdown,
@@ -8075,7 +8229,7 @@ impl App {
             {
                 tail_thoughts.push((
                     tail.len() + 1..tail.len() + 1 + rows.len(),
-                    snapshot.rows[*index].row_id.clone(),
+                    rows_view[*index].row_id.clone(),
                 ));
             }
             tail.push(String::new());
@@ -8083,7 +8237,7 @@ impl App {
         }
         self.tail_groups = tail_groups;
         self.tail_thoughts = tail_thoughts;
-        if let Some(error) = snapshot.window_error.as_deref() {
+        if let Some(error) = window_error.as_deref() {
             let block = Block::Status {
                 text: format!(
                     "{}: {}",
@@ -9064,17 +9218,63 @@ impl App {
     /// one string per row: the newest `REWRITE_MAX_ROWS` rows at most.
     fn reflow_history(&mut self, cols: usize) -> Vec<String> {
         let width = cols.saturating_sub(2 + MARGIN).max(1);
-        let frames = self.thought_frames(width);
-        for (id, stream) in &mut self.thoughts {
-            if let Some(frame) = frames.get(id) {
-                if let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped)) {
-                    self.history[index] = frame.source.clone();
-                    stream.written = frame.stream.written;
+        let frames = self.thought_frames(width, usize::MAX);
+        // The watermark counts what the rewrite leaves in scrollback: the
+        // rows of the history block carrying the committed source at the new
+        // width, never the batch the planner happened to close while this
+        // pass ran. A thought whose rows are in scrollback but whose block
+        // entry is missing (the commits carrying them never went out) gains
+        // the entry here, or the rewrite drops rows already written and the
+        // next frame commits their title again.
+        let frames: HashMap<String, (crate::ui::transcript::block::Block, bool, usize)> = frames
+            .into_iter()
+            .map(|(id, frame)| {
+                let committed = !matches!(&frame.source, Block::Thinking { text, .. } if text.is_empty());
+                let rows = if committed {
+                    raw_rows(&self.render_source(&frame.source, cols)).count()
                 } else {
-                    stream.written = 0;
+                    0
+                };
+                (id, (frame.source, committed, rows))
+            })
+            .collect();
+        let dropped = self.dropped;
+        let mut syncs = Vec::new();
+        for (id, stream) in &mut self.thoughts {
+            let sync = match frames.get(id) {
+                Some((_, _, rows)) if stream.block.and_then(|id| id.checked_sub(dropped)).is_some() => {
+                    *rows
                 }
-            } else {
-                stream.written = 0;
+                Some((_, committed, rows)) if stream.block.is_none() && *committed => *rows,
+                _ => 0,
+            };
+            syncs.push((id.clone(), sync));
+        }
+        for (id, written) in syncs {
+            if let Some((source, _, _)) = frames.get(&id)
+                && written > 0
+                && self
+                    .thoughts
+                    .get(&id)
+                    .is_some_and(|stream| stream.block.is_none())
+            {
+                // Rows of this thought are in scrollback but no history entry
+                // carries them; register one so the rewrite keeps them.
+                self.record(source.clone());
+                let block = self.dropped + self.history.len() - 1;
+                self.mark_rewritten(block);
+                if let Some(stream) = self.thoughts.get_mut(&id) {
+                    stream.block = Some(block);
+                }
+            }
+            if let Some((source, _, _)) = frames.get(&id)
+                && let Some(stream) = self.thoughts.get_mut(&id)
+                && let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped))
+            {
+                self.history[index] = source.clone();
+            }
+            if let Some(stream) = self.thoughts.get_mut(&id) {
+                stream.written = written;
             }
         }
         let mut chunks = Vec::new();
@@ -13148,35 +13348,37 @@ mod tests {
     /// A short thought takes only its own rows.
     #[test]
     fn a_thought_grows_as_it_runs_and_settles_no_shorter() {
-        let p = &test_theme().palette;
+        let theme = test_theme();
+        let markdown = MarkdownRenderer::new(&theme);
+        let p = &theme.palette;
         let short = "A short thought.";
         let long = (1..=12)
             .map(|n| format!("Paragraph {n} of the thought."))
             .collect::<Vec<_>>()
             .join("\n\n");
-        assert_eq!(live_thinking(short, true, 60, p).len(), 3);
-        assert_eq!(settled_thinking(short, Some(1000), true, 60, p).len(), 3);
+        assert_eq!(live_thinking(short, true, 60, p, &markdown).len(), 3);
+        assert_eq!(settled_thinking(short, Some(1000), true, 60, p, &markdown).len(), 3);
         let cjk = "先看**结构**：模块、尺寸，以及集成测试。\n\n再看生成的架构图（crates.mmd），确认依赖方向是否正确……然后读功能清单。";
         for text in [long.as_str(), cjk] {
             let mut last = 0;
             for end in (0..=text.len()).filter(|end| text.is_char_boundary(*end)) {
-                let rows = live_thinking(&text[..end], true, 24, p).len();
+                let rows = live_thinking(&text[..end], true, 24, p, &markdown).len();
                 assert!(rows >= last, "shrank at {end}: {rows} < {last}");
                 assert!(rows <= 2 + THINKING_ROWS, "{end}");
                 last = rows;
             }
         }
         for text in [short, long.as_str()] {
-            let live = live_thinking(text, true, 60, p);
-            let settled = settled_thinking(text, Some(1000), true, 60, p);
+            let live = live_thinking(text, true, 60, p, &markdown);
+            let settled = settled_thinking(text, Some(1000), true, 60, p, &markdown);
             assert!(settled.len() >= live.len(), "{text:?}");
 
-            let live = live_thinking(text, false, 60, p);
-            let settled = settled_thinking(text, Some(1000), false, 60, p);
+            let live = live_thinking(text, false, 60, p, &markdown);
+            let settled = settled_thinking(text, Some(1000), false, 60, p, &markdown);
             assert_eq!(live.len(), 1, "{text:?}");
             assert_eq!(settled.len(), 1, "{text:?}");
         }
-        let row = live_thinking("Inspect the caller.", false, 40, p).remove(0);
+        let row = live_thinking("Inspect the caller.", false, 40, p, &markdown).remove(0);
         assert!(row.contains("Inspect the caller."), "{row:?}");
     }
 
@@ -18016,7 +18218,7 @@ mod tests {
         thought.text = (1..=15)
             .map(|n| format!("Thought step {n:02}"))
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n\n");
         thought.display = Some("Thought step 01".into());
         thought.elapsed_ms = Some(4000);
         let mut scrolled_thought = attached();
@@ -18342,6 +18544,7 @@ mod tests {
             .collect::<Vec<_>>();
         for synchronized in [false, true] {
             for separator in ["\n\n", " "] {
+                let closes = separator == "\n\n";
                 let mut drawn = Drawn::new((72, 20), Some(0), synchronized);
                 drawn.app.thinking_detail = Detail::Expanded;
                 let mut thought = (*message(false)).clone();
@@ -18368,21 +18571,57 @@ mod tests {
                         drawn.emu.feed(&bytes);
                     }
                     let transcript = drawn.transcript();
-                    for n in 1..=end {
+                    if closes {
+                        for n in 1..=end {
+                            assert_eq!(
+                                transcript.matches(&format!("Step{n:02}:")).count(),
+                                1,
+                                "{transcript}"
+                            );
+                        }
+                    } else {
                         assert_eq!(
-                            transcript.matches(&format!("Step{n:02}:")).count(),
+                            transcript.matches(&format!("Step{end:02}:")).count(),
                             1,
                             "{transcript}"
                         );
+                        let visible = transcript
+                            .lines()
+                            .filter(|row| row.trim_start().starts_with('▎'))
+                            .filter(|row| !row.contains('◆'))
+                            .flat_map(|row| row.trim_start().trim_start_matches('▎').chars())
+                            .filter(|ch| !ch.is_whitespace())
+                            .collect::<String>();
+                        let whole = paragraphs[..end]
+                            .join(separator)
+                            .chars()
+                            .filter(|ch| !ch.is_whitespace())
+                            .collect::<String>();
+                        assert!(!visible.is_empty() && whole.ends_with(&visible), "{visible}");
                     }
                 }
-                assert!(
-                    drawn
-                        .emu
-                        .scrollback
-                        .iter()
-                        .any(|row| row.contains("Step01:"))
-                );
+                if closes {
+                    assert!(
+                        drawn
+                            .emu
+                            .scrollback
+                            .iter()
+                            .any(|row| row.contains("Step01:"))
+                    );
+                } else {
+                    // A non-closing paragraph never commits while it streams:
+                    // no bar or title rows of the thought reach scrollback
+                    // (the banner rows there scrolled off the viewport).
+                    assert!(
+                        drawn
+                            .emu
+                            .scrollback
+                            .iter()
+                            .all(|row| !row.trim_start().starts_with('▎') && !row.contains('◆')),
+                        "{:?}",
+                        drawn.emu.scrollback
+                    );
+                }
                 let before = drawn.transcript();
                 drawn.draw();
                 assert_eq!(drawn.transcript(), before);
@@ -18398,10 +18637,21 @@ mod tests {
                         "{transcript}"
                     );
                 }
+                assert!(
+                    drawn
+                        .emu
+                        .scrollback
+                        .iter()
+                        .any(|row| row.contains("Step01:"))
+                );
                 assert!(transcript.contains("Thought for 2.7s"), "{transcript}");
                 assert_eq!(transcript.matches("◆ Thought").count(), 2, "{transcript}");
                 assert!(drawn.transcript().contains("Step45:"));
-                assert_eq!(drawn.anchor(), anchor);
+                if closes {
+                    assert_eq!(drawn.anchor(), anchor);
+                } else {
+                    assert_eq!(drawn.anchor(), usize::from(drawn.size.1) - 4);
+                }
             }
         }
     }
@@ -18685,6 +18935,7 @@ mod tests {
             "先检查**锁的边界**，等待任务前释放资源。\n\n继续检查下一步！".repeat(20),
             format!("prefix {} suffix", "abcdefghij".repeat(80)),
         ] {
+            let closes = text.contains("\n\n");
             let mut drawn = Drawn::new((34, 20), Some(0), false);
             drawn.app.thinking_detail = Detail::Expanded;
             let mut thought = (*message(false)).clone();
@@ -18708,7 +18959,23 @@ mod tests {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            assert_eq!(body(drawn.transcript()), expected);
+            if closes {
+                assert_eq!(body(drawn.transcript()), expected);
+            } else {
+                // A non-closing paragraph never commits while it streams:
+                // no bar or title rows of the thought reach scrollback.
+                assert!(
+                    drawn
+                        .emu
+                        .scrollback
+                        .iter()
+                        .all(|row| !row.trim_start().starts_with('▎') && !row.contains('◆')),
+                    "{:?}",
+                    drawn.emu.scrollback
+                );
+                let shown = body(drawn.transcript());
+                assert!(!shown.is_empty() && expected.ends_with(&shown), "{shown}");
+            }
             for expanded in [false, true] {
                 drawn.app.thinking_detail = if expanded {
                     Detail::Expanded
@@ -18723,7 +18990,22 @@ mod tests {
                 bytes.extend(drawn.screen.render(&frame, drawn.size));
                 drawn.emu.feed(&bytes);
                 if expanded {
-                    assert_eq!(body(drawn.transcript()), expected);
+                    if closes {
+                        assert_eq!(body(drawn.transcript()), expected);
+                    } else {
+                        assert!(
+                            drawn
+                                .emu
+                                .scrollback
+                                .iter()
+                                .all(|row| !row.trim_start().starts_with('▎')
+                                    && !row.contains('◆')),
+                            "{:?}",
+                            drawn.emu.scrollback
+                        );
+                        let shown = body(drawn.transcript());
+                        assert!(!shown.is_empty() && expected.ends_with(&shown), "{shown}");
+                    }
                 } else {
                     assert!(drawn.transcript().contains("Thinking…"));
                     assert!(body(drawn.transcript()).is_empty());
@@ -18734,6 +19016,199 @@ mod tests {
             show(&mut drawn, vec![std::sync::Arc::new(thought)]);
             assert_eq!(body(drawn.transcript()), expected);
         }
+    }
+
+    #[test]
+    fn thinking_that_never_streamed_a_commit_settles_with_its_whole_body() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        thought.text = "One unclosed paragraph that never stops".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        assert!(
+            drawn
+                .emu
+                .scrollback
+                .iter()
+                .all(|row| !row.trim_start().starts_with('\u{258e}')),
+            "{:?}",
+            drawn.emu.scrollback
+        );
+        thought.streaming = false;
+        thought.elapsed_ms = Some(900);
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("One unclosed paragraph").count(),
+            1,
+            "{transcript}"
+        );
+        assert!(transcript.contains("Thought for 0.9s"), "{transcript}");
+        assert_eq!(transcript.matches("\u{25c6} Thought").count(), 2, "{transcript}");
+    }
+
+    #[test]
+    fn streaming_frames_never_re_render_committed_thinking_text() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        thought.text = "First paragraph ends here.\n\n".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        thought.text = "First paragraph ends here.\n\nSecond paragraph grows".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        // The first paragraph closed and committed with the frame above. No
+        // streaming frame after it may render a source containing it again:
+        // the commit stream carries closed batches once, the live tail only
+        // what is still pending.
+        drawn.app.markdown.rendered.borrow_mut().clear();
+        thought.text = "First paragraph ends here.\n\nSecond paragraph grows longer".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+        thought.text = "First paragraph ends here.\n\nSecond paragraph grows longer still".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let rendered = drawn.app.markdown.rendered.borrow();
+        assert!(
+            rendered.iter().any(|source| source.contains("Second paragraph")),
+            "the pending tail still renders while streaming"
+        );
+        for source in rendered.iter() {
+            assert!(
+                !source.contains("First paragraph"),
+                "committed text re-rendered: {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zprobe_append() {
+        let blocks: Vec<String> = (1..=12)
+            .map(|n| format!("Step{n:02}: check the **lock** and `guard` ordering"))
+            .collect();
+        let mut drawn = Drawn::new((50, 22), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        for end in 1..=blocks.len() {
+            thought.text = blocks[..end].join("\n\n");
+            show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+            if end == 5 {
+                eprintln!("at end=5 transcript:\n{}", drawn.transcript());
+                eprintln!("at end=5 scrollback: {:?}", drawn.emu.scrollback);
+                eprintln!("at end=5 written: {:?}", drawn.app.thoughts.get("thought").map(|t| t.written));
+            }
+        }
+        eprintln!("final transcript:\n{}", drawn.transcript());
+        eprintln!("final scrollback len: {}", drawn.emu.scrollback.len());
+        eprintln!("written: {:?}", drawn.app.thoughts.get("thought").map(|t| t.written));
+    }
+
+    #[test]
+    fn streaming_thinking_commits_are_append_only_through_settlement() {
+        let blocks: Vec<String> = (1..=30)
+            .map(|n| format!("Step{n:02}: check the **lock** and `guard` ordering"))
+            .collect();
+        let mut drawn = Drawn::new((50, 22), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        let mut scrollbacks: Vec<Vec<String>> = Vec::new();
+        for end in 1..=blocks.len() {
+            thought.text = blocks[..end].join("\n\n");
+            show(&mut drawn, vec![std::sync::Arc::new(thought.clone())]);
+            scrollbacks.push(drawn.emu.scrollback.clone());
+        }
+        // Rows committed into scrollback never move while the stream runs:
+        // each frame's scrollback extends the frame before it.
+        for pair in scrollbacks.windows(2) {
+            let (earlier, later) = (&pair[0], &pair[1]);
+            assert!(
+                later.len() >= earlier.len() && later[..earlier.len()] == earlier[..],
+                "scrollback rewrote rows mid-stream:\n{earlier:?}\n{later:?}"
+            );
+        }
+        let before = drawn.emu.scrollback.clone();
+        assert!(
+            before.iter().any(|row| row.contains("Step01:")),
+            "closing paragraphs reach scrollback while streaming: {before:?}"
+        );
+        thought.streaming = false;
+        thought.elapsed_ms = Some(1200);
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let after = drawn.emu.scrollback.clone();
+        assert!(
+            after.len() >= before.len() && after[..before.len()] == before[..],
+            "settlement appends, never rewrites:\nbefore: {before:?}\nafter: {after:?}"
+        );
+        let transcript = drawn.transcript();
+        for n in 1..=30 {
+            assert_eq!(
+                transcript.matches(&format!("Step{n:02}:")).count(),
+                1,
+                "{transcript}"
+            );
+        }
+        assert_eq!(drawn.emu.flickers, 0);
+    }
+
+
+    #[test]
+    fn thinking_rows_committed_inside_a_reflow_stay_visible() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = true;
+        // The first snapshot already carries text past the blank line, so
+        // the paragraph is closable; it lands while a resize is being
+        // debounced, and no frame runs before the rewrite, so the planner
+        // closes the paragraph inside the reflow pass itself.
+        thought.text = "first paragraph committed during the reflow\n\nsecond starts".into();
+        drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            rows: vec![std::sync::Arc::new(thought.clone())],
+            focus: "main".into(),
+            history_complete: true,
+            ..ViewSnapshot::default()
+        })));
+        let rows = drawn.app.reflow_history(60);
+        let frame = drawn.app.frame(drawn.size);
+        let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+        drawn.emu = crate::ui::render::testterm::Emu::new(60, 24);
+        let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+        bytes.extend(drawn.screen.render(&frame, drawn.size));
+        drawn.emu.feed(&bytes);
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("first paragraph committed").count(),
+            1,
+            "{transcript}"
+        );
+        // The rows the reflow wrote are the thought's own: streaming on must
+        // not draw the title again.
+        thought.text =
+            "first paragraph committed during the reflow\n\nsecond starts and grows".into();
+        show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("first paragraph committed").count(),
+            1,
+            "{transcript}"
+        );
+        assert_eq!(
+            transcript.matches("\u{25c6} Thought").count(),
+            1,
+            "{transcript}"
+        );
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub struct MarkdownRenderer {
     text_soft: TuiColor,
     /// Colour of horizontal rules (the `faint` role).
     rule: TuiColor,
+    /// Sources handed to `render`, in call order, for tests pinning what the
+    /// write path chooses to render.
+    #[cfg(test)]
+    pub(crate) rendered: std::cell::RefCell<Vec<String>>,
 }
 
 /// `color` as a foreground style; `dim` is the faint attribute.
@@ -154,6 +158,8 @@ impl MarkdownRenderer {
             syntect: Syntect::new(tm_theme(&theme.code, &theme.palette.text_soft).as_bytes()),
             text_soft: color(&theme.palette.text_soft),
             rule: color(&theme.palette.faint),
+            #[cfg(test)]
+            rendered: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -161,6 +167,8 @@ impl MarkdownRenderer {
     /// prefixed with the reserved gutter blanks. Trailing blank rows are
     /// dropped (a committed chunk brings its own spacing).
     pub fn render(&self, source: &str, content_width: usize, gutter: usize) -> Vec<String> {
+        #[cfg(test)]
+        self.rendered.borrow_mut().push(source.to_owned());
         let width = content_width.max(1);
         let source = crate::ui::text::expand_tabs(source);
         let text = source.trim_end_matches('\n');

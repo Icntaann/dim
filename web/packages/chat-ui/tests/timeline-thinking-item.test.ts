@@ -71,6 +71,61 @@ describe('TimelineThinkingItem', () => {
     expect(toggle).toHaveBeenCalledTimes(1)
   })
 
+  it('renders expanded reasoning as markdown without markup characters', () => {
+    const host = mount({
+      blockId: 'thinking-md',
+      content: 'think in **bold** words\n\n- first item\n\n```ts\nconst x = 1\n```\n\nsee [the guide](https://example.com)',
+      isRunning: false,
+      expanded: true,
+      titleText: 'Thought for 2s',
+      excerpt: 'ignored while expanded',
+      excerptTruncated: false,
+    })
+
+    const quote = host.querySelector('[data-testid="timeline-thinking-quote"]')
+    expect(quote?.querySelector('strong')?.textContent).toBe('bold')
+    expect(quote?.querySelector('li')?.textContent).toContain('first item')
+    expect(quote?.querySelector('pre, code')?.textContent).toContain('const x = 1')
+    const link = quote?.querySelector('a')
+    expect(link?.getAttribute('href')).toBe('https://example.com')
+    expect(link?.textContent).toBe('the guide')
+    const text = quote?.textContent ?? ''
+    expect(text).not.toContain('**')
+    expect(text).not.toContain('```')
+  })
+
+  it('escapes raw html inside expanded reasoning', () => {
+    const host = mount({
+      blockId: 'thinking-html',
+      content: 'look at <b>not bold</b> here',
+      isRunning: false,
+      expanded: true,
+      titleText: 'Thought for 2s',
+      excerpt: 'ignored while expanded',
+      excerptTruncated: false,
+    })
+
+    const quote = host.querySelector('[data-testid="timeline-thinking-quote"]')
+    expect(quote?.querySelector('b')).toBeNull()
+    expect(quote?.textContent).toContain('not bold')
+  })
+
+  it('keeps the collapsed excerpt as plain text', () => {
+    const host = mount({
+      blockId: 'thinking-collapsed',
+      content: 'full **reasoning**',
+      isRunning: true,
+      expanded: false,
+      titleText: 'Thinking',
+      excerpt: 'tail with **markup** as typed',
+      excerptTruncated: false,
+    })
+
+    const excerpt = host.querySelector('[data-testid="timeline-thinking-excerpt-text"]')
+    expect(excerpt?.textContent).toBe('tail with **markup** as typed')
+    expect(excerpt?.querySelector('strong')).toBeNull()
+  })
+
   it('marks an excerpt whose source was longer than the rendered fragment', () => {
     const host = mount({
       blockId: 'thinking-3',

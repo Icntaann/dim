@@ -606,7 +606,7 @@ const scenarios = [
         'Second thought: rewrap the reasoning',
         'Third thought: settle into the answer',
       ];
-      const thinking = `${thoughts.join('\n')}\n${'checking the resize barrier '.repeat(16)}REASONING-END`;
+      const thinking = `${thoughts.join('\n\n')}\n\n${'checking the resize barrier '.repeat(16)}REASONING-END`;
       const answer = 'The answer arrives after the reasoning.';
       await tui.setup({
         config: {tuiThinkingDetailsExpanded: true},
@@ -656,6 +656,61 @@ const scenarios = [
         userLines.join('\n'),
         'the model received the multiline prompt once',
       );
+      await exitWith(terminal);
+    },
+  },
+  {
+    name: 'resize_during_thinking_renders_markdown_without_markup',
+    area: 'terminal-modes',
+    title: 'Streaming reasoning renders Markdown rows without markup and keeps them across resizes',
+    async run(tui) {
+      const steps = [
+        'Step01: inspect **the lock** before waiting',
+        'Step02: move the `guard` outside the await',
+        'Step03: settle into the answer',
+      ];
+      const thinking = `${steps.join('\n\n')}\n\n- one item\n- two items\n\nTHINKING-TAIL`;
+      const answer = 'The answer arrives after the reasoning.';
+      await tui.setup({
+        config: {tuiThinkingDetailsExpanded: true},
+        respond: (request) =>
+          (request.tools ?? []).length > 0
+            ? {thinking, text: answer, chunkSize: 4, chunkDelayMs: 60}
+            : {text: ANSWER},
+      });
+      const terminal = await tui.launch([], {waitForComposer: true});
+      terminal.send('stream markdown please');
+      terminal.key('Enter');
+      await terminal.waitFor('Step01', {history: true, describe: 'the streamed markdown reasoning'});
+      await terminal.waitFor('THINKING-TAIL', {history: true, describe: 'the reasoning tail'});
+      const unwrap = (text) =>
+        text
+          .split('\n')
+          .map((row) => row.replace(/^\s*[┃│]\s?/, ''))
+          .join('');
+
+      for (const [cols, rows] of [[100, 24], [60, 24], [110, 36]]) {
+        const painted = await terminal.resizeTo(cols, rows, {
+          stable: false,
+          until: (text) => steps.every((line) => unwrap(text).includes(line.replaceAll('**', '').replaceAll('`', ''))),
+        });
+        const unwrapped = unwrap(painted);
+        for (const step of steps) {
+          const plain = step.replaceAll('**', '').replaceAll('`', '');
+          assert(unwrapped.includes(plain), `${cols}x${rows} keeps ${plain}`);
+        }
+        assert(!unwrapped.includes('**the lock**'), `${cols}x${rows} drops the emphasis markup`);
+        assert(!unwrapped.includes('`guard`'), `${cols}x${rows} drops the inline code markup`);
+      }
+
+      await terminal.waitFor(answer, {timeout: 30_000, describe: 'the answer after the reasoning'});
+      const settled = terminal.screen({history: true});
+      for (const step of steps) {
+        const plain = step.replaceAll('**', '').replaceAll('`', '');
+        const occurrences = settled.split(plain).length - 1;
+        assert.equal(occurrences, 1, `the settled transcript keeps ${plain} exactly once`);
+      }
+      assert(!settled.includes('**the lock**'), 'the settled transcript drops the emphasis markup');
       await exitWith(terminal);
     },
   },

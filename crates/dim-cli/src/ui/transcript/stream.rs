@@ -266,6 +266,25 @@ fn is_diagram(info: Option<&str>) -> bool {
         .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
 }
 
+/// `text` with the marker run of a non-diagram fence still open at its end
+/// appended, so it renders as the code block it is. A settled stream has no
+/// more input coming: without the closer the unfinished tail renders as plain
+/// text, losing the shape the lines already written had. Diagram fences are
+/// not closed: they draw only from their whole source, and an unfinished one
+/// stays literal. `text` must start at a block boundary (the fence it ends
+/// in opened inside it).
+pub fn close_open_fence(text: &str) -> String {
+    let split = split_streaming_markdown(text);
+    let Some(run) = split.open_fence else {
+        return text.to_owned();
+    };
+    if is_diagram(split.open_fence_info.as_deref()) {
+        return text.to_owned();
+    }
+    let newline = if text.ends_with('\n') { "" } else { "\n" };
+    format!("{text}{newline}{run}")
+}
+
 fn plan_blocks(
     stream: &mut ActiveStream,
     width: usize,
@@ -291,13 +310,8 @@ fn plan_blocks(
     if end > stream.committed_len {
         let closed;
         let mut source = &stream.text[stream.committed_len..end];
-        let cut = finalize.then(|| split_streaming_markdown(&stream.text));
-        if let Some(cut) = cut
-            && !is_diagram(cut.open_fence_info.as_deref())
-            && let Some(run) = cut.open_fence
-        {
-            let newline = if source.ends_with('\n') { "" } else { "\n" };
-            closed = format!("{source}{newline}{run}");
+        if finalize {
+            closed = close_open_fence(source);
             source = &closed;
         }
         let lines = render(source, width);
@@ -620,5 +634,69 @@ mod tests {
         .collect();
         assert!(positions.windows(2).all(|w| w[0] < w[1]), "{positions:?}");
         assert!(!emu.rows_text().iter().any(|r| r.starts_with('~')));
+    }
+
+    /// `design.md` 7.2(c): the non-empty rows of the batches a stream commits
+    /// paragraph by paragraph are the non-empty rows of the whole document
+    /// rendered once, in order. Widths match, so a committed row is the row
+    /// the settled block ends with.
+    #[test]
+    fn streamed_batches_compose_the_whole_rendering() {
+        use crate::ui::render::markdown::MarkdownRenderer;
+        use crate::ui::render::panel::strip_escapes;
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let renderer = MarkdownRenderer::new(&theme);
+        const WIDTH: usize = 44;
+        let render = |source: &str, width: usize| renderer.render(source, width, 0);
+        let nonempty = |rows: &[String]| {
+            rows.iter()
+                .filter(|row| !strip_escapes(row).trim().is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let scenarios: [(&str, &str); 9] = [
+            ("mixed", "# Title\n\nFirst paragraph here with **bold** and `code`.\n\n- one\n- two\n\n```rust\nlet x = 1;\n```\n\nLast line."),
+            ("setext", "A setext title\n===============\n\nBody after the heading."),
+            ("lazy-list", "- item one\ncontinued lazily\n- item two\n\nAfter the list."),
+            ("table", "| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter the table."),
+            ("loose-list-fence", "- item\n\n  ```\n  inside\n  ```\n\nAfter."),
+            ("html-block", "<div>\nmarkup\n</div>\n\nAfter the block."),
+            ("softbreak-lines", "line one\nline two\nline three\n\nnext block."),
+            ("hardbreak-lines", "line one  \nline two\n\nnext block."),
+            ("quote-para", "> quoted first\n> quoted second\n\nplain after."),
+        ];
+        for (name, document) in scenarios {
+            let mut planner = StreamPlanner::new();
+            let mut batches: Vec<String> = Vec::new();
+            let mut frames: Vec<&str> = Vec::new();
+            let mut at = 0;
+            while at < document.len() {
+                at = (at + 7).min(document.len());
+                while !document.is_char_boundary(at) {
+                    at += 1;
+                }
+                frames.push(&document[..at]);
+            }
+            if frames.last().copied() != Some(document) {
+                frames.push(document);
+            }
+            for text in frames {
+                let plan = planner.plan(1, &[block("s", text)], &[], WIDTH, &render);
+                for batch in plan.active {
+                    batches.extend(batch.lines);
+                }
+            }
+            let plan = planner.plan(1, &[], &[block("s", document)], WIDTH, &render);
+            for batch in plan.finalized.into_values() {
+                batches.extend(batch.lines);
+            }
+            assert_eq!(
+                nonempty(&batches),
+                nonempty(&renderer.render(document, WIDTH, 0)),
+                "{name}: batches must compose the whole rendering"
+            );
+        }
     }
 }
