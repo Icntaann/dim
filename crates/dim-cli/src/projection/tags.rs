@@ -15,10 +15,6 @@
 const OPEN: &str = "<thinking>";
 const CLOSE: &str = "</thinking>";
 
-/// The display split of everything scanned so far: `answer` stays on the
-/// text row, `thought` is the tag's content, and `complete` is set once the
-/// scan cannot change anymore — the close tag passed, or the row ended with
-/// the scan still undecided and everything settled as literal text.
 /// How far the scan resolved. `Literal` and `Grouped` never change when
 /// more bytes arrive: a literal start stays literal, and bytes past the
 /// close tag are answer again. `Undecided` and `Open` wait on more bytes,
@@ -34,6 +30,9 @@ pub(crate) enum ScanState {
     Flushed,
 }
 
+/// The display split of everything scanned so far: `answer` stays on the
+/// text row, `thought` is the tag's content, and `state` is how far the
+/// scan resolved.
 #[derive(Clone)]
 pub(crate) struct Scan {
     pub answer: String,
