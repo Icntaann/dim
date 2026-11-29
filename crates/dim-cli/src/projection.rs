@@ -27,7 +27,22 @@ use crate::model::view::{
 };
 use crate::wire::{Event, EventContent, Progress, WorkflowRun, WorkflowState};
 
+mod tags;
 mod thinking;
+
+use tags::{Scan, ScanState, scan};
+
+/// The tagged scan of one assistant text row: everything the row received,
+/// its scan so far, and where its thought row sits. The state stays only
+/// while the row can still merge with an earlier page — the scan undecided
+/// or open, its tag closed, or its flush still joinable into one; a row
+/// whose scan is literal text drops it, since such a row scans to itself.
+struct RowScan {
+    raw: String,
+    scan: Scan,
+    /// The scan thought row's index, when the thought has content.
+    thought: Option<usize>,
+}
 
 /// Reasoning that is still arriving: the row shows what the Timeline holds
 /// plus the progress not written yet.
@@ -72,6 +87,10 @@ pub struct Projection {
     rows: Vec<Arc<ViewRow>>,
     /// The assistant row each model request streams into.
     assistant_rows: HashMap<String, usize>,
+    /// The tagged scan of each assistant text row that is still open, by the
+    /// row's id: a completed scan keeps its entry only while its grouping
+    /// can still merge with an earlier page.
+    scan_rows: HashMap<String, RowScan>,
     /// The reasoning row each model request streams into while it is open.
     thinking_rows: HashMap<String, OpenThought>,
     thinking_characters: HashMap<String, u64>,
@@ -570,11 +589,12 @@ impl Projection {
                 } else {
                     self.close_thinking(&data.request_id, event.create_at);
                 }
+                let row_id = format!("assistant-{}", data.request_id);
                 let index = match self.assistant_rows.get(&data.request_id) {
                     Some(index) => *index,
                     None => {
                         let index = self.push(
-                            format!("assistant-{}", data.request_id),
+                            row_id.clone(),
                             RowKind::StreamingAssistant,
                             String::new(),
                         );
@@ -583,7 +603,41 @@ impl Projection {
                         index
                     }
                 };
-                self.row(index).text.push_str(&data.delta);
+                if let Some(state) = self.scan_rows.get_mut(&row_id) {
+                    state.raw.push_str(&data.delta);
+                    match state.scan.state {
+                        ScanState::Literal | ScanState::Grouped => {
+                            state.scan.answer.push_str(&data.delta);
+                        }
+                        ScanState::Undecided | ScanState::Open | ScanState::Flushed => {
+                            state.scan = scan(&state.raw, false);
+                        }
+                    }
+                } else {
+                    let scan = scan(&data.delta, false);
+                    if scan.state != ScanState::Literal {
+                        self.scan_rows.insert(
+                            row_id.clone(),
+                            RowScan {
+                                raw: data.delta.clone(),
+                                scan,
+                                thought: None,
+                            },
+                        );
+                    }
+                }
+                if self.scan_rows.contains_key(&row_id) {
+                    self.apply_scan(&row_id);
+                    if self
+                        .scan_rows
+                        .get(&row_id)
+                        .is_some_and(|state| state.scan.state == ScanState::Literal)
+                    {
+                        self.scan_rows.remove(&row_id);
+                    }
+                } else {
+                    self.row(index).text.push_str(&data.delta);
+                }
             }
             EventContent::ToolUse(data) => {
                 self.showed.insert(data.request_id.clone());
@@ -1346,6 +1400,12 @@ impl Projection {
     pub fn prepend(&mut self, mut older: Self) {
         older.name_agents(self.agent_names.clone(), Vec::new());
         self.name_agents(older.agent_names.clone(), Vec::new());
+        // A scan-thought row in the older page that has its answer row in
+        // the newer one duplicates the newer row's thought; the merged scan
+        // rewrites whichever survives, so the older copy only goes. Scan
+        // states ride along: a merged row's two fragments scan again as one,
+        // and any other older row keeps the state it arrived with.
+        let mut scan_merges: Vec<(String, String, Option<usize>, bool)> = Vec::new();
         older.rows.retain(|row| {
             if let Some(existing) = self
                 .rows
@@ -1356,8 +1416,13 @@ impl Projection {
                     row.kind,
                     RowKind::AssistantMessage | RowKind::StreamingAssistant
                 ) {
-                    let existing = Arc::make_mut(existing);
-                    existing.text = format!("{}{}", row.text, existing.text);
+                    let scan = older.scan_rows.get(&row.row_id);
+                    scan_merges.push((
+                        row.row_id.clone(),
+                        scan.map(|state| state.raw.clone()).unwrap_or_else(|| row.text.clone()),
+                        scan.and_then(|state| state.thought),
+                        existing.streaming,
+                    ));
                 } else if row.kind == RowKind::ToolCall && row.batch == existing.batch {
                     let existing = Arc::make_mut(existing);
                     existing.tool_lookup_done |= row.tool_lookup_done;
@@ -1371,6 +1436,12 @@ impl Projection {
                 true
             }
         });
+        let merged: HashSet<String> = scan_merges.iter().map(|(row_id, ..)| row_id.clone()).collect();
+        for (row_id, state) in older.scan_rows {
+            if !merged.contains(&row_id) {
+                self.scan_rows.entry(row_id).or_insert(state);
+            }
+        }
         let count = older.rows.len();
         for map in [
             &mut self.assistant_rows,
@@ -1390,8 +1461,41 @@ impl Projection {
         for thought in self.thinking_rows.values_mut() {
             thought.index += count;
         }
+        for state in self.scan_rows.values_mut() {
+            if let Some(at) = state.thought.as_mut() {
+                *at += count;
+            }
+        }
         older.rows.append(&mut self.rows);
         self.rows = older.rows;
+        for (row_id, older_raw, older_thought, streaming) in scan_merges {
+            let (newer_raw, newer_thought) = match self.scan_rows.remove(&row_id) {
+                Some(state) => (state.raw, state.thought),
+                None => (
+                    self.rows
+                        .iter()
+                        .find(|row| row.row_id == row_id)
+                        .map(|row| row.text.clone())
+                        .unwrap_or_default(),
+                    None,
+                ),
+            };
+            let raw = format!("{older_raw}{newer_raw}");
+            let scan = scan(&raw, !streaming);
+            let literal = scan.state == ScanState::Literal;
+            self.scan_rows.insert(
+                row_id.clone(),
+                RowScan {
+                    raw,
+                    scan,
+                    thought: newer_thought.or(older_thought),
+                },
+            );
+            self.apply_scan(&row_id);
+            if literal {
+                self.scan_rows.remove(&row_id);
+            }
+        }
     }
 
     pub fn trim(&mut self, limit: usize) {
@@ -1437,6 +1541,19 @@ impl Projection {
                 }
                 None => false,
             });
+        let present: HashSet<&str> = self.rows.iter().map(|row| row.row_id.as_str()).collect();
+        self.scan_rows.retain(|row_id, state| {
+            if !present.contains(row_id.as_str()) {
+                return false;
+            }
+            if let Some(at) = state.thought.as_mut() {
+                match at.checked_sub(count) {
+                    Some(shifted) => *at = shifted,
+                    None => state.thought = None,
+                }
+            }
+            true
+        });
     }
 
     pub fn tasks(&self) -> &[TaskView] {
@@ -1876,8 +1993,8 @@ impl Projection {
         Arc::make_mut(&mut self.rows[index])
     }
 
-    fn push(&mut self, row_id: String, kind: RowKind, text: String) -> usize {
-        self.rows.push(Arc::new(ViewRow {
+    fn blank_row(row_id: String, kind: RowKind, text: String) -> ViewRow {
+        ViewRow {
             row_id,
             provisional_id: None,
             kind,
@@ -1905,8 +2022,129 @@ impl Projection {
             compaction: None,
             failure: None,
             reportable: false,
-        }));
+        }
+    }
+
+    fn push(&mut self, row_id: String, kind: RowKind, text: String) -> usize {
+        self.rows.push(Arc::new(Self::blank_row(row_id, kind, text)));
         self.rows.len() - 1
+    }
+
+    /// Insert a row before the row at `index`, shifting every index the
+    /// projection tracks. Scan-thought rows go in ahead of their answer row.
+    fn insert_row(&mut self, index: usize, row: ViewRow) -> usize {
+        self.rows.insert(index, Arc::new(row));
+        for value in self.assistant_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for thought in self.thinking_rows.values_mut() {
+            if thought.index >= index {
+                thought.index += 1;
+            }
+        }
+        for value in self.tool_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for value in self.compaction_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for value in self.input_rows.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for value in self.cards.values_mut() {
+            if *value >= index {
+                *value += 1;
+            }
+        }
+        for state in self.scan_rows.values_mut() {
+            if let Some(at) = state.thought.as_mut() {
+                if *at >= index {
+                    *at += 1;
+                }
+            }
+        }
+        index
+    }
+
+    /// An assistant row's scan after another delta or a merge: everything it
+    /// received scans again, the answer row carries the scan's answer, and
+    /// the thought row — inserted before the answer the first time the scan
+    /// exposes thought — carries the tag's content. The scan's output grows
+    /// only forward, so each row appends; a scan that ends unresolved is the
+    /// one exception, settling as the literal bytes it is.
+    fn apply_scan(&mut self, row_id: &str) {
+        let Some(index) = self.row_index(row_id) else {
+            return;
+        };
+        let Some(scan) = self.scan_rows.get(row_id).map(|state| state.scan.clone()) else {
+            return;
+        };
+        let settled = scan.state != ScanState::Undecided && scan.state != ScanState::Open;
+        if scan.thought.is_empty() {
+            if let Some(at) = self.scan_rows.get(row_id).and_then(|state| state.thought) {
+                self.remove_row(at);
+                if let Some(state) = self.scan_rows.get_mut(row_id) {
+                    state.thought = None;
+                }
+            }
+        } else if self
+            .scan_rows
+            .get(row_id)
+            .is_some_and(|state| state.thought.is_none())
+        {
+            let mut thought = Self::blank_row(
+                format!("scan-thought-{row_id}"),
+                RowKind::Thinking,
+                scan.thought.clone(),
+            );
+            thought.streaming = !settled;
+            let at = self.insert_row(index, thought);
+            if let Some(state) = self.scan_rows.get_mut(row_id) {
+                state.thought = Some(at);
+            }
+        }
+        if let Some(at) = self.scan_rows.get(row_id).and_then(|state| state.thought) {
+            let row = self.row(at);
+            if !scan.thought.starts_with(&row.text) {
+                row.text = scan.thought.clone();
+            } else if scan.thought.len() > row.text.len() {
+                row.text.push_str(&scan.thought[row.text.len()..]);
+            }
+            row.streaming = !settled;
+        }
+        let index = self.row_index(row_id).expect("the answer row remains");
+        let row = self.row(index);
+        if !scan.answer.starts_with(&row.text) {
+            row.text = scan.answer;
+        } else if scan.answer.len() > row.text.len() {
+            row.text.push_str(&scan.answer[row.text.len()..]);
+        }
+    }
+
+    /// The scan a row ends with: the row settles, and a scan that never
+    /// closed its tag yields its literal bytes.
+    fn settle_scan(&mut self, row_id: &str) {
+        let Some(state) = self.scan_rows.get_mut(row_id) else {
+            return;
+        };
+        state.scan = scan(&state.raw, true);
+        let keep = state.scan.state != ScanState::Literal;
+        self.apply_scan(row_id);
+        if !keep {
+            self.scan_rows.remove(row_id);
+        }
+    }
+
+    fn row_index(&self, row_id: &str) -> Option<usize> {
+        self.rows.iter().position(|row| row.row_id == row_id)
     }
 
     pub fn mark_reportable_error(&mut self, previous_rows: usize) -> bool {
@@ -2078,6 +2316,11 @@ impl Projection {
         for value in self.cards.values_mut() {
             shift(value);
         }
+        for state in self.scan_rows.values_mut() {
+            if let Some(at) = state.thought.as_mut() {
+                shift(at);
+            }
+        }
     }
 
     /// A thought settles when the request moves on, as the Timeline holds
@@ -2101,6 +2344,7 @@ impl Projection {
             self.row(index).streaming = false;
             self.row(index).kind = RowKind::AssistantMessage;
         }
+        self.settle_scan(&format!("assistant-{request_id}"));
     }
 
     fn finish_compaction(&mut self, sequence: u64, start: Option<u64>, view: CompactionView) {
@@ -2993,6 +3237,155 @@ mod tests {
         let rows = projection.snapshot().rows;
         assert!(!rows[0].streaming);
         assert_eq!(rows[0].text, "");
+    }
+
+    fn output_end(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "model-output-end",
+            "data": { "turn_id": "t1", "request_id": "r1", "status": "completed", "finish_reason": "end_turn" },
+        })
+    }
+
+    /// A reply that opens with `<thinking>` draws its tag as a thought row
+    /// ahead of the answer, and the answer row keeps only what follows the
+    /// close tag — the Timeline's bytes themselves never change, this is
+    /// only how the transcript groups them.
+    #[test]
+    fn a_leading_tag_groups_into_a_thought_row_and_its_answer() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                step_with_id(2, "text-1", "text", "<thinking>\nINNER-THOUGHT\n</think"),
+                step_with_id(3, "text-1", "text", "ing>\n\nFINAL-ANSWER"),
+                output_end(4),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].kind, RowKind::Thinking, "{rows:?}");
+        assert_eq!(rows[0].text, "\nINNER-THOUGHT\n");
+        assert!(!rows[0].streaming);
+        assert_eq!(rows[1].kind, RowKind::AssistantMessage, "{rows:?}");
+        assert_eq!(rows[1].text, "\n\nFINAL-ANSWER");
+    }
+
+    /// While the reply still arrives, the undecided lead-in and the close
+    /// tag's tail stay out of both rows; what the tag holds streams as the
+    /// thought.
+    #[test]
+    fn a_streaming_tag_shows_its_thought_before_the_close() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[step_with_id(2, "text-1", "text", "<thinking>partial</th")],
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("a thought row");
+        assert_eq!(thought.text, "partial");
+        let answer = rows
+            .iter()
+            .find(|row| row.kind == RowKind::StreamingAssistant)
+            .expect("the answer row");
+        assert_eq!(answer.text, "");
+    }
+
+    /// Whitespace ahead of the tag is inside it when the tag is certain, and
+    /// the literal text it is when the first real byte is not the tag.
+    #[test]
+    fn leading_whitespace_joins_the_tag_or_stays_verbatim() {
+        let mut tagged = Projection::default();
+        apply(
+            &mut tagged,
+            &[
+                step_with_id(2, "text-1", "text", "\n  <thinking>w</thinking>a"),
+                output_end(3),
+            ],
+        );
+        let rows = tagged.snapshot().rows;
+        assert_eq!(rows[0].text, "w");
+        assert_eq!(rows[1].text, "a");
+
+        let mut plain = Projection::default();
+        apply(
+            &mut plain,
+            &[step_with_id(2, "text-1", "text", "\n  plain"), output_end(3)],
+        );
+        let rows = plain.snapshot().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].text, "\n  plain");
+    }
+
+    /// A tag that follows text, one the text breaks, one the reply never
+    /// closes, and the split token of `<thin` are all the literal text they
+    /// are: no thought row, every byte on the answer row.
+    #[test]
+    fn tags_that_are_not_the_reply_stay_verbatim() {
+        for (reply, name) in [
+            ("inline <thinking>not a tag</thinking> ANSWER", "a tag inside the text"),
+            ("<thinkinXmore", "a broken open tag"),
+            ("<thinking>\nNEVER-CLOSED", "an unclosed section"),
+            ("<thin\nSTILL-TEXT", "a split open token"),
+            ("<thinking>abc</th", "an unfinished close tail"),
+        ] {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[step_with_id(2, "text-1", "text", reply), output_end(3)],
+            );
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows.len(), 1, "{name}: {rows:?}");
+            assert_eq!(rows[0].kind, RowKind::AssistantMessage, "{name}: {rows:?}");
+            assert_eq!(rows[0].text, reply, "{name}: {rows:?}");
+        }
+    }
+
+    /// The two pages of a split reply join as one scan: the open token the
+    /// first page cut still groups with the rest the second page carries.
+    #[test]
+    fn a_tag_split_across_history_pages_groups_as_one() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(5, "text-1", "text", "king>\nINNER\n</thinking>ANSWER"),
+                output_end(6),
+            ],
+        );
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[step_with_id(2, "text-1", "text", "<thin")],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].kind, RowKind::Thinking, "{rows:?}");
+        assert_eq!(rows[0].text, "\nINNER\n");
+        assert_eq!(rows[1].text, "ANSWER");
+    }
+
+    /// A literal fragment prepended before a grouped one keeps the literal
+    /// bytes the scan of the joined text decides: the first byte settles it.
+    #[test]
+    fn a_literal_prefix_stays_literal_across_pages() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[step_with_id(5, "text-1", "text", "thinking>inside</thinking> rest"), output_end(6)],
+        );
+        let mut older = Projection::default();
+        apply(&mut older, &[step_with_id(2, "text-1", "text", "plain <")]);
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].text, "plain <thinking>inside</thinking> rest");
     }
 
     /// A raw-block input, as a line's notice or a message arrives.
@@ -5053,6 +5446,6 @@ mod tests {
         assert!(
             !rows.iter().any(|row| row.kind == RowKind::Thinking),
             "the replaced thought leaves no empty row: {rows:?}"
-        );
-    }
+        );    }
+
 }
