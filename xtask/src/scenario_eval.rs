@@ -1405,9 +1405,7 @@ impl RenderedRequest {
             keys,
             count_uncertain: !core && (has_messages || fold_possible),
             added_uncertain: !core && fold_possible,
-            has_messages_array: object
-                .get("messages")
-                .is_some_and(Value::is_array)
+            has_messages_array: object.get("messages").is_some_and(Value::is_array)
                 || (core && has_added)
                 || fold_possible,
         }
