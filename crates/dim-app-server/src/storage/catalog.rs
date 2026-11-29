@@ -298,6 +298,7 @@ impl SessionStore {
                 serde_json::to_vec(&(
                     &request.query,
                     &request.cwd,
+                    &request.session_ids,
                     request.with_preview,
                     request.with_internal,
                     request.with_acp_sessions,
@@ -324,14 +325,22 @@ impl SessionStore {
             .transpose()?;
         self.timeline.db.run_read_cancellable(cancel, move |connection| {
             let acp_history = request.with_acp_sessions && request.with_acp_history;
-            let index = if request.with_preview && !acp_history { "session_catalog_with_preview" } else { "session_catalog_by_activity" };
+            // A named set is sought by the catalog's primary key and only its rows are sorted, so the
+            // read costs the set and the page rather than the catalog (#2246). Every other read walks
+            // the activity or preview index in page order.
+            let preview_order = request.with_preview && !acp_history;
+            let forced_index = match (request.session_ids.is_some(), preview_order) {
+                (true, _) => "".to_owned(),
+                (false, true) => " INDEXED BY session_catalog_with_preview".to_owned(),
+                (false, false) => " INDEXED BY session_catalog_by_activity".to_owned(),
+            };
             let mut sql = format!(
                 "SELECT c.session_id AS session_id, c.cwd, s.created_at_ms, b.sequence, o.agent_id, \
                  m.revision, m.title, m.title_source, c.preview, c.updated_at_ms AS updated_at_ms, \
                  CASE WHEN json_valid(s.config) THEN json_extract(s.config, '$.model.providerId') END, \
                  CASE WHEN json_valid(s.config) THEN json_extract(s.config, '$.model.modelId') END, \
                  s.origin, s.leader_session_id \
-                 FROM session_catalog c INDEXED BY {index} CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+                 FROM session_catalog c{forced_index} CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
                  CROSS JOIN session_owners o ON o.session_id=c.session_id \
                  CROSS JOIN timeline_branches b ON b.session_id=c.session_id AND b.branch_id='main' \
                  LEFT JOIN session_metadata m ON m.session_id=c.session_id \
@@ -351,6 +360,7 @@ impl SessionStore {
             if !request.with_automation_sessions { sql.push_str(" AND s.origin != 'automation'"); }
             if let Some(agent) = agent { values.push(agent.into()); sql.push_str(&format!(" AND o.agent_id=?{}", values.len())); }
             if let Some(cwd) = request.cwd { values.push(serde_json::to_string(&cwd).map_err(error)?.into()); sql.push_str(&format!(" AND c.cwd IN (SELECT value FROM json_each(?{}))", values.len())); }
+            if let Some(session_ids) = request.session_ids { values.push(serde_json::to_string(&session_ids).map_err(error)?.into()); sql.push_str(&format!(" AND c.session_id IN (SELECT value FROM json_each(?{}))", values.len())); }
             if let Some(query) = request.query {
                 values.push(query.to_lowercase().into()); let p = values.len();
                 sql.push_str(&format!(" AND (instr(catalog_fold(c.session_id),?{p})>0 OR instr(catalog_fold(c.cwd),?{p})>0 OR instr(catalog_fold(c.preview),?{p})>0 OR instr(catalog_fold(m.title),?{p})>0 OR instr(catalog_fold(CASE WHEN json_valid(s.config) THEN json_extract(s.config,'$.model.providerId') END),?{p})>0 OR instr(catalog_fold(CASE WHEN json_valid(s.config) THEN json_extract(s.config,'$.model.modelId') END),?{p})>0)"));
@@ -383,6 +393,7 @@ impl SessionStore {
                 }
                 let parsed = (|| -> Result<SessionSummary> {
                     Ok(SessionSummary {
+                        attention: None,
                         session: SessionInfo {
                             session_id: id.clone(),
                             cwd: row.get(1).map_err(error)?,

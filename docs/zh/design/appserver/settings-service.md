@@ -159,8 +159,11 @@ App Server 的装配和 PluginManager 都不声明来源。登记属于发起它
 - **时机**：每次写入时，以及读取持久化文件或原生行时。文件缺失即应用默认值后的 `{}`。写入和
   返回的都是填充后的文档。
 - **校验**：应用默认值后按 schema 校验。Settings 不对成员名或值附加自己的规则（§1.2）。
-- 使用方按交付的样子使用文档，不再校验，也不自带默认值。JSON Schema 表达不了的规则（例如
-  CIDR）由所有者在使用时给出诊断。
+- **所有者检查**：JSON Schema 表达不了的规则仍属于所有者。文档有 typed reader 的进程内
+  Rust 所有者可以在声明时把 reader 自己的解码登记为检查；它在每次写入、以及每次读取持久化
+  文件或原生行（包括首次导入）时于 schema 之后运行，所以被接受的写入总能读回来（#2235 PR 1b）。
+  未登记检查时，该规则由所有者在使用时给出诊断。
+- 使用方按交付的样子使用文档，不再校验，也不自带默认值。
 
 ### 3.3 持久化与 revision
 
@@ -322,6 +325,8 @@ impl SettingsService {
   `register_declared` 用 `jsonschema` 编译 schema。进程级所有者在 `apply` 中登记：Mcp（`mcp`、
   `mcp-projects`、`mcp-plugins`）、SkillsCatalog（`skills`）、PermissionRules（`permission`）、
   CollaborationModelPolicy（`collaboration`）和 App Server 的 ExecutionSettings（`execution`）。
+  App Server 还登记 `compaction`（`compaction.json`，仅用户作用域）：默认压缩窗口与按模型的覆盖，
+  其匹配顺序、软上限与塑形下限属于 [ContextCompaction](../plugins/ContextCompaction.md#511-持久化窗口2235-pr-1b)（#2235 PR 1b）。
   其他插件中的读取方只读；对某个名字用不是其已登记类型的
   `read::<D>`/`update::<D>` 得到 `UnknownSource`。`settings` 服务的 `register` 以调用行的上下文调用
   `register_declared`。

@@ -675,7 +675,7 @@ export interface SqliteStorage extends Pick<TimelineStore, "createSession" | "se
   storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
 }
 
-/** Process repository operations for trusted plugins; ids are not scoped to the caller. Create/fork/delete reject ids that are not one normal path component. */
+/** Process repository operations for trusted plugins; ids are not scoped to the caller. Create/fork admit only lowercase ASCII ids — one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name — and reject an id that differs from a stored one only by case or would share its output directory with a stored legacy id under a supported filesystem's identity rules; delete applies only the single normal path component check. */
 export interface Store {
   query(request: { scope: TimelineReadScope; query: import('./branch-services.js').QuerySpec; page?: import('./branch-services.js').QueryPage | null }): Promise<{ result: import('./branch-services.js').QueryOutput; next: import('./branch-services.js').QueryCursor | null }>;
   /** Stored page: database sequence and closed=false; the lifecycle owner supplies live enrichment. */
@@ -741,7 +741,8 @@ export interface TimelineStore {
   /** Registration completes before return; observe later admissions, without replay of earlier batches. */
   commits(request: { sessionId: string }, listener: (completion: TimelineStoreCompletion) => void | Promise<void>): Promise<{ subscriptionId: string }>;
   closeCommits(request: { subscriptionId: string }): Promise<{}>;
-  /** Prepare the backend record; the lifecycle owner initializes and publishes the Agent Session. */
+  /** Prepare the backend record; the lifecycle owner initializes and publishes the Agent Session.
+   * The id is caller-selected and admits the same rule as create/fork targets: one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name, rejected with `invalid` before anything is written, as is an id differing from a stored one only by case or sharing its output directory with a stored legacy id; a byte-identical duplicate rejects `storage`. Ids already stored stay readable, deletable and usable as fork sources unchanged. */
   createSession(request: { sessionId: string; config: SessionConfig }): Promise<{}>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Drain accepted storage writes; does not close the Agent Session or its admission. */

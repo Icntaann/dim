@@ -1,5 +1,11 @@
 # Rust 会话存储格式
 
+## v54：`context/configured` 携带显式 auto 压缩窗口的标记
+
+v54 是一条**只升标记**的格式决定 `(53, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行（#2235 PR 1b）。
+
+显式 `--autocompact auto` 的采用在 `ModelStartup` 里多出 `auto_compact_window_explicit` 字段；它写进 `agent_sessions.config` 的启动输入、以及 durable 的 `context/configured`、`context/prepare`、`model/call` 事件。这些类型都严格拒绝未知字段，而启动不解码已存事件，所以 v53 的 daemon 会接受一个带这些行的库，然后在恢复或实时回放第一次解码时失败；升一次标记让它在打开时就干净拒绝并保留数据。降级是单向的：v53 及更早的程序拒读 v54。
+
 ## v53：主线的主线指针
 
 v53 是一条**只升标记**的格式决定 `(52, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
@@ -214,7 +220,7 @@ v36 的文本索引和事件编码合同继续适用。
 
 后续提案：[状态读取索引与数组元素](#提案状态读取索引与数组元素)。数组元素编码采用独立新格式；owner 结果复用既有事件索引。
 
-The current native format is **v48**, with optional command and delegation task titles, conditional queued-input Steer candidates in withdrawal commands, directly addressed large-array elements, versioned unfinished-member indexes, property text-candidate indexes, a submission identity index, a Session's activity time following its own activity, worktree directory and Session usage records with the directory's last-used time, `prompt/changed` events naming their delivery inputs, source-owned `settings_documents`,
+The v48 native format introduced optional command and delegation task titles, conditional queued-input Steer candidates in withdrawal commands, directly addressed large-array elements, versioned unfinished-member indexes, property text-candidate indexes, a submission identity index, a Session's activity time following its own activity, worktree directory and Session usage records with the directory's last-used time, `prompt/changed` events naming their delivery inputs, source-owned `settings_documents`,
 SessionStore's Session-file rows, its title metadata, request messages stored
 as lists of content-addressed nodes, extension event rows, Session
 configurations and Agent profiles that may omit their mount list, the two
@@ -222,11 +228,11 @@ branch end events, the tool-effect and digest fields, and tool schemas that may
 omit `type`, the Session catalog projection, a configuration's System source,
 a model limit that only a declaration writes, a delegation's Agent owner and
 member leader, a Session's creation origin, Session file grants, command output
-ownership and the two context reading switches on timeline events. Startup
-requires the exact v48 SQL schema and a single
+ownership and the two context reading switches on timeline events. The v48
+startup gate required the exact v48 SQL schema and a single
 format marker of 48 before writable PRAGMAs, or the exact v47, main v42–v46 and resume v42–v44 families, v41, v40, v39, v38, v37, v36, v35, v34, v33, v32, v31, v30, v29, v28, v27, v26, v25, v24, v23,
 v22, v21, v20, v19, v18, v17, v16, v15 or v13 schema with its own marker,
-which the same startup transaction upgrades in place to v48 one step after
+which the same startup transaction upgraded in place to v48 one step after
 another ([v48 task titles](#v48-task-titles), [v47 merged resume format](#v47合并-main-v46-与-resume-v44), [#1477 v46 reasoning count](#v46modelusage-携带推理-token-数), [#1451 v45 last-used time](#v45worktree-目录的最后使用时间), [v44 prompt changes](#v44提示变更携带其投递输入), [v43 conditional Steer](#v43-conditional-queued-input-steer), [v41 merged child tool-call and Timeline indexes](#v41合并-child-tool-call-与-timeline-索引格式), [#1421 v42 decision](#v42agent_sessions-接受-automation-来源), [v36 text candidates](#v36-property-text-candidates), [v35 submission index](#v35-submission-identity-index), [#1099 v34 decision](#1099-v34-格式决定), [#911 v33 decision](#911-v33-格式决定), [#605 v32 decision](#605-v32-格式决定), [#708 v31 decision](#708-v31-格式决定), [#557 v30 decision](#557-v30-格式决定), [ADR 013 v29 decision](#adr-013-v29-格式决定), [#717 v28 decision](#717-v28-格式决定), [#593 v27 decision](#593-v27-格式决定),
 [S5a v15 decision](#s5a-v15-格式决定),
 [S5b v16 decision](#s5b-v16-格式决定), [#193 v17 decision](#193-v17-格式决定),
@@ -245,14 +251,20 @@ valid in v48, and v16 request rows stay readable as written.
 （`(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message')`，
 [latest-turn 窗口 §5.1](session-history-window.md#51-the-derived-index)）、
 `timeline_policy_turns`（`(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start'`，
-已无读者，删除它要作为格式步骤）与事件查询的
+已无读者，删除它要作为格式步骤）、事件查询的
 `timeline_events_by_kind`（`(session_id, branch_id, kind, sequence, event_id)`，按 kind
-读取事件而不碰事件体，[ADR 019](../../adr/019-event-query.md) D4）：读写打开在启动事务内用
-`CREATE INDEX IF NOT EXISTS` 创建或补建，只读导出只接受它们。它们不含数据，可从
-`timeline_events` 重新推导，读同一份事件不因它们有无而不同，因此不属于格式：启动门禁的
-精确结构比较忽略这些名字，格式标记不变（当前 v48）；其余任何多余对象仍按原规则拒绝。代价是早于
-该变更的二进制不认识这些名字，会以 "unsupported SQLite schema … preserved" 拒绝已有该
-索引的库（行不变，新二进制可再次打开）。
+读取事件而不碰事件体，[ADR 019](../../adr/019-event-query.md) D4）与
+`agent_sessions_session_id_nocase`（`agent_sessions(session_id COLLATE NOCASE)`，#2204
+创建写入入口的大小写冲突检查走它做索引查找而不是扫表）与
+`agent_sessions_session_id_non_ascii_word`（`agent_sessions(session_id)
+WHERE session_id GLOB '*[^0-9A-Za-z_-]*'`，#2204 输出目录冲突检查按它逐个取出
+准入字母表之外的已存 id 再在 Rust 里按文件系统身份规则判断，常规库为空、不扫表）：
+读写打开在启动事务内用
+`CREATE INDEX IF NOT EXISTS` 创建或补建，只读导出只接受它们。它们不含数据，可从其
+基表重新推导，读同一份数据不因它们有无而不同，因此不属于格式：启动门禁的
+精确结构比较忽略这些名字，格式标记不变；其余任何多余对象仍按原规则拒绝。代价是早于
+该变更的二进制不认识这些名字，会以 "unsupported SQLite schema … preserved" 拒绝已有这些
+索引的库（行不变，原库保留，新二进制可再次打开）。
 Storage versions are independent of RPC versions. Private MCP/Skill business documents do not belong
 in loader rows, events, diagnostics, Sessions or Timelines.
 

@@ -28,13 +28,26 @@ pub enum Writer {
     Client,
 }
 
+/// An owner rule JSON Schema cannot express (settings-service §3.2), as a
+/// check of the document after its defaults are filled and the schema
+/// passes. The document is the owner's own data, so the reason is static
+/// text the client may read.
+pub type DocumentCheck = fn(&Value) -> std::result::Result<(), &'static str>;
+
 pub(super) struct Declared {
     declaration: SourceDeclaration,
     validator: jsonschema::Validator,
+    check: Option<DocumentCheck>,
 }
 impl Declared {
-    /// Checks a declaration once, where it enters the host.
-    pub(super) fn compile(declaration: SourceDeclaration) -> std::result::Result<Self, String> {
+    /// Checks a declaration once, where it enters the host. `check` is the
+    /// owner's rule beyond the schema; in-process Rust owners register one
+    /// when their document has a typed reader, so an accepted write is
+    /// always one the reader decodes (#2235 PR 1b).
+    pub(super) fn compile(
+        declaration: SourceDeclaration,
+        check: Option<DocumentCheck>,
+    ) -> std::result::Result<Self, String> {
         let error = |error: SettingsError| error.to_string();
         validate_namespace(&declaration.source).map_err(error)?;
         validate_file(&declaration.user_file).map_err(error)?;
@@ -56,6 +69,7 @@ impl Declared {
         let declared = Self {
             declaration,
             validator,
+            check,
         };
         declared
             .prepare(json!({}))
@@ -71,7 +85,7 @@ impl Declared {
             self.declaration.project_file.clone(),
         )
     }
-    /// Defaults, then the schema (§3.2).
+    /// Defaults, then the schema, then the owner's own rule (§3.2).
     fn prepare(&self, mut document: Value) -> std::result::Result<Value, String> {
         if !document.is_object() {
             return Err("document must be an object".into());
@@ -79,6 +93,9 @@ impl Declared {
         fill(&self.declaration.schema, &mut document);
         if let Some(error) = self.validator.iter_errors(&document).next() {
             return Err(format!("{}: {}", error.instance_path(), error.masked()));
+        }
+        if let Some(check) = self.check {
+            check(&document).map_err(str::to_owned)?;
         }
         Ok(document)
     }

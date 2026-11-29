@@ -271,6 +271,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Lien ouvert",
         "Link: {url}" => "Lien: {url}",
         "Not available" => "Indisponible",
+        "Compaction window" => "Fenêtre de compaction",
+        "Enter edit · r reset" => "Entrée modifier · r réinitialiser",
+        "↑↓ move · Esc close" => "↑↓ déplacer · Esc fermer",
+        "Compaction window: {error}" => "Fenêtre de compaction : {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Entrée enregistrer la préférence sauvegardée · Échap annuler"
+        }
+        "set at startup" => "défini au démarrage",
+        "raised to the floor" => "relevé au plancher",
+        "over capacity" => "au-delà de la capacité",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · sauvegardé {literal} ({reason})"
+        }
+        "Compaction settings are not available" => {
+            "Les réglages de compaction ne sont pas disponibles"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Fenêtre de compaction {configured} relevée au plancher de mise en forme {tokens} pour le modèle actuel"
+        }
         "files changed  {count}" => "fichiers modifiés  {count}",
         "active session" => "session active",
         "new-session draft" => "brouillon de nouvelle session",

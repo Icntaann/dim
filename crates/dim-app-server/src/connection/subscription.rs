@@ -667,6 +667,24 @@ impl Connection {
                 .ok()
                 .flatten()
                 .and_then(|snapshot| snapshot.configuration);
+            // The adopted startup compaction choice (#2235 PR 1b), copied
+            // out before the configuration is destructured: the wire view
+            // carries the two fields clients resolve the effective window
+            // from.
+            let compaction_window = match adopted
+                .as_ref()
+                .map(|configuration| &configuration.metadata)
+            {
+                Some(metadata) => metadata.as_ref(),
+                None => session.config().model.metadata.as_ref(),
+            }
+            .and_then(|metadata| metadata.startup.as_ref())
+            .map(|startup| {
+                (
+                    startup.auto_compact_window,
+                    startup.auto_compact_window_explicit,
+                )
+            });
             let (model, model_preferences, capability_snapshot, catalog_provider_id) = match adopted
             {
                 Some(configuration) => (
@@ -708,6 +726,9 @@ impl Connection {
                 model_preferences,
                 capability_snapshot: capability_snapshot.map(Box::new),
                 catalog_provider_id,
+                auto_compact_window: compaction_window.and_then(|(window, _)| window),
+                auto_compact_window_explicit: compaction_window
+                    .is_some_and(|(_, explicit)| explicit),
             };
             if self
                 .sender

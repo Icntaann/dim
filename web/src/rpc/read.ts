@@ -238,6 +238,9 @@ export function readSummaries(value: unknown): SessionSummary[] {
     const at = `session.summaries[${index}]`
     const source = obj(item, at)
     const preview = optStr(source, "preview", at)
+    const pendingApprovalCount = optNum(source, "pendingApprovalCount", at)
+    const pendingQuestionCount = optNum(source, "pendingQuestionCount", at)
+    const lastAttentionAt = optNum(source, "lastAttentionAt", at)
     const origin = optStr(source, "origin", at)
     if (origin !== undefined && origin !== "client" && origin !== "acp" && origin !== "internal" && origin !== "unknown" && origin !== "automation") fail(`${at}.origin`, "client, acp, internal, unknown or automation")
     const parentSessionId = optStr(source, "parentSessionId", at)
@@ -252,6 +255,9 @@ export function readSummaries(value: unknown): SessionSummary[] {
       running: bool(source, "running", at),
       sequence: num(source, "sequence", at),
       ...(preview === undefined ? {} : { preview }),
+      ...(pendingApprovalCount === undefined ? {} : { pendingApprovalCount }),
+      ...(pendingQuestionCount === undefined ? {} : { pendingQuestionCount }),
+      ...(lastAttentionAt === undefined ? {} : { lastAttentionAt }),
       ...(origin === undefined ? {} : { origin }),
       ...(parentSessionId === undefined ? {} : { parentSessionId }),
       ...(closed === undefined ? {} : { closed: closed as boolean }),
@@ -858,6 +864,18 @@ export function readMemberApproval(value: unknown): MemberApprovalDetail {
 export function readNotification(method: string, value: unknown): Notification | undefined {
   const params = obj(value ?? {}, method)
   switch (method) {
+    case "session.attention.changed": {
+      const lastAttentionAt = optNum(params, "lastAttentionAt", method)
+      return {
+        method,
+        sessionId: str(params, "sessionId", method),
+        pendingApprovalCount: num(params, "pendingApprovalCount", method),
+        pendingQuestionCount: num(params, "pendingQuestionCount", method),
+        ...(lastAttentionAt === undefined ? {} : { lastAttentionAt }),
+      }
+    }
+    case "session.attention.reset":
+      return { method }
     case "ui.extensions.changed":
       return { method, revision: num(params, "revision", method) }
     case "session.event":

@@ -1,6 +1,17 @@
 use dim_agent_capabilities::host::{ModelProtocol, adopted_preferences, reasoning_config};
 use dim_agent_types::*;
 
+/// Whether `protocol` can send a service-tier preference at all. A declaration
+/// the protocol cannot express is not a capability a client may offer.
+pub(crate) fn expresses_service_tier(protocol: ModelProtocol) -> bool {
+    matches!(
+        protocol,
+        ModelProtocol::OpenaiChat
+            | ModelProtocol::OpenaiResponses
+            | ModelProtocol::OpenaiCompatible
+    )
+}
+
 /// The base configuration an adoption starts from: `base` with the model's
 /// declared default reasoning effort and service tier applied.
 ///

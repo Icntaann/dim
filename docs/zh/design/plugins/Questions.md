@@ -66,6 +66,10 @@ flowchart LR
 
 ## 2. 数据与状态
 
+Session 数据面 `questions.pendingSummary()` 返回所有分支中仍可回答的 `ask_user` 调用数（`count`），以及最早一次登记的 Unix 毫秒时间（`oldestAt`，没有待回答调用时省略）。对应的 `step/tool-call` 发布后，该调用才进入计数。一次调用无论有几道题都只计一次。提交回答、拒答或释放该调用的登记后，它立即从摘要中移除。
+
+`questions.pendingByBranch()` 按分支 ID 返回同样的统计值，仅包含存在已发布待回答调用的分支。调用发布或结束等待时，Questions 在进程总线上发出该 Session 的变更信号，控制连接据此读取所有者当前状态。参见[订阅待办和定位分支](../appserver/session-catalog.md#341-订阅待办和定位分支)。
+
 ```mermaid
 stateDiagram-v2
   [*] --> claimed: Loop 调用 claim，在追加 step/tool-call 之前

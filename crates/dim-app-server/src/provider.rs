@@ -10,6 +10,7 @@ pub(crate) mod naming;
 mod new_api;
 pub(crate) mod persistence;
 mod preferences;
+pub(crate) use preferences::expresses_service_tier;
 mod query;
 #[cfg(feature = "testing")]
 pub mod read_work;
@@ -578,6 +579,7 @@ impl ProviderRecord {
                     None => source.entry.clone(),
                 };
                 bundled.identify_entry(&projection, &mut entry);
+                entry.resolve_service_tier(Some(source.protocol));
                 let missing_limits = entry.capabilities.missing_limits();
                 let unavailable = if source.excluded_from_every_use() {
                     // A stored limits reason is the weaker derived fact and
@@ -1270,7 +1272,8 @@ fn static_models_from_entries(
     entries
         .into_iter()
         .zip(names)
-        .map(|(entry, name)| {
+        .map(|(mut entry, name)| {
+            entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
             let missing_limits = entry.capabilities.missing_limits();
             let status_unavailable =
                 matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable);

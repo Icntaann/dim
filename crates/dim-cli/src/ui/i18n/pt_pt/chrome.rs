@@ -277,6 +277,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Ligação aberta",
         "Link: {url}" => "Ligação: {url}",
         "Not available" => "Indisponível",
+        "Compaction window" => "Janela de compactação",
+        "Enter edit · r reset" => "Enter editar · r repor",
+        "↑↓ move · Esc close" => "↑↓ mover · Esc fechar",
+        "Compaction window: {error}" => "Janela de compactação: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter guardar a preferência guardada · Esc cancelar"
+        }
+        "set at startup" => "definido no arranque",
+        "raised to the floor" => "elevado ao mínimo",
+        "over capacity" => "acima da capacidade",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · guardado {literal} ({reason})"
+        }
+        "Compaction settings are not available" => {
+            "As configurações de compactação não estão disponíveis"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Janela de compactação {configured} elevada ao piso de forma {tokens} para o modelo atual"
+        }
         "files changed  {count}" => "ficheiros alterados  {count}",
         "active session" => "sessão ativa",
         "new-session draft" => "rascunho de nova sessão",

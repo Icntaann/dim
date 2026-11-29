@@ -521,6 +521,7 @@ async fn a_dependency_reload_records_a_creation_timeout_and_continues() {
 #[test]
 fn settlements_end_only_the_ownership_they_name() {
     let directory = Arc::new(AgentDirectory {
+        attention_changes: tokio::sync::broadcast::channel(1).0,
         inner: Mutex::new(Inner::default()),
         settings: Mutex::new(std::sync::Weak::new()),
         finished: std::sync::atomic::AtomicBool::new(false),
@@ -568,6 +569,7 @@ fn settlements_end_only_the_ownership_they_name() {
 #[test]
 fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
     let directory = Arc::new(AgentDirectory {
+        attention_changes: tokio::sync::broadcast::channel(1).0,
         inner: Mutex::new(Inner::default()),
         settings: Mutex::new(std::sync::Weak::new()),
         finished: std::sync::atomic::AtomicBool::new(false),

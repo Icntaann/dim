@@ -24,6 +24,12 @@ export type ApprovalRequestData = {
   reason: string
 }
 
+/** Live requests held by one owner and the earliest start among them, in Unix milliseconds. */
+export type PendingRequestSummary = {
+  count: number | bigint
+  oldestAt?: number | bigint | null
+}
+
 export type ApprovalDecision = "allow" | "deny"
 
 export interface Approval {
@@ -32,6 +38,8 @@ export interface Approval {
    * order: what the `approval` face's `pending` reads.
    */
   pending(): Promise<ApprovalRequestData[]>
+  /** Counts published, unanswered requests on this branch, with their oldest creation time. */
+  pendingSummary(): Promise<PendingRequestSummary>
   /**
    * Answers request `request_id` with `decision`: what the `approval`
    * face's `decide` calls, and answered once the branch dispatched the
@@ -749,6 +757,14 @@ export type StartupConnectionSource = {
 export type ModelStartup = {
   connection?: StartupConnectionSource | null
   autoCompactWindow?: number | bigint | null
+  /**
+   * The startup window was adopted from an explicit `--autocompact auto`:
+   * it holds no value, yet it is a deliberate choice a persisted
+   * compaction setting may not override (#2235 PR 1b). False for explicit
+   * token and percentage values, which `auto_compact_window` already
+   * carries, so their serialization stays unchanged.
+   */
+  autoCompactWindowExplicit?: boolean
 }
 
 export type RequestMetadata = {
@@ -1164,6 +1180,13 @@ export interface BackgroundExec {
    * @throws {TaskErrorThrown}
    */
   stop(taskId: string): Promise<ExecEndedData>
+}
+
+export interface Questions {
+  /** Counts answerable `ask_user` calls across the Session, with the oldest registration time. */
+  pendingSummary(): Promise<PendingRequestSummary>
+  /** Counts published waiters by branch, omitting branches without a pending call. */
+  pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
 }
 
 export type AgentConfig2 = {
@@ -1942,6 +1965,7 @@ export interface Services {
   branchLine: BranchLine
   wait: Wait
   backgroundExec: BackgroundExec
+  questions: Questions
   agentConfig: AgentConfig
   sessionConfig: SessionConfig
   timelineIdentity: TimelineIdentity
@@ -1984,6 +2008,7 @@ export type SessionFaces = {
   collaborationConfig: CollaborationConfig
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
+  questions: Questions
   sessionConfig: SessionConfig
   sessionIdentity: SessionIdentity
   sessionLanguage: SessionLanguage

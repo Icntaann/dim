@@ -1071,6 +1071,73 @@ first, changes one field and writes the whole document back, so a concurrent cha
 rather than overwritten. `edit` needs a terminal; a failed write keeps the draft and names it.
 The command menu is unchanged: the entry lives inside `/settings`, not as a new slash command.
 
+## Compaction window settings
+
+`/settings` lists the `Compaction window` row at the tail of the Interface
+rows, before the Prompts section (#2235 PR 1b). The row is one line, and its main value is the
+window in force for this session's current model. The resolution reads the daemon's `compaction`
+settings source with the runtime's own order — the exact `<provider>/<model>` key first, then the
+bare `<model>` key, then `default`, and a default the document never sets is `auto` — shaped by the
+model's capacity, and a startup `--autocompact` adoption outranks the saved preference. When the
+window in force is not the saved preference, the same line follows the main value with the saved
+value and why they differ: `set at startup` (an explicit startup window or the explicit `auto`),
+`raised to the floor` (the saved window sits below the shaping floor) or `over capacity` (the saved
+window exceeds the model's capacity, so the window falls back to the model's default shaping); when
+they agree the line shows the one value. Without a model in force, or when the daemon
+serves no `settings.read`/`settings.update` or the read itself fails, the row shows
+`Not available` like every unreadable row in the panel, the hint offers no edit keys,
+and edits are refused; a successful read restores the row and its edit keys. The
+window in force follows every configuration event of the session's default branch,
+not only a model switch: another client resuming the session with a different
+`--autocompact` is one, and the open row repaints with the adoption and re-reads the
+source at once. One boundary of the default branch belongs to the panel: `p` on
+`/lines` continues the session from that line and makes it the default branch, and
+the row follows it; inspecting another line with Enter does not. While a non-default
+line is on display the row keeps showing the main line's facts.
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter opens the row's inline single-line editor, whose draft is the saved preference of the exact
+key — the editor never edits the startup override, and the startup priority is unchanged. The draft
+scrolls horizontally within the detail column and the caret sits at the draft's editing position;
+the hint row reads `Enter save the saved preference · Esc cancel` for the edit's duration. The text
+is `auto`, a token count such as `128000` or `400k`, or a percentage such as `40%`. Enter validates
+before saving: a malformed value is refused in place, the draft and the caret stay where they are
+and the rejection is reported under the list until the next keystroke. A valid Enter saves to the
+exact key, an empty submission removes it when it exists, `r` on the row does the same, and Esc
+leaves the editor for the panel list without closing the panel. A model switch while the editor is
+open discards the draft and reverts the row to the new model's value: saving it would write one
+model's entry into another model's key. The same model's configuration keeps the draft, because
+the exact key the editor writes is unchanged. A removal never touches
+`default` or another model's entries. The panel reads the document and its revision when
+the panel opens and when a configuration event of the default branch arrives. Saving passes the
+revision that read produced to `settings.update` and writes the whole document back, so a
+concurrent change is reported rather than overwritten; a conflict only reports the error and
+never overwrites, and a refused write does not refresh the row: the source is read again only
+when the panel is closed and reopened or the next configuration event arrives, while the row
+stays editable on the value it read, because the refusal is not a failed read
+([ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b)).
+One boundary belongs to the panel as a whole: the settings service keeps no push toward clients,
+so changing the settings source from another client or an external editor does not by itself
+refresh the open row, exactly like the panel's other settings rows.
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    45▌
+  Prompts
+  ...
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
+```
+
 ## Management surfaces
 
 A management area is one owner's management methods. The App Server serves each area through its

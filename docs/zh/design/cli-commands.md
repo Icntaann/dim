@@ -619,6 +619,56 @@ Reset 要求确认后把两个布尔值都写为 false。Off 可保留无效的�
 获准写入该来源的模型可以像用户操作此控件一样改变下次进程的边界；写入不创建授权，也不改变运行中的
 进程（[ADR 011 D2](../../adr/011-execution-settings.md)）。File access 不是 shell 代码的 OS 隔离。
 
+## 压缩窗口设置
+
+`/settings` 在 Interface 行尾部、Prompts 分组之前提供 `Compaction window` 行（#2235 PR 1b）。
+行只有一条，主值是本会话当前模型生效的窗口。解析按运行时自己的顺序读取守护进程 `compaction`
+设置源——先精确的 `<provider>/<model>` 键，再裸 `<model>` 键，再 `default`；文档未设置 `default`
+时为 `auto`——并按模型容量塑形；启动的 `--autocompact` 采用优先于已保存偏好。生效窗口与已保存
+偏好不同时，同一行在主值后附上已保存的值与原因：`set at startup`（启动时显式给了值，包括显式
+auto）、`raised to the floor`（已保存窗口低于塑形下限）或 `over capacity`（已保存窗口超出模型容量，
+回退模型默认塑形）；两者相同则只显一个值。没有模型生效时，或守护进程不提供
+`settings.read`/`settings.update` 时，或读取本身失败时，行显示 `Not available`（与面板中其他读不出的行
+相同），提示行不再提供编辑键，编辑被拒绝；读取成功后行与编辑键恢复。生效窗口跟随会话默认分支的每一个
+configuration 事件，而不只是模型切换：另一客户端用不同的 `--autocompact` 恢复本会话就是其中之一，
+打开着的行立即随采用重绘并重读该源。默认分支的一个边界属于面板：`/lines` 上用 `p` 从此继续一条线，
+它就成为默认分支，行随之跟上；用 Enter 查看另一条线则不会，显示非默认线期间，行显示的仍是主线的事实。
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter 打开该行的行内单行编辑器，编辑的是精确键的已保存偏好——编辑器不改启动覆盖，启动优先级不变。
+草稿在详情列内横向滚动，光标停在草稿的编辑位置；编辑期间提示行为
+`Enter save the saved preference · Esc cancel`。文本为 `auto`、token 数（如 `128000`、`400k`）或
+百分比（如 `40%`）。Enter 先校验再保存：畸形值就地拒绝，草稿与光标原样保留，拒绝原因显示在列表下方，
+下一次击键时消失。合法时 Enter 保存到精确键，空提交在键存在时删除它，行上按 `r` 同样删除，Esc
+只退出编辑器回到面板列表而不关闭面板。编辑中途模型切换时草稿作废，行恢复为新模型的值：
+保存草稿会把一个模型的条目写进另一个模型的键。同一模型的 configuration 保留草稿，因为编辑器写入的
+精确键未变。删除从不动 `default` 或其他模型的条目。面板打开时、默认分支的 configuration 事件到达时，
+面板读取文档与其 revision。保存时用这次读到的 revision 调 `settings.update` 写回整份文档，
+所以并发修改是被报告的，而不是被覆盖的；写冲突只报告错误、绝不覆盖，且写被拒不会刷新这一行：
+只有重开面板或下一次 configuration 事件到达时才会重读该源，行保持其所读的值且仍可编辑，
+因为写被拒不等于读不出
+（[ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-持久化窗口2235-pr-1b)）。
+另一个边界属于整个面板：设置服务不向客户端推送，所以另一个客户端或外部编辑改动设置源，
+本身不会让打开着的行刷新，面板里其他设置行同样如此。
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    45▌
+  Prompts
+  ...
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
+```
+
 ## 管理界面
 
 一个管理领域就是一个所有者的一组管理方法。App Server 经各自的所有者提供每个领域，不向客户端提供跨领域的通用通路（[Settings 服务](appserver/settings-service.md#11-不做什么)）：Skills 是 `skills.*`，Hooks 是 `hooks.*`，MCP 是 `mcp.*`，Scheduler 是 `schedule.*`，Workflow 定义是 `workflow.*`，命令规则是 `permission.rules` 与 `permission.set_rules`，插件是 PluginManager 的方法，单个提供方的模型是 `provider.*`。它们的入口形态各不相同，并保持不变；本节只把客户端一侧做成同一个结构，使一个领域接入一次，而不是每个界面各接一次。

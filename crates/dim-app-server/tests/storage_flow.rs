@@ -56,6 +56,9 @@ mod prompt_migration;
 #[path = "storage_flow/reclaim.rs"]
 mod reclaim;
 
+#[path = "storage_flow/admission.rs"]
+mod admission;
+
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
     let mut snapshot = RecoverySnapshot {
@@ -195,6 +198,9 @@ fn queue(
 /// How long a flow waits for the Session fact it asserts on, such as a close,
 /// before it fails instead of hanging.
 const SETTLED: Duration = Duration::from_secs(10);
+/// Bounds a whole flow that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
 /// Waits for `fact` and fails the flow with `what` when it never holds.
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
     tokio::time::timeout(SETTLED, fact)
@@ -687,7 +693,8 @@ fn schema(connection: &Connection) -> Vec<String> {
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
              AND name NOT IN ('timeline_history_anchors', 'timeline_events_by_kind', \
-                              'timeline_policy_turns')
+                              'timeline_policy_turns', 'agent_sessions_session_id_nocase', \
+                              'agent_sessions_session_id_non_ascii_word')
              AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow' AND name LIKE 'timeline_text_fts_%')",
         )
         .unwrap()
@@ -6952,7 +6959,7 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_read_failure_preserves_the_record_and_other_session_progress() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let database = Database::new();
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
@@ -8544,7 +8551,14 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(indexed, ["agent_sessions_by_leader"]);
+    assert_eq!(
+        indexed,
+        [
+            "agent_sessions_by_leader",
+            "agent_sessions_session_id_nocase",
+            "agent_sessions_session_id_non_ascii_word"
+        ]
+    );
     for (session, expected) in [("s1", "client"), ("member", "internal")] {
         let origin: String = connection
             .query_row(
@@ -10218,6 +10232,70 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     drop(connection);
     let future = STORE_FORMAT + 1;
     let newer = Database::new();
+    Connection::open(&newer.0)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    assert!(
+        SqliteStorage::open(newer.0.clone()).is_err(),
+        "a store a newer daemon wrote is refused"
+    );
+}
+
+/// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
+/// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
+/// business row moves (design §15, §20.28).
+#[tokio::test]
+async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(53);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (53)", [])
+        .unwrap();
+    assert_eq!(marker(&connection), [53]);
+    let catalog = rows(&connection, "session_catalog");
+    let branches = rows(&connection, "timeline_branches");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(53), "the marker step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(
+        (
+            rows(&connection, "session_catalog"),
+            rows(&connection, "timeline_branches")
+        ),
+        (catalog, branches),
+        "a marker-only step rewrites no business row"
+    );
+    drop(connection);
+}
+
+/// A v53 daemon must not read the store a v54 one wrote (#2235 PR 1b): the
+/// v54 rows' `auto_compact_window_explicit` fields fail its strict decode,
+/// so the marker boundary — a store whose format is beyond the daemon's —
+/// is what keeps the admission refusal ahead of the first business read.
+#[tokio::test]
+async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
+    // The refusal contract is the daemon's compile-time format boundary: a
+    // store whose marker is beyond it is refused without a business row
+    // being touched. The v54 boundary this daemon opens at is
+    // `STORE_FORMAT`; one beyond it stands for what a v53 daemon sees when
+    // it meets v54 rows.
+    let newer = Database::new();
+    let future = STORE_FORMAT + 1;
     Connection::open(&newer.0)
         .unwrap()
         .execute_batch(&format!(

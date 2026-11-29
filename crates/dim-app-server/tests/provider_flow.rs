@@ -1364,6 +1364,14 @@ fn declared_efforts(
         .and_then(|reasoning| reasoning.effort_options.clone())
 }
 
+/// A model's service-tier capability as a client reads it, in the shape the
+/// public reply carries.
+fn published_tier(
+    metadata: Option<&dim_app_server::model_catalog::ModelMetadata>,
+) -> Option<Value> {
+    Some(serde_json::to_value(metadata?.service_tier.as_ref()?).unwrap())
+}
+
 /// The effort list one bundled row declares for `id`.
 fn bundled_efforts(catalog: &BundledCatalog, provider_id: &str, id: &str) -> Vec<String> {
     catalog
@@ -1377,6 +1385,13 @@ fn bundled_efforts(catalog: &BundledCatalog, provider_id: &str, id: &str) -> Vec
 
 const LISTED: &str = "00000000-0000-4000-8000-000000000022";
 
+/// One listing request a served fixture answers: the request and where its
+/// reply goes.
+type ListingRequest = (
+    axum::http::Uri,
+    tokio::sync::oneshot::Sender<(axum::http::StatusCode, Json<Value>)>,
+);
+
 /// One served listing and the Provider that listed it, closed by the case.
 struct ServedListing {
     provider: Arc<ProviderService>,
@@ -1384,6 +1399,8 @@ struct ServedListing {
     root: Ctx,
     server: tokio::task::JoinHandle<()>,
     home: PathBuf,
+    base: String,
+    requests: tokio::sync::mpsc::Receiver<ListingRequest>,
     cancel: CancellationToken,
 }
 
@@ -1396,8 +1413,7 @@ impl ServedListing {
             routing::get,
         };
         use tokio::sync::{mpsc, oneshot};
-        type Exchange = (Uri, oneshot::Sender<(StatusCode, Json<Value>)>);
-        let (send, mut requests) = mpsc::channel::<Exchange>(8);
+        let (send, mut requests) = mpsc::channel::<ListingRequest>(8);
         let app = Router::new().route(
             "/{*path}",
             get(move |uri: Uri| {
@@ -1467,8 +1483,22 @@ impl ServedListing {
             root,
             server,
             home,
+            base,
+            requests,
             cancel,
         }
+    }
+
+    /// Answers one more listing the Provider asks for after the refresh, such
+    /// as a probe.
+    async fn serve(&mut self, models: Value) {
+        self.requests
+            .recv()
+            .await
+            .unwrap()
+            .1
+            .send((axum::http::StatusCode::OK, Json(json!({ "data": models }))))
+            .unwrap();
     }
 
     /// The efforts `id` offers, as the refresh reply reports them.
@@ -1493,6 +1523,38 @@ impl ServedListing {
             .unwrap();
         let models = management.providers[0].models.as_ref().unwrap();
         declared_efforts(
+            models
+                .iter()
+                .find(|model| model.model.model_id == id)
+                .unwrap()
+                .model
+                .metadata
+                .as_ref(),
+        )
+    }
+
+    /// The service tier `id` publishes, as the refresh reply reports it.
+    fn served_tier(&self, id: &str) -> Option<Value> {
+        published_tier(
+            self.catalog
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap()
+                .metadata
+                .as_ref(),
+        )
+    }
+
+    /// The same, as `provider.management` reports it from the stored record.
+    async fn tier_read_back(&self, id: &str) -> Option<Value> {
+        let management = self
+            .provider
+            .management(LISTED.into(), None, &self.cancel)
+            .await
+            .unwrap();
+        let models = management.providers[0].models.as_ref().unwrap();
+        published_tier(
             models
                 .iter()
                 .find(|model| model.model.model_id == id)
@@ -1554,6 +1616,97 @@ async fn a_listings_reasoning_levels_become_the_models_efforts() {
         listing.served("devin/swe-2").unwrap(),
         ["medium", "high"].map(str::to_owned)
     );
+    listing.close().await;
+}
+
+/// A listing that writes an empty `modalities.input` states nothing about the
+/// model's input, so the row the id identifies keeps its declaration instead
+/// of the empty array overwriting it (#1980).
+#[tokio::test]
+async fn an_empty_listing_modalities_input_keeps_the_identified_rows_declaration() {
+    let listing = ServedListing::refreshed(json!([
+        {"id":"gpt-5.5","modalities":{"input":[]}},
+        {"id":"zzzz-unlisted","modalities":{"input":[]}},
+        {"id":"zzzz-listed-text","modalities":{"input":["text"]}}
+    ]))
+    .await;
+    let model = |id: &str| {
+        listing
+            .catalog
+            .models
+            .iter()
+            .find(|model| model.id == id)
+            .unwrap()
+    };
+    assert!(model("gpt-5.5").capabilities.vision);
+    assert_eq!(model("gpt-5.5").capabilities.modalities, ["text", "image"]);
+    // No row declares this one, so it reads as the text-only model it is.
+    assert_eq!(model("zzzz-unlisted").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-unlisted").capabilities.vision);
+    // An explicit non-empty array stays authoritative.
+    assert_eq!(model("zzzz-listed-text").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-listed-text").capabilities.vision);
+    listing.close().await;
+}
+
+/// A stored catalog written before #1980 keeps the empty array the old
+/// projection saved for a live descriptor. Every read resolves it the way a
+/// fresh projection does — the identified row's set, else the stored `vision`
+/// flag — so a Provider that cannot refresh stops reporting a vision model with
+/// no input modality, which `chat_only_unavailable` refuses for conversation
+/// (#1980).
+#[tokio::test]
+async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
+    let listing = ServedListing::refreshed(json!([
+        {"id":"gemini-2.5-flash","modalities":{"input":["text"]}},
+        {"id":"zzzz-stored-vision","modalities":{"input":["text"]}},
+        {"id":"zzzz-stored-text","modalities":{"input":["text"]}}
+    ]))
+    .await;
+    {
+        let db = rusqlite::Connection::open(listing.home.join("native.sqlite")).unwrap();
+        let mut record: Value =
+            serde_json::from_str(&stored_record_json(&listing.home, LISTED)).unwrap();
+        for (id, vision) in [
+            ("gemini-2.5-flash", true),
+            ("zzzz-stored-vision", true),
+            ("zzzz-stored-text", false),
+        ] {
+            let row = record["models"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|model| model["modelId"] == id)
+                .unwrap_or_else(|| panic!("the listing wrote {id}"));
+            row["capabilities"]["modalities"] = json!([]);
+            row["capabilities"]["vision"] = json!(vision);
+        }
+        dim_app_server::provider::testing::replace_provider(
+            &db,
+            LISTED,
+            listing.catalog.version,
+            &record.to_string(),
+        )
+        .unwrap();
+    }
+    let reread = listing
+        .provider
+        .catalog_for(LISTED.into(), &listing.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let model = |id: &str| reread.models.iter().find(|model| model.id == id).unwrap();
+    assert_eq!(
+        model("gemini-2.5-flash").capabilities.modalities,
+        ["text", "image", "audio", "video"],
+        "the identified row's set, not only the vision fallback"
+    );
+    assert_eq!(
+        model("zzzz-stored-vision").capabilities.modalities,
+        ["text", "image"]
+    );
+    assert_eq!(model("zzzz-stored-text").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-stored-text").capabilities.vision);
     listing.close().await;
 }
 
@@ -1703,6 +1856,334 @@ async fn a_saved_effort_is_validated_against_the_listings_levels() {
     assert!(
         matches!(refused, Err(ProviderError::InvalidConfig(_))),
         "a level only the identified row states is refused: {refused:?}"
+    );
+    listing.close().await;
+}
+
+/// A service-tier declaration is a capability, not a hint: `supported: true`
+/// states a usable set, and a declaration whose options nothing enumerates is
+/// unavailable, so a client never offers a tier the model does not accept
+/// (#2248).
+#[tokio::test]
+async fn a_service_tier_declaration_states_only_a_usable_set() {
+    let function = |id: &str, service_tier: Value| {
+        json!({
+            "id": id,
+            "limit": {"context": 128000, "output": 16384},
+            "serviceTier": service_tier
+        })
+    };
+    let mut listing = ServedListing::refreshed(json!([
+        function(
+            "tier-declared",
+            json!({"supported": true, "default": "default", "options": ["default", "priority"]})
+        ),
+        function(
+            "tier-options-only",
+            json!({"supported": true, "options": ["default", "priority"]})
+        ),
+        function("tier-unenumerated", json!(true)),
+        function(
+            "tier-empty-options",
+            json!({"supported": true, "default": "priority", "options": []})
+        ),
+        function(
+            "tier-empty-option",
+            json!({"supported": true, "options": [""]})
+        ),
+        function("tier-off", json!(false)),
+        function("tier-blank", json!("")),
+        function(
+            "tier-default-outside",
+            json!({"supported": true, "default": "flex", "options": ["default", "priority"]})
+        ),
+        json!({
+            "id": "tier-no-limits",
+            "serviceTier": {"supported": true, "default": "priority", "options": ["priority"]}
+        }),
+    ]))
+    .await;
+    let declared =
+        json!({"supported": true, "default": "default", "options": ["default", "priority"]});
+    let options_only = json!({"supported": true, "options": ["default", "priority"]});
+    assert_eq!(listing.served_tier("tier-declared"), Some(declared.clone()));
+    assert_eq!(
+        listing.tier_read_back("tier-declared").await,
+        Some(declared.clone()),
+        "the edit-view read states the same capability as the catalog"
+    );
+    assert_eq!(
+        listing.served_tier("tier-options-only"),
+        Some(options_only.clone()),
+        "a declaration that names no default keeps none"
+    );
+    assert_eq!(
+        listing.served_tier("tier-default-outside"),
+        Some(options_only.clone()),
+        "a default outside the options is not stated as another tier"
+    );
+    for id in [
+        "tier-unenumerated",
+        "tier-empty-options",
+        "tier-empty-option",
+        "tier-off",
+        "tier-no-limits",
+    ] {
+        assert_eq!(
+            listing.served_tier(id),
+            Some(json!({"supported": false})),
+            "{id} states no usable set"
+        );
+        assert_eq!(
+            listing.tier_read_back(id).await,
+            Some(json!({"supported": false})),
+            "{id} states no usable set in the edit-view read either"
+        );
+    }
+    assert_eq!(
+        listing.served_tier("tier-blank"),
+        None,
+        "an empty tier is no declaration at all"
+    );
+    let stored: Value = serde_json::from_str(&stored_record_json(&listing.home, LISTED)).unwrap();
+    let stored_tier = |id: &str| {
+        stored["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["modelId"] == id)
+            .and_then(|model| model.get("metadata"))
+            .and_then(|metadata| metadata.get("serviceTier"))
+            .cloned()
+    };
+    assert_eq!(
+        stored_tier("tier-unenumerated"),
+        Some(json!({"supported": true})),
+        "the record keeps the unresolved declaration so a later row can enumerate it"
+    );
+    assert_eq!(
+        stored_tier("tier-off"),
+        Some(json!({"supported": false})),
+        "an explicit denial stays a denial"
+    );
+
+    let accepted = listing
+        .provider
+        .update_preferences(
+            LISTED.into(),
+            listing.catalog.version,
+            "tier-declared".into(),
+            serde_json::from_value(json!({"serviceTier":{"action":"set","value":"priority"}}))
+                .unwrap(),
+            &listing.cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.preferences["tier-declared"]
+            .service_tier
+            .as_deref(),
+        Some("priority"),
+        "an offered tier is accepted"
+    );
+    for (id, tier) in [
+        ("tier-unenumerated", "priority"),
+        ("tier-empty-options", "priority"),
+        ("tier-empty-option", "priority"),
+        ("tier-off", "default"),
+        ("tier-default-outside", "flex"),
+        ("tier-options-only", "flex"),
+        ("tier-no-limits", "priority"),
+    ] {
+        let refused = listing
+            .provider
+            .update_preferences(
+                LISTED.into(),
+                accepted.info.version.unwrap(),
+                id.into(),
+                serde_json::from_value(json!({"serviceTier":{"action":"set","value":tier}}))
+                    .unwrap(),
+                &listing.cancel,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ProviderError::InvalidConfig(_))),
+            "{id} refuses the tier {tier} it does not offer: {refused:?}"
+        );
+    }
+    let mut version = accepted.info.version.unwrap();
+    for id in ["tier-default-outside", "tier-options-only"] {
+        let accepted = listing
+            .provider
+            .update_preferences(
+                LISTED.into(),
+                version,
+                id.into(),
+                serde_json::from_value(json!({"serviceTier":{"action":"set","value":"priority"}}))
+                    .unwrap(),
+                &listing.cancel,
+            )
+            .await
+            .unwrap();
+        version = accepted.info.version.unwrap();
+        assert_eq!(
+            accepted.preferences[id].service_tier.as_deref(),
+            Some("priority"),
+            "the options a declaration keeps are still offered: {id}"
+        );
+    }
+
+    let mut typed = model("tier-typed", 900);
+    typed.metadata = Some(
+        serde_json::from_value(json!({
+            "serviceTier":{"supported":true,"default":"flex","options":[""," priority "]}
+        }))
+        .unwrap(),
+    );
+    listing
+        .provider
+        .create_model(LISTED.into(), version, typed, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        listing.tier_read_back("tier-typed").await,
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "a typed entry is held to the same set: no empty option, no unoffered default"
+    );
+
+    let probe = {
+        let provider = listing.provider.clone();
+        let cancel = listing.cancel.clone();
+        let input = serde_json::from_value(json!({
+            "providerId": "00000000-0000-4000-8000-0000000000a2",
+            "connection": {
+                "driverKind": "anthropic",
+                "auth": {"type": "api_key", "headerName": "x-api-key", "prefix": ""},
+                "baseUrl": format!("{}/v1", listing.base),
+                "credential": {"action": "set", "value": "probe-key"}
+            }
+        }))
+        .unwrap();
+        tokio::spawn(async move { provider.probe(input, &cancel).await })
+    };
+    let declared_set = json!({"supported":true,"default":"flex","options":["priority","flex"]});
+    listing
+        .serve(json!([{
+            "id": "probe-tier",
+            "limit": {"context": 9000, "output": 900},
+            "serviceTier": declared_set
+        }]))
+        .await;
+    let probed = probe.await.unwrap().unwrap();
+    assert_eq!(
+        published_tier(probed.models[0].metadata.as_ref()),
+        Some(json!({"supported": false})),
+        "a probe reply states only what the connection's route accepts"
+    );
+
+    // The Web form sends the probe's models into create. The declaration the
+    // listing made is recovered from the item the entry was projected from, so
+    // a route that can send it serves the choices and one that cannot keeps
+    // them for a later route instead of storing a denial.
+    let mut capable = input(
+        "00000000-0000-4000-8000-0000000000a3",
+        &format!("{}/v1", listing.base),
+        StaticAuth::Bearer,
+        Some("probe-key"),
+        "tiers",
+        900,
+    );
+    capable.models = probed.models.clone();
+    let created = listing
+        .provider
+        .create(capable, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(created.models.as_ref().unwrap()[0].model.metadata.as_ref()),
+        Some(declared_set.clone()),
+        "a saved probe preview keeps the declaration its route can send"
+    );
+
+    let id = "00000000-0000-4000-8000-0000000000a1";
+    let mut anthropic = input(
+        id,
+        "https://api.anthropic.example/v1",
+        StaticAuth::ApiKey {
+            header_name: "x-api-key".into(),
+            prefix: String::new(),
+        },
+        Some("fixture-key"),
+        "tiers",
+        900,
+    );
+    anthropic.connection.driver_kind = "anthropic".into();
+    anthropic.models = probed.models.clone();
+    let created = listing
+        .provider
+        .create(anthropic, &listing.cancel)
+        .await
+        .unwrap();
+    let view = listing
+        .provider
+        .management(id.into(), None, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(
+            view.providers[0].models.as_ref().unwrap()[0]
+                .model
+                .metadata
+                .as_ref(),
+        ),
+        Some(json!({"supported": false})),
+        "a protocol that cannot send a tier offers none"
+    );
+    let catalog = listing
+        .provider
+        .catalog_for(id.into(), &listing.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        published_tier(catalog.models[0].metadata.as_ref()),
+        Some(json!({"supported": false})),
+        "the catalog states the same capability as the edit-view read"
+    );
+    listing
+        .provider
+        .update_model_config(
+            id.into(),
+            created.info.version.unwrap(),
+            "probe-tier".into(),
+            Some(serde_json::from_value(json!({"displayName":"Renamed"})).unwrap()),
+            &listing.cancel,
+        )
+        .await
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored_record_json(&listing.home, id)).unwrap();
+    assert_eq!(
+        stored["models"][0]["metadata"]["serviceTier"], declared_set,
+        "the record keeps the declaration a capable route can serve later"
+    );
+    assert_eq!(
+        stored["modelConfigOverrides"][0]["metadata"]["serviceTier"], declared_set,
+        "an edit on a route that cannot send tiers keeps the declaration too"
+    );
+    let view = listing
+        .provider
+        .management(id.into(), None, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(
+            view.providers[0].models.as_ref().unwrap()[0]
+                .model
+                .metadata
+                .as_ref(),
+        ),
+        Some(json!({"supported": false})),
+        "the renamed model still states only what its route can send"
     );
     listing.close().await;
 }

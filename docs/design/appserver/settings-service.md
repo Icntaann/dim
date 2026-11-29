@@ -180,8 +180,12 @@ Rust documents:
   `{}` with defaults applied. The written and returned document is the filled one.
 - **Validation**: after defaults, against the schema. Settings applies no rule of its own to
   member names or values (§1.2).
-- Consumers use the document as delivered. They do not validate again or add defaults. A rule
-  that JSON Schema cannot express (such as a CIDR) is the owner's diagnostic at use time.
+- **Owner check**: a rule JSON Schema cannot express stays the owner's. An in-process Rust owner
+  whose document has a typed reader registers the reader's own decode as the check at
+  declaration; it runs after the schema on every write and on every read of a persisted file or
+  native row, including the first import, so an accepted write always reads back (#2235 PR 1b).
+  Without a registered check, the rule is the owner's diagnostic at use time.
+- Consumers use the document as delivered. They do not validate again or add defaults.
 
 ### 3.3 Persistence and revisions
 
@@ -366,7 +370,10 @@ impl SettingsService {
   checked under one registry state (§3.1). `register_declared` compiles the schema with
   `jsonschema`. The process owners register in their `apply`: Mcp (`mcp`, `mcp-projects`, `mcp-plugins`),
   SkillsCatalog (`skills`), PermissionRules (`permission`), CollaborationModelPolicy
-  (`collaboration`) and the App Server's ExecutionSettings (`execution`). Readers in other plugins
+  (`collaboration`) and the App Server's ExecutionSettings (`execution`). The App Server also
+  registers `compaction` (`compaction.json`, user scope only): the default compaction window
+  and per-model overrides whose selection order, soft cap and shaping floor belong to
+  [ContextCompaction](../plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b) (#2235 PR 1b). Readers in other plugins
   only read; `read::<D>`/`update::<D>` of a type that is not the registered one for its name is
   `UnknownSource`. The `settings` service's `register` calls `register_declared` with the calling
   row's context.

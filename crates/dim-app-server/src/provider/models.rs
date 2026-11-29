@@ -249,6 +249,7 @@ impl ProviderService {
                     // override writes carry (#2189) is not the client's to
                     // state.
                     model.normalized_override = false;
+                    model.restore_service_tier();
                     if model.capabilities.context_window.is_some() {
                         declare(&mut model, "contextWindow");
                     }

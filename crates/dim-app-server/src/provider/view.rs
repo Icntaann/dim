@@ -251,7 +251,8 @@ impl ProviderService {
         let models = entries
             .into_iter()
             .zip(catalog)
-            .map(|(model, effective)| {
+            .map(|(mut model, effective)| {
+                model.resolve_service_tier(effective.endpoint);
                 let user = record
                     .user_models
                     .iter()

@@ -7,8 +7,8 @@ use dim_agent_runtime::{
     Agent, CollaborationRole, Names, Session, SessionIdentity, TimelineQueryScope, TimelineStore,
 };
 use dim_agent_types::{
-    AgentEvent, CollaborationDelivery, CollaborationOutcome, ContentBlock, EventKind, InputBlock,
-    InputMessageData, MessageContent, ToolContent, ToolEffect,
+    AgentEvent, CollaborationDelivery, CollaborationOutcome, CollaborationTarget, ContentBlock,
+    EventKind, InputBlock, InputMessageData, MessageContent, ToolContent, ToolEffect,
 };
 use futures_util::FutureExt;
 use rutis::Ctx;
@@ -1423,6 +1423,34 @@ async fn poll_within<T>(
     .unwrap_or_else(|_| panic!("deadline: {what}"))
 }
 
+/// Waits for a fact on `session`'s main line, waking when the line publishes
+/// instead of polling it, so branch load does not decide how often it looks.
+async fn fact<T>(
+    session: &Session,
+    what: &str,
+    check: impl Fn(&[Arc<AgentEvent>]) -> Option<T>,
+) -> T {
+    let publication = session
+        .publication("main")
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
+    let mut published = publication.watch();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let through = publication.sequence();
+            let committed = events(session).await;
+            if let Some(value) = check(&committed) {
+                return value;
+            }
+            published
+                .wait_for(|&(sequence, _)| sequence > through)
+                .await
+                .unwrap_or_else(|_| panic!("{what}: the line's timeline closed"));
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("deadline: {what}"))
+}
+
 /// Releases an idle Session instance at once, as the idle unload pass does
 /// after its grace period.
 pub(super) async fn unload(agent: &Agent, id: &str) {
@@ -1438,9 +1466,8 @@ pub(super) async fn unload(agent: &Agent, id: &str) {
 
 /// Waits for `count` result inputs, then for the leader to take them.
 async fn returned(client: &mut Client, lead: &str, session: &Session, count: usize) {
-    poll("result inputs", async || {
-        (events(session)
-            .await
+    fact(session, "result inputs", |events| {
+        (events
             .iter()
             .filter(|event| {
                 matches!(&event.kind,
@@ -1454,10 +1481,26 @@ async fn returned(client: &mut Client, lead: &str, session: &Session, count: usi
     idle(client, lead).await;
 }
 
+/// Waits for the leader to take `result`'s report. The report names the
+/// result's event id, so a duplicate or unrelated report does not release it.
+async fn report_taken(client: &mut Client, lead: &str, session: &Session, result: &str) {
+    fact(session, "the result's report", |events| {
+        events
+            .iter()
+            .any(|event| {
+                matches!(&event.kind, EventKind::InputMessage(data)
+                    if report(data) == Some(result))
+            })
+            .then_some(())
+    })
+    .await;
+    idle(client, lead).await;
+}
+
 /// The member of the `count`-th successful request, once delivered.
 async fn next_member(session: &Session, count: usize) -> String {
-    poll("delivered request", async || {
-        results(&events(session).await)
+    fact(session, "delivered request", |events| {
+        results(events)
             .into_iter()
             .filter_map(|(_, text)| serde_json::from_str::<Value>(&text).ok())
             .filter(|value| value["status"] == "running")
@@ -4160,6 +4203,8 @@ async fn a_client_cancel_from_another_branch_leaves_the_owning_branch_turn_runni
     // request joins the branch's `open` and is refused `busy`; the barrier
     // committed with it keeps the refusal's `delivered` from being
     // dispatched, so `open` still holds the member when the client cancels.
+    // The cut must not land inside the delegation turn's model output.
+    idle(&mut client, &lead).await;
     let history = client
         .rpc(
             "session.history",
@@ -4295,22 +4340,25 @@ async fn settled_member(
     .await;
     let member = next_member(lead_session, 0).await;
     let member_session = agent.get_session(&member).unwrap();
-    let outcome = poll("the first request completes", async || {
-        result_of(&events(lead_session).await, &member)
-            .into_iter()
-            .next()
+    let (result, outcome) = fact(lead_session, "the first request completes", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::CollaborationResult(data) if data.session_id == member => {
+                Some((event.id.clone(), data.outcome.clone()))
+            }
+            _ => None,
+        })
     })
     .await;
     assert_eq!(outcome, CollaborationOutcome::Completed, "{outcome:?}");
+    report_taken(client, lead, lead_session, &result).await;
     (member, member_session)
 }
 
 /// The turn the cancelled request started ended cancelled with the client's
-/// reason, and the leader's result names it.
-async fn cancel_settled(lead_session: &Session, member: &str, member_session: &Session) {
-    let turn = poll("the member's cancelled turn", async || {
-        events(member_session)
-            .await
+/// reason; returns that result's event id.
+async fn cancel_settled(lead_session: &Session, member: &str, member_session: &Session) -> String {
+    let turn = fact(member_session, "the member's cancelled turn", |events| {
+        events
             .iter()
             .rev()
             .find_map(|event| match &event.kind {
@@ -4325,10 +4373,16 @@ async fn cancel_settled(lead_session: &Session, member: &str, member_session: &S
             if reason == "cancelled by the client"),
         "{turn:?}"
     );
-    let outcome = poll("the leader's cancelled result", async || {
-        result_of(&events(lead_session).await, member)
-            .into_iter()
-            .find(|outcome| matches!(outcome, CollaborationOutcome::Cancelled { .. }))
+    let (result, outcome) = fact(lead_session, "the leader's cancelled result", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::CollaborationResult(data)
+                if data.session_id == member
+                    && matches!(data.outcome, CollaborationOutcome::Cancelled { .. }) =>
+            {
+                Some((event.id.clone(), data.outcome.clone()))
+            }
+            _ => None,
+        })
     })
     .await;
     assert_eq!(
@@ -4338,18 +4392,16 @@ async fn cancel_settled(lead_session: &Session, member: &str, member_session: &S
         },
         "{outcome:?}"
     );
+    result
 }
 
 /// Reads the member's `stop/interrupt` reason once there is one.
 async fn stop_reason(session: &Session) -> String {
-    poll("the delivery's stop", async || {
-        events(session)
-            .await
-            .iter()
-            .find_map(|event| match &event.kind {
-                EventKind::StopInterrupt(data) => Some(data.reason.clone()),
-                _ => None,
-            })
+    fact(session, "the delivery's stop", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::StopInterrupt(data) => Some(data.reason.clone()),
+            _ => None,
+        })
     })
     .await
 }
@@ -4369,20 +4421,23 @@ async fn stop_reasons(session: &Session) -> Vec<String> {
 /// The member's turn ends cancelled with `reason`, once it has: the last
 /// `turn/end` of its main line is that outcome.
 async fn turn_cancelled(session: &Session, reason: &str) {
-    poll(&format!("the member's turn ends `{reason}`"), async || {
-        events(session)
-            .await
-            .iter()
-            .rev()
-            .find_map(|event| match &event.kind {
-                EventKind::TurnEnd(data) => Some(data.outcome.clone()),
-                _ => None,
-            })
-            .filter(|outcome| {
-                matches!(outcome, dim_agent_types::TurnOutcome::Cancelled { reason: actual }
-                    if actual == reason)
-            })
-    })
+    fact(
+        session,
+        &format!("the member's turn ends `{reason}`"),
+        |events| {
+            events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::TurnEnd(data) => Some(data.outcome.clone()),
+                    _ => None,
+                })
+                .filter(|outcome| {
+                    matches!(outcome, dim_agent_types::TurnOutcome::Cancelled { reason: actual }
+                        if actual == reason)
+                })
+        },
+    )
     .await;
 }
 
@@ -4395,29 +4450,62 @@ async fn closed_results(lead_session: &Session, member: &str) -> Vec<Collaborati
     )
 }
 
+/// The request to `member` whose prompt contains `needle`, once its entry is
+/// published.
+async fn covered_request(session: &Session, member: &str, needle: &str) -> String {
+    fact(session, "the covered request's entry", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::CollaborationRequest(data)
+                if matches!(&data.target,
+                    CollaborationTarget::Member { session_id, .. } if session_id == member)
+                    && data.prompt.contains(needle) =>
+            {
+                Some(event.id.clone())
+            }
+            _ => None,
+        })
+    })
+    .await
+}
+
+/// `(request, outcome)` of every result on the leader's ended main line for
+/// one of `requests`, in history order.
+async fn closed_outcomes(
+    lead_session: &Session,
+    requests: &[String],
+) -> Vec<(String, CollaborationOutcome)> {
+    branch_events(lead_session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::CollaborationResult(data) if requests.contains(&data.request_event_id) => {
+                Some((data.request_event_id.clone(), data.outcome.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The member's input and its sequence for the request whose prompt contains
 /// `needle`, once its `input/message` is published.
 async fn request_input(session: &Session, needle: &str) -> (String, u64) {
-    poll("the request's input", async || {
-        events(session)
-            .await
-            .iter()
-            .find_map(|event| match &event.kind {
-                EventKind::InputMessage(data)
-                    if agent_message(data).is_some_and(|text| text.contains(needle)) =>
-                {
-                    Some((event.id.clone(), event.sequence))
-                }
-                _ => None,
-            })
+    fact(session, "the request's input", |events| {
+        events.iter().find_map(|event| match &event.kind {
+            EventKind::InputMessage(data)
+                if agent_message(data).is_some_and(|text| text.contains(needle)) =>
+            {
+                Some((event.id.clone(), event.sequence))
+            }
+            _ => None,
+        })
     })
     .await
 }
 
 /// The sequences of the member's `input/consumed` facts for `input`.
-async fn consumed_at(session: &Session, input: &str) -> Vec<u64> {
-    events(session)
-        .await
+fn consumed_at(events: &[Arc<AgentEvent>], input: &str) -> Vec<u64> {
+    events
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::InputConsumed(data) if data.input_id == input => Some(event.sequence),
@@ -4432,18 +4520,21 @@ async fn consumed_at(session: &Session, input: &str) -> Vec<u64> {
 async fn cancel_consumed_before_the_stop(
     client: &mut Client,
     lead: &str,
+    lead_session: &Session,
+    result: &str,
     holder: &str,
     member: &str,
     member_session: &Session,
 ) {
+    report_taken(client, lead, lead_session, result).await;
     let (input, _) = request_input(member_session, "tool:hold").await;
-    let stop = events(member_session)
-        .await
+    let published = events(member_session).await;
+    let stop = published
         .iter()
         .find(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
         .expect("the stop is committed")
         .sequence;
-    let consumed = consumed_at(member_session, &input).await;
+    let consumed = consumed_at(&published, &input);
     assert_eq!(
         consumed.len(),
         1,
@@ -4466,12 +4557,14 @@ async fn cancel_consumed_before_the_stop(
     )
     .await;
     let (again, _) = request_input(member_session, "again").await;
-    poll("the next request's turn consumes its input", async || {
-        consumed_at(member_session, &again).await.first().copied()
-    })
+    fact(
+        member_session,
+        "the next request's turn consumes its input",
+        |events| consumed_at(events, &again).first().copied(),
+    )
     .await;
-    let later: Vec<String> = events(member_session)
-        .await
+    let published = events(member_session).await;
+    let later: Vec<String> = published
         .iter()
         .filter(|event| event.sequence > stop)
         .filter_map(|event| match &event.kind {
@@ -4485,7 +4578,7 @@ async fn cancel_consumed_before_the_stop(
         "the next turn consumes only its own input, not the cancelled request's"
     );
     assert_eq!(
-        consumed_at(member_session, &input).await,
+        consumed_at(&published, &input),
         consumed,
         "the cancelled request's input appears in no later `input/consumed`"
     );
@@ -4549,8 +4642,17 @@ async fn a_client_cancel_before_the_member_input_is_queued_stops_the_turn_it_sta
         1,
         "the delivery stops the member once"
     );
-    cancel_settled(&lead_session, &member, &member_session).await;
-    cancel_consumed_before_the_stop(&mut client, &lead, &holder, &member, &member_session).await;
+    let result = cancel_settled(&lead_session, &member, &member_session).await;
+    cancel_consumed_before_the_stop(
+        &mut client,
+        &lead,
+        &lead_session,
+        &result,
+        &holder,
+        &member,
+        &member_session,
+    )
+    .await;
 
     server.shutdown();
     server.join().await.unwrap();
@@ -4625,8 +4727,17 @@ async fn a_client_cancel_after_the_member_input_is_applied_stops_the_turn_it_sta
         1,
         "the delivery stops the member once"
     );
-    cancel_settled(&lead_session, &member, &member_session).await;
-    cancel_consumed_before_the_stop(&mut client, &lead, &holder, &member, &member_session).await;
+    let result = cancel_settled(&lead_session, &member, &member_session).await;
+    cancel_consumed_before_the_stop(
+        &mut client,
+        &lead,
+        &lead_session,
+        &result,
+        &holder,
+        &member,
+        &member_session,
+    )
+    .await;
 
     server.shutdown();
     server.join().await.unwrap();
@@ -4813,9 +4924,11 @@ async fn a_client_cancel_stops_the_turn_it_named_not_the_one_that_replaced_it() 
     )
     .await;
     let (input, _) = request_input(&member_session, "tool:hold").await;
-    let consumed = poll("the request's turn consumes its input", async || {
-        consumed_at(&member_session, &input).await.first().copied()
-    })
+    let consumed = fact(
+        &member_session,
+        "the request's turn consumes its input",
+        |events| consumed_at(events, &input).first().copied(),
+    )
     .await;
 
     // The cancel's own check reads the member's facts; hold that read, so the
@@ -4963,9 +5076,11 @@ async fn a_detached_cancel_wait_stops_the_turn_it_named_not_the_one_that_replace
         .await
         .expect("the wait reads the member's consumed input");
     let (input, _) = request_input(&member_session, "tool:hold").await;
-    let consumed = poll("the request's turn consumes its input", async || {
-        consumed_at(&member_session, &input).await.first().copied()
-    })
+    let consumed = fact(
+        &member_session,
+        "the request's turn consumes its input",
+        |events| consumed_at(events, &input).first().copied(),
+    )
     .await;
 
     // The request's turn ends on its own, and a client's submit starts the
@@ -5099,13 +5214,13 @@ async fn a_leader_interrupt_during_the_request_input_append_stops_the_turn_it_st
             vec!["interrupted by leader".to_owned()],
             "the delivery stops the member once"
         );
-        let stop = events(&member_session)
-            .await
+        let published = events(&member_session).await;
+        let stop = published
             .iter()
             .find(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
             .expect("the stop is committed")
             .sequence;
-        let consumed = consumed_at(&member_session, &input).await;
+        let consumed = consumed_at(&published, &input);
         assert_eq!(
             consumed.len(),
             1,
@@ -5116,12 +5231,18 @@ async fn a_leader_interrupt_during_the_request_input_append_stops_the_turn_it_st
             "the input is consumed before the stop: {} < {stop}",
             consumed[0]
         );
-        let outcomes = result_of(&events(&lead_session).await, &member);
+        let outcome = fact(&lead_session, "the leader's cancelled result", |events| {
+            result_of(events, &member)
+                .last()
+                .cloned()
+                .filter(|outcome| matches!(outcome, CollaborationOutcome::Cancelled { .. }))
+        })
+        .await;
         assert_eq!(
-            outcomes.last(),
-            Some(&CollaborationOutcome::Cancelled {
+            outcome,
+            CollaborationOutcome::Cancelled {
                 reason: "interrupted by leader".into()
-            })
+            }
         );
 
         server.shutdown();
@@ -5182,12 +5303,18 @@ async fn a_client_cancel_after_the_leader_covers_the_request_adds_no_second_stop
             vec!["interrupted by leader".to_owned()],
             "the client's cancel adds no second stop"
         );
-        let outcomes = result_of(&events(&lead_session).await, &member);
+        let outcome = fact(&lead_session, "the leader's cancelled result", |events| {
+            result_of(events, &member)
+                .last()
+                .cloned()
+                .filter(|outcome| matches!(outcome, CollaborationOutcome::Cancelled { .. }))
+        })
+        .await;
         assert_eq!(
-            outcomes.last(),
-            Some(&CollaborationOutcome::Cancelled {
+            outcome,
+            CollaborationOutcome::Cancelled {
                 reason: "interrupted by leader".into()
-            })
+            }
         );
 
         server.shutdown();
@@ -5240,9 +5367,11 @@ async fn a_client_cancel_while_the_leaders_carry_out_runs_adds_no_second_stop() 
             .await
             .expect("the leader's carry-out checks the member's facts");
         let (input, _) = request_input(&member_session, "tool:hold").await;
-        poll("the request's turn consumes its input", async || {
-            consumed_at(&member_session, &input).await.first().copied()
-        })
+        fact(
+            &member_session,
+            "the request's turn consumes its input",
+            |events| consumed_at(events, &input).first().copied(),
+        )
         .await;
 
         // The input is published and the leader's carry-out runs: the cancel
@@ -5279,12 +5408,18 @@ async fn a_client_cancel_while_the_leaders_carry_out_runs_adds_no_second_stop() 
             vec!["interrupted by leader".to_owned()],
             "the client's cancel adds no second stop"
         );
-        let outcomes = result_of(&events(&lead_session).await, &member);
+        let outcome = fact(&lead_session, "the leader's cancelled result", |events| {
+            result_of(events, &member)
+                .last()
+                .cloned()
+                .filter(|outcome| matches!(outcome, CollaborationOutcome::Cancelled { .. }))
+        })
+        .await;
         assert_eq!(
-            outcomes.last(),
-            Some(&CollaborationOutcome::Cancelled {
+            outcome,
+            CollaborationOutcome::Cancelled {
                 reason: "interrupted by leader".into()
-            })
+            }
         );
 
         server.shutdown();
@@ -5406,9 +5541,11 @@ async fn a_leader_stop_after_the_request_turn_ended_writes_nothing() {
         )
         .await;
         let (input, _) = request_input(&member_session, "tool:hold").await;
-        let consumed = poll("the request's turn consumes its input", async || {
-            consumed_at(&member_session, &input).await.first().copied()
-        })
+        let consumed = fact(
+            &member_session,
+            "the request's turn consumes its input",
+            |events| consumed_at(events, &input).first().copied(),
+        )
         .await;
         // An unrelated turn keeps the member busy after the request's turn
         // ends, so the delivery's settle waits and the request is still open
@@ -5596,13 +5733,21 @@ async fn a_leader_branch_close_starts_every_covered_carry_out() {
         .await;
         let second = next_member(&lead_session, 1).await;
         let second_session = agent.get_session(&second).unwrap();
-        let outcome = poll("the second member's first request", async || {
-            result_of(&events(&lead_session).await, &second)
-                .into_iter()
-                .next()
-        })
+        let (result, outcome) = fact(
+            &lead_session,
+            "the second member's first request",
+            |events| {
+                events.iter().find_map(|event| match &event.kind {
+                    EventKind::CollaborationResult(data) if data.session_id == second => {
+                        Some((event.id.clone(), data.outcome.clone()))
+                    }
+                    _ => None,
+                })
+            },
+        )
         .await;
         assert_eq!(outcome, CollaborationOutcome::Completed, "{outcome:?}");
+        report_taken(&mut client, &lead, &lead_session, &result).await;
 
         // Both requests are delivered, and both members hold their applied
         // input: the branch close meets two covered requests at the same
@@ -5619,6 +5764,7 @@ async fn a_leader_branch_close_starts_every_covered_carry_out() {
         )
         .await;
         entered.await.expect("the first member applies its input");
+        let covered_first = covered_request(&lead_session, &first, "tool:hold").await;
         let (entered, release_second, _) = store.arm(HoldKind::Applied(second.clone()));
         say(
             &mut client,
@@ -5631,6 +5777,7 @@ async fn a_leader_branch_close_starts_every_covered_carry_out() {
         )
         .await;
         entered.await.expect("the second member applies its input");
+        let covered_second = covered_request(&lead_session, &second, "tool:hold").await;
 
         let closing = tokio::spawn(lead_session.close());
         release_first.release();
@@ -5649,14 +5796,31 @@ async fn a_leader_branch_close_starts_every_covered_carry_out() {
                 "each covered request is stopped once: {}",
                 member
             );
-            let outcomes = closed_results(&lead_session, member).await;
-            assert_eq!(
-                outcomes.last(),
-                Some(&CollaborationOutcome::Cancelled {
-                    reason: "leader closed".into()
-                })
-            );
         }
+        let covered = [covered_first, covered_second];
+        let mut expected = covered
+            .iter()
+            .cloned()
+            .map(|request| {
+                (
+                    request,
+                    CollaborationOutcome::Cancelled {
+                        reason: "leader closed".into(),
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut results = poll("the covered requests' results", async || {
+            let results = closed_outcomes(&lead_session, &covered).await;
+            (results.len() >= covered.len()).then_some(results)
+        })
+        .await;
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            results, expected,
+            "the closed branch holds exactly one `leader closed` result per covered request"
+        );
 
         server.shutdown();
         server.join().await.unwrap();

@@ -1075,3 +1075,311 @@ async fn a_reloading_active_line_keeps_its_error() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+/// `session.history` over the main line, paged through.
+async fn history_events(client: &mut Client, session: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = client
+            .rpc(
+                "session.history",
+                json!({"sessionId":session,"branchId":"main","after":after,"limit":1000}),
+            )
+            .await;
+        assert_ok(&page);
+        events.extend(page["result"]["events"].as_array().unwrap().iter().cloned());
+        after = page["result"]["nextAfter"].as_u64().unwrap();
+        if page["result"]["done"] == true {
+            return events;
+        }
+    }
+}
+
+fn is_kind(event: &Value, kind: &str) -> bool {
+    format!(
+        "{}/{}",
+        event["type"].as_str().unwrap(),
+        event["name"].as_str().unwrap()
+    ) == kind
+}
+
+/// An adoption carrying startup metadata, the shape a `--autocompact`
+/// launch writes (#2235 PR 1b).
+async fn adopt_with_startup(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    model: &str,
+    window: Option<u64>,
+    explicit: bool,
+) {
+    session
+        .configure(
+            ConfigureUpdate {
+                model: Some(dim_agent_types::ModelSelection {
+                    provider_id: "mock".into(),
+                    model_id: model.into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: Some(dim_agent_types::RequestMetadata {
+                        startup: Some(dim_agent_types::ModelStartup {
+                            connection: None,
+                            auto_compact_window: window,
+                            auto_compact_window_explicit: explicit,
+                        }),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            },
+            branch,
+        )
+        .await
+        .unwrap();
+}
+
+/// The startup compaction choice is part of the adopted configuration on
+/// every face a client reads it from (#2235 PR 1b E7): `session.model.get`
+/// and `session.attach` spell it camelCase, the durable `context/configured`
+/// event snake_case, and both are absent from an adoption that never made
+/// the choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_startup_compaction_choice_reaches_every_configuration_face() {
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    adopt_with_startup(&session, "main", "alpha", Some(48_000), false).await;
+
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindow"],
+        json!(48_000),
+        "session.model.get: {got}"
+    );
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindowExplicit")
+            .is_none()
+            || got["result"]["configuration"]["autoCompactWindowExplicit"] == json!(false),
+        "a token window carries its own explicitness: {got}"
+    );
+
+    // The durable event spells the same two fields snake_case.
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert_eq!(
+        configured["data"]["auto_compact_window"],
+        json!(48_000),
+        "context/configured: {configured}"
+    );
+    assert!(
+        configured["data"]
+            .get("auto_compact_window_explicit")
+            .is_none(),
+        "false stays out of the fact: {configured}"
+    );
+
+    // An explicit `auto` holds no value, yet the fact of it projects.
+    adopt_with_startup(&session, "main", "alpha", None, true).await;
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none(),
+        "explicit auto holds no window: {got}"
+    );
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindowExplicit"],
+        json!(true),
+        "session.model.get: {got}"
+    );
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert_eq!(
+        configured["data"]["auto_compact_window_explicit"],
+        json!(true),
+        "context/configured: {configured}"
+    );
+
+    // A second terminal attaching reads the same choice on the reply.
+    let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
+    assert_ok(&attached);
+    assert_eq!(
+        attached["result"]["autoCompactWindowExplicit"],
+        json!(true),
+        "session.attach: {attached}"
+    );
+
+    // An adoption without a startup compaction choice projects neither
+    // field anywhere.
+    adopt(&session, "main", "alpha").await;
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none()
+            && got["result"]["configuration"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
+        "no choice, no fields: {got}"
+    );
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert!(
+        configured["data"].get("auto_compact_window").is_none()
+            && configured["data"]
+                .get("auto_compact_window_explicit")
+                .is_none(),
+        "no choice, no fields on the fact: {configured}"
+    );
+    let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
+    assert_ok(&attached);
+    assert!(
+        attached["result"].get("autoCompactWindow").is_none()
+            && attached["result"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
+        "no choice, no fields on attach: {attached}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A model-only switch keeps the adopted startup compaction choice (#2235
+/// PR 1b E6): the explicit auto an `--autocompact auto` launch adopted
+/// survives a switch that names no startup of its own, and a configuration
+/// without either field gains no startup record from the same switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces() {
+    let directory =
+        std::env::temp_dir().join(format!("dim-switch-startup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (server, agent) = launch_with_agent(
+        Arc::new(MockTools),
+        ServerConfig {
+            database_path: Some(directory.join("dimcode.sqlite")),
+            product_home: Some(directory.join("product")),
+            unix_path: Some(directory.join("server.sock")),
+            websocket_address: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":"018ec73f-0000-7000-8000-000000000007","displayName":"Fixture",
+        "connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},
+        "models":[
+            {"modelId":"fixture","displayName":"Fixture","status":"active",
+                "capabilities":dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)},
+            {"modelId":"other","displayName":"Other","status":"active",
+                "capabilities":dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)}
+        ],"enabled":true})).await);
+    let created = client.rpc("session.create", create()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    adopt_with_startup(&session, "main", "fixture", None, true).await;
+
+    let switched = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":id,"branchId":"main",
+                "providerId":"018ec73f-0000-7000-8000-000000000007","modelId":"other"}),
+        )
+        .await;
+    assert_ok(&switched);
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert_eq!(
+        got["result"]["configuration"]["model"]["modelId"],
+        json!("other"),
+        "the switch adopted: {got}"
+    );
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindowExplicit"],
+        json!(true),
+        "the explicit auto carries over the model-only switch: {got}"
+    );
+
+    // A token window carries over with its value.
+    adopt_with_startup(&session, "main", "other", Some(48_000), false).await;
+    let switched = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":id,"branchId":"main",
+                "providerId":"018ec73f-0000-7000-8000-000000000007","modelId":"fixture"}),
+        )
+        .await;
+    assert_ok(&switched);
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindow"],
+        json!(48_000),
+        "the token window carries over: {got}"
+    );
+
+    // A configuration without either field gains no startup record from a
+    // switch: neither window field appears on the face.
+    adopt(&session, "main", "fixture").await;
+    let switched = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":id,"branchId":"main",
+                "providerId":"018ec73f-0000-7000-8000-000000000007","modelId":"other"}),
+        )
+        .await;
+    assert_ok(&switched);
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none()
+            && got["result"]["configuration"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
+        "an ordinary switch invents no startup compaction choice: {got}"
+    );
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert!(
+        configured["data"].get("auto_compact_window").is_none()
+            && configured["data"]
+                .get("auto_compact_window_explicit")
+                .is_none(),
+        "and none on the durable fact: {configured}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}

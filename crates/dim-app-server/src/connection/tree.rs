@@ -705,6 +705,10 @@ impl Connection {
                     settings.config.as_ref(),
                     settings.metadata.as_ref(),
                 );
+                let startup = settings
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.startup.as_ref());
                 ModelConfigurationView {
                     model: dim_agent_types::ModelId {
                         provider_id: settings.provider_id,
@@ -716,6 +720,9 @@ impl Connection {
                     .map(str::to_owned),
                     capability_snapshot: settings.capability_snapshot.map(Box::new),
                     model_preferences,
+                    auto_compact_window: startup.and_then(|startup| startup.auto_compact_window),
+                    auto_compact_window_explicit: startup
+                        .is_some_and(|startup| startup.auto_compact_window_explicit),
                 }
             }),
         }))

@@ -57,6 +57,13 @@ pub struct Configuration {
     /// it carries none.
     #[serde(default)]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    /// The adopted startup compaction window in tokens, when the
+    /// configuration carries one (#2235 PR 1b); `auto_compact_window_explicit`
+    /// marks the explicit `auto` adoption that holds no value.
+    #[serde(default)]
+    pub auto_compact_window: Option<u64>,
+    #[serde(default)]
+    pub auto_compact_window_explicit: bool,
 }
 /// The reply to `session.model.get`: one line's adopted configuration at that
 /// line's own committed cutoff (design §14).
@@ -81,6 +88,10 @@ pub struct AdoptedModel {
     pub capability_snapshot: Option<Box<dim_agent_types::ModelCapabilitySnapshot>>,
     #[serde(default)]
     pub model_preferences: Option<dim_agent_types::ModelPreferences>,
+    #[serde(default)]
+    pub auto_compact_window: Option<u64>,
+    #[serde(default)]
+    pub auto_compact_window_explicit: bool,
 }
 impl From<AdoptedModel> for Configuration {
     fn from(adopted: AdoptedModel) -> Self {
@@ -90,6 +101,8 @@ impl From<AdoptedModel> for Configuration {
             model_id: adopted.model.model_id,
             capability_snapshot: adopted.capability_snapshot,
             model_preferences: adopted.model_preferences,
+            auto_compact_window: adopted.auto_compact_window,
+            auto_compact_window_explicit: adopted.auto_compact_window_explicit,
         }
     }
 }
@@ -476,6 +489,12 @@ pub struct Attached {
     /// The title's revision; 0 on a server that reports none.
     #[serde(default)]
     pub title_revision: u64,
+    /// The adopted startup compaction window in tokens, when the Session
+    /// carries one (#2235 PR 1b); absent on a server older than the field.
+    #[serde(default)]
+    pub auto_compact_window: Option<u64>,
+    #[serde(default)]
+    pub auto_compact_window_explicit: bool,
 }
 impl Attached {
     /// The reply's own configuration, which is the Session's and so the root's:
@@ -488,6 +507,8 @@ impl Attached {
             model_id: model.model_id.clone(),
             capability_snapshot: self.capability_snapshot.clone(),
             model_preferences: self.model_preferences.clone(),
+            auto_compact_window: self.auto_compact_window,
+            auto_compact_window_explicit: self.auto_compact_window_explicit,
         })
     }
 }

@@ -17,6 +17,7 @@ use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, Time
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };
+mod attention;
 mod mcp;
 mod subscription;
 mod tree;
@@ -138,6 +139,7 @@ pub(crate) struct Connection {
     /// is in flight and the window an attachment lives in is private.
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
+    attention_watch: OnceLock<()>,
 }
 struct Inflight {
     connection: Arc<Connection>,
@@ -315,6 +317,7 @@ impl Connection {
             attachments: Mutex::new(HashMap::new()),
             transitions: tokio::sync::Mutex::new(()),
             next_attachment: AtomicU64::new(1),
+            attention_watch: OnceLock::new(),
         });
         connection
             .hub
@@ -759,6 +762,8 @@ impl Connection {
                 Call::Hello(_)
                     | Call::Ping
                     | Call::Shutdown(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -779,6 +784,8 @@ impl Connection {
                     | Call::BranchGet(_)
                     | Call::ModelGet(_)
                     | Call::Keys(_)
+                    | Call::AttentionList(_)
+                    | Call::AttentionWatch
                     | Call::ActiveSessions
                     | Call::Summaries(_)
                     | Call::Catalog(_)
@@ -1210,6 +1217,13 @@ impl Connection {
                     )));
                 }
                 params.limit = Some(limit);
+                if let Some(session_ids) = &params.session_ids
+                    && session_ids.submitted() > CATALOG_SESSION_IDS_MAX
+                {
+                    return Some(Err(RpcError::invalid(format!(
+                        "catalog sessionIds must hold at most {CATALOG_SESSION_IDS_MAX} entries"
+                    ))));
+                }
                 let cancel = self.ids.lock().expect("request identities")[&id]
                     .clone()
                     .expect("catalog reads have cancellation");
@@ -1233,6 +1247,14 @@ impl Connection {
                     )),
                     Err(error) => Err(RpcError::from(error)),
                 }
+            }
+            Call::AttentionList(params) => rpc
+                .index
+                .attention_page(params, self.protocol_version())
+                .map(Reply::Attention),
+            Call::AttentionWatch => {
+                self.watch_attention(rpc);
+                Ok(Reply::empty())
             }
             Call::ActiveSessions => self.active_sessions(rpc).await,
             Call::Summaries(Summaries {
@@ -1322,6 +1344,7 @@ impl Connection {
                     };
                     record.attached_clients = self.hub.attached_clients(&record.session_id);
                     summaries.push(SessionSummary {
+                        attention: Some(crate::protocol::SessionAttention::read(&session)),
                         closed: rpc.index.closed(&record.session_id),
                         session: record,
                         preview,
@@ -1753,6 +1776,7 @@ impl Connection {
                     .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
                     .and_then(|state| state.configuration);
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
+                let startup_input = p.startup.is_some();
                 if p.require_expired_route
                     && (self.entry != Entry::Local || !scoped_target || p.model_id.is_none())
                 {
@@ -1888,6 +1912,26 @@ impl Connection {
                     scoped_admission = Some(self.scoped_route_admission(rpc, usage).await?);
                     model = admission.model.clone();
                     startup_admission = Some(admission);
+                }
+                // A model-only switch keeps the session's adopted startup
+                // compaction choice (#2235 PR 1b): the two window fields of
+                // the configuration it replaces carry over — nothing else of
+                // the startup does, and a configuration without either gains
+                // no startup record. A startup adoption of this same update
+                // already resolved its own window, so the carry-over stays
+                // out of its way.
+                if !startup_input
+                    && let Some(startup) = current
+                        .as_ref()
+                        .and_then(|model| model.metadata.as_ref())
+                        .and_then(|metadata| metadata.startup.as_ref())
+                    && (startup.auto_compact_window.is_some()
+                        || startup.auto_compact_window_explicit)
+                {
+                    let metadata = model.metadata.get_or_insert_default();
+                    let inherited = metadata.startup.get_or_insert_default();
+                    inherited.auto_compact_window = startup.auto_compact_window;
+                    inherited.auto_compact_window_explicit = startup.auto_compact_window_explicit;
                 }
                 // A model selection replaces the model, not the profile the
                 // branch adopted: the record names the profile whose prompt
