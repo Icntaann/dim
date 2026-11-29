@@ -18043,12 +18043,13 @@ mod tests {
         )
         .await;
         let run = |arm: &str, number: usize, instructions: Option<&str>| {
-            let mut record = json!({"arm": arm, "scenario": "case", "run": number,
+            let mut record = json!({"arm": arm, "scenario": "case", "run": 0,
                    "session": null, "stop": "idle", "turns": 2, "window": 24000.0,
                    "durationMs": 1.0, "failed": false, "judgeOutcome": "judged",
                    "error": null, "judgeError": null, "judgeReasks": 0,
                    "probes": [{"id": "ran", "kind": "must_show",
                                "verdict": "present", "quote": null}]});
+            record["run"] = json!(number);
             if let Some(instructions) = instructions {
                 record["judgeInstructions"] = json!(instructions);
             }
