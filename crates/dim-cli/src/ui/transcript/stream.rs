@@ -719,5 +719,71 @@ mod tests {
                 "{name}: batches must compose the whole rendering"
             );
         }
+
+        // A fence still open at the end of the stream commits each finished
+        // line as it arrives; the settled remainder renders it closed, so the
+        // batch rows and the whole rendering still compose line by line.
+        let document = "before\n\n```rust\nfn a() {}\nfn b() {}\n";
+        let mut planner = StreamPlanner::new();
+        let mut batches: Vec<String> = Vec::new();
+        let mut at = 0;
+        while at < document.len() {
+            at = (at + 5).min(document.len());
+            let plan = planner.plan(1, &[block("s", &document[..at])], &[], WIDTH, &render);
+            for batch in plan.active {
+                batches.extend(batch.lines);
+            }
+        }
+        let plan = planner.plan(1, &[], &[block("s", document)], WIDTH, &render);
+        for batch in plan.finalized.into_values() {
+            batches.extend(batch.lines);
+        }
+        let whole: Vec<String> = renderer
+            .render("before\n\n```rust\nfn a() {}\nfn b() {}\n```\n", WIDTH, 0)
+            .into_iter()
+            .filter(|row| !strip_escapes(row).trim().is_empty())
+            .collect();
+        assert_eq!(
+            batches
+                .iter()
+                .filter(|row| !strip_escapes(row).trim().is_empty())
+                .count(),
+            whole.len(),
+            "an unclosed fence commits the same rows the closed block renders"
+        );
+        assert!(
+            batches
+                .iter()
+                .any(|row| strip_escapes(row).contains("fn a()")),
+            "{batches:?}"
+        );
+
+        // A reference whose definition arrives after the reference stays
+        // literal in the batches: nothing retroactively links what is already
+        // committed. The definition line itself renders in both shapes.
+        let document = "see [the reference] for details.\n\nmore text follows.\n\n[the reference]: https://example.com";
+        let mut planner = StreamPlanner::new();
+        let mut batches: Vec<String> = Vec::new();
+        let mut at = 0;
+        while at < document.len() {
+            at = (at + 5).min(document.len());
+            let plan = planner.plan(1, &[block("s", &document[..at])], &[], WIDTH, &render);
+            for batch in plan.active {
+                batches.extend(batch.lines);
+            }
+        }
+        let plan = planner.plan(1, &[], &[block("s", document)], WIDTH, &render);
+        for batch in plan.finalized.into_values() {
+            batches.extend(batch.lines);
+        }
+        let joined = batches.join("\n");
+        assert!(
+            joined.contains("see [the reference] for details."),
+            "the reference stays literal in the committed rows: {joined}"
+        );
+        assert!(
+            joined.contains("https://example.com"),
+            "the definition line is committed too: {joined}"
+        );
     }
 }
