@@ -279,7 +279,17 @@
 //! part afresh; a run that failed before judging is kept as it is. The source
 //! is never written to, and an `--out` inside it is refused before anything
 //! is created. Repeated `--run` selects runs, each at most once; without one,
-//! every saved run is judged again.
+//! every saved run is judged again. The judge reads one representation
+//! whichever era wrote the view: a view written before the header's
+//! `viewFormat` marker existed — every repetition an inline
+//! `{"unchanged": true}` object — is upgraded into the roster form as it is
+//! read, and a view that fits neither format is refused with the run it came
+//! from rather than judged under a guessed reading. Every re-judged record
+//! names the fingerprint of the instructions its verdicts were judged with,
+//! and `--pool` refuses to merge verdicts whose instructions do not line up:
+//! two recorded fingerprints are two instruction texts, and a record written
+//! before the runner recorded them says nothing about its verdicts' — pool
+//! evaluations judged with one instruction text, or report them separately.
 //!
 //! Several finished evaluations are reported together under the same rule and
 //! format, with no model turn and no judge call, one `--pool` per source — a
@@ -412,7 +422,15 @@ fn judge_phase_budget(given_ms: Option<u64>) -> Duration {
     given_ms.map_or(JUDGE_PHASE_BUDGET, Duration::from_millis)
 }
 
-const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed. A field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. The header's viewFormat names the view's folding format and reads as a name, not as session data. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed. A field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+
+/// The format marker a view's header line carries: the folded-fields
+/// representation this renderer writes — a folded field absent from its
+/// object and named in its `unchangedFields` list. A saved view without the
+/// marker was written before it existed, when a repeated field carried an
+/// inline `{"unchanged": true}` object instead; a re-judge upgrades such a
+/// view into this form before judging it.
+const VIEW_FORMAT: &str = "folded-2";
 
 /// The message that asks the judge again, `{what}` saying why its last answer
 /// could not be used.
@@ -962,6 +980,7 @@ async fn pooled(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
         records.extend(read);
     }
     one_texts_per_arm(&records, "--pool")?;
+    one_instruction_set(&records, "--pool")?;
     let cancel = CancellationToken::new();
     let server = served(options, observe).await?;
     let resolved = async {
@@ -1038,6 +1057,8 @@ fn write_report(
         judge_reasks: 0,
         decline_retries: 0,
         decline_retries_unrecorded: 0,
+        judge_instructions: None,
+        judge_instructions_unrecorded: 0,
     };
     let measured = instrument.clone();
     for record in records {
@@ -1116,6 +1137,45 @@ fn one_text_set<'a>(
             "{flag}: the {arm} runs mix records that name their configured texts with records \
              written before the runner recorded them; a report states one set per arm, so report \
              the runs that name their texts and the older runs separately"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Verdicts judged under different instructions do not compare, so the
+/// records one report merges must all have been judged with one instruction
+/// text — or none of them may say, which is what every record written
+/// before the runner recorded the fingerprint says. Unlike the configured
+/// texts, which one arm may legitimately differ in, the instructions are
+/// one judge's, shared by both arms, so the rule is one set over the whole
+/// report rather than one per arm. Records the judge never answered carry
+/// no verdicts and bind nothing.
+fn one_instruction_set(records: &[RunRecord], flag: &str) -> Result<()> {
+    let mut recorded: Option<&str> = None;
+    let mut unrecorded = false;
+    for record in records.iter().filter(|record| record.judged()) {
+        match record.judge_instructions.as_deref() {
+            Some(instructions) => {
+                if recorded.is_some_and(|recorded| recorded != instructions) {
+                    return Err(format!(
+                        "{flag}: the runs recorded different judge instructions; verdicts judged \
+                         under different instructions do not compare, so pool evaluations that \
+                         were judged with one instruction text or report them separately"
+                    )
+                    .into());
+                }
+                recorded.get_or_insert(instructions);
+            }
+            None => unrecorded = true,
+        }
+    }
+    if unrecorded && recorded.is_some() {
+        return Err(format!(
+            "{flag}: the runs mix records that name the instructions their verdicts were judged \
+             with and records written before the runner recorded them; the unrecorded verdicts' \
+             instructions are unknown, not the recorded ones, so report the runs that name \
+             their instructions and the older runs separately"
         )
         .into());
     }
@@ -1201,6 +1261,7 @@ fn pooled_record(source: &Path, run: SavedRun, scenarios: &[Scenario]) -> Result
         judge_budget: run.judge_budget,
         judge_calls: run.judge_calls,
         temperature_dropped: run.temperature_dropped,
+        judge_instructions: run.judge_instructions,
         decline_retries: run.decline_retries,
         switch_retries: run.switch_retries,
         events: run.events,
@@ -1253,9 +1314,106 @@ async fn rejudge_with(
     Ok((records, model, judge.clone(), limits))
 }
 
+/// One legacy view object's inline markers upgraded to the roster form:
+/// every field whose value is exactly the legacy `{"unchanged": true}`
+/// object leaves the object and is named in its `unchangedFields` list, so
+/// the judge reads the repetition under one representation whichever era
+/// wrote the view. `skip` names the fields a marker never carried: a
+/// request's messages were folded as `addedMessages`/`messageCount`
+/// instead. A field that literally holds the marker's shape is
+/// indistinguishable from a repetition in the legacy format — the ambiguity
+/// the roster form ended — and reads as the repetition the writer meant.
+fn upgrade_legacy_object(
+    object: &serde_json::Map<String, Value>,
+    skip: &[&str],
+) -> (serde_json::Map<String, Value>, Vec<String>) {
+    let marker = json!({"unchanged": true});
+    let mut upgraded = serde_json::Map::new();
+    let mut folded: Vec<String> = Vec::new();
+    for (field, value) in object {
+        if *value == marker && !skip.contains(&field.as_str()) {
+            folded.push(field.clone());
+        } else {
+            upgraded.insert(field.clone(), value.clone());
+        }
+    }
+    (upgraded, folded)
+}
+
+/// One legacy view object as the re-judge hands it on: a roster entry in a
+/// format that never wrote one is refused, and every inline marker leaves
+/// the object for its `unchangedFields` list.
+fn legacy_upgraded(
+    object: &serde_json::Map<String, Value>,
+    skip: &[&str],
+    path: &Path,
+) -> Result<serde_json::Map<String, Value>> {
+    if object.contains_key("unchangedFields") {
+        return Err(format!(
+            "{}: this judge view fits neither view format; re-run the evaluation or re-judge it \
+             with the tool that wrote it",
+            path.display()
+        )
+        .into());
+    }
+    let (mut object, folded) = upgrade_legacy_object(object, skip);
+    if !folded.is_empty() {
+        object.insert("unchangedFields".to_owned(), json!(folded));
+    }
+    Ok(object)
+}
+
+/// The view one saved run is re-judged with: a current-format view as it
+/// stands, and a legacy view — written before the `viewFormat` marker
+/// existed, with every repetition an inline `{"unchanged": true}` object —
+/// upgraded line by line into the roster form the judge's instructions
+/// explain. A view that fits neither format is refused: a roster entry in a
+/// view that never declared the marker cannot come from either renderer,
+/// and judging it under a guessed reading would report verdicts for the
+/// guess. Lines that are not JSON pass through as they stand, as the judge
+/// always read them.
+fn view_to_judge(view: &str, path: &Path) -> Result<String> {
+    let mut upgraded = String::new();
+    for raw in view.lines() {
+        let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
+            upgraded.push_str(raw);
+            upgraded.push('\n');
+            continue;
+        };
+        if line["kind"] == "header" {
+            match line.get("viewFormat").and_then(Value::as_str) {
+                Some(VIEW_FORMAT) => return Ok(view.to_owned()),
+                Some(format) => {
+                    return Err(format!(
+                        "{}: unknown judge view format {format}; re-run the evaluation with this \
+                         tool or re-judge it with the one that wrote it",
+                        path.display()
+                    )
+                    .into());
+                }
+                None => {}
+            }
+        } else if line["event"]["data"]["request"].is_object() {
+            let object = legacy_upgraded(
+                line["event"]["data"]["request"].as_object().unwrap(),
+                &["messages", "addedMessages"],
+                path,
+            )?;
+            line["event"]["data"]["request"] = Value::Object(object);
+        } else if line["event"]["data"].is_object() {
+            let object = legacy_upgraded(line["event"]["data"].as_object().unwrap(), &[], path)?;
+            line["event"]["data"] = Value::Object(object);
+        }
+        upgraded.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
+        upgraded.push('\n');
+    }
+    Ok(upgraded)
+}
+
 /// One saved run judged again: a run that failed before judging keeps its
 /// outcome and is not judged; every other run's view is read from its saved
-/// `judge-view.jsonl` and judged afresh.
+/// `judge-view.jsonl` — upgraded into the roster form when a legacy format
+/// wrote it — and judged afresh.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input a re-judging run carries"
@@ -1282,6 +1440,7 @@ async fn rejudge_one(
             .join(format!("run-{}.judge-view.jsonl", saved.run));
         let view = std::fs::read_to_string(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        let view = view_to_judge(&view, &path)?;
         let mut fit = None;
         judge_export(
             host, resolver, judge, scenario, &view, limits, cancel, &mut fit,
@@ -1309,6 +1468,10 @@ async fn rejudge_one(
         judge_estimate: judging.fit.map(|(estimate, _)| estimate),
         judge_budget: judging.fit.map(|(_, budget)| budget),
         temperature_dropped: Some(judging.temperature_dropped),
+        judge_instructions: match judging.outcome {
+            JudgeOutcome::Judged => Some(fingerprint(JUDGE_SYSTEM)),
+            _ => None,
+        },
         decline_retries: saved.decline_retries,
         switch_retries: saved.switch_retries,
         events: saved.events.clone(),
@@ -1361,6 +1524,10 @@ struct SavedRun {
     /// `None` in a record written before the runner wrote this fact.
     #[serde(default)]
     temperature_dropped: Option<bool>,
+    /// The fingerprint of the instructions the verdicts were judged with;
+    /// `None` in a record written before the runner recorded it.
+    #[serde(default)]
+    judge_instructions: Option<String>,
     /// How many declines the runner sent again; `None` in a record written
     /// before the runner recorded it.
     #[serde(default)]
@@ -2882,6 +3049,12 @@ struct RunRecord {
     /// for every run it makes, and `None` when a report reads a record from
     /// before this fact was written.
     temperature_dropped: Option<bool>,
+    /// The fingerprint of the judge instructions the run's verdicts were
+    /// judged with, recorded whenever the judge answered with usable
+    /// verdicts: two evaluations' verdicts compare only when they were
+    /// judged under one instruction text, and `None` in a record written
+    /// before the runner recorded it says the instructions are unknown.
+    judge_instructions: Option<String>,
     /// How many declines the runner sent again after `question_not_pending`;
     /// `None` in a record written before the runner recorded it.
     decline_retries: Option<u32>,
@@ -5775,6 +5948,10 @@ fn child_record(
         judge_budget: outcome.judge_budget,
         judge_calls: outcome.judge_calls.clone(),
         temperature_dropped: Some(outcome.temperature_dropped),
+        judge_instructions: match outcome.judge_outcome {
+            JudgeOutcome::Judged => Some(fingerprint(JUDGE_SYSTEM)),
+            _ => None,
+        },
         decline_retries: Some(outcome.decline_retries),
         switch_retries: Some(outcome.switch_retries),
         events: outcome.events.clone(),
@@ -8903,7 +9080,9 @@ fn judge_view(export: &str) -> String {
             view.push('\n');
             continue;
         };
-        if line["event"]["data"]["request"].is_object() {
+        if line["kind"] == "header" {
+            line["viewFormat"] = json!(VIEW_FORMAT);
+        } else if line["event"]["data"]["request"].is_object() {
             let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
             let request = line["event"]["data"]["request"].clone();
             line["event"]["data"]["request"] =
@@ -9546,6 +9725,12 @@ struct Instrument {
     /// Runs whose record does not say how many declines the runner sent
     /// again: a record from before the runner wrote it.
     decline_retries_unrecorded: usize,
+    /// The instructions fingerprint a judged run's record carries: the first
+    /// one kept stands, the pairing rule having refused a mixture.
+    judge_instructions: Option<String>,
+    /// Runs with usable verdicts whose record does not say which
+    /// instructions judged them: a record from before the runner wrote it.
+    judge_instructions_unrecorded: usize,
 }
 impl Instrument {
     /// The instrument before any run: the texts under test with each
@@ -9572,6 +9757,8 @@ impl Instrument {
             judge_reasks: 0,
             decline_retries: 0,
             decline_retries_unrecorded: 0,
+            judge_instructions: None,
+            judge_instructions_unrecorded: 0,
         }
     }
     /// Adds one run's measurement. The configurations and the window are the
@@ -9600,6 +9787,14 @@ impl Instrument {
         match record.decline_retries {
             Some(retries) => self.decline_retries += retries as usize,
             None => self.decline_retries_unrecorded += 1,
+        }
+        if record.judged() {
+            match &record.judge_instructions {
+                Some(instructions) => {
+                    self.judge_instructions.get_or_insert(instructions.clone());
+                }
+                None => self.judge_instructions_unrecorded += 1,
+            }
         }
     }
 }
@@ -9755,6 +9950,21 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
             );
         }
         text += &format!("{row} |\n");
+    }
+    if let Some(instructions) = &instrument.judge_instructions {
+        let mut row = format!("| judge instructions | fingerprint {instructions}");
+        if instrument.judge_instructions_unrecorded > 0 {
+            row += &format!(
+                "; not recorded for {} judged runs",
+                instrument.judge_instructions_unrecorded
+            );
+        }
+        text += &format!("{row} |\n");
+    } else if instrument.judge_instructions_unrecorded > 0 {
+        text += &format!(
+            "| judge instructions | not recorded for {} judged runs |\n",
+            instrument.judge_instructions_unrecorded
+        );
     }
     if instrument.judge_reasks > 0 {
         text += &format!(
@@ -10006,6 +10216,7 @@ mod tests {
             judge_budget: None,
             judge_calls: Vec::new(),
             temperature_dropped: Some(false),
+            judge_instructions: None,
             decline_retries: Some(0),
             switch_retries: Some(0),
             events: Vec::new(),
@@ -10063,6 +10274,8 @@ mod tests {
             judge_reasks: 0,
             decline_retries: 0,
             decline_retries_unrecorded: 0,
+            judge_instructions: None,
+            judge_instructions_unrecorded: 0,
         }
     }
 
@@ -16931,6 +17144,414 @@ mod tests {
         );
     }
 
+    /// Writes one saved run of the fixture's scenario, judged with a view,
+    /// under a rejudge source: the record and its saved view file.
+    fn rejudge_source(fixture_directory: &Path, name: &str, view: &str) -> PathBuf {
+        let source = fixture_directory.join(name);
+        let outputs = source.join("outputs").join("current").join("case");
+        std::fs::create_dir_all(&outputs).unwrap();
+        std::fs::write(outputs.join("run-0.judge-view.jsonl"), view).unwrap();
+        std::fs::write(
+            source.join("runs.jsonl"),
+            format!(
+                "{}\n",
+                json!({"arm": "current", "scenario": "case", "run": 0, "session": null,
+                       "stop": "idle", "turns": 2, "window": 24000.0, "durationMs": 1.0,
+                       "failed": false, "judgeOutcome": "judged", "error": null,
+                       "judgeError": null, "judgeReasks": 0})
+            ),
+        )
+        .unwrap();
+        source
+    }
+
+    /// The user message a judge call carries, as the provider recorded the
+    /// request body: the one message whose content holds the timeline.
+    fn judge_content(asked: &str) -> String {
+        let body: Value = serde_json::from_str(asked).unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.contains("<timeline>"))
+            .expect("a judge call carries its timeline")
+            .to_owned()
+    }
+
+    /// The judge's timeline as the provider recorded it: the view text inside
+    /// the judge call's user message, split back into lines.
+    fn judge_timeline(asked: &str) -> Vec<Value> {
+        let content = judge_content(asked);
+        let view = content
+            .split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags");
+        view.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// A legacy-format view as the renderer wrote it before the roster form
+    /// existed (#2257's predecessor, the merge-base's `judge_view`): the
+    /// fixture reproduces what that renderer emitted for an export whose
+    /// second request on the line repeated the first request's system, tools,
+    /// provider, model and configuration — an inline `{"unchanged": true}`
+    /// object in each repeated field's place, the messages split into
+    /// `addedMessages` and `messageCount`. Re-judging such a saved view
+    /// judges what the fields repeated, under the instructions the judge now
+    /// reads: every marker leaves its request object and is named in the
+    /// object's `unchangedFields` list, so the judge reads the repetition as
+    /// the inheritance it meant instead of the literal object the current
+    /// instructions would call it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_upgrades_a_legacy_view_to_the_roster_form() {
+        let fixture = Fixture::start(
+            "rejudge-legacy",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "config": {"maxTokens": 8},
+        });
+        let marker = json!({"unchanged": true});
+        let second = json!({
+            "providerId": marker,
+            "modelId": marker,
+            "addedMessages": [user("two")],
+            "messageCount": 2,
+            "system": marker,
+            "tools": marker,
+            "config": marker,
+        });
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let view = [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            line(&first),
+            line(&second),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        assert!(
+            view.contains(r#"{"unchanged":true}"#),
+            "the fixture reproduces the legacy inline marker"
+        );
+        let source = rejudge_source(&fixture.directory, "legacy-source", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        assert!(
+            !judge_content(&asked[0]).contains("\"unchanged\":true"),
+            "no legacy marker reaches the judge as data: {}",
+            judge_content(&asked[0])
+        );
+        let lines = judge_timeline(&asked[0]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["system"], "S",
+            "the first request's fields were never markers: {rendered_first}"
+        );
+        let rendered_second = &lines[2]["event"]["data"]["request"];
+        for field in ["providerId", "modelId", "system", "tools", "config"] {
+            assert!(
+                rendered_second.get(field).is_none(),
+                "the legacy marker leaves the second request's {field}: {rendered_second}"
+            );
+            assert!(
+                rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == field)),
+                "the repetition is named in unchangedFields: {rendered_second}"
+            );
+        }
+        assert_eq!(
+            rendered_second["addedMessages"],
+            json!([user("two")]),
+            "the message fold was never a marker and passes through: {rendered_second}"
+        );
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        assert_eq!(
+            records[0]["judgeInstructions"],
+            fingerprint(JUDGE_SYSTEM),
+            "a re-judged record states the instructions it was judged with: {}",
+            records[0]
+        );
+    }
+
+    /// A saved view that fits neither format is refused with the run it came
+    /// from rather than judged under a guessed reading: a view whose header
+    /// carries no `viewFormat` marker but whose objects name an
+    /// `unchangedFields` list is neither the legacy form, which wrote no such
+    /// list, nor the current form, which declares itself — and a header that
+    /// declares a format this tool does not know is not judged under the one
+    /// it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_refuses_a_view_that_fits_neither_format() {
+        let fixture = Fixture::start(
+            "rejudge-neither",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let source = |name: &str, view: &str| {
+            let directory = fixture.directory.join(name);
+            let outputs = directory.join("outputs").join("current").join("case");
+            std::fs::create_dir_all(&outputs).unwrap();
+            std::fs::write(outputs.join("run-0.judge-view.jsonl"), view).unwrap();
+            std::fs::write(
+                directory.join("runs.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"arm": "current", "scenario": "case", "run": 0, "session": null,
+                           "stop": "idle", "turns": 2, "window": 24000.0, "durationMs": 1.0,
+                           "failed": false, "judgeOutcome": "judged", "error": null,
+                           "judgeError": null, "judgeReasks": 0})
+                ),
+            )
+            .unwrap();
+            directory
+        };
+        let rostered = r#"{"kind":"header","export":1}
+{"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":{"modelId":"m","unchangedFields":["system"]}}}}"#;
+        let neither = source("neither", rostered);
+        let mut options = fixture.options(fixture.directory.join("rejudged-neither"));
+        options.rejudge = Some(neither);
+        let error = fixture.rejudge(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("fits neither view format"),
+            "the view that fits neither format is named: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl"),
+            "the refusal names the view it came from: {error}"
+        );
+        let unknown = source(
+            "unknown",
+            r#"{"kind":"header","export":1,"viewFormat":"folded-9"}
+{"kind":"end","branches":1,"events":1}"#,
+        );
+        let mut options = fixture.options(fixture.directory.join("rejudged-unknown"));
+        options.rejudge = Some(unknown);
+        let error = fixture.rejudge(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("unknown judge view format folded-9"),
+            "an unknown format is named, not read as either known one: {error}"
+        );
+        assert!(
+            fixture.judge().is_empty(),
+            "a view that cannot be read is never judged"
+        );
+    }
+
+    /// A current-format view carries the `viewFormat` marker in its header
+    /// line and is judged as written: the folding never wrote a marker-shaped
+    /// object into a field, so a field that literally holds
+    /// `{"unchanged": true}` is data and reaches the judge as data, while a
+    /// folded field's absence and its roster entry pass through unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_judges_a_current_view_as_written() {
+        let fixture = Fixture::start(
+            "rejudge-current",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "config": {"maxTokens": 8},
+            "metadata": {"session": json!({"unchanged": true})},
+        });
+        let second = json!({
+            "modelId": "m",
+            "addedMessages": [user("two")],
+            "messageCount": 2,
+            "unchangedFields": ["providerId", "system", "tools", "config"],
+        });
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let mut header = serde_json::from_str::<serde_json::Map<String, Value>>(
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#,
+        )
+        .unwrap();
+        header.insert("viewFormat".to_owned(), json!(VIEW_FORMAT));
+        let view = [
+            Value::Object(header).to_string(),
+            line(&first),
+            line(&second),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let source = rejudge_source(&fixture.directory, "current-source", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        assert!(
+            judge_content(&asked[0]).contains("\"viewFormat\":\"folded-2\""),
+            "a current view reaches the judge as written, marker included: {}",
+            judge_content(&asked[0])
+        );
+        let lines = judge_timeline(&asked[0]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["metadata"]["session"],
+            json!({"unchanged": true}),
+            "the literal marker-shaped value is judged as the data it is: {rendered_first}"
+        );
+        let rendered_second = &lines[2]["event"]["data"]["request"];
+        assert!(
+            rendered_second.get("system").is_none()
+                && rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == "system")),
+            "the roster form passes through unchanged: {rendered_second}"
+        );
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        assert_eq!(
+            records[0]["judgeInstructions"],
+            fingerprint(JUDGE_SYSTEM),
+            "{}",
+            records[0]
+        );
+    }
+
+    /// A pool refuses verdicts whose instructions it cannot line up: a record
+    /// written before the runner recorded the instructions fingerprint says
+    /// nothing about the instructions its verdicts were judged with, and two
+    /// fingerprints are two instruction texts, so pooling either mixture
+    /// would merge verdicts that do not mean the same thing. Evaluations
+    /// whose records all agree — all fingerprinted alike, or all from before
+    /// the fact existed — still pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pool_refuses_verdicts_of_mixed_or_unknown_instructions() {
+        let fixture = Fixture::start(
+            "pool-instructions",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let run = |arm: &str, instructions: Option<&str>| {
+            let mut record = json!({"arm": arm, "scenario": "case", "run": 0,
+                   "session": null, "stop": "idle", "turns": 2, "window": 24000.0,
+                   "durationMs": 1.0, "failed": false, "judgeOutcome": "judged",
+                   "error": null, "judgeError": null, "judgeReasks": 0,
+                   "probes": [{"id": "ran", "kind": "must_show",
+                               "verdict": "present", "quote": null}]});
+            if let Some(instructions) = instructions {
+                record["judgeInstructions"] = json!(instructions);
+            }
+            record
+        };
+        let source = |name: &str, runs: &[Value]| {
+            let directory = fixture.directory.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            let jsonl: String = runs.iter().map(|record| format!("{record}\n")).collect();
+            std::fs::write(directory.join("runs.jsonl"), &jsonl).unwrap();
+            directory
+        };
+        let legacy = source("legacy", &[run("current", None), run("candidate", None)]);
+        let current = source(
+            "current",
+            &[
+                run("current", Some("aaaaaaaaaaaaaaaa")),
+                run("candidate", Some("aaaaaaaaaaaaaaaa")),
+            ],
+        );
+        // Verdicts of uniformly unrecorded instructions pool with each other.
+        let mut options = fixture.options(fixture.directory.join("legacy-only"));
+        options.pool = vec![legacy.clone()];
+        fixture
+            .pooled(&options)
+            .await
+            .expect("verdicts of uniformly unrecorded instructions pool");
+        // Verdicts of one recorded instruction text pool with each other.
+        let mut options = fixture.options(fixture.directory.join("current-only"));
+        options.pool = vec![current.clone()];
+        fixture
+            .pooled(&options)
+            .await
+            .expect("verdicts of one recorded instruction text pool");
+        // A mixture of recorded and unrecorded is refused: the unrecorded
+        // verdicts' instructions are unknown, not the recorded ones.
+        let mut options = fixture.options(fixture.directory.join("mixed"));
+        options.pool = vec![legacy, current.clone()];
+        let error = fixture.pooled(&options).await.unwrap_err().to_string();
+        assert!(
+            error
+                .contains("mix records that name the instructions their verdicts were judged with"),
+            "{error}"
+        );
+        // Two recorded fingerprints are two instruction texts.
+        let other = source(
+            "other",
+            &[
+                run("current", Some("bbbbbbbbbbbbbbbb")),
+                run("candidate", Some("bbbbbbbbbbbbbbbb")),
+            ],
+        );
+        let mut options = fixture.options(fixture.directory.join("differing"));
+        options.pool = vec![current, other];
+        let error = fixture.pooled(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("recorded different judge instructions"),
+            "{error}"
+        );
+    }
+
     /// A report over saved runs counts the declines their records carry and
     /// says how many records carry none: a record written before the runner
     /// counted them is not read as no declines.
@@ -16968,6 +17589,52 @@ mod tests {
         let text = report(&instrument, &scenarios, &records);
         assert!(
             text.contains("| decline retries | 2 across all runs; not recorded for 1 runs |"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A report states the judge instructions its runs' verdicts were judged
+    /// with: the fingerprint their records carry, and how many records of a
+    /// judged run carry none because they were written before the runner
+    /// recorded the fact — the rows the pool's pairing rule protects.
+    #[test]
+    fn a_pool_report_states_the_judge_instructions_its_verdicts_carry() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-instructions-row-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let runs = [
+            json!({"arm": "current", "scenario": "case", "run": 0, "session": null,
+                   "stop": "idle", "turns": 2, "window": 8000.0, "durationMs": 1.0,
+                   "failed": false, "judgeOutcome": "judged", "error": null,
+                   "judgeError": null, "judgeReasks": 0,
+                   "judgeInstructions": "aaaaaaaaaaaaaaaa",
+                   "probes": [{"id": "ran", "kind": "must_show",
+                               "verdict": "present", "quote": null}]}),
+            json!({"arm": "candidate", "scenario": "case", "run": 0, "session": null,
+                   "stop": "idle", "turns": 2, "window": 8000.0, "durationMs": 1.0,
+                   "failed": false, "judgeOutcome": "judged", "error": null,
+                   "judgeError": null, "judgeReasks": 0,
+                   "probes": [{"id": "ran", "kind": "must_show",
+                               "verdict": "present", "quote": null}]}),
+        ];
+        let jsonl: String = runs.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(directory.join("runs.jsonl"), &jsonl).unwrap();
+        let scenarios = vec![scenario(vec![probe("ran", ProbeKind::MustShow)])];
+        let records = read_pooled_runs(&directory, &scenarios).unwrap();
+        let mut instrument = instrument(model());
+        let measured = instrument.clone();
+        for record in &records {
+            instrument.merge(record, measured.clone());
+        }
+        let text = report(&instrument, &scenarios, &records);
+        assert!(
+            text.contains(
+                "| judge instructions | fingerprint aaaaaaaaaaaaaaaa; not recorded for 1 judged runs |"
+            ),
             "{text}"
         );
         let _ = std::fs::remove_dir_all(&directory);
