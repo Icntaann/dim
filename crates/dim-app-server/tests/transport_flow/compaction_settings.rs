@@ -108,11 +108,11 @@ async fn connect(server: &Server) -> Client {
     client
 }
 
-fn directory(name: &str) -> std::path::PathBuf {
-    let directory = std::path::PathBuf::from("/tmp")
-        .join(format!("dim-{name}-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&directory).unwrap();
-    directory
+fn directory(name: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("dim-{name}-"))
+        .tempdir_in("/tmp")
+        .unwrap()
 }
 
 fn startup(base: &str, window: Value) -> Value {
@@ -240,19 +240,20 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
     tokio::time::timeout(Duration::from_secs(240), async {
         let (mock, address) = provider().await;
         let base = format!("http://{address}/v1");
-        let directory = directory("compaction-settings-transport");
+        let temp = directory("compaction-settings-transport");
+        let directory = temp.path();
         let home = directory.join("home");
         std::fs::create_dir_all(&home).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut server = launch_binary(&directory).await;
+        let mut server = launch_binary(directory).await;
         let mut client = connect(&server).await;
 
         // Turn sizing follows the measured values: a tenth of the room the
         // physical threshold leaves over the fixed request, so the governed
         // session stays physical-safe for the turns it takes the shaped 15%
         // threshold to fill.
-        let plain = create(&mut client, &directory, startup_without_window(&base)).await;
+        let plain = create(&mut client, directory, startup_without_window(&base)).await;
         // A fixed 8k-token turn: the physical threshold of the 512k window is
         // nowhere near, while the shaped 15% window's threshold is crossed
         // after the fixed overhead plus a couple of them.
@@ -281,7 +282,7 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
             (json!(128_000u64), "tokens"),
             (json!("90%"), "percent"),
         ] {
-            let exempt = create(&mut client, &directory, startup(&base, window.clone())).await;
+            let exempt = create(&mut client, directory, startup(&base, window.clone())).await;
             for index in 0..=fired_at + 1 {
                 turn(&mut client, &exempt, &big(index, size)).await;
             }
@@ -295,7 +296,7 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
 
         // Launched explicit-auto, resumed with a 128k window: both adoptions
         // are explicit, so the session never reads the persisted document.
-        let exempt = create(&mut client, &directory, startup(&base, json!("auto"))).await;
+        let exempt = create(&mut client, directory, startup(&base, json!("auto"))).await;
         let mut fed = 0;
         for _ in 0..fired_at.div_ceil(2) {
             fed += 1;
@@ -332,7 +333,8 @@ async fn the_persisted_window_compacts_the_next_turns_and_explicit_windows_exemp
 async fn the_model_config_profile_compacts_on_the_persisted_window() {
     tokio::time::timeout(Duration::from_secs(240), async {
         let (mock, address) = provider().await;
-        let directory = directory("compaction-settings-configured");
+        let temp = directory("compaction-settings-configured");
+        let directory = temp.path();
         let models_path = directory.join("models.json");
         std::fs::write(
             &models_path,
@@ -356,8 +358,8 @@ async fn the_model_config_profile_compacts_on_the_persisted_window() {
                 "--model-config",
                 models_path.to_str().unwrap(),
             ])
-            .env("HOME", &directory)
-            .current_dir(&directory)
+            .env("HOME", directory)
+            .current_dir(directory)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)

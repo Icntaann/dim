@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 55;
+pub const FORMAT: u32 = 56;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 55))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 56))",
     ),
     (
         "settings_documents",
@@ -301,6 +301,10 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
         "session_catalog_with_preview",
         "CREATE INDEX session_catalog_with_preview ON session_catalog(updated_at_ms DESC, session_id) WHERE preview IS NOT NULL",
     ),
+    (
+        "session_catalog_by_workspace",
+        "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
+    ),
 ];
 /// The text of a table before v27 adds a column to it; `schema_of` uses it
 /// to recognize a store older than v27.
@@ -365,7 +369,7 @@ const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd T
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 41] = [
+const UPGRADES: [(u32, &[&str]); 42] = [
     (
         13,
         &[
@@ -536,6 +540,9 @@ const UPGRADES: [(u32, &[&str]); 41] = [
     // because the source cannot be recovered, and the index covers the rows
     // that recorded one.
     (54, &["session_worktrees_origins"]),
+    // #2245: the workspace aggregate reads one workspace's catalog rows at a
+    // time; the index only, no row is rewritten.
+    (55, &["session_catalog_by_workspace"]),
 ];
 
 fn format_table(version: u32) -> String {

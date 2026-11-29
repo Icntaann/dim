@@ -1150,6 +1150,77 @@ Compaction window: compaction window must be "auto", a positive percentage of at
 Enter save the saved preference · Esc cancel
 ```
 
+## Settings documents
+
+The declared Settings documents hold the operator's server-shared configuration: the execution
+switches, the compaction window, the prompt and prompt-suggestion overrides, the provider
+preferences and the workflow, goal, model-log, web and session-title documents (#2235). Every
+document lives in the daemon's settings store in the user scope and applies to every client of
+the daemon; this surface manages no files. The user's client-local preferences in
+`<home>/config.json` — the terminal mode, the language, the update channel — stay outside it:
+they govern this machine's clients only and have no schema, revision or store, so they keep
+their own `/settings` rows and `dimcode default-terminal-mode` command. The documents are not a
+management area either: the command speaks only the settings service's `settings.sources`,
+`settings.read` and `settings.update`, the interface the service declares for exactly this
+discovery and revision-checked writing, and every document's owner keeps its validation.
+
+`dimcode settings` is the documents' line-command surface:
+
+- `dimcode settings` or `dimcode settings list` lists every source the daemon declares through
+  `settings.sources`, one `SOURCE STATE` line each in the reply's order, where STATE is `custom`
+  when the stored document diverges from the default document the source's schema makes and
+  `at defaults` otherwise.
+- `dimcode settings get SOURCE` prints the stored document as the server reports it, with the
+  schema defaults already filled.
+- `dimcode settings edit SOURCE` opens the document pretty-printed in `$VISUAL` or `$EDITOR`
+  (falling back to `vi` or `notepad`) and writes what the editor leaves.
+- `dimcode settings set SOURCE PATH` writes the document from `PATH`, or from standard input
+  for `-`.
+- `dimcode settings reset SOURCE` writes back the default document the source's schema makes.
+
+A write is always the whole document as a compare-and-swap: the revision read with the document
+passes as `expectedRevision`, so a concurrent change is a conflict the command reports and never
+silently overwrites. `edit` reads the document and its revision before the editor opens, and the
+update passes that same revision, so what another client writes while the editor runs is a
+conflict; `set` reads the revision after the input is read, and `reset` immediately before
+`settings.update`. Every validation is the server's: the command sends the document as given,
+and a refused write reports the server's refusal. A document that already says what is stored
+writes nothing and answers `No change.`; the comparison fills the input's missing members with
+their schema defaults — the same rule the server's own fill applies — so writing back a document
+that only omits defaults is no change. A reset whose document already is the defaults answers
+`<source>: already at defaults` and writes nothing.
+
+`edit` needs a terminal on both standard input and output; without one the command is refused
+before anything is read, and `set` is the scripting answer. Whatever the user typed survives a
+refusal: a draft of the edit, or of `set`'s standard input, is kept in a file the error names,
+while a file input needs no copy. A draft of a successful write is removed. For `set`'s
+standard input the draft is the first thing the input meets: the source is checked locally and
+in `settings.sources` before the draft opens, the draft opens under the private `<home>/edit`
+with a name the command makes before a byte is read, and the bytes land in it as piped before
+any decoding. A refusal before that point — the malformed source, the undeclared source or a
+draft that cannot be created — reads no input at all; everything after it — input that is not
+UTF-8 or JSON, `settings.read` failing, the write's refusal or conflict — reports the file the
+input is in, byte for byte.
+
+The dead file of a first import: a native user-scope import reads `<home>/<source>.json` once
+and never syncs the file again ([settings
+service](appserver/settings-service.md)), so after the import the file says nothing the store
+does not. `settings.sources` does not expose the registered file name, so a command that reads a
+document warns on standard error exactly when three facts all hold: the client serves the local
+daemon rather than a sharing endpoint, the read revision is a native one (`native:user/...`) and
+a file of the conventional name `<home>/<source>.json` — the one every built-in source registers
+— exists. With any of the three missing, the file is either live or not this machine's, and the
+command stays quiet.
+
+A daemon that does not serve `settings.sources`, `settings.read` and `settings.update` refuses
+every settings command before any input is read or any editor opens: `This daemon does not
+provide settings management`. `edit`, `set` and `reset` look the source up in `settings.sources`
+before touching the stored document, because the write needs the source's schema: an undeclared
+source is `unknown settings source: SOURCE`, and a malformed one — anything but lowercase
+letters, digits, `-` and `_`, the namespace rule the store applies — is `invalid settings
+source: SOURCE` before the lookup. `get` instead calls `settings.read` directly, and
+the service answers its own `settings_unknown_source`.
+
 ## Management surfaces
 
 A management area is one owner's management methods. The App Server serves each area through its

@@ -106,6 +106,7 @@ pub enum Call {
     AttentionList(AttentionList),
     Catalog(Catalog),
     CatalogCancel(CatalogCancel),
+    WorkspaceSummaries(WorkspaceSummaries),
     Attach(Attach),
     Detach(SessionId),
     Submit(Submit),
@@ -766,6 +767,34 @@ pub struct CatalogResult {
 pub struct CatalogCancel {
     pub request_id: RequestId,
 }
+/// `session.workspace.summaries`: the workspace aggregate a project list
+/// reads (session catalog §3.7).
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkspaceSummaries {
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cwds: Option<Workspaces>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub limit: Option<usize>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub cursor: Option<String>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummariesResult {
+    pub workspaces: Vec<WorkspaceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSummary {
+    pub cwd: String,
+    pub session_count: u64,
+    pub non_acp_session_count: u64,
+    pub created_at: u64,
+    pub latest_updated_at: u64,
+}
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionId {
@@ -940,7 +969,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 45] = [
+const BUILTIN_METHODS: [&str; 46] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -963,6 +992,7 @@ const BUILTIN_METHODS: [&str; 45] = [
     "session.attention.list",
     "session.catalog",
     "session.catalog.cancel",
+    "session.workspace.summaries",
     "session.attach",
     "session.detach",
     "session.submit",
@@ -1053,6 +1083,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             }
             "session.catalog" => Call::Catalog(params(raw_params)?),
             "session.catalog.cancel" => Call::CatalogCancel(params(raw_params)?),
+            "session.workspace.summaries" => Call::WorkspaceSummaries(params(raw_params)?),
             "session.attach" => Call::Attach(params(raw_params)?),
             "session.detach" => Call::Detach(params(raw_params)?),
             "session.submit" => Call::Submit(params(raw_params)?),
@@ -1588,6 +1619,7 @@ pub enum Reply {
     Summaries(Vec<SessionSummary>),
     ActiveSessions(Vec<ActiveSession>),
     Catalog(CatalogResult),
+    WorkspaceSummaries(WorkspaceSummariesResult),
     Attention(AttentionPage),
     Submit(SubmitResult),
     InputLookup(InputLookupResult),

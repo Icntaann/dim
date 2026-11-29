@@ -10750,6 +10750,7 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
         native
             .execute_batch(
                 "PRAGMA foreign_keys=OFF;
+                 DROP INDEX session_catalog_by_workspace;
                  DROP TABLE provider_model_state; DROP TABLE provider_name_keys;
                  DROP TABLE provider_names;
                  DROP TABLE provider_bases;

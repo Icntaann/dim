@@ -1499,6 +1499,38 @@ impl AgentIndex {
         Ok(page)
     }
 
+    /// The workspace aggregate (session catalog §3.7): the process's stored
+    /// catalog rows grouped by workspace, with the closed Sessions this
+    /// process holds left out, as the catalog read leaves them out.
+    pub(crate) async fn session_workspace_summaries(
+        &self,
+        request: crate::protocol::WorkspaceSummaries,
+        version: u32,
+        cancel: CancellationToken,
+    ) -> dim_agent_runtime::Result<crate::protocol::WorkspaceSummariesResult> {
+        let store = self.session_store.as_ref().ok_or_else(|| {
+            AgentError::InvalidInput("a workspace aggregate needs the native store".into())
+        })?;
+        let hosts = self
+            .hosts()
+            .into_iter()
+            .map(|host| host.agent_id.clone())
+            .collect();
+        let closed: Vec<String> = self
+            .directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .iter()
+            .filter(|(_, slot)| slot.closed.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        store
+            .workspace_summaries(request, version, hosts, closed, cancel)
+            .await
+    }
+
     /// The directory record of one Session whose lease the caller holds, with
     /// the fields a session summary carries. It reads this Session's title
     /// row and no other Session or history; the caller fills

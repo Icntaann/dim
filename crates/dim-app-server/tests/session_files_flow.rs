@@ -751,9 +751,10 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
     connection
         .execute_batch(
             // The store was written at the current format; a v49 copy predates
-            // the v55 recorded worktree source, so the column and its index
-            // come out before the format gate classifies it.
-            "DROP INDEX session_worktrees_origins;
+            // the v55 recorded worktree source and the v56 workspace index, so
+            // both come out before the format gate classifies it.
+            "DROP INDEX session_catalog_by_workspace;
+             DROP INDEX session_worktrees_origins;
              CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
              DROP TABLE session_worktrees;
              CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root));

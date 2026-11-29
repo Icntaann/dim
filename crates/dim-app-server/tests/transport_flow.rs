@@ -106,6 +106,9 @@ mod collaboration;
 #[path = "transport_flow/catalog.rs"]
 mod catalog;
 
+#[path = "transport_flow/workspace_summaries.rs"]
+mod workspace_summaries;
+
 #[path = "transport_flow/branch_context.rs"]
 mod branch_context;
 #[path = "transport_flow/configured_auxiliary.rs"]

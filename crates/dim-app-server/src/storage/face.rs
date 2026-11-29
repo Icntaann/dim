@@ -44,6 +44,17 @@ impl Store {
         self.0
             .catalog(request, agent, version, hosts, closed, cancel)
     }
+    pub fn workspace_summaries(
+        &self,
+        request: crate::protocol::WorkspaceSummaries,
+        version: u32,
+        hosts: Vec<String>,
+        closed: Vec<String>,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = Result<crate::protocol::WorkspaceSummariesResult>> {
+        self.0
+            .workspace_summaries(request, version, hosts, closed, cancel)
+    }
     pub fn add_grant(
         &self,
         session_id: &str,

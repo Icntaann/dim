@@ -40,6 +40,7 @@ mod sanitize;
 mod session;
 mod session_command;
 mod session_host;
+mod settings_command;
 mod sharing;
 mod ui;
 mod update;
@@ -1207,6 +1208,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         }
         Action::Prompt(command) => {
             prompt_command::run(&mut client, &options, command.clone()).await
+        }
+        Action::Settings(command) => {
+            settings_command::run(&mut client, &options, command.clone()).await
         }
         Action::ManagementEdit { area, id } => {
             management_command::edit(&mut client, &options, area.clone(), id.clone()).await
