@@ -8539,3 +8539,54 @@ fn tui_groups_a_tag_split_across_history_pages() {
     terminal.wait();
     daemon.join().unwrap();
 }
+
+/// A delta that opens with `<thinking>` after literal text already arrived
+/// is still answer text: the transcript keeps the bytes before it, prints
+/// the tag like any other byte, and nothing groups.
+#[test]
+fn tui_keeps_the_text_before_a_tag_starting_delta_verbatim() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.2 = true;
+        let hello = wire.read("hello");
+        wire.reply(&hello, json!({"instanceId":"server","serverVersion":env!("CARGO_PKG_VERSION"),"protocolVersion":4,"daemonProfile":{"kind":"product"},"features":["session.create","session.history","session.history.latestTurn","session.input.pending.blockPresence","session.methods"]}));
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[
+                {"id":"t1","sequence":8,"create_at":1,"type":"turn","name":"start",
+                 "data":{"turn_id":"t1"}},
+                {"id":"r1","sequence":9,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","delta":"The reply opens with ","turn_id":"t1"}},
+                {"id":"r1b","sequence":10,"create_at":1,"type":"step","name":"text",
+                 "data":{"request_id":"r1","delta":"<thinking>quoted</thinking> as an example","turn_id":"t1"}},
+                {"id":"r1-end","sequence":11,"create_at":1,"type":"step","name":"model-output-end",
+                 "data":{"request_id":"r1","turn_id":"t1","status":"completed","finish_reason":"end_turn"}},
+                {"id":"t1-end","sequence":12,"create_at":1,"type":"turn","name":"end",
+                 "data":{"turn_id":"t1","status":"completed","reason":"done"}}],
+                "through":12,"nextAfter":12,"done":true}),
+        );
+        wire.no_context();
+        wire.hold();
+    });
+    let mut command = home.command();
+    command.args(["--resume", "session"]);
+    let mut terminal = Terminal::launch_tui(command);
+    terminal.until("as an example");
+    terminal.until_anywhere("The reply opens with");
+    assert!(
+        terminal.transcript.contains("<thinking>quoted"),
+        "the delta's tag prints like any other byte:\n{}",
+        terminal.transcript
+    );
+    assert!(
+        !terminal.transcript.contains("Thought"),
+        "nothing groups:\n{}",
+        terminal.transcript
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}

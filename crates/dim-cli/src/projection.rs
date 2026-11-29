@@ -590,6 +590,7 @@ impl Projection {
                     self.close_thinking(&data.request_id, event.create_at);
                 }
                 let row_id = format!("assistant-{}", data.request_id);
+                let mut fresh = false;
                 let index = match self.assistant_rows.get(&data.request_id) {
                     Some(index) => *index,
                     None => {
@@ -597,6 +598,7 @@ impl Projection {
                             self.push(row_id.clone(), RowKind::StreamingAssistant, String::new());
                         self.row(index).streaming = true;
                         self.assistant_rows.insert(data.request_id.clone(), index);
+                        fresh = true;
                         index
                     }
                 };
@@ -610,7 +612,11 @@ impl Projection {
                             state.scan = scan(&state.raw, false);
                         }
                     }
-                } else {
+                } else if fresh {
+                    // A scan reads the reply's own beginning: the delta that
+                    // opens the row. A row that already carries text is past
+                    // that decision, so a later delta appends as the literal
+                    // text it is, whatever it opens with.
                     let scan = scan(&data.delta, false);
                     if scan.state != ScanState::Literal {
                         self.scan_rows.insert(
@@ -3392,6 +3398,153 @@ mod tests {
         let rows = newer.snapshot().rows;
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0].text, "plain <thinking>inside</thinking> rest");
+    }
+
+    /// A delta that opens with a tag, with part of one, or with a lone
+    /// `<` after literal text already arrived is still answer text: the
+    /// scan's start decision reads the reply's own beginning, never a
+    /// delta's. The earlier bytes stay on the row, nothing groups.
+    #[test]
+    fn a_delta_starting_with_a_tag_never_reopens_the_scan() {
+        for prefix in ["<thinking>", "<thin", "<"] {
+            let tail = match prefix {
+                "<thinking>" => "quoted</thinking> as an example",
+                "<thin" => "king>quoted</thinking> as an example",
+                _ => "thinking>quoted</thinking> as an example",
+            };
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[
+                    step_with_id(2, "text-1", "text", "The reply opens with "),
+                    step_with_id(3, "text-1", "text", prefix),
+                    step_with_id(4, "text-1", "text", tail),
+                    output_end(5),
+                ],
+            );
+            let rows = projection.snapshot().rows;
+            assert_eq!(rows.len(), 1, "{prefix}: {rows:?}");
+            assert_eq!(
+                rows[0].kind,
+                RowKind::AssistantMessage,
+                "{prefix}: {rows:?}"
+            );
+            assert_eq!(
+                rows[0].text, "The reply opens with <thinking>quoted</thinking> as an example",
+                "{prefix}: {rows:?}"
+            );
+        }
+    }
+
+    /// The scan's start decision belongs to the reply's first bytes, so the
+    /// delta boundaries the bytes arrive in can never change the projected
+    /// rows: every byte-boundary split of a few fixed replies, and a few
+    /// three-way splits of each, projects exactly the rows the reply in one
+    /// piece does. The replies are plain ASCII, so every byte boundary is a
+    /// valid split point.
+    #[test]
+    fn delta_boundaries_never_change_the_projected_rows() {
+        let replies = [
+            "<thinking>\nINNER\n</thinking>\n\nFINAL",
+            "<thinking>\nNEVER-CLOSED",
+            "<thin\nSTILL-TEXT",
+            "The reply opens with <thinking>quoted</thinking> as an example",
+            "\n  <thinking>w</thinking>a",
+        ];
+        for reply in replies {
+            let mut whole = Projection::default();
+            apply(
+                &mut whole,
+                &[step_with_id(2, "text-1", "text", reply), output_end(3)],
+            );
+            let expected: Vec<(RowKind, String)> = whole
+                .snapshot()
+                .rows
+                .iter()
+                .map(|row| (row.kind, row.text.clone()))
+                .collect();
+            for at in 0..reply.len() {
+                let mut split = Projection::default();
+                apply(
+                    &mut split,
+                    &[
+                        step_with_id(2, "text-1", "text", &reply[..at]),
+                        step_with_id(3, "text-1", "text", &reply[at..]),
+                        output_end(4),
+                    ],
+                );
+                let rows: Vec<(RowKind, String)> = split
+                    .snapshot()
+                    .rows
+                    .iter()
+                    .map(|row| (row.kind, row.text.clone()))
+                    .collect();
+                assert_eq!(rows, expected, "{reply:?} split at byte {at}");
+            }
+            for first in [1, reply.len() / 3, reply.len() / 2] {
+                for second in [reply.len() / 2 + 1, reply.len() * 2 / 3, reply.len() - 1] {
+                    if first >= second {
+                        continue;
+                    }
+                    let mut split = Projection::default();
+                    apply(
+                        &mut split,
+                        &[
+                            step_with_id(2, "text-1", "text", &reply[..first]),
+                            step_with_id(3, "text-1", "text", &reply[first..second]),
+                            step_with_id(4, "text-1", "text", &reply[second..]),
+                            output_end(5),
+                        ],
+                    );
+                    let rows: Vec<(RowKind, String)> = split
+                        .snapshot()
+                        .rows
+                        .iter()
+                        .map(|row| (row.kind, row.text.clone()))
+                        .collect();
+                    assert_eq!(
+                        rows, expected,
+                        "{reply:?} split at bytes {first} and {second}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A page join that lands in the middle of a tag scans the joined text
+    /// as one, and the literal bytes the newer page already carried survive
+    /// the join: the open token's first half sits in the earlier page, and
+    /// the deltas that complete it arrive beside more literal text.
+    #[test]
+    fn a_mid_tag_page_join_keeps_the_literal_text_whole() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(5, "text-1", "text", "king>first</thinking> "),
+                step_with_id(6, "text-1", "text", "The reply opens with "),
+                step_with_id(
+                    7,
+                    "text-1",
+                    "text",
+                    "<thinking>quoted</thinking> as an example",
+                ),
+                output_end(8),
+            ],
+        );
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[step_with_id(2, "text-1", "text", "Lead <thin")],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            rows[0].text,
+            "Lead <thinking>first</thinking> The reply opens with <thinking>quoted</thinking> as an example",
+            "{rows:?}"
+        );
     }
 
     /// A raw-block input, as a line's notice or a message arrives.
