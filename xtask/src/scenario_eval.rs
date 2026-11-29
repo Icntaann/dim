@@ -16084,18 +16084,16 @@ mod tests {
                             request.insert(name.to_owned(), value.clone());
                             copied_any = true;
                         }
-                    } else if name == "system" || name == "tools" {
-                        if let Some(value) = nearest.as_ref().and_then(|line| line.get(name)) {
-                            request.insert(name.to_owned(), value.clone());
-                            copied_any = true;
-                        }
+                    } else if (name == "system" || name == "tools")
+                        && let Some(value) = nearest.as_ref().and_then(|line| line.get(name))
+                    {
+                        request.insert(name.to_owned(), value.clone());
+                        copied_any = true;
                     }
                 }
             }
-            if !copied_any {
-                if let Some(roster) = object.get("unchangedFields") {
-                    request.insert("unchangedFields".to_owned(), roster.clone());
-                }
+            if !copied_any && let Some(roster) = object.get("unchangedFields") {
+                request.insert("unchangedFields".to_owned(), roster.clone());
             }
             let request = Value::Object(request);
             nearest = Some(request.clone());
@@ -16378,7 +16376,13 @@ mod tests {
             "this judge view fits neither view format; re-run the evaluation or re-judge it with \
              the tool that wrote it"
                 .replace('\n', " ");
-        let cases: Vec<(&str, Vec<(&str, &str, &str, Value)>, usize, String)> = vec![
+        type Case = (
+            &'static str,
+            Vec<(&'static str, &'static str, &'static str, Value)>,
+            usize,
+            String,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "the roster key folds away and the repetitions lose their list",
                 vec![
