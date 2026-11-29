@@ -282,14 +282,21 @@
 //! every saved run is judged again. The judge reads one representation
 //! whichever era wrote the view: a view written before the header's
 //! `viewFormat` marker existed — every repetition an inline
-//! `{"unchanged": true}` object — is upgraded into the roster form as it is
-//! read, and a view that fits neither format is refused with the run it came
-//! from rather than judged under a guessed reading. Every re-judged record
-//! names the fingerprint of the instructions its verdicts were judged with,
-//! and `--pool` refuses to merge verdicts whose instructions do not line up:
-//! two recorded fingerprints are two instruction texts, and a record written
-//! before the runner recorded them says nothing about its verdicts' — pool
-//! evaluations judged with one instruction text, or report them separately.
+//! `{"unchanged": true}` object inside a request object — is upgraded into
+//! the roster form as it is read, while a marker-shaped value anywhere
+//! else — another event's payload, a branch's first request, or a field
+//! that first appears with this value — is data the writer meant literally,
+//! because the writer wrote a marker only inside a request object, only
+//! where the same branch's previous request carried the field. A view that
+//! fits neither format is refused with the view file and line rather than
+//! judged under a guessed reading. A re-judged record that
+//! was judged names the fingerprint of the instructions its verdicts were
+//! judged with, and `--pool` refuses to merge verdicts whose instructions
+//! do not line up, naming the runs that disagree: two recorded fingerprints
+//! are two instruction texts, and a record written before the runner
+//! recorded the fact cannot say which instructions judged its verdicts —
+//! pool evaluations judged with one instruction text, or report them
+//! separately.
 //!
 //! Several finished evaluations are reported together under the same rule and
 //! format, with no model turn and no judge call, one `--pool` per source — a
@@ -1153,29 +1160,47 @@ fn one_text_set<'a>(
 /// no verdicts and bind nothing.
 fn one_instruction_set(records: &[RunRecord], flag: &str) -> Result<()> {
     let mut recorded: Option<&str> = None;
-    let mut unrecorded = false;
+    let mut recorded_runs: Vec<String> = Vec::new();
+    let mut other_runs: Vec<String> = Vec::new();
+    let mut unrecorded_runs: Vec<String> = Vec::new();
+    let name =
+        |record: &RunRecord| format!("{}/{}/run-{}", record.arm, record.scenario, record.run);
     for record in records.iter().filter(|record| record.judged()) {
         match record.judge_instructions.as_deref() {
             Some(instructions) => {
-                if recorded.is_some_and(|recorded| recorded != instructions) {
-                    return Err(format!(
-                        "{flag}: the runs recorded different judge instructions; verdicts judged \
-                         under different instructions do not compare, so pool evaluations that \
-                         were judged with one instruction text or report them separately"
-                    )
-                    .into());
+                if let Some(first) = recorded
+                    && first != instructions
+                {
+                    other_runs.push(name(record));
+                    continue;
                 }
-                recorded.get_or_insert(instructions);
+                if recorded.is_none() {
+                    recorded = Some(instructions);
+                }
+                recorded_runs.push(name(record));
             }
-            None => unrecorded = true,
+            None => unrecorded_runs.push(name(record)),
         }
     }
-    if unrecorded && recorded.is_some() {
+    if !other_runs.is_empty() {
+        return Err(format!(
+            "{flag}: the runs recorded different judge instructions — {} judged with one \
+             fingerprint, {} with another; verdicts judged under different instructions do not \
+             compare, so pool evaluations that were judged with one instruction text or report \
+             them separately",
+            recorded_runs.join(", "),
+            other_runs.join(", ")
+        )
+        .into());
+    }
+    if !unrecorded_runs.is_empty() && recorded.is_some() {
         return Err(format!(
             "{flag}: the runs mix records that name the instructions their verdicts were judged \
-             with and records written before the runner recorded them; the unrecorded verdicts' \
-             instructions are unknown, not the recorded ones, so report the runs that name \
-             their instructions and the older runs separately"
+             with and records written before the runner recorded them — {} recorded, {} \
+             unrecorded; the unrecorded verdicts' instructions are unknown, not the recorded \
+             ones, so report the runs that name their instructions and the older runs separately",
+            recorded_runs.join(", "),
+            unrecorded_runs.join(", ")
         )
         .into());
     }
@@ -1314,95 +1339,113 @@ async fn rejudge_with(
     Ok((records, model, judge.clone(), limits))
 }
 
-/// One legacy view object's inline markers upgraded to the roster form:
-/// every field whose value is exactly the legacy `{"unchanged": true}`
-/// object leaves the object and is named in its `unchangedFields` list, so
-/// the judge reads the repetition under one representation whichever era
-/// wrote the view. `skip` names the fields a marker never carried: a
-/// request's messages were folded as `addedMessages`/`messageCount`
-/// instead. A field that literally holds the marker's shape is
-/// indistinguishable from a repetition in the legacy format — the ambiguity
-/// the roster form ended — and reads as the repetition the writer meant.
-fn upgrade_legacy_object(
+/// One legacy view request's inline markers upgraded to the roster form:
+/// a field whose value is exactly the legacy `{"unchanged": true}` object
+/// leaves the object and is named in its `unchangedFields` list when the
+/// legacy renderer could have written the marker — the repetition is the
+/// writer's meaning under the legacy semantics — so the judge reads one
+/// representation whichever era wrote the view. The renderer wrote a marker
+/// only inside a request object, only for a field the line's previous
+/// request carried, and never for `messages`, `addedMessages` or
+/// `messageCount`, which it folded or wrote itself; a marker-shaped value
+/// anywhere else — another event's payload, one of those fields, or a
+/// request field with no possible same-branch source — is literal data and
+/// passes through unchanged, because it is the only reading the writer's
+/// rules allow. `previous` is the keys of the line's previous request as
+/// the view carried it, keyed by the branch alone: a branch's conversion
+/// never borrows another branch's request, parent or not. A field the
+/// legacy renderer never dropped stays present in the rendered form, so a
+/// field absent there was absent in the raw request.
+fn legacy_request_upgraded(
     object: &serde_json::Map<String, Value>,
-    skip: &[&str],
-) -> (serde_json::Map<String, Value>, Vec<String>) {
+    previous: Option<&std::collections::BTreeSet<String>>,
+    number: usize,
+    path: &Path,
+) -> Result<serde_json::Map<String, Value>> {
+    if object.contains_key("unchangedFields") {
+        return Err(format!(
+            "{}: line {number}: this judge view fits neither view format; re-run the evaluation or \
+             re-judge it with the tool that wrote it",
+            path.display()
+        )
+        .into());
+    }
     let marker = json!({"unchanged": true});
     let mut upgraded = serde_json::Map::new();
     let mut folded: Vec<String> = Vec::new();
     for (field, value) in object {
-        if *value == marker && !skip.contains(&field.as_str()) {
+        if *value == marker
+            && !["messages", "addedMessages", "messageCount"].contains(&field.as_str())
+            && previous.is_some_and(|keys| keys.contains(field))
+        {
             folded.push(field.clone());
         } else {
             upgraded.insert(field.clone(), value.clone());
         }
     }
-    (upgraded, folded)
-}
-
-/// One legacy view object as the re-judge hands it on: a roster entry in a
-/// format that never wrote one is refused, and every inline marker leaves
-/// the object for its `unchangedFields` list.
-fn legacy_upgraded(
-    object: &serde_json::Map<String, Value>,
-    skip: &[&str],
-    path: &Path,
-) -> Result<serde_json::Map<String, Value>> {
-    if object.contains_key("unchangedFields") {
-        return Err(format!(
-            "{}: this judge view fits neither view format; re-run the evaluation or re-judge it \
-             with the tool that wrote it",
-            path.display()
-        )
-        .into());
-    }
-    let (mut object, folded) = upgrade_legacy_object(object, skip);
     if !folded.is_empty() {
-        object.insert("unchangedFields".to_owned(), json!(folded));
+        upgraded.insert("unchangedFields".to_owned(), json!(folded));
     }
-    Ok(object)
+    Ok(upgraded)
 }
 
 /// The view one saved run is re-judged with: a current-format view as it
 /// stands, and a legacy view — written before the `viewFormat` marker
-/// existed, with every repetition an inline `{"unchanged": true}` object —
-/// upgraded line by line into the roster form the judge's instructions
-/// explain. A view that fits neither format is refused: a roster entry in a
-/// view that never declared the marker cannot come from either renderer,
-/// and judging it under a guessed reading would report verdicts for the
-/// guess. Lines that are not JSON pass through as they stand, as the judge
-/// always read them.
+/// existed, with every repetition inside a request object an inline
+/// `{"unchanged": true}` object — upgraded line by line into the roster
+/// form the judge's instructions explain. The legacy renderer folded
+/// nothing outside request objects, so a marker-shaped value in any other
+/// payload is data and passes through unchanged. A view that fits neither
+/// format is refused: a roster entry in a request of a view that never
+/// declared the marker, or a header carrying the key without a format name,
+/// cannot come from either renderer faithfully, and judging it under a
+/// guessed reading would report verdicts for the guess. Lines that are not
+/// JSON pass through as they stand, as the judge always read them.
 fn view_to_judge(view: &str, path: &Path) -> Result<String> {
     let mut upgraded = String::new();
-    for raw in view.lines() {
+    let mut previous: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for (index, raw) in view.lines().enumerate() {
+        let number = index + 1;
         let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
             upgraded.push_str(raw);
             upgraded.push('\n');
             continue;
         };
         if line["kind"] == "header" {
-            match line.get("viewFormat").and_then(Value::as_str) {
-                Some(VIEW_FORMAT) => return Ok(view.to_owned()),
+            match line.get("viewFormat") {
+                None => {}
                 Some(format) => {
+                    let Some(format) = format.as_str() else {
+                        return Err(format!(
+                            "{}: line {number}: the header's viewFormat is not a format name; \
+                             neither renderer writes one, so this judge view fits neither view \
+                             format; re-run the evaluation or re-judge it with the tool that \
+                             wrote it",
+                            path.display()
+                        )
+                        .into());
+                    };
+                    if format == VIEW_FORMAT {
+                        return Ok(view.to_owned());
+                    }
                     return Err(format!(
-                        "{}: unknown judge view format {format}; re-run the evaluation with this \
-                         tool or re-judge it with the one that wrote it",
+                        "{}: line {number}: unknown judge view format {format}; re-run the \
+                         evaluation with this tool or re-judge it with the one that wrote it",
                         path.display()
                     )
                     .into());
                 }
-                None => {}
             }
         } else if line["event"]["data"]["request"].is_object() {
-            let object = legacy_upgraded(
-                line["event"]["data"]["request"].as_object().unwrap(),
-                &["messages", "addedMessages"],
-                path,
-            )?;
+            let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+            let object = line["event"]["data"]["request"].as_object().unwrap();
+            let keys = object
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            let object = legacy_request_upgraded(object, previous.get(&branch), number, path)?;
+            previous.insert(branch, keys);
             line["event"]["data"]["request"] = Value::Object(object);
-        } else if line["event"]["data"].is_object() {
-            let object = legacy_upgraded(line["event"]["data"].as_object().unwrap(), &[], path)?;
-            line["event"]["data"] = Value::Object(object);
         }
         upgraded.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
         upgraded.push('\n');
@@ -15662,6 +15705,29 @@ mod tests {
         }
     }
 
+    /// Every view the renderer writes declares its format in the header
+    /// line: without the declaration a re-judge cannot tell the view from a
+    /// legacy one and upgrades the literal data of marker-shaped fields as
+    /// though they were repetitions, so the declaration is the one thing
+    /// that keeps the new format's fields literal.
+    #[test]
+    fn the_judge_view_declares_its_format_in_the_header() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            r#"{"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":{"modelId":"m"}}}}"#
+                .to_owned(),
+            r#"{"kind":"end","branches":1,"events":1}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let header: Value = serde_json::from_str(view.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            header["viewFormat"],
+            json!(VIEW_FORMAT),
+            "the header declares the format the renderer writes: {header}"
+        );
+    }
+
     /// A field that literally holds the unchanged marker's shape is data, not
     /// a reference (issue #2257): the folding never writes a marker into a
     /// field's place, so every value the view gives is the event's own, and
@@ -17348,10 +17414,32 @@ mod tests {
         )
         .await;
         let user = |content: &str| json!({"role": "user", "content": content});
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let header =
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned();
+        let end = r#"{"kind":"end","branches":1,"events":2}"#.to_owned();
+        // The export this legacy view was rendered from — two `model/call`
+        // lines on `main` between the header and end lines above, the first
+        // request `{"providerId":"p","modelId":"m","messages":[{"role":"user","content":"one"}],"system":"S","tools":[{"name":"read"}],"config":{"maxTokens":8}}`
+        // and the second the same with a second user message `two` appended
+        // — renders byte for byte into the fixture below under the
+        // merge-base renderer's unmodified logic, including the first
+        // request's `messageCount`, which the renderer writes for every
+        // message-carrying request, and the trailing newline every line
+        // carries.
         let first = json!({
             "providerId": "p",
             "modelId": "m",
             "messages": [user("one")],
+            "messageCount": 1,
             "system": "S",
             "tools": [{"name": "read"}],
             "config": {"maxTokens": 8},
@@ -17366,25 +17454,15 @@ mod tests {
             "tools": marker,
             "config": marker,
         });
-        let line = |request: &Value| {
-            json!({
-                "kind": "event",
-                "branch_id": "main",
-                "event": {"type": "model", "name": "call", "data": {"request": request}},
-            })
-            .to_string()
-        };
-        let view = [
-            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
-                .to_owned(),
-            line(&first),
-            line(&second),
-            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
-        ]
-        .join("\n");
+        let view = [header, line(&first), line(&second), end].join("\n");
+        let view = format!("{view}\n");
         assert!(
             view.contains(r#"{"unchanged":true}"#),
             "the fixture reproduces the legacy inline marker"
+        );
+        assert!(
+            view.ends_with('\n'),
+            "the legacy renderer ends every line, the end line included"
         );
         let source = rejudge_source(&fixture.directory, "legacy-source", &view);
         let out = fixture.directory.join("rejudged");
@@ -17422,6 +17500,14 @@ mod tests {
             json!([user("two")]),
             "the message fold was never a marker and passes through: {rendered_second}"
         );
+        assert_eq!(
+            rendered_first["messageCount"], 1,
+            "the first request's count is the renderer's own literal: {rendered_first}"
+        );
+        assert_eq!(
+            rendered_second["messageCount"], 2,
+            "the second request's count is the renderer's own literal: {rendered_second}"
+        );
         let records = fixture.records(&out);
         assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
         assert_eq!(
@@ -17430,6 +17516,117 @@ mod tests {
             "a re-judged record states the instructions it was judged with: {}",
             records[0]
         );
+    }
+
+    /// A legacy view's marker-shaped values outside the legacy folding scope
+    /// are data and reach the judge unchanged: the legacy renderer only ever
+    /// folded fields inside request objects, so a repetition marker can only
+    /// sit at a request field, and the same shape anywhere else — another
+    /// event's payload, or a request field no repetition ever carried — is
+    /// the event's own literal data. A genuine request repetition in the
+    /// same view still upgrades into the roster form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_legacy_marker_shaped_payload_fields_as_data() {
+        let fixture = Fixture::start(
+            "rejudge-legacy-literals",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let marker = json!({"unchanged": true});
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        // The extension event the legacy renderer passed through as it
+        // stood: its payload holds a literal marker-shaped field and a
+        // marker-shaped field with extra keys, both data because the legacy
+        // renderer never folded anything outside a request object.
+        let extension = json!({
+            "kind": "event",
+            "branch_id": "main",
+            "event": {"type": "notice", "name": "extension", "data": {
+                "note": marker,
+                "shaped": {"unchanged": true, "extra": 1},
+                "unchangedFields": ["note"],
+            }},
+        })
+        .to_string();
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "config": {"maxTokens": 8},
+        });
+        let second = json!({
+            "providerId": marker,
+            "modelId": marker,
+            "addedMessages": [user("two")],
+            "messageCount": 2,
+            "system": marker,
+            "tools": marker,
+            "config": marker,
+        });
+        let view = [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            line(&first),
+            extension,
+            line(&second),
+            r#"{"kind":"end","branches":1,"events":3}"#.to_owned(),
+        ]
+        .join("\n");
+        let source = rejudge_source(&fixture.directory, "legacy-literals-source", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = judge_timeline(&asked[0]);
+        let data = &lines[2]["event"]["data"];
+        assert_eq!(
+            data["note"], marker,
+            "a literal marker-shaped payload field is judged as the data it is: {data}"
+        );
+        assert_eq!(
+            data["shaped"],
+            json!({"unchanged": true, "extra": 1}),
+            "a shape that is not exactly the marker is data: {data}"
+        );
+        assert_eq!(
+            data["unchangedFields"],
+            json!(["note"]),
+            "a payload's own roster-shaped field is the payload's data: {data}"
+        );
+        let rendered_second = &lines[3]["event"]["data"]["request"];
+        for field in ["providerId", "modelId", "system", "tools", "config"] {
+            assert!(
+                rendered_second.get(field).is_none(),
+                "the genuine request repetition still upgrades, {field}: {rendered_second}"
+            );
+            assert!(
+                rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == field)),
+                "the repetition is named in unchangedFields: {rendered_second}"
+            );
+        }
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
     }
 
     /// A saved view that fits neither format is refused with the run it came
@@ -17481,8 +17678,8 @@ mod tests {
             "the view that fits neither format is named: {error}"
         );
         assert!(
-            error.contains("run-0.judge-view.jsonl"),
-            "the refusal names the view it came from: {error}"
+            error.contains("run-0.judge-view.jsonl") && error.contains("line 2"),
+            "the refusal names the view file and the line it came from: {error}"
         );
         let unknown = source(
             "unknown",
@@ -17493,12 +17690,244 @@ mod tests {
         options.rejudge = Some(unknown);
         let error = fixture.rejudge(&options).await.unwrap_err().to_string();
         assert!(
-            error.contains("unknown judge view format folded-9"),
-            "an unknown format is named, not read as either known one: {error}"
+            error.contains("unknown judge view format folded-9") && error.contains("line 1"),
+            "an unknown format is named with its line, not read as either known one: {error}"
+        );
+        // A header whose viewFormat is no format name is written by neither
+        // renderer: the legacy renderer wrote no such key, and the current
+        // one writes the format's name.
+        let mut untyped_header = serde_json::from_str::<serde_json::Map<String, Value>>(
+            r#"{"kind":"header","export":1}"#,
+        )
+        .unwrap();
+        untyped_header.insert("viewFormat".to_owned(), json!(null));
+        let untyped = format!("{}\n", Value::Object(untyped_header));
+        let untyped = source("untyped", &untyped);
+        let mut options = fixture.options(fixture.directory.join("rejudged-untyped"));
+        options.rejudge = Some(untyped);
+        let error = fixture.rejudge(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("is not a format name"),
+            "a key without a format name is neither format: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl") && error.contains("line 1"),
+            "the refusal names the view file and the line: {error}"
         );
         assert!(
             fixture.judge().is_empty(),
             "a view that cannot be read is never judged"
+        );
+    }
+
+    /// A legacy view's marker-shaped request fields with no possible
+    /// same-branch source are literal data and reach the judge as written:
+    /// the legacy renderer wrote an inline `{"unchanged": true}` marker only
+    /// when the line's previous request carried the field, so a marker on a
+    /// branch's first request — the `metadata` the judge's instructions say
+    /// every first request carries in full — or on a field that first
+    /// appears with this value later can only be data the writer meant
+    /// literally. In the same view, a field that does repeat the same
+    /// branch's previous request still upgrades into the roster form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_legacy_markers_without_a_same_branch_source_as_data() {
+        let fixture = Fixture::start(
+            "rejudge-no-antecedent",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let marker = json!({"unchanged": true});
+        let line = |branch: &str, request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let header =
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned();
+        // The branch's first request carries a literal marker in its
+        // metadata — the field the judge reads in full on a first request —
+        // and the second request repeats system and tools genuinely while
+        // carrying a literal marker in `config`, a field that first appears
+        // with this value here.
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "metadata": {"trace": "t"},
+        });
+        let second = json!({
+            "providerId": marker,
+            "modelId": marker,
+            "addedMessages": [user("two")],
+            "messageCount": 2,
+            "system": marker,
+            "tools": marker,
+            "metadata": marker,
+            "config": marker,
+        });
+        let view = [
+            header.clone(),
+            line("main", &first),
+            line("main", &second),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = format!("{view}\n");
+        let source = rejudge_source(&fixture.directory, "no-antecedent", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = judge_timeline(&asked[0]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["metadata"],
+            json!({"trace": "t"}),
+            "the first request's metadata is given in full: {rendered_first}"
+        );
+        let rendered_second = &lines[2]["event"]["data"]["request"];
+        for field in ["providerId", "modelId", "system", "tools", "metadata"] {
+            assert!(
+                rendered_second.get(field).is_none(),
+                "the genuine same-branch repetition still upgrades, {field}: {rendered_second}"
+            );
+            assert!(
+                rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == field)),
+                "the repetition is named in unchangedFields: {rendered_second}"
+            );
+        }
+        assert_eq!(
+            rendered_second["config"], marker,
+            "the field that first appears with the marker's value is the data the writer meant: \
+             {rendered_second}"
+        );
+        assert!(
+            !rendered_second["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|named| named == "config")),
+            "nothing the writer could not have meant as a repetition is named: {rendered_second}"
+        );
+        // A first request whose metadata is itself marker-shaped is the
+        // same literal the judge reads in full.
+        let shaped_first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "metadata": marker,
+        });
+        let shaped_view = [header.clone(), line("main", &shaped_first)].join("\n");
+        let shaped_view = format!("{shaped_view}\n");
+        let source = rejudge_source(&fixture.directory, "shaped-first", &shaped_view);
+        let mut options = fixture.options(fixture.directory.join("rejudged-shaped"));
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 2, "the first re-judge asked once already");
+        let lines = judge_timeline(&asked[1]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["metadata"], marker,
+            "the first request's marker-shaped metadata is literal data: {rendered_first}"
+        );
+        assert!(
+            rendered_first.get("unchangedFields").is_none(),
+            "a first request names no repetitions: {rendered_first}"
+        );
+    }
+
+    /// A child branch never borrows another branch's fields during legacy
+    /// conversion: the legacy renderer folded a request only against the
+    /// previous request of the same line, so a marker-shaped field on the
+    /// child branch's first request is literal data even when the parent
+    /// branch's request carries the field.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_does_not_lend_another_branchs_fields_to_a_legacy_marker() {
+        let fixture = Fixture::start(
+            "rejudge-no-borrow",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let marker = json!({"unchanged": true});
+        let line = |branch: &str, request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let parent = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "metadata": {"trace": "parent"},
+        });
+        // The child branch's first request carries a marker-shaped metadata:
+        // no same-branch request precedes it, so the parent's metadata is
+        // not its source and the value is the data the writer meant.
+        let child = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("two")],
+            "messageCount": 1,
+            "metadata": marker,
+        });
+        let view = [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            line("main", &parent),
+            line("child", &child),
+            r#"{"kind":"end","branches":2,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = format!("{view}\n");
+        let source = rejudge_source(&fixture.directory, "no-borrow", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = judge_timeline(&asked[0]);
+        let rendered_child = &lines[2]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_child["metadata"], marker,
+            "the child branch's first-request metadata is its own literal: {rendered_child}"
+        );
+        assert!(
+            rendered_child.get("unchangedFields").is_none(),
+            "the child branch borrows nothing from the parent: {rendered_child}"
+        );
+        assert!(
+            !rendered_child.to_string().contains("parent"),
+            "the parent branch's metadata never enters the child's request: {rendered_child}"
         );
     }
 
@@ -17613,8 +18042,8 @@ mod tests {
             &[],
         )
         .await;
-        let run = |arm: &str, instructions: Option<&str>| {
-            let mut record = json!({"arm": arm, "scenario": "case", "run": 0,
+        let run = |arm: &str, number: usize, instructions: Option<&str>| {
+            let mut record = json!({"arm": arm, "scenario": "case", "run": number,
                    "session": null, "stop": "idle", "turns": 2, "window": 24000.0,
                    "durationMs": 1.0, "failed": false, "judgeOutcome": "judged",
                    "error": null, "judgeError": null, "judgeReasks": 0,
@@ -17632,12 +18061,15 @@ mod tests {
             std::fs::write(directory.join("runs.jsonl"), &jsonl).unwrap();
             directory
         };
-        let legacy = source("legacy", &[run("current", None), run("candidate", None)]);
+        let legacy = source(
+            "legacy",
+            &[run("current", 0, None), run("candidate", 0, None)],
+        );
         let current = source(
             "current",
             &[
-                run("current", Some("aaaaaaaaaaaaaaaa")),
-                run("candidate", Some("aaaaaaaaaaaaaaaa")),
+                run("current", 1, Some("aaaaaaaaaaaaaaaa")),
+                run("candidate", 1, Some("aaaaaaaaaaaaaaaa")),
             ],
         );
         // Verdicts of uniformly unrecorded instructions pool with each other.
@@ -17655,7 +18087,8 @@ mod tests {
             .await
             .expect("verdicts of one recorded instruction text pool");
         // A mixture of recorded and unrecorded is refused: the unrecorded
-        // verdicts' instructions are unknown, not the recorded ones.
+        // verdicts' instructions are unknown, not the recorded ones, and the
+        // refusal names which runs recorded and which did not.
         let mut options = fixture.options(fixture.directory.join("mixed"));
         options.pool = vec![legacy, current.clone()];
         let error = fixture.pooled(&options).await.unwrap_err().to_string();
@@ -17664,12 +18097,21 @@ mod tests {
                 .contains("mix records that name the instructions their verdicts were judged with"),
             "{error}"
         );
-        // Two recorded fingerprints are two instruction texts.
+        assert!(
+            error.contains("current/case/run-1"),
+            "the refusal names a run whose record carries the fingerprint: {error}"
+        );
+        assert!(
+            error.contains("current/case/run-0"),
+            "the refusal names a run whose record carries none: {error}"
+        );
+        // Two recorded fingerprints are two instruction texts, and the
+        // refusal names a run of each.
         let other = source(
             "other",
             &[
-                run("current", Some("bbbbbbbbbbbbbbbb")),
-                run("candidate", Some("bbbbbbbbbbbbbbbb")),
+                run("current", 2, Some("bbbbbbbbbbbbbbbb")),
+                run("candidate", 2, Some("bbbbbbbbbbbbbbbb")),
             ],
         );
         let mut options = fixture.options(fixture.directory.join("differing"));
@@ -17678,6 +18120,14 @@ mod tests {
         assert!(
             error.contains("recorded different judge instructions"),
             "{error}"
+        );
+        assert!(
+            error.contains("current/case/run-1"),
+            "the refusal names a run of the first fingerprint: {error}"
+        );
+        assert!(
+            error.contains("current/case/run-2"),
+            "the refusal names a run of the other fingerprint: {error}"
         );
     }
 
