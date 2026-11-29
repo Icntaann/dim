@@ -5870,17 +5870,6 @@ mod tests {
         step
     }
 
-    fn tool_use_req(sequence: u64, request: &str, call: &str) -> serde_json::Value {
-        serde_json::json!({
-            "sequence": sequence,
-            "create_at": sequence * 1000,
-            "type": "step",
-            "name": "tool-use",
-            "data": { "turn_id": "t1", "request_id": request,
-                "call": {"id": call, "name": "echo", "input": {}}},
-        })
-    }
-
     fn output_end_req(sequence: u64, request: &str) -> serde_json::Value {
         serde_json::json!({
             "sequence": sequence,
