@@ -7640,11 +7640,7 @@ impl App {
     /// `hold_floor` is the index of the first row a still-revealing answer
     /// ahead holds back; rows at or past it are not written this frame, so
     /// the planner and the watermark must not see them either.
-    fn thought_frames(
-        &mut self,
-        width: usize,
-        hold_floor: usize,
-    ) -> HashMap<String, ThoughtFrame> {
+    fn thought_frames(&mut self, width: usize, hold_floor: usize) -> HashMap<String, ThoughtFrame> {
         let mut frames = HashMap::new();
         let Some(snapshot) = &self.snapshot else {
             return frames;
@@ -7711,8 +7707,7 @@ impl App {
                 };
                 // The rows this thought owns in scrollback, including the
                 // blank row `chunk` leads the first commit with.
-                let written = stable
-                    + usize::from(stream.written == 0 && !new.is_empty());
+                let written = stable + usize::from(stream.written == 0 && !new.is_empty());
                 frames.insert(
                     row.row_id.clone(),
                     ThoughtFrame {
@@ -7730,9 +7725,13 @@ impl App {
                 text: text.as_str(),
             };
             let plan = if row.streaming {
-                stream.planner.plan(SESSION_REVISION, &[block], &[], content, &render)
+                stream
+                    .planner
+                    .plan(SESSION_REVISION, &[block], &[], content, &render)
             } else {
-                stream.planner.plan(SESSION_REVISION, &[], &[block], content, &render)
+                stream
+                    .planner
+                    .plan(SESSION_REVISION, &[], &[block], content, &render)
             };
             let pending = stream.planner.pending(&row.row_id);
             let (pending_text, pending_written, pending_fence) = match pending {
@@ -8093,9 +8092,7 @@ impl App {
             commits.push(chunk(&[fg(&truncate_cells(&header, width), &p.muted)]));
             sources.push((Block::Note(header), Placement::New));
             for index in start..end {
-                if rows_view[index].kind == RowKind::ToolCall
-                    && !opens_group(&rows_view, index)
-                {
+                if rows_view[index].kind == RowKind::ToolCall && !opens_group(&rows_view, index) {
                     continue;
                 }
                 if let (text, Some(source)) = draw(index, None) {
@@ -9229,7 +9226,8 @@ impl App {
         let frames: HashMap<String, (crate::ui::transcript::block::Block, bool, usize)> = frames
             .into_iter()
             .map(|(id, frame)| {
-                let committed = !matches!(&frame.source, Block::Thinking { text, .. } if text.is_empty());
+                let committed =
+                    !matches!(&frame.source, Block::Thinking { text, .. } if text.is_empty());
                 let rows = if committed {
                     raw_rows(&self.render_source(&frame.source, cols)).count()
                 } else {
@@ -9242,7 +9240,12 @@ impl App {
         let mut syncs = Vec::new();
         for (id, stream) in &mut self.thoughts {
             let sync = match frames.get(id) {
-                Some((_, _, rows)) if stream.block.and_then(|id| id.checked_sub(dropped)).is_some() => {
+                Some((_, _, rows))
+                    if stream
+                        .block
+                        .and_then(|id| id.checked_sub(dropped))
+                        .is_some() =>
+                {
                     *rows
                 }
                 Some((_, committed, rows)) if stream.block.is_none() && *committed => *rows,
@@ -13357,7 +13360,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n\n");
         assert_eq!(live_thinking(short, true, 60, p, &markdown).len(), 3);
-        assert_eq!(settled_thinking(short, Some(1000), true, 60, p, &markdown).len(), 3);
+        assert_eq!(
+            settled_thinking(short, Some(1000), true, 60, p, &markdown).len(),
+            3
+        );
         let cjk = "先看**结构**：模块、尺寸，以及集成测试。\n\n再看生成的架构图（crates.mmd），确认依赖方向是否正确……然后读功能清单。";
         for text in [long.as_str(), cjk] {
             let mut last = 0;
@@ -18597,7 +18603,10 @@ mod tests {
                             .chars()
                             .filter(|ch| !ch.is_whitespace())
                             .collect::<String>();
-                        assert!(!visible.is_empty() && whole.ends_with(&visible), "{visible}");
+                        assert!(
+                            !visible.is_empty() && whole.ends_with(&visible),
+                            "{visible}"
+                        );
                     }
                 }
                 if closes {
@@ -19047,7 +19056,11 @@ mod tests {
             "{transcript}"
         );
         assert!(transcript.contains("Thought for 0.9s"), "{transcript}");
-        assert_eq!(transcript.matches("\u{25c6} Thought").count(), 2, "{transcript}");
+        assert_eq!(
+            transcript.matches("\u{25c6} Thought").count(),
+            2,
+            "{transcript}"
+        );
     }
 
     #[test]
@@ -19073,7 +19086,9 @@ mod tests {
         show(&mut drawn, vec![std::sync::Arc::new(thought)]);
         let rendered = drawn.app.markdown.rendered.borrow();
         assert!(
-            rendered.iter().any(|source| source.contains("Second paragraph")),
+            rendered
+                .iter()
+                .any(|source| source.contains("Second paragraph")),
             "the pending tail still renders while streaming"
         );
         for source in rendered.iter() {
@@ -19101,12 +19116,18 @@ mod tests {
             if end == 5 {
                 eprintln!("at end=5 transcript:\n{}", drawn.transcript());
                 eprintln!("at end=5 scrollback: {:?}", drawn.emu.scrollback);
-                eprintln!("at end=5 written: {:?}", drawn.app.thoughts.get("thought").map(|t| t.written));
+                eprintln!(
+                    "at end=5 written: {:?}",
+                    drawn.app.thoughts.get("thought").map(|t| t.written)
+                );
             }
         }
         eprintln!("final transcript:\n{}", drawn.transcript());
         eprintln!("final scrollback len: {}", drawn.emu.scrollback.len());
-        eprintln!("written: {:?}", drawn.app.thoughts.get("thought").map(|t| t.written));
+        eprintln!(
+            "written: {:?}",
+            drawn.app.thoughts.get("thought").map(|t| t.written)
+        );
     }
 
     #[test]
@@ -19158,7 +19179,6 @@ mod tests {
         }
         assert_eq!(drawn.emu.flickers, 0);
     }
-
 
     #[test]
     fn thinking_rows_committed_inside_a_reflow_stay_visible() {

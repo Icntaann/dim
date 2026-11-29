@@ -657,15 +657,36 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let scenarios: [(&str, &str); 9] = [
-            ("mixed", "# Title\n\nFirst paragraph here with **bold** and `code`.\n\n- one\n- two\n\n```rust\nlet x = 1;\n```\n\nLast line."),
-            ("setext", "A setext title\n===============\n\nBody after the heading."),
-            ("lazy-list", "- item one\ncontinued lazily\n- item two\n\nAfter the list."),
-            ("table", "| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter the table."),
-            ("loose-list-fence", "- item\n\n  ```\n  inside\n  ```\n\nAfter."),
+            (
+                "mixed",
+                "# Title\n\nFirst paragraph here with **bold** and `code`.\n\n- one\n- two\n\n```rust\nlet x = 1;\n```\n\nLast line.",
+            ),
+            (
+                "setext",
+                "A setext title\n===============\n\nBody after the heading.",
+            ),
+            (
+                "lazy-list",
+                "- item one\ncontinued lazily\n- item two\n\nAfter the list.",
+            ),
+            (
+                "table",
+                "| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter the table.",
+            ),
+            (
+                "loose-list-fence",
+                "- item\n\n  ```\n  inside\n  ```\n\nAfter.",
+            ),
             ("html-block", "<div>\nmarkup\n</div>\n\nAfter the block."),
-            ("softbreak-lines", "line one\nline two\nline three\n\nnext block."),
+            (
+                "softbreak-lines",
+                "line one\nline two\nline three\n\nnext block.",
+            ),
             ("hardbreak-lines", "line one  \nline two\n\nnext block."),
-            ("quote-para", "> quoted first\n> quoted second\n\nplain after."),
+            (
+                "quote-para",
+                "> quoted first\n> quoted second\n\nplain after.",
+            ),
         ];
         for (name, document) in scenarios {
             let mut planner = StreamPlanner::new();

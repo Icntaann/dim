@@ -164,7 +164,10 @@ pub(crate) fn thinking_tail_rows(
             format!("{lead}{}", "mermaid"),
             format!(
                 "{lead}{}",
-                tf("drawing diagram… {count} lines", &[("count", &lines.to_string())])
+                tf(
+                    "drawing diagram… {count} lines",
+                    &[("count", &lines.to_string())]
+                )
             ),
         ]
         .into_iter()
@@ -1004,10 +1007,7 @@ mod tests {
             plain.iter().all(|row| row.starts_with('\u{258e}')),
             "every row behind the bar: {plain:?}"
         );
-        assert!(
-            rows.join("\n").contains('\x1b'),
-            "rows carry ANSI styling"
-        );
+        assert!(rows.join("\n").contains('\x1b'), "rows carry ANSI styling");
     }
 
     #[test]
