@@ -1,6 +1,6 @@
 use dim_app_server::model_catalog::{
-    BundledCatalog, CatalogCapabilities, ModelEdit, ModelEntry, ModelIdentification, ModelSource,
-    ProviderProjection, infer_capability_edits, rebase_override,
+    BundledCatalog, CatalogCapabilities, ModelEdit, ModelEntry, ModelIdentification,
+    ModelServiceTier, ModelSource, ProviderProjection, infer_capability_edits, rebase_override,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -80,7 +80,10 @@ fn effective_override_and_reset_use_the_same_bundled_projection() {
     };
     let defaults = vec![
         catalog
-            .project(&provider, &json!({ "id": "gpt-5-nano" }))
+            .project(
+                &provider,
+                &json!({ "id": "gpt-5-nano", "capabilities": {"inputLimits": {"maxImages": 12}} }),
+            )
             .unwrap(),
     ];
     let base = catalog.effective_models(&provider, &defaults, &[]);
@@ -89,6 +92,10 @@ fn effective_override_and_reset_use_the_same_bundled_projection() {
         &base[0],
         ModelEdit {
             display_name: Some("Mine".into()),
+            input_limits: Some(dim_agent_types::ModelInputLimits {
+                max_images: std::num::NonZeroU32::new(2),
+                ..Default::default()
+            }),
             ..Default::default()
         },
     );
@@ -98,6 +105,30 @@ fn effective_override_and_reset_use_the_same_bundled_projection() {
     assert_eq!(overridden[0].display_name, "Mine");
     assert_eq!(reset[0].display_name, row.display_name);
     assert_eq!(numbers(&reset[0]), numbers(&row));
+    assert_eq!(
+        overridden[0]
+            .capabilities
+            .declared()
+            .unwrap()
+            .input_limits
+            .unwrap()
+            .max_images
+            .unwrap()
+            .get(),
+        2
+    );
+    assert_eq!(
+        reset[0]
+            .capabilities
+            .declared()
+            .unwrap()
+            .input_limits
+            .unwrap()
+            .max_images
+            .unwrap()
+            .get(),
+        12
+    );
     let mut emptied = defaults[0].clone();
     emptied.capabilities = Default::default();
     let effective = catalog.effective_models(&provider, &[emptied], &[]);
@@ -214,6 +245,349 @@ fn media_lookup_and_explicit_capabilities_survive_editing() {
         },
     );
     assert_eq!(edited.metadata, model.metadata);
+}
+
+/// A service-tier declaration is kept as the model states it — `supported`
+/// plus the options and default it names — so a row identified later can
+/// still enumerate it, and a declaration that names no option is never
+/// silently read as an explicit denial (#2248).
+#[test]
+fn a_service_tier_declaration_keeps_the_set_it_states() {
+    let catalog = BundledCatalog::load().unwrap();
+    let codex = ProviderProjection {
+        provider_id: "openai-codex".into(),
+        ..Default::default()
+    };
+    let declared =
+        Some(json!({"supported": true, "default": "default", "options": ["default", "priority"]}));
+    assert_eq!(
+        tier(&bundled(&catalog, "openai-codex", "gpt-5.5")),
+        declared,
+        "the row states the set this case reads"
+    );
+    let filled = catalog
+        .project(&codex, &json!({"id": "gpt-5.5", "serviceTier": true}))
+        .unwrap();
+    assert_eq!(
+        tier(&filled),
+        declared,
+        "the row a declaration is identified with enumerates its options"
+    );
+    let mut stored = catalog.project(&codex, &json!({"id": "gpt-5.5"})).unwrap();
+    stored.metadata.get_or_insert_default().service_tier = Some(ModelServiceTier {
+        supported: true,
+        default: None,
+        options: Vec::new(),
+    });
+    let effective = catalog.effective_models(&codex, &[stored], &[]);
+    assert_eq!(
+        tier(&effective[0]),
+        declared,
+        "a stored declaration is filled the same way"
+    );
+    let own_set = catalog
+        .project(
+            &codex,
+            &json!({"id": "gpt-5.5", "serviceTier": {"supported": true, "options": ["priority"]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&own_set),
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "a declaration that states its own set keeps it, and names no default it did not state"
+    );
+
+    let custom = ProviderProjection {
+        provider_id: "custom".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    for (declaration, kept) in [
+        (json!(true), json!({"supported": true})),
+        (
+            json!({"supported": true, "options": []}),
+            json!({"supported": true}),
+        ),
+        (
+            json!({"supported": true, "default": "priority", "options": []}),
+            json!({"supported": true, "default": "priority"}),
+        ),
+        (json!(false), json!({"supported": false})),
+    ] {
+        let entry = catalog
+            .project(
+                &custom,
+                &json!({"id": "zzzz-private-tier", "serviceTier": declaration}),
+            )
+            .unwrap();
+        assert_eq!(
+            tier(&entry),
+            Some(kept.clone()),
+            "the declaration is kept as stated: {declaration}"
+        );
+        let effective = catalog.effective_models(&custom, &[entry], &[]);
+        assert_eq!(
+            tier(&effective[0]),
+            Some(kept),
+            "nothing enumerates the declaration, so it stays unresolved: {declaration}"
+        );
+    }
+    let outside = catalog
+        .project(
+            &custom,
+            &json!({
+                "id": "zzzz-private-tier",
+                "serviceTier": {"supported": true, "default": "flex", "options": ["default", "priority"]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&outside),
+        Some(json!({"supported": true, "default": "flex", "options": ["default", "priority"]})),
+        "a declared default is kept as stated until a read resolves it"
+    );
+
+    for declaration in [json!(""), json!("   ")] {
+        let entry = catalog
+            .project(
+                &custom,
+                &json!({"id": "zzzz-private-tier", "serviceTier": declaration}),
+            )
+            .unwrap();
+        assert_eq!(tier(&entry), None, "an empty tier names no declaration");
+    }
+    let trimmed = catalog
+        .project(
+            &custom,
+            &json!({"id": "zzzz-private-tier", "serviceTier": {"supported": true, "options": ["", " priority "]}}),
+        )
+        .unwrap();
+    assert_eq!(
+        tier(&trimmed),
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "an empty option is not a tier, and a stated one is trimmed"
+    );
+}
+
+/// A listing that writes `modalities: []` states nothing about what the model
+/// reads; the empty array is the undeclared value, so the set the identified
+/// row declares applies instead of being overwritten by it. A descriptor that
+/// states no modalities of its own falls back to its `vision` declaration, and
+/// an explicit non-empty array stays authoritative (#1980).
+#[test]
+fn an_empty_modalities_array_is_the_undeclared_value() {
+    let declaring = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    let read = |catalog: &BundledCatalog, descriptor: serde_json::Value| {
+        catalog
+            .project(&provider, &descriptor)
+            .unwrap()
+            .capabilities
+            .modalities
+    };
+    for descriptor in [
+        json!({ "id": "acme-vision", "modalities": [] }),
+        json!({ "id": "acme-vision", "vision": true, "modalities": [] }),
+        json!({ "id": "acme-vision", "vision": true, "capabilities": { "modalities": [] } }),
+        json!({ "id": "acme-vision", "vision": true }),
+    ] {
+        assert_eq!(
+            read(&declaring, descriptor.clone()),
+            ["text", "image", "audio"],
+            "{descriptor}"
+        );
+    }
+    let declared = declaring
+        .project(
+            &provider,
+            &json!({ "id": "acme-vision", "vision": true, "modalities": ["text"] }),
+        )
+        .unwrap();
+    assert_eq!(declared.capabilities.modalities, ["text"]);
+    assert!(declared.capabilities.vision);
+
+    // No row declares the model, so `vision` is the only statement left.
+    let undeclared = catalog(json!([]));
+    for descriptor in [
+        json!({ "id": "zz-vision", "vision": true, "modalities": [] }),
+        json!({ "id": "zz-vision", "vision": true }),
+        json!({ "id": "zz-vision", "vision": true, "capabilities": { "modalities": [] } }),
+    ] {
+        assert_eq!(
+            read(&undeclared, descriptor.clone()),
+            ["text", "image"],
+            "{descriptor}"
+        );
+    }
+    for descriptor in [
+        json!({ "id": "zz-text", "vision": false, "modalities": [] }),
+        json!({ "id": "zz-text", "vision": false }),
+    ] {
+        assert_eq!(
+            read(&undeclared, descriptor.clone()),
+            ["text"],
+            "{descriptor}"
+        );
+    }
+}
+
+/// A declaration nested under `capabilities` is the statement when the
+/// top-level array states nothing, and a nested `vision` flag decides the
+/// fallback: an empty array hides neither (#1980).
+#[test]
+fn a_nested_declaration_survives_an_empty_top_level_modalities_array() {
+    let declaring = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    let nested = declaring
+        .project(
+            &provider,
+            &json!({
+                "id": "acme-vision", "modalities": [],
+                "capabilities": {"modalities": ["text"]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        nested.capabilities.modalities,
+        ["text"],
+        "the nested array is the declaration the row may not overwrite"
+    );
+    let undeclared = catalog(json!([]));
+    let vision = undeclared
+        .project(
+            &provider,
+            &json!({"id": "zz-vision", "capabilities": {"vision": true}}),
+        )
+        .unwrap();
+    assert!(vision.capabilities.vision);
+    assert_eq!(vision.capabilities.modalities, ["text", "image"]);
+}
+
+/// A descriptor that states `vision: false` denies image input, so an empty or
+/// absent `modalities` array may not take the identified row's set: the model
+/// reads as text-only, while a non-empty array it states itself stays (#1980).
+#[test]
+fn an_explicit_vision_false_keeps_the_row_from_lending_modalities() {
+    let catalog = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    for descriptor in [
+        json!({ "id": "acme-vision", "vision": false, "modalities": [] }),
+        json!({ "id": "acme-vision", "vision": false }),
+        json!({ "id": "acme-vision", "vision": false, "capabilities": { "modalities": [] } }),
+    ] {
+        let entry = catalog.project(&provider, &descriptor).unwrap();
+        assert_eq!(entry.capabilities.modalities, ["text"], "{descriptor}");
+        assert!(!entry.capabilities.vision, "{descriptor}");
+    }
+    let declared = catalog
+        .project(
+            &provider,
+            &json!({ "id": "acme-vision", "vision": false, "modalities": ["text", "image"] }),
+        )
+        .unwrap();
+    assert_eq!(declared.capabilities.modalities, ["text", "image"]);
+}
+
+/// A descriptor that leaves the top-level `vision` null states no boolean
+/// there, so the nested `capabilities.vision` is the effective flag for the
+/// published capability and for the modalities rule alike: a nested `false`
+/// keeps the row from lending image input, a nested `true` takes the fallback
+/// on an unmatched row, and a non-empty array still stays (#1980).
+#[test]
+fn a_null_top_level_vision_takes_the_nested_boolean() {
+    let declaring = catalog(json!([vendor(
+        "acme",
+        json!([with_vision(
+            row("acme-vision", "Acme Vision", 400_000, 128_000),
+            &["text", "image", "audio"],
+        )]),
+    )]));
+    let provider = ProviderProjection {
+        provider_id: "acme".into(),
+        source: Some(ModelSource::Custom),
+        ..Default::default()
+    };
+    for descriptor in [
+        json!({ "id": "acme-vision", "vision": null, "capabilities": {"vision": false} }),
+        json!({ "id": "acme-vision", "vision": null,
+            "capabilities": {"vision": false, "modalities": []} }),
+    ] {
+        let entry = declaring.project(&provider, &descriptor).unwrap();
+        assert!(!entry.capabilities.vision, "{descriptor}");
+        assert_eq!(entry.capabilities.modalities, ["text"], "{descriptor}");
+    }
+    let declared = declaring
+        .project(
+            &provider,
+            &json!({"id": "acme-vision", "vision": null,
+                "capabilities": {"vision": false, "modalities": ["text", "image"]}}),
+        )
+        .unwrap();
+    assert_eq!(declared.capabilities.modalities, ["text", "image"]);
+    let undeclared = catalog(json!([]));
+    let vision = undeclared
+        .project(
+            &provider,
+            &json!({"id": "zz-null-vision", "vision": null,
+                "capabilities": {"vision": true}}),
+        )
+        .unwrap();
+    assert!(vision.capabilities.vision);
+    assert_eq!(vision.capabilities.modalities, ["text", "image"]);
+}
+
+/// The shipped `deepseek-v4.1-flash` row declares image input, and the live
+/// descriptor that reported the empty array is the account catalog's own
+/// listing: the model the catalog snapshot serves keeps the row's set (#1980).
+#[test]
+fn a_live_empty_modalities_array_keeps_the_shipped_deepseek_declaration() {
+    let catalog = BundledCatalog::load().unwrap();
+    let provider = ProviderProjection {
+        provider_id: "dimcode-api-oauth".into(),
+        ..Default::default()
+    };
+    let model = catalog
+        .project(
+            &provider,
+            &json!({ "id": "deepseek-v4.1-flash", "vision": true, "modalities": [] }),
+        )
+        .unwrap();
+    assert!(model.capabilities.vision);
+    assert_eq!(model.capabilities.modalities, ["text", "image"]);
+    assert!(
+        model.capabilities.missing_limits().is_empty(),
+        "the row the id identifies declares its limits, so the set is the row's"
+    );
 }
 
 #[test]
@@ -818,6 +1192,12 @@ fn bundled(catalog: &BundledCatalog, provider_id: &str, model_id: &str) -> Model
         .find(|row| row.model_id == model_id)
         .unwrap_or_else(|| panic!("{provider_id} lists no {model_id}"))
         .clone()
+}
+
+/// The service-tier capability a model entry states, in the shape a reply
+/// carries.
+fn tier(entry: &ModelEntry) -> Option<serde_json::Value> {
+    Some(serde_json::to_value(entry.metadata.as_ref()?.service_tier.as_ref()?).unwrap())
 }
 
 /// The identification an entry earned.

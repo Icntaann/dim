@@ -112,6 +112,17 @@ Commands:
   prompt set NAME PATH            Write one override from PATH, or stdin for -
   prompt reset NAME               Remove one override
 
+  settings list                   List the declared settings documents and
+                                  whether each diverges from its defaults
+  settings get SOURCE             Print one settings document
+  settings edit SOURCE            Edit one settings document in the editor
+  settings set SOURCE PATH        Write one settings document from PATH,
+                                  or from stdin for -
+  settings reset SOURCE           Write one settings document back to its
+                                  defaults
+  dimcode settings manages server-shared configuration; <home>/config.json
+  holds dimcode-TUI visual preferences only
+
   scheduled list                  List scheduled jobs, their windows and
                                   last runs
   scheduled enable|disable ID     Pause or resume one job
@@ -446,6 +457,8 @@ pub enum Action {
     Management(crate::model::session::ManagementRequest),
     /// `prompt ...`: the user's overrides of the built-in policy texts.
     Prompt(crate::prompt_command::Command),
+    /// `settings ...`: the declared Settings documents of the user scope.
+    Settings(crate::settings_command::Command),
     /// `<area> edit [ID]`: the area's document in the external editor, or one
     /// entry's for an area whose documents are per entry.
     ManagementEdit {
@@ -1375,6 +1388,31 @@ impl Options {
                         }
                     };
                 }
+                "settings" if matches!(options.action, Action::Chat) => {
+                    use crate::settings_command::Command;
+                    options.action = match args.next().as_deref() {
+                        None | Some("list") => Action::Settings(Command::List),
+                        Some("get") => Action::Settings(Command::Get {
+                            source: value(&mut args)?,
+                        }),
+                        Some("edit") => Action::Settings(Command::Edit {
+                            source: value(&mut args)?,
+                        }),
+                        Some("set") => Action::Settings(Command::Set {
+                            source: value(&mut args)?,
+                            path: value(&mut args)?,
+                        }),
+                        Some("reset") => Action::Settings(Command::Reset {
+                            source: value(&mut args)?,
+                        }),
+                        Some(other) => {
+                            return Err(format!(
+                                "Use settings list, settings get|edit|reset SOURCE or settings set SOURCE PATH; {other} is not a settings command"
+                            )
+                            .into());
+                        }
+                    };
+                }
                 "hooks" if matches!(options.action, Action::Chat) => {
                     use crate::model::session::{Area, ManagementAction, ManagementRequest};
                     let verb = value(&mut args)?;
@@ -2228,6 +2266,7 @@ impl Options {
             | Action::ManagementStart { area, .. } => area.names_workspace(),
             Action::Modality(_)
             | Action::Prompt(_)
+            | Action::Settings(_)
             | Action::Realtime { .. }
             | Action::Migration(_)
             | Action::Acp { .. }

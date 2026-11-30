@@ -137,7 +137,7 @@ impl ProviderService {
                     provider_id.clone(),
                     expected_version,
                     move |record, _| {
-                        let model = static_models(&bundled, &id, record, true)
+                        let model = static_models(&bundled, &id, record, true, None)
                             .into_iter()
                             .find(|model| model.id == model_id)
                             .ok_or(ProviderError::NotFound)?;
@@ -249,6 +249,7 @@ impl ProviderService {
                     // override writes carry (#2189) is not the client's to
                     // state.
                     model.normalized_override = false;
+                    model.restore_service_tier();
                     if model.capabilities.context_window.is_some() {
                         declare(&mut model, "contextWindow");
                     }
@@ -275,7 +276,7 @@ impl ProviderService {
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true))
+        Ok(static_catalog(&self.bundled, &id, &record, true, None))
     }
 
     pub async fn delete_model(
@@ -322,7 +323,7 @@ impl ProviderService {
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true))
+        Ok(static_catalog(&self.bundled, &id, &record, true, None))
     }
 
     pub async fn update_model_config(
@@ -379,6 +380,7 @@ impl ProviderService {
             edit.display_name.is_some()
                 || edit.context_window.is_some()
                 || edit.max_output_tokens.is_some()
+                || edit.input_limits.is_some()
                 || edit.tool_calling.is_some()
                 || edit.vision.is_some()
                 || edit.reasoning.is_some()
@@ -507,6 +509,7 @@ impl ProviderService {
                 &result_id,
                 &record,
                 available,
+                None,
             ));
         }
         if endpoint.is_some() {
@@ -633,7 +636,7 @@ impl ProviderService {
                                 ));
                             }
                             let catalog =
-                                static_catalog(&bundled, &provider_id, &record, available);
+                                static_catalog(&bundled, &provider_id, &record, available, None);
                             let next = record
                                 .version
                                 .checked_add(1)
@@ -711,7 +714,7 @@ impl ProviderService {
                         // can use: an unavailable entry keeps the enablement
                         // it has, whether the set names it or omits it.
                         let governed: Vec<String> =
-                            static_models(&bundled, &scoped, record, available)
+                            static_models(&bundled, &scoped, record, available, None)
                                 .into_iter()
                                 .filter(|model| model.unavailable_reason.is_none())
                                 .map(|model| model.id)
@@ -727,7 +730,7 @@ impl ProviderService {
                     cancel,
                 )
                 .await?;
-            return Ok(static_catalog(&self.bundled, &id, &record, available));
+            return Ok(static_catalog(&self.bundled, &id, &record, available, None));
         }
         let owner = self.clone();
         self.owned(cancel, move |cancel| {

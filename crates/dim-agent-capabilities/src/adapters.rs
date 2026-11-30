@@ -1,6 +1,6 @@
 //! Deterministic in-process hosts for prototype and transport tests.
 use crate::{host::*, tool_registry::definition};
-use dim_agent_runtime::{Names, SessionConfig};
+use dim_agent_runtime::{Names, SessionConfig, SessionScope};
 use dim_agent_types::*;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -15,15 +15,28 @@ pub struct EchoModel;
 impl EchoModel {
     /// Selects the latest mock command or tool result, skipping runtime state and rules.
     pub fn last_message(request: &ModelRequest) -> Option<&Message> {
-        request.messages.iter().rev().map(AsRef::as_ref).find(|message: &&Message| {
-            message.role != Role::User || !match &message.content {
-                MessageContent::Text(text) => crate::context_block::is_state_or_rule(text),
-                MessageContent::Parts(parts) => matches!(
-                    parts.as_slice(),
-                    [MessagePart::Text { text, .. }] if crate::context_block::is_state_or_rule(text)
-                ),
-            }
-        })
+        let operator = match request
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.turn_input)
+        {
+            Some(TurnInput::Operator(index)) => Some(index),
+            _ => None,
+        };
+        request
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, message)| {
+                let runtime = match &message.content {
+                    MessageContent::Text(text) => crate::context_block::is_state_or_rule(text),
+                    MessageContent::Parts(parts) => matches!(parts.as_slice(),
+                    [MessagePart::Text {text,..}] if crate::context_block::is_state_or_rule(text)),
+                };
+                (Some(index) == operator || message.role != Role::User || !runtime)
+                    .then_some(message.as_ref())
+            })
     }
 }
 impl ModelDriver for EchoModel {
@@ -250,7 +263,7 @@ impl PrepareModel for DefaultPrepareModel {
 }
 pub struct DefaultPrepareModelPlugin {
     host: Key<PrepareModelHost>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
 }
 impl DefaultPrepareModelPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -269,7 +282,14 @@ impl DynPlugin for DefaultPrepareModelPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             ctx.provide_at(
                 self.host.clone(),
                 Arc::new(PrepareModelHost(Arc::new(DefaultPrepareModel { config }))),

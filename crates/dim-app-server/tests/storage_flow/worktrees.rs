@@ -1,5 +1,7 @@
 use super::*;
-use dim_app_server::storage::{PreparedWorktree, SessionStore, WorktreeDirectory, WorktreeUsage};
+use dim_app_server::storage::{
+    PreparedWorktree, SessionStore, WorktreeDirectory, WorktreeOrigin, WorktreeUsage,
+};
 
 #[tokio::test]
 async fn worktree_usage_survives_reopen_but_is_not_copied_by_fork_or_owned_by_sessions() {
@@ -376,12 +378,130 @@ async fn a_v32_store_upgrades_without_inventing_worktree_usage() {
     assert_eq!(std::fs::read(&incompatible.0).unwrap(), before);
 }
 
+/// A store main's v54 wrote (the worktree table without the recorded source)
+/// opens on this revision: the v55 step adds the column, keeps the config and
+/// the association facts, and leaves the historical origin unknown.
+#[tokio::test]
+async fn a_v54_store_upgrades_without_inventing_a_worktree_origin() {
+    use tokio_util::sync::CancellationToken;
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(54);
+    statements.sort_by_key(|sql| sql.starts_with("CREATE INDEX"));
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (54)", [])
+        .unwrap();
+    assert!(
+        connection
+            .query_row(
+                "SELECT 1 FROM pragma_table_info('session_worktrees') WHERE name='source_cwd'",
+                [],
+                |_| Ok(()),
+            )
+            .is_err(),
+        "a v54 store has no recorded source column"
+    );
+    let config = serde_json::to_string(&SessionConfig {
+        model: dim_agent_types::ModelSelection {
+            provider_id: "fixture".into(),
+            model_id: "fixture".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: Some(dim_agent_types::RequestMetadata {
+                startup: Some(dim_agent_types::ModelStartup {
+                    auto_compact_window: Some(120_000),
+                    auto_compact_window_explicit: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    connection
+        .execute(
+            "INSERT INTO agents(agent_id, profile, is_default) VALUES ('agent', ?1, 1)",
+            [r#"{"name":"agent","description":"","systemPrompt":"","tools":[]}"#],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) VALUES ('historical', ?1, 1, 'client')",
+            [&config],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO session_owners VALUES ('historical', 'agent', 3)",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO session_catalog VALUES ('historical', 1, NULL, '/work') ",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO worktree_directories VALUES ('/work/repo/.git', '/worktrees/abc234/repo', 1)",
+            [],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO session_worktrees VALUES ('historical', '/work/repo/.git', '/worktrees/abc234/repo', '/worktrees/abc234/repo') ",
+            [],
+        )
+        .unwrap();
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(54));
+    let sessions = SessionStore::new(db.clone(), rutis::Ctx::root().unwrap(), 0);
+    assert_eq!(
+        sessions
+            .session_config_text("historical")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(config.as_str()),
+        "the upgrade keeps the stored configuration"
+    );
+    let directory = WorktreeDirectory {
+        repository: "/work/repo/.git".into(),
+        root: "/worktrees/abc234/repo".into(),
+    };
+    assert_eq!(
+        sessions.worktree_usages(directory).await.unwrap().len(),
+        1,
+        "the association facts survive"
+    );
+    assert!(
+        sessions
+            .worktree_origins(&["historical".into()], &CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a historical association records no origin and none is inferred"
+    );
+    drop(sessions);
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+}
+
 /// A managed creation writes the directory, its association and the
 /// last-used time in the Session's own transaction; a removal refuses while
 /// the association remains and deletes the record only after the caller's
 /// Git removal succeeded.
 #[tokio::test]
 async fn managed_creation_records_use_and_removal_refuses_an_association() {
+    use tokio_util::sync::CancellationToken;
     let database = Database::new();
     let directory = database.0.parent().unwrap().canonicalize().unwrap();
     let worktree = WorktreeDirectory {
@@ -414,6 +534,7 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
             Some(PreparedWorktree {
                 directory: worktree.clone(),
                 subtree: worktree.root.clone(),
+                source: worktree.repository.parent().unwrap().to_path_buf(),
             }),
         )
         .await
@@ -429,6 +550,76 @@ async fn managed_creation_records_use_and_removal_refuses_an_association() {
             subtree: worktree.root.clone(),
         }]
     );
+    let source = worktree.repository.parent().unwrap().to_path_buf();
+    assert_eq!(
+        sessions
+            .worktree_origins(&["managed".into()], &CancellationToken::new())
+            .await
+            .unwrap(),
+        [WorktreeOrigin {
+            session_id: "managed".into(),
+            repository: worktree.repository.clone(),
+            root: worktree.root.clone(),
+            source: source.clone(),
+        }]
+    );
+    let plan: Vec<String> = Connection::open(&database.0)
+        .unwrap()
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT session_id, repository, root, source_cwd \
+             FROM session_worktrees \
+             WHERE session_id IN (SELECT value FROM json_each(?1)) AND source_cwd IS NOT NULL \
+             ORDER BY session_id, repository, root",
+        )
+        .unwrap()
+        .query_map([r#"["managed"]"#], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("session_worktrees_origins")),
+        "the origins read walks only the rows that recorded a source: {plan:?}"
+    );
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(matches!(
+        sessions
+            .worktree_origins(&["managed".into()], &cancelled)
+            .await,
+        Err(AgentError::Cancelled(_))
+    ));
+
+    // A discovery association records no source, so the Session has no origin.
+    sessions
+        .create_owned_session(
+            "discovered",
+            &SessionConfig::default(),
+            "agent",
+            3,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .unwrap();
+    sessions
+        .associate_worktree("discovered", worktree.clone(), worktree.root.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        sessions
+            .worktree_origins(
+                &["managed".into(), "discovered".into()],
+                &CancellationToken::new()
+            )
+            .await
+            .unwrap()
+            .len(),
+        1,
+        "only the managed creation records a source"
+    );
+    assert!(sessions.delete_session("discovered").await.unwrap());
 
     let refused = sessions
         .remove_worktree(worktree.clone(), |_| Box::pin(async { Ok(()) }))

@@ -11,7 +11,8 @@ use dim_agent_capabilities::{
     },
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus, testing,
     },
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
@@ -545,15 +546,16 @@ impl Env {
         std::fs::create_dir_all(dir.join("work")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
             executable_path: "/bin/sh".into(),
             edition: ShellEdition::Sh,
             source: ShellSource::Fallback,
             output_encoding: OutputEncoding::Utf8,
         }))
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(Default::default()));
-        platform.home = dir.join("home");
+        .unwrap();
+        facts.home = dir.join("home");
+        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));
         let rules = Arc::new(TestRules::default());
@@ -2347,19 +2349,14 @@ async fn hook_output_is_dropped_after_an_interrupt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
     let env = Env::new().await;
-    let (entered, gate, finished) = (
-        env.path("queued-entered"),
-        env.path("queued-gate"),
-        env.path("queued-finished"),
-    );
+    let (entered, gate) = (env.path("queued-entered"), env.path("queued-gate"));
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
+                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
                 entered.display(),
                 gate.display(),
-                finished.display(),
             ),
         }))],
     })));
@@ -2381,7 +2378,6 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
         .await
         .unwrap();
     std::fs::write(&gate, "").unwrap();
-    wait_file(&finished, "the PostToolUse hook did not end").await;
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     let _ = release.send(());
@@ -2395,19 +2391,14 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_input_with_user_content_does_not_drop_the_output() {
     let env = Env::new().await;
-    let (entered, gate, finished) = (
-        env.path("source-entered"),
-        env.path("source-gate"),
-        env.path("source-finished"),
-    );
+    let (entered, gate) = (env.path("source-entered"), env.path("source-gate"));
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
+                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
                 entered.display(),
                 gate.display(),
-                finished.display(),
             ),
         }))],
     })));
@@ -2445,7 +2436,6 @@ async fn a_source_input_with_user_content_does_not_drop_the_output() {
         .await
         .unwrap();
     std::fs::write(&gate, "").unwrap();
-    wait_file(&finished, "the PostToolUse hook did not end").await;
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     let _ = release.send(());

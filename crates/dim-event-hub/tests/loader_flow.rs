@@ -97,7 +97,8 @@ async fn a_delete_racing_a_subscribe_leaves_no_subscription() {
     };
     // The handler waits for the lock the subscribe holds; without it the
     // handler runs before the record exists and the subscribe stores it
-    // after.
+    // after. The 200 ms window is the assertion: a handler blocked on the
+    // Session lock has no signal to fence it.
     tokio::time::sleep(Duration::from_millis(200)).await;
     gate.release();
     subscribing.await.unwrap().unwrap();

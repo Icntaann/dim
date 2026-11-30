@@ -612,6 +612,18 @@ loop pass 与 job 窗口、wakeup 在同一个每秒 pass 中运行（§3.1）�
 | 任务目标 `launch` | `cwd`、`agent_id?`(一个 Agent profile；缺省为默认 profile)、`policy?`(可选预设)、`max_run_minutes?`(默认 60，A7) |
 | Delivery | `run_id`、`job_id`、`window`(时刻或 `manual`)、`state`(§2.2)、`session_id?`、`branch_id?`、`input_event_id?`、`submission_id`、`deadline_at?`、`created_at`、`ended_at?`、`detail`、`attempts?`、`released?`、`job_revision?`。时间戳使用 UTC `YYYY-MM-DDTHH:mm:ss.sssZ`，恒为三位小数，因此时间顺序与字典顺序一致。 |
 
+所有者报告的每个任务——`schedule.list`、`schedule.save` 与 `schedule.set_enabled` 的回复，以及 `scheduleJobs` 的结构化记录——都在结构化调度旁携带 `schedule_text`：由所有者从该调度派生的一行文本。它既不存储，也不被保存接受，因此无法构造 cron 或 `at` 调度的客户端渲染这段文本，绝不写入替代值。结构化 `schedule` 仍是唯一的写入形状(A.3、A.4)。`schedule.history` 返回投递记录，不带任务记录，因此不带 `schedule_text`。
+
+| `schedule` | `schedule_text` |
+| --- | --- |
+| `{"cron": "*/30 * * * *", "tz": "Asia/Shanghai"}` | `cron */30 * * * * in Asia/Shanghai` |
+| `{"cron": "*/30 * * * *"}` | `cron */30 * * * *` |
+| `{"every_minutes": 30}` | `every 30 minutes` |
+| `{"every_minutes": 1}` | `every 1 minute` |
+| `{"at": "2030-01-01T00:00:00Z"}` | `at 2030-01-01T00:00:00Z` |
+
+cron 字段是存储表达式按空白分隔的词元以单个空格连接，因此存储的换行、制表符或回车不会让显示变成多行；`schedule.cron` 本身保留存储文本。时区是存储的 `tz` 原样。`at` 时刻是 `schedule.at` 序列化所得的规范 UTC 形式，因此带偏移的输入按 UTC 读出。文本为固定英文：不随客户端区域、任务的启用状态、下一窗口或最近一次投递变化。`schedule_text` 始终出现在报告的任务上；携带它的保存会作为未知字段被拒绝。
+
 投递状态：`delivering`、`delivered`、`failed`、`lost`、`missed`。终态投递带 `ended_at`；`delivering` 记录不带。`delivered` 同时需要 `input_event_id` 与目标身份；`launch` 投递还带 `deadline_at`。`missed` 记录不带目标也不带输入。`session_id` 与 `branch_id` 同时存在或同时缺省。`submission_id` 为 `scheduler:<run_id>`。`delivering` 记录可携带 `attempts`，即已为它进行的 `timelineContext.lookup` 尝试次数；第一次尝试之前它缺省，读作零。记录可在 launch 来源上携带 `released: true`(A.7)：记录保留其记录的 `session_origin: launch`，不再携带对该 Session 的删除权威。`released` 只在该记录的 `session_origin` 为 `launch` 时有效；来源为其他值或缺省的记录携带它即为非法数据。本次变更写入的投递还会记录 `job_revision`，即它到期时所依据的任务修订号(A.7)。
 
 本次变更之前保存的任务还可能携带 `mode`、`session_id`、`cwd`、`model`、`agent_id`、`policy`、`policy_cap` 与 `max_run_minutes`。它们按 §2.3 读取并映射，由每次写入保留，永不被报告；任何保存都不写入其中之一。因此任务不存储任何被捕获的权限：它命名的唯一预设是 `target.policy`，由 `sessions.launch` 在启动时刻按当时的上限收拢(§3.3)。存储的 `enabled_at` 保持其含义：成功的 Settings CAS 在创建即启用或从禁用转为启用时把它设为该次保存的 UTC 时刻；禁用会移除它。已经启用的保存保留它，包括计划编辑。直接本地配置遵循同一不变量；没有 schema 默认值，也不在加载时以当前时间替换。

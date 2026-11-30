@@ -8,7 +8,7 @@ use self::id::{Lookup, variants};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub use dim_agent_types::{
     CatalogCapabilities, ModelCapabilities, ModelReasoning, ModelServiceTier, ReasoningBudget,
@@ -95,6 +95,44 @@ impl ModelEntry {
             .get("max_context_window")?
             .as_u64()
     }
+
+    /// The entry as a catalog read serves it on `protocol`: its service-tier
+    /// declaration states a usable set, or no capability at all when the route
+    /// cannot send a tier or the model declares no limits and so has no
+    /// capability to adopt. Identification fills a declaration that lists no
+    /// options first, so this runs after a merge.
+    pub(crate) fn resolve_service_tier(
+        &mut self,
+        protocol: Option<dim_agent_types::ModelProtocol>,
+    ) {
+        let adoptable = protocol.is_some_and(crate::provider::expresses_service_tier)
+            && self.capabilities.missing_limits().is_empty();
+        let Some(metadata) = self.metadata.as_mut() else {
+            return;
+        };
+        let Some(tier) = metadata.service_tier.take() else {
+            return;
+        };
+        metadata.service_tier = Some(if adoptable {
+            tier.usable()
+        } else {
+            ModelServiceTier::unavailable()
+        });
+    }
+
+    /// A model a client creates out of a served entry arrives as the read
+    /// stated it, which is the capability its route offered, not the
+    /// declaration the source made. The listing's own item is still in `raw`,
+    /// so the entry a record stores keeps what the source stated and a later
+    /// route can serve it.
+    pub(crate) fn restore_service_tier(&mut self) {
+        let Some(metadata) = self.metadata.as_mut() else {
+            return;
+        };
+        if let Some(declared) = service_tier(None, &metadata.raw) {
+            metadata.service_tier = Some(declared);
+        }
+    }
 }
 
 /// The editable surface excludes model identity, lookup diagnostics and raw
@@ -105,6 +143,7 @@ pub struct ModelEdit {
     pub display_name: Option<String>,
     pub context_window: Option<std::num::NonZeroU64>,
     pub max_output_tokens: Option<std::num::NonZeroU64>,
+    pub input_limits: Option<dim_agent_types::ModelInputLimits>,
     pub tool_calling: Option<bool>,
     pub vision: Option<bool>,
     pub reasoning: Option<ReasoningEdit>,
@@ -286,6 +325,13 @@ pub(crate) struct CatalogMetadata {
     /// sync policy so the rows of a vendor provider can be told apart.
     vendor_namespace: Option<String>,
     pub(crate) raw: Option<CatalogRawMetadata>,
+    /// Model ids this provider's bundled destination does not serve for chat.
+    /// The bundled catalog still discovers them; this statement is what its
+    /// chat selection refuses. It applies only while a builtin record points at
+    /// the bundled destination: a re-pointed record or a separately configured
+    /// Provider follows its own route.
+    #[serde(default)]
+    chat_unavailable: BTreeSet<String>,
 }
 
 /// Whether a provider serves its own vendor's models or resells other
@@ -378,6 +424,13 @@ pub struct BundledCatalog {
     providers: Vec<CatalogProvider>,
     by_provider: HashMap<String, usize>,
     ids: id::IdIndex,
+}
+
+/// Whether a configured or bound base URL names the bundled route. A trailing
+/// slash is the spelling difference between the catalog and a stored value,
+/// not another route.
+fn same_destination(configured: &str, bundled: Option<&str>) -> bool {
+    bundled.is_some_and(|bundled| configured.trim_end_matches('/') == bundled.trim_end_matches('/'))
 }
 
 impl BundledCatalog {
@@ -541,6 +594,27 @@ impl BundledCatalog {
         self.provider_header(provider_id)?.metadata.as_ref()?.role
     }
 
+    /// The model ids this provider's bundled route does not serve for chat,
+    /// as its provider metadata states them. Empty when it states none or when
+    /// `destination` is not the bundled route: a record pointed at another
+    /// destination follows that route's own catalog.
+    pub(crate) fn chat_unavailable(
+        &self,
+        provider_id: &str,
+        destination: &str,
+    ) -> BTreeSet<String> {
+        let Some(provider) = self.provider_header(provider_id) else {
+            return BTreeSet::new();
+        };
+        if !same_destination(destination, provider.default_base_url.as_deref()) {
+            return BTreeSet::new();
+        }
+        provider
+            .metadata
+            .map(|metadata| metadata.chat_unavailable)
+            .unwrap_or_default()
+    }
+
     /// Whether the bundled declarations for `provider_id` belong to a
     /// subscription or coding plan rather than the vendor's API entry.
     pub fn is_plan(&self, provider_id: &str) -> Option<bool> {
@@ -587,12 +661,6 @@ impl BundledCatalog {
             let score = found_lookup.score;
             entry = merge_entry(entry, &found, &explicit);
             let declared = input.get("capabilities").and_then(Value::as_object);
-            if input.get("modalities").is_none()
-                && input.get("vision") != Some(&Value::Bool(true))
-                && declared.is_none_or(|value| !value.contains_key("modalities"))
-            {
-                entry.capabilities.modalities = found.capabilities.modalities.clone();
-            }
             macro_rules! inherit_capability {
                 ($json:literal, $field:ident) => {
                     if input.get($json).is_none()
@@ -607,6 +675,11 @@ impl BundledCatalog {
             inherit_capability!("structuredOutput", structured_output);
             inherit_capability!("vision", vision);
             inherit_capability!("audio", audio);
+            entry.capabilities.modalities = effective_modalities(
+                declared_modalities(input),
+                &found.capabilities.modalities,
+                declared_vision(input),
+            );
             let metadata = entry.metadata.get_or_insert_default();
             metadata.metadata_source = Some(pid.clone());
             metadata.matched_provider_id = Some(pid);
@@ -761,10 +834,14 @@ impl BundledCatalog {
     /// the identified row's.
     ///
     /// The entry's descriptor stays what its author wrote — its name,
-    /// modalities, reasoning, pricing and `metadataSource` — so this writes
-    /// only the facts identification owns. The identification is set on every
-    /// read, so a statement that no longer names anything leaves the entry
-    /// unnamed instead of keeping what an earlier read found.
+    /// reasoning, pricing and `metadataSource` — so this writes only the facts
+    /// identification owns. The one exception is a set the entry declares
+    /// nowhere: a record written before #1980 keeps the empty array the old
+    /// projection saved for a live descriptor, and the read resolves it from the
+    /// row or the entry's own `vision` flag, as a fresh projection does. The
+    /// identification is set on every read, so a statement that no longer names
+    /// anything leaves the entry unnamed instead of keeping what an earlier read
+    /// found.
     pub(crate) fn identify_entry(&self, provider: &ProviderProjection, entry: &mut ModelEntry) {
         let marked = entry
             .metadata
@@ -781,6 +858,7 @@ impl BundledCatalog {
         ];
         let filled = match identified {
             Ok(Some(found)) => {
+                resolve_stored_modalities(entry, &found.entry.capabilities.modalities);
                 let metadata = entry.metadata.get_or_insert_default();
                 metadata.matched_provider_id = Some(found.provider_id.clone());
                 metadata.matched_model_id = Some(found.entry.model_id.clone());
@@ -789,6 +867,7 @@ impl BundledCatalog {
                 Self::fill_from(&found, entry, needs)
             }
             _ => {
+                resolve_stored_modalities(entry, &[]);
                 let metadata = entry.metadata.get_or_insert_default();
                 metadata.matched_provider_id = None;
                 metadata.matched_model_id = None;
@@ -830,6 +909,7 @@ impl BundledCatalog {
                         .map(|m| m.capability_override_fields.clone())
                         .unwrap_or_default();
                     model = merge_entry(model, &found.entry, &explicit);
+                    resolve_stored_modalities(&mut model, &found.entry.capabilities.modalities);
                     let metadata = model.metadata.get_or_insert_default();
                     metadata.metadata_source = Some(provider_id.clone());
                     metadata.matched_provider_id = Some(provider_id.clone());
@@ -851,6 +931,7 @@ impl BundledCatalog {
                     {
                         model.capabilities.reasoning = supported;
                     }
+                    resolve_stored_modalities(&mut model, &[]);
                     model.metadata.get_or_insert_default().identification = identification;
                 }
                 self.apply_provider_rules(provider, &mut model);
@@ -898,6 +979,10 @@ impl BundledCatalog {
         let mut model = existing.clone();
         if let Some(name) = edit.display_name {
             model.display_name = name;
+        }
+        if let Some(limits) = edit.input_limits {
+            model.capabilities.input_limits = Some(limits);
+            declare(&mut model, "inputLimits");
         }
         if let Some(tool_calling) = edit.tool_calling {
             model.capabilities.tool_calling = tool_calling;
@@ -1061,21 +1146,20 @@ fn descriptor_entry(
     let mut caps = CatalogCapabilities::default();
     if let Some(v) = capabilities {
         apply_capabilities(&mut caps, v);
-    }
-    if let Some(values) = input.get("modalities").and_then(Value::as_array) {
-        caps.modalities = strings(values);
+        if let Some(limits) = v.get("inputLimits") {
+            caps.input_limits = Some(
+                serde_json::from_value(limits.clone())
+                    .map_err(|_| ProjectionError::InvalidLimits)?,
+            );
+        }
     }
     if let Some(v) = input.get("toolCalling").and_then(Value::as_bool) {
         caps.tool_calling = v;
     }
     if let Some(v) = input.get("vision").and_then(Value::as_bool) {
         caps.vision = v;
-        if v && input.get("modalities").is_none()
-            && capabilities.is_none_or(|c| !c.contains_key("modalities"))
-        {
-            caps.modalities = vec!["text".into(), "image".into()];
-        }
     }
+    caps.modalities = effective_modalities(declared_modalities(input), &[], declared_vision(input));
     if let Some(r) = &reasoning {
         caps.reasoning = r.supported;
     }
@@ -1202,12 +1286,14 @@ fn merge_entry(mut current: ModelEntry, fallback: &ModelEntry, explicit: &[Strin
             (r, _) => r.clone(),
         };
         match (&mut cm.service_tier, &fm.service_tier) {
-            (Some(tier), Some(fallback)) if tier.supported => {
+            (Some(tier), Some(fallback)) if tier.supported && tier.options.is_empty() => {
+                // A declaration that states no set of its own is unresolved, so
+                // the row fills both what it offers and its default. One that
+                // states its own set keeps that set, and names a default only
+                // when it named one itself.
+                tier.options = fallback.options.clone();
                 if tier.default.is_none() {
                     tier.default = fallback.default.clone();
-                }
-                if tier.options.is_empty() {
-                    tier.options = fallback.options.clone();
                 }
             }
             (None, fallback) => cm.service_tier = fallback.clone(),
@@ -1311,6 +1397,80 @@ pub(crate) fn declared_limits(input: &Map<String, Value>) -> (Option<u64>, Optio
     )
 }
 
+/// The input modalities a model descriptor declares, or `None` when it
+/// declares none. A listing that writes `modalities: []` has not said the model
+/// reads nothing: the empty array is the undeclared value, so the identified
+/// row and the descriptor's `vision` flag decide instead (#1980). The first
+/// non-empty array wins — the descriptor's own, then the nested `capabilities`
+/// one — so an empty top-level array never hides a nested declaration.
+pub fn declared_modalities(input: &Map<String, Value>) -> Option<Vec<String>> {
+    [
+        input.get("modalities"),
+        input
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.get("modalities")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_array)
+    .map(|declared| strings(declared))
+    .find(|modalities| !modalities.is_empty())
+}
+
+/// The `vision` flag a model descriptor states, or `None` when it states none.
+/// The descriptor's own boolean wins; when its top level states no boolean —
+/// absent, `null` or any other value — the nested `capabilities` one applies.
+/// This is the descriptor's statement, not the flag it inherits from the row it
+/// identifies: an explicit denial keeps the row from lending it image input, and
+/// the boolean published on the entry is the one this reads (#1980).
+pub fn declared_vision(input: &Map<String, Value>) -> Option<bool> {
+    input.get("vision").and_then(Value::as_bool).or_else(|| {
+        input
+            .get("capabilities")
+            .and_then(|capabilities| capabilities.get("vision"))
+            .and_then(Value::as_bool)
+    })
+}
+
+/// The input modalities an entry ends up declaring (#1980). A descriptor's
+/// non-empty array is its own statement and stays. A descriptor that states
+/// `vision: false` denies image input, so the identified row may not lend it
+/// one and the set is `["text"]`. Otherwise the row's set applies, and only a
+/// model no row declares takes the set its `vision` flag implies:
+/// `["text", "image"]` when it accepts images and `["text"]` otherwise.
+pub fn effective_modalities(
+    declared: Option<Vec<String>>,
+    bundled: &[String],
+    vision: Option<bool>,
+) -> Vec<String> {
+    if let Some(declared) = declared {
+        return declared;
+    }
+    if vision == Some(false) {
+        return vec!["text".into()];
+    }
+    if !bundled.is_empty() {
+        return bundled.to_vec();
+    }
+    if vision == Some(true) {
+        vec!["text".into(), "image".into()]
+    } else {
+        vec!["text".into()]
+    }
+}
+
+/// A stored entry can declare no modalities: a record written before #1980
+/// keeps the empty array the old projection saved for a live descriptor, and no
+/// edit states an empty set on purpose. The read resolves it the way a fresh
+/// projection does — the identified row's non-empty set, else the entry's own
+/// `vision` flag (#1980).
+fn resolve_stored_modalities(entry: &mut ModelEntry, bundled: &[String]) {
+    if entry.capabilities.modalities.is_empty() {
+        entry.capabilities.modalities =
+            effective_modalities(None, bundled, Some(entry.capabilities.vision));
+    }
+}
+
 /// Marks the capability edits a legacy stored override cannot help but
 /// carry (#2189). An override written before capability edits were marked is
 /// a clone of the row it edited plus the user's values, with only its limits
@@ -1408,6 +1568,9 @@ pub fn rebase_override(base: &ModelEntry, pinned: &ModelEntry) -> ModelEntry {
     }
     if marked("maxOutputTokens") {
         merged.capabilities.max_output_tokens = pinned.capabilities.max_output_tokens;
+    }
+    if marked("inputLimits") {
+        merged.capabilities.input_limits = pinned.capabilities.input_limits;
     }
     if marked("toolCalling") {
         merged.capabilities.tool_calling = pinned.capabilities.tool_calling;
@@ -1715,11 +1878,7 @@ fn project_reasoning(
 }
 fn service_tier(value: Option<&Value>, raw: &Map<String, Value>) -> Option<ModelServiceTier> {
     if value == Some(&Value::Bool(false)) {
-        return Some(ModelServiceTier {
-            supported: false,
-            default: None,
-            options: vec![],
-        });
+        return Some(ModelServiceTier::unavailable());
     }
     let extra = raw.get("extra_capabilities");
     let direct = raw.get("serviceTier").or_else(|| raw.get("service_tier"));
@@ -1727,16 +1886,21 @@ fn service_tier(value: Option<&Value>, raw: &Map<String, Value>) -> Option<Model
     let fast = raw
         .get("experimental")
         .and_then(|v| v.pointer("/modes/fast/provider/body"))
-        .and_then(|v| string(v.get("service_tier").or_else(|| v.get("serviceTier"))));
+        .and_then(|v| string(v.get("service_tier").or_else(|| v.get("serviceTier"))))
+        .map(str::trim)
+        .filter(|tier| !tier.is_empty());
     let mut supported = None;
     let mut default = None;
     let mut options = vec![];
     for v in [direct, extra, value].into_iter().flatten() {
+        let text = v.as_str().map(str::trim).filter(|text| !text.is_empty());
         let preference = v
             .is_object()
             .then(|| string(v.get("default").or_else(|| v.get("default_tier"))))
             .flatten()
-            .or_else(|| v.as_str());
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+            .or(text);
         let support = v
             .as_bool()
             .or_else(|| v.get("supported").and_then(Value::as_bool));
@@ -1747,19 +1911,23 @@ fn service_tier(value: Option<&Value>, raw: &Map<String, Value>) -> Option<Model
             default = preference.map(str::to_owned);
         }
         if let Some(values) = v.get("options").and_then(Value::as_array) {
-            options.extend(strings(values));
-        } else if let Some(v) = v.as_str() {
-            options.push(v.to_owned());
+            options.extend(
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|option| !option.is_empty())
+                    .map(str::to_owned),
+            );
+        } else if let Some(text) = text {
+            options.push(text.to_owned());
         }
     }
     if let Some(fast) = fast {
-        options.extend(["default".into(), fast.into()]);
+        options.extend(["default".to_owned(), fast.to_owned()]);
     }
     let mut seen = HashSet::new();
     options.retain(|option| seen.insert(option.clone()));
-    let default = default
-        .or_else(|| options.iter().find(|v| *v == "default").cloned())
-        .or_else(|| options.first().cloned());
     let supported =
         supported.or_else(|| (default.is_some() || !options.is_empty()).then_some(true))?;
     Some(ModelServiceTier {
@@ -1777,9 +1945,6 @@ fn pricing(raw: &Map<String, Value>) -> Option<ModelPricing> {
     })
 }
 fn apply_capabilities(c: &mut CatalogCapabilities, m: &Map<String, Value>) {
-    if let Some(a) = m.get("modalities").and_then(Value::as_array) {
-        c.modalities = strings(a)
-    }
     macro_rules! b {
         ($j:literal,$f:ident) => {
             if let Some(v) = m.get($j).and_then(Value::as_bool) {

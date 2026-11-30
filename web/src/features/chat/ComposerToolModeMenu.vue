@@ -1,13 +1,22 @@
 <script setup lang="ts">
-import { ref } from "vue"
+import { ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import type { ToolMode, ToolModeState } from "../../rpc/protocol"
 
 /** Session tool mode; the picker lists every mode and marks one whose entry tool is absent. */
 const props = defineProps<{ state: ToolModeState | undefined; available: ToolMode[] }>()
-const emit = defineEmits<{ select: [mode: ToolMode] }>()
+const emit = defineEmits<{ select: [mode: ToolMode]; close: [reason: "escape" | "dismiss"] }>()
 const { t } = useI18n()
 const popoverOpen = ref(false)
+const closing = ref<"escape" | "dismiss" | undefined>()
+const triggerRef = ref<{ $el?: HTMLElement | null }>()
+watch(popoverOpen, (isOpen, wasOpen) => {
+  if (isOpen) { closing.value = undefined; return }
+  if (!wasOpen) return
+  const reason = closing.value ?? "dismiss"
+  closing.value = undefined
+  emit("close", reason)
+})
 
 const MODES: ToolMode[] = ["normal", "codemode", "shell"]
 
@@ -24,16 +33,22 @@ function open(): void {
   popoverOpen.value = true
 }
 
+function escape(): void {
+  closing.value = "escape"
+  popoverOpen.value = false
+  triggerRef.value?.$el?.focus()
+}
+
 defineExpose({ open })
 </script>
 
 <template>
   <UPopover v-model:open="popoverOpen" :content="{ side: 'top', align: 'start' }">
-    <UButton color="neutral" variant="ghost" size="sm" icon="i-lucide-terminal" class="tool-mode-trigger" :aria-label="t('composer.toolMode.label')">
+    <UButton ref="triggerRef" color="neutral" variant="ghost" size="sm" icon="i-lucide-terminal" class="tool-mode-trigger" :aria-label="t('composer.toolMode.label')" @keydown.esc.stop.prevent="escape">
       <span class="tool-mode-trigger-label">{{ state ? t(`composer.toolMode.name.${state.mode}`) : t("composer.toolMode.label") }}</span>
     </UButton>
     <template #content>
-      <div class="tool-mode-content">
+      <div class="tool-mode-content" @keydown.esc.stop.prevent="escape">
         <fieldset class="tool-mode-group" :disabled="!state">
           <legend>{{ t("composer.toolMode.label") }}</legend>
           <UButton

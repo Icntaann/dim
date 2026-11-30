@@ -1119,9 +1119,9 @@ fn tui_task_inventory_restores_branch_pages_and_retries_only_on_reopen() {
     proceed.send(()).unwrap();
     terminal.until("Branch history failed; reopen to retry");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/tasks\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/tasks\r");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/tasks\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/tasks\r");
     proceed.send(()).unwrap();
     terminal.until("Failed");
     terminal.until("created while history failed");
@@ -1262,7 +1262,7 @@ fn tui_task_inventory_discards_old_pages_and_queued_retries_after_resuming_the_s
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
     terminal.write(b"/tasks\r");
     terminal.until("Loading branch history");
-    terminal.write(b"\x1b[27u/new\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/new\r");
     terminal.until("─ new session ─");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
     terminal.write(b"/resume\r");
@@ -1352,7 +1352,7 @@ fn tui_task_stop_all_keeps_its_finite_targets_and_waits_only_for_replies() {
     terminal.until("child running command");
     terminal.write(b"\x18\x18");
     terminal.until("Stop-all requests are already in progress");
-    terminal.write(b"\x1b[27uleader stays usable\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27uleader stays usable\r");
     for expected in [
         "leader notification while stop waits",
         "command main/main-command:",
@@ -1468,9 +1468,13 @@ fn tui_task_controls_queued_before_a_replacement_never_retarget_it() {
     terminal.until("test / model");
     terminal.write(b"/tasks\r");
     terminal.until("old attachment command");
-    terminal.write(b"\x1b[27u/models\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    thread::sleep(Duration::from_millis(200));
+    terminal.write(b"/models\r");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/new\r/tasks\r\x18queued-proof");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    thread::sleep(Duration::from_millis(200));
+    terminal.write(b"/new\r/tasks\r\x18queued-proof");
     terminal.until("No matching tasks.");
     proceed.send(()).unwrap();
     terminal.until("Task attachment changed; reopen the panel before stopping work");
@@ -1530,7 +1534,7 @@ fn tui_task_stop_all_keeps_admitted_targets_after_a_session_switch() {
     terminal.until("old child command");
     terminal.write(b"\x18");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/new\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/new\r");
     terminal.until("─ new session ─");
     proceed.send(()).unwrap();
     terminal.until("attempted 2, errors 0, unavailable 0");
@@ -1998,7 +2002,7 @@ fn tui_member_conversation_keeps_errors_local_and_reopens_from_a_fresh_history()
             terminal.until("fresh member after retry");
         }
         assert!(!terminal.transcript.contains("must not adopt invalid tail"));
-        terminal.write(b"\x1b[27u\x1b[27uleader survives member error\r");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u\x1b[27uleader survives member error\r");
         terminal.until("leader continued after member detail");
         if outcome == 1 {
             assert!(terminal.transcript.contains("member cleanup refused"));
@@ -2440,10 +2444,10 @@ fn tui_workflow_inventory_errors_block_stop_all_until_reopen_and_stops_follow_ot
     terminal.write(b"\x18");
     terminal.until("Workflow inventory is incomplete");
     std::thread::sleep(Duration::from_millis(1500));
-    terminal.write(b"\x1b[27u/tasks\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/tasks\r");
     terminal.until("managed run");
     terminal.write(b"\x18");
-    terminal.write(b"\x1b[27uleader stays usable\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27uleader stays usable\r");
     terminal.until("attempted 2, errors 0, unavailable 0");
     terminal.write(b"/tasks\r");
     terminal.until("refresh failed");
@@ -3733,7 +3737,7 @@ fn tui_reopening_tasks_rearms_a_failed_line_window() {
     terminal.until("Branch history failed; reopen to retry");
     terminal.write(b"/tasks\r");
     terminal.until("the retried window is unreadable");
-    terminal.write(b"\x1b[27u");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
     terminal.write(b"/lines\r");
     terminal.until("reopen the parser");
     terminal.write(b"\x1b[B\r");

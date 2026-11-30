@@ -634,18 +634,25 @@ fn text(messages: &[Message]) -> String {
     serde_json::to_string(messages).unwrap()
 }
 
-/// Waits until `done` holds for the branch's committed events.
+/// Waits until `done` holds for the branch's committed events, waking on the
+/// branch's next publication instead of polling.
 async fn until(
     session: &dim_agent_runtime::Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
             if done(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the expected event");
+            }
         }
     })
     .await

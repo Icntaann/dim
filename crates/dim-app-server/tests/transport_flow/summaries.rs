@@ -1,7 +1,60 @@
 use super::*;
-use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events as read_branch_events;
+use dim_agent_runtime::{Session, SessionLines};
 use dim_agent_types::{EventKind, InputBlock, InputMessageData, ROOT_BRANCH_ID};
+
+/// Waits for a line of `parent` that `done` accepts, waking when the parent
+/// publishes a new branch. The read comes first, so a line already opened is
+/// found without waiting for another publication.
+async fn branch_until(
+    session: &Session,
+    parent: &str,
+    done: impl Fn(&dim_agent_runtime::TimelineInfo) -> bool,
+) -> String {
+    let mut published = session
+        .publication(parent)
+        .expect("the parent line is published")
+        .watch();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(branch) = session
+                .branches()
+                .into_iter()
+                .find(|branch| branch.parent.as_deref() == Some(parent) && done(branch))
+            {
+                return branch.id;
+            }
+            if published.changed().await.is_err() {
+                panic!("the Session closed while waiting for a line of {parent}");
+            }
+        }
+    })
+    .await
+    .expect("the parent opens the line")
+}
+
+/// Waits until `branch`'s state satisfies `done`, waking when the line says its
+/// state may read differently.
+async fn state_until(
+    session: &Session,
+    branch: &str,
+    done: impl Fn(&dim_agent_runtime::BranchStatus) -> bool,
+) -> dim_agent_runtime::BranchStatus {
+    let mut state = session.watch(branch).expect("the line is published");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = session.state(branch).expect("the line is published");
+            if done(&current) {
+                return current;
+            }
+            if state.changed().await.is_err() {
+                panic!("the line closed while waiting for its state");
+            }
+        }
+    })
+    .await
+    .expect("the line reaches the expected state")
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn summaries_are_v3_filtered_and_bounded() {
@@ -505,36 +558,11 @@ async fn an_empty_tool_line_is_dated_by_its_opening_in_both_listings() {
                 )
                 .await,
         );
-        let child = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(branch) = session
-                    .branches()
-                    .into_iter()
-                    .find(|branch| branch.parent.as_deref() == Some("main"))
-                {
-                    return branch.id;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("main opens the tool line");
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !session.state(&child).is_ok_and(|state| state.running) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the tool line starts its first turn");
+        let child = branch_until(&session, "main", |_| true).await;
+        state_until(&session, &child, |state| state.running).await;
         drop(client);
         let mut client = Client::new_version(&server, false, 3).await;
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while session.state("main").unwrap().running {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("main completes while its tool line is running");
+        state_until(&session, "main", |state| !state.running).await;
         let summaries = client.rpc("session.summaries", json!({})).await;
         let summary = &summaries["result"][0];
         assert_eq!(summary["running"], false);
@@ -551,20 +579,8 @@ async fn an_empty_tool_line_is_dated_by_its_opening_in_both_listings() {
                 )
                 .await,
         );
-        let second_child = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(branch) = session.branches().into_iter().find(|b| {
-                    b.parent.as_deref() == Some("main")
-                        && b.id != child
-                        && session.state(&b.id).is_ok_and(|s| s.running)
-                }) {
-                    return branch.id;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("two tool lines are active");
+        let second_child = branch_until(&session, "main", |b| b.id != child).await;
+        state_until(&session, &second_child, |state| state.running).await;
         let active = client.rpc("session.active", json!({})).await;
         assert_ok(&active);
         assert_eq!(active["result"].as_array().unwrap().len(), 1);
@@ -845,27 +861,8 @@ async fn a_storeless_summary_survives_its_default_line_ending_mid_read() {
             )
             .await,
     );
-    let child = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(branch) = session
-                .branches()
-                .into_iter()
-                .find(|branch| branch.parent.as_deref() == Some("main"))
-            {
-                return branch.id;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("main opens the tool line");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !session.state(&child).is_ok_and(|state| state.running) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the tool line starts its first turn");
+    let child = branch_until(&session, "main", |_| true).await;
+    state_until(&session, &child, |state| state.running).await;
     let opening = read_branch_events(&session, &child, ..=session.sequence(&child).unwrap())
         .await
         .unwrap()
@@ -905,6 +902,10 @@ async fn a_storeless_summary_survives_its_default_line_ending_mid_read() {
     assert_ok(&ended);
     // The ended line's notice starts a turn on the root once `branch/ended` is
     // recorded; waiting for it leaves the retried row a settled root.
+    let mut published = session
+        .publication("main")
+        .expect("main is published")
+        .watch();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = read_branch_events(&session, "main", ..).await.unwrap();
@@ -919,7 +920,9 @@ async fn a_storeless_summary_survives_its_default_line_ending_mid_read() {
             }) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if published.changed().await.is_err() {
+                panic!("the root closed before the ended line's notice turn");
+            }
         }
     })
     .await
@@ -992,27 +995,8 @@ async fn a_storeless_summary_reclassifies_a_line_ended_mid_lookup() {
             )
             .await,
     );
-    let child = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(branch) = session
-                .branches()
-                .into_iter()
-                .find(|branch| branch.parent.as_deref() == Some("main"))
-            {
-                return branch.id;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("main opens the tool line");
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !session.state(&child).is_ok_and(|state| state.running) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the tool line starts its first turn");
+    let child = branch_until(&session, "main", |_| true).await;
+    state_until(&session, &child, |state| state.running).await;
     assert_ok(
         &reader
             .rpc(
@@ -1047,6 +1031,10 @@ async fn a_storeless_summary_reclassifies_a_line_ended_mid_lookup() {
     assert_ok(&ended);
     // The ended line's notice starts a turn on the root once `branch/ended` is
     // recorded; waiting for it leaves the retried row a settled root.
+    let mut published = session
+        .publication("main")
+        .expect("main is published")
+        .watch();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = read_branch_events(&session, "main", ..).await.unwrap();
@@ -1061,7 +1049,9 @@ async fn a_storeless_summary_reclassifies_a_line_ended_mid_lookup() {
             }) {
                 return;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if published.changed().await.is_err() {
+                panic!("the root closed before the ended line's notice turn");
+            }
         }
     })
     .await

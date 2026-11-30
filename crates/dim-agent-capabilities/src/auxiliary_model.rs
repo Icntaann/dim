@@ -9,14 +9,14 @@
 //! Session parts ([AuxiliaryModel §4.3](../../../docs/design/appserver/auxiliary-model.md#43-named-binding)).
 use crate::host::{
     AuxiliaryError, AuxiliaryErrorCode, AuxiliaryModel, AuxiliaryReply, AuxiliaryRequest,
-    CompleteAuxiliary, HostError, ModelChunk, ModelConnection, ModelHost, ModelStopReason,
-    ModelStream, ResolveModelConnection,
+    CompleteAuxiliary, HostError, ModelChunk, ModelHost, ModelStopReason, ModelStream,
+    ResolveModelConnection,
 };
 use crate::images::takes_image_format;
-use crate::model_provider::invoke_with_recovery;
+use crate::model_provider::{RecoveryContext, invoke_with_recovery};
 use dim_agent_types::{
-    ContentBlock, MessageContent, MessagePart, ModelCapabilitySnapshot, ModelConfig, ModelId,
-    ModelProtocol, ModelRequest, SystemPrompt, ToolContent,
+    ContentBlock, ImageSource, MessageContent, MessagePart, ModelCapabilitySnapshot, ModelConfig,
+    ModelId, ModelProtocol, ModelRequest, SystemPrompt, ToolContent,
 };
 use futures_util::StreamExt;
 use rutis::Ctx;
@@ -82,14 +82,18 @@ pub async fn complete(
     model_request.capability_snapshot = target.capability_snapshot;
     model_request.config = Some(config);
     let model_request = Arc::new(model_request);
+    let images = explicit_images(&model_request)?;
     let resolved = connection
         .resolve(model_request.clone(), cancel.clone())
         .await?;
-    require_sendable_images(&model_request, &resolved.connection)?;
+    let destination = resolved.connection.image_destination();
+    for source in images {
+        require_sendable_image(destination.protocol, destination.preset, &source.media_type)?;
+    }
     invoke_with_recovery(
         host,
         &model_request,
-        None,
+        RecoveryContext::Standalone,
         resolved,
         cancel,
         &mut (),
@@ -102,16 +106,20 @@ pub async fn complete(
 /// A standalone call has no conversation a content reference could resolve
 /// against, so an image the destination does not take as pixels fails the
 /// call instead of becoming a reference the model cannot read.
-fn require_sendable_images(
-    request: &ModelRequest,
-    connection: &ModelConnection,
-) -> Result<(), AuxiliaryError> {
-    let (protocol, preset) = match connection {
-        ModelConnection::Http(connection) => {
-            (Some(connection.protocol), connection.preset.as_deref())
-        }
-        ModelConnection::Bedrock(_) => (Some(ModelProtocol::Bedrock), None),
-        ModelConnection::Local => (None, None),
+fn explicit_images<'a>(request: &'a ModelRequest) -> Result<Vec<&'a ImageSource>, AuxiliaryError> {
+    let mut images = Vec::new();
+    let mut budget = crate::images::RequestImageBudget::new(
+        request
+            .capability_snapshot
+            .as_ref()
+            .and_then(|s| s.capabilities.input_limits),
+    );
+    let mut include = |source: &'a ImageSource| -> Result<(), AuxiliaryError> {
+        budget
+            .include(source.data.as_ref().map_or(0, String::len))
+            .map_err(|error| invalid(&error.to_string()))?;
+        images.push(source);
+        Ok(())
     };
     for message in &request.messages {
         let MessageContent::Parts(parts) = &message.content else {
@@ -119,16 +127,14 @@ fn require_sendable_images(
         };
         for part in parts {
             match part {
-                MessagePart::Image { source } => {
-                    require_sendable_image(protocol, preset, &source.media_type)?
-                }
+                MessagePart::Image { source } => include(source)?,
                 MessagePart::ToolResult {
                     content: ToolContent::Blocks(blocks),
                     ..
                 } => {
                     for block in blocks {
                         if let ContentBlock::Image { source } = block {
-                            require_sendable_image(protocol, preset, &source.media_type)?;
+                            include(source)?;
                         }
                     }
                 }
@@ -136,7 +142,7 @@ fn require_sendable_images(
             }
         }
     }
-    Ok(())
+    Ok(images)
 }
 
 /// Fails when the destination does not take the image's format as pixels. A

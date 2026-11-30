@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "이 컴퓨터에 연결 허용",
         "Computer name" => "컴퓨터 이름",
         "Sharing token" => "공유 토큰",
+        "Addresses" => "주소",
         "Reset sharing token" => "공유 토큰 재설정",
         "Disconnect all shared terminals and issue a new token?" => {
             "모든 원격 터미널의 연결을 끊고 새 토큰을 발급할까요?"
@@ -257,6 +258,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "링크 열림",
         "Link: {url}" => "링크: {url}",
         "Not available" => "사용 불가",
+        "Compaction window" => "압축 창",
+        "Enter edit · r reset" => "Enter 편집 · r 초기화",
+        "↑↓ move · Esc close" => "↑↓ 이동 · Esc 닫기",
+        "Compaction window: {error}" => "압축 창: {error}",
+        "Enter save the saved preference · Esc cancel" => "Enter 저장된 기본값 저장 · Esc 취소",
+        "set at startup" => "시작 시 설정됨",
+        "raised to the floor" => "하한으로 올림",
+        "over capacity" => "용량 초과",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 저장됨 {literal} ({reason})",
+        "Compaction settings are not available" => "압축 설정을 사용할 수 없습니다",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "현재 모델에서 압축 창 {configured}이(가) 셰이핑 하한 {tokens}(으)로 상향되었습니다"
+        }
         "files changed  {count}" => "변경된 파일  {count}",
         "active session" => "활성 세션",
         "new-session draft" => "새 세션 초안",
@@ -305,8 +319,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "파일",
         "Searching…" => "검색 중…",
-        "type filter · enter select · esc clear/close" => {
-            "필터 입력 · enter 선택 · esc 지우기/닫기"
+        "type filter · enter select · esc back · closes at /" => {
+            "필터 입력 · enter 선택 · esc 뒤로 · / 에서 닫기"
         }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 선택 · enter/tab 삽입 · esc 닫기",
         "not sent to the model" => "모델에 전송 안 됨",

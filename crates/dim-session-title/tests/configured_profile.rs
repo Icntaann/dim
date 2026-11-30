@@ -12,7 +12,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionConfig};
 use dim_agent_types::ModelSelection;
 use dim_app_server::{ServerConfig, serve};
-use dim_client::{Client, Message};
+use dim_client::Client;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -35,26 +35,10 @@ async fn entry(client: &mut Client, id: &str) -> Value {
 }
 
 async fn titled(client: &mut Client, id: &str, text: &str, source: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let current = entry(client, id).await;
-            if current["title"] == text
-                && current["titleSource"] == source
-                && client.notices.iter().any(|notice| {
-                    matches!(notice,
-                    Message::Notice { method, params }
-                    if method == "session.notice" && params["sessionId"] == id
-                        && params["kind"] == "title"
-                        && params["data"]["titleRevision"] == current["titleRevision"])
-                })
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    titled_by_notice(client, id, |current| {
+        current["title"] == text && current["titleSource"] == source
     })
-    .await
-    .expect("the committed title and notice arrive");
+    .await;
 }
 
 /// Creates an interactive Session and waits for the built-in SessionTitle part

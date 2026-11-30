@@ -8,7 +8,7 @@ from rutis import define_plugin
 
 
 async def apply(ctx, config):
-    session = await ctx.use("sessionIdentity").get()
+    session = await ctx.use("sessionScope").describe()
 
     async def execute(call, cancelled):
         return {"content": json.dumps({
@@ -27,4 +27,4 @@ async def apply(ctx, config):
     }, execute)
 
 
-part = define_plugin(apply, inject=["sessionIdentity", "toolRegistry"], name="PythonSessionPart")
+part = define_plugin(apply, inject=["sessionScope", "toolRegistry"], name="PythonSessionPart")

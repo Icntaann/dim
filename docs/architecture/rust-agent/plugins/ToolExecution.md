@@ -19,7 +19,7 @@ declaration splits into protocol and policy is ToolRegistry's
 | `S:ToolRegistry` | Current tools and their source-state watch (`sources_state()`). |
 | `B:Prompt` | Adopt tool configuration and await initial prompt completion. |
 | `B:Timeline` | Reconcile committed configuration/request pins. |
-| `B:BranchLifecycle` | Gate background refresh on activation/closing. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:BranchOpening` | Register the opening receipt reconcile completes. |
 | `B:Dispatcher` | Handle branch opening. |
 
@@ -98,7 +98,7 @@ individual call failures and publishes correlated results.
 The claim of a call exists before its batch is published: Loop asks each
 handler for one immediately before appending `step/tool-call`
 ([Questions §2.1](../../../design/plugins/Questions.md#21-the-claim-before-the-fact)),
-and ToolBinding holds the claims with the request's tool snapshot. AgentLoop
+and ToolBinding holds the claims with the request's tool snapshot. A handler can track the batch's assigned sequence against its Timeline's published head. A Code Mode child can use the same publication when it executes after admission. AgentLoop
 drops them with that snapshot, so a batch that never dispatches releases every
 claim without a separate step; a claim that reaches execution is taken from the
 binding and consumed by `ToolClaim::dispatch`, which runs the call as resolved
@@ -116,7 +116,7 @@ contract](Permission.md#write-targets-without-the-facts) decides whether the tar
 | --- | --- |
 | `B:Approval` | Admit each call under permission/approval policy. |
 | `B:ToolBinding` | Resolve the request's pinned tools. |
-| `B:TimelineIdentity` | Construct the calling branch execution context; Session and branch ids of the `tool.execute` span. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:Dispatcher` | Register recovery/live handoff, receive batches/interrupts and report faults. |
 | `B:Timeline` | Commit progress/results. |
 

@@ -29,6 +29,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "允許其他電腦連線到本機",
         "Computer name" => "電腦名稱",
         "Sharing token" => "共享 Token",
+        "Addresses" => "位址",
         "Reset sharing token" => "重設共享 Token",
         "Disconnect all shared terminals and issue a new token?" => {
             "中斷所有遠端終端的連線並產生新 Token？"
@@ -255,6 +256,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "已開啟連結",
         "Link: {url}" => "連結：{url}",
         "Not available" => "無法使用",
+        "Compaction window" => "壓縮視窗",
+        "Enter edit · r reset" => "Enter 編輯 · r 重設",
+        "↑↓ move · Esc close" => "↑↓ 移動 · Esc 關閉",
+        "Compaction window: {error}" => "壓縮視窗：{error}",
+        "Enter save the saved preference · Esc cancel" => "Enter 儲存已存偏好 · Esc 取消",
+        "set at startup" => "啟動時設定",
+        "raised to the floor" => "已抬升至下限",
+        "over capacity" => "超出容量",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 已存 {literal}（{reason}）",
+        "Compaction settings are not available" => "壓縮設定無法使用",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "壓縮視窗 {configured} 已被抬升至當前模型的塑形下限 {tokens}"
+        }
         "files changed  {count}" => "已變更檔案  {count}",
         "active session" => "目前工作階段",
         "new-session draft" => "新工作階段草稿",
@@ -303,7 +317,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "檔案",
         "Searching…" => "正在搜尋…",
-        "type filter · enter select · esc clear/close" => "輸入篩選 · enter 選擇 · esc 清除/關閉",
+        "type filter · enter select · esc back · closes at /" => {
+            "輸入篩選 · enter 選擇 · esc 返回 · 在 / 關閉"
+        }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 選擇 · enter/tab 插入 · esc 關閉",
         "not sent to the model" => "未傳送給模型",
         "… {count} more lines" => "… 還有 {count} 行",

@@ -1847,7 +1847,7 @@ async fn native_http_statuses_and_codes_classify() {
         ("facts-status-404", 404, ModelFailureKind::NotFound),
         ("facts-status-408", 408, ModelFailureKind::ServerError),
         ("facts-status-409", 409, ModelFailureKind::InvalidRequest),
-        ("facts-status-413", 413, ModelFailureKind::ContextTooLong),
+        ("facts-status-413", 413, ModelFailureKind::InvalidRequest),
         ("facts-status-429", 429, ModelFailureKind::RateLimited),
         ("facts-status-500", 500, ModelFailureKind::ServerError),
         ("facts-status-507", 507, ModelFailureKind::ServerError),
@@ -5804,7 +5804,7 @@ async fn a_connection_reuses_one_tcp_connection_for_its_query_and_timeout() {
 }
 
 #[tokio::test]
-async fn the_http_body_budget_counts_the_exact_bytes_sent_and_does_not_retry() {
+async fn the_http_body_budget_counts_wire_bytes_and_retries_only_with_smaller_history() {
     use dim_agent_capabilities::model_provider::invoke_with_recovery;
     use std::num::NonZeroUsize;
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
@@ -5854,11 +5854,11 @@ async fn the_http_body_budget_counts_the_exact_bytes_sent_and_does_not_retry() {
     );
     request.system = Some(Arc::new(SystemPrompt::Text("Answer briefly".into())));
     let request = Arc::new(request);
-    let send = async |max_request_body_bytes| {
+    let send = async |request: Arc<ModelRequest>, max_request_body_bytes| {
         invoke_with_recovery(
             &host,
             &request,
-            None,
+            dim_agent_capabilities::model_provider::RecoveryContext::Conversation(None),
             ResolvedModelConnection {
                 connection: ModelConnection::Http(HttpModelConnection {
                     protocol: ModelProtocol::OpenaiCompatible,
@@ -5889,16 +5889,19 @@ async fn the_http_body_budget_counts_the_exact_bytes_sent_and_does_not_retry() {
         .await
     };
 
-    send(None).await.unwrap();
+    send(request.clone(), None).await.unwrap();
     let sent = server.received_requests().await.unwrap();
     let bytes = sent[0].body.len();
     let limit = bytes - 1;
-    let error = tokio::time::timeout(Duration::from_secs(5), send(NonZeroUsize::new(limit)))
-        .await
-        .expect("a local refusal must settle without retries")
-        .unwrap_err();
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(request.clone(), NonZeroUsize::new(limit)),
+    )
+    .await
+    .expect("a local refusal must settle without retries")
+    .unwrap_err();
     let HostError::Failed {
-        kind: HostErrorKind::InvalidRequest,
+        kind: HostErrorKind::RequestTooLarge,
         message,
         model: Some(facts),
         ..
@@ -5915,7 +5918,9 @@ async fn the_http_body_budget_counts_the_exact_bytes_sent_and_does_not_retry() {
     )));
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 
-    send(NonZeroUsize::new(bytes)).await.unwrap();
+    send(request.clone(), NonZeroUsize::new(bytes))
+        .await
+        .unwrap();
     let at_limit = server.received_requests().await.unwrap();
     assert_eq!(at_limit.len(), 2);
     assert_eq!(at_limit[1].body, sent[0].body);
@@ -5923,6 +5928,82 @@ async fn the_http_body_budget_counts_the_exact_bytes_sent_and_does_not_retry() {
         proxy.accepted(),
         1,
         "the byte limit does not replace the pool"
+    );
+    let mut with_history = (*request).clone();
+    with_history
+        .messages
+        .push(Arc::new(Message::text(Role::User, "next")));
+    let mut snapshot = dim_agent_types::ModelCapabilitySnapshot {
+        target: dim_agent_types::ModelId {
+            provider_id: request.provider_id.clone(),
+            model_id: request.model_id.clone(),
+        },
+        capabilities: dim_agent_types::ModelCapabilities::with_limits(128000, 4096),
+        reasoning: None,
+        service_tier: None,
+    };
+    snapshot.capabilities.vision = true;
+    snapshot.capabilities.input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_request_bytes: std::num::NonZeroU32::new(bytes as u32),
+        ..Default::default()
+    });
+    with_history.capability_snapshot = Some(snapshot);
+    send(Arc::new(with_history), None).await.unwrap();
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(
+        received.len(),
+        3,
+        "only the reduced request reached the transport"
+    );
+    assert!(received[2].body.len() <= bytes);
+    let body = std::str::from_utf8(&received[2].body).unwrap();
+    assert!(body.contains("img:") && body.contains("next") && !body.contains(IMAGE));
+    for status in [413, 400] {
+        let prompt = format!("remote limit {status}");
+        let marker = prompt.clone();
+        Mock::given(method("POST"))
+            .and(move |request: &wiremock::Request| {
+                std::str::from_utf8(&request.body)
+                    .is_ok_and(|body| body.contains(&marker) && body.contains(IMAGE))
+            })
+            .respond_with(ResponseTemplate::new(status))
+            .with_priority(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let before = server.received_requests().await.unwrap().len();
+        let mut remote = (*request).clone();
+        remote
+            .messages
+            .push(Arc::new(Message::text(Role::User, &prompt)));
+        send(Arc::new(remote), None).await.unwrap();
+        let received = server.received_requests().await.unwrap();
+        assert_eq!(received.len(), before + 2);
+        let reduced = std::str::from_utf8(&received.last().unwrap().body).unwrap();
+        assert!(reduced.contains(&prompt) && reduced.contains("img:") && !reduced.contains(IMAGE));
+    }
+    Mock::given(method("POST"))
+        .and(|request: &wiremock::Request| {
+            std::str::from_utf8(&request.body).is_ok_and(|body| body.contains("accepted stream"))
+        })
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse(vec![
+                    json!({"error":{"code":"too_many_images","message":"image limit in stream"}}),
+                ])),
+        )
+        .with_priority(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut accepted = (*request).clone();
+    accepted
+        .messages
+        .push(Arc::new(Message::text(Role::User, "accepted stream")));
+    let error = send(Arc::new(accepted), None).await.unwrap_err();
+    assert!(
+        matches!(error, HostError::Failed {model: Some(facts), ..} if facts.attempts == 1 && facts.kind == ModelFailureKind::InvalidRequest)
     );
     root.shutdown().await.unwrap();
     proxy.join.abort();

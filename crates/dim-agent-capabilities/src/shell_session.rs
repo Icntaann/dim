@@ -18,7 +18,7 @@ use crate::{
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use dim_agent_runtime::Names;
+use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::{ExecEndedData, JsonObject, ToolContent, ToolEffect, ToolResult};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -451,8 +451,12 @@ impl ShellSession {
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let task_id = reply.task_id.clone();
+        let output_path = reply
+            .output_path
+            .as_deref()
+            .ok_or_else(|| HostError::failed("the persistent shell has no output path"))?;
         if let Err(error) = self
-            .register_output(std::path::Path::new(&reply.output_path))
+            .register_output(std::path::Path::new(output_path))
             .await
         {
             let _ = self
@@ -477,7 +481,7 @@ impl ShellSession {
                     task_id: task_id.clone(),
                 })
                 .await;
-            let _ = std::fs::remove_file(&reply.output_path);
+            let _ = std::fs::remove_file(output_path);
             return Err(HostError::failed(error));
         }
         let dialect = match runtime.edition {
@@ -1142,9 +1146,8 @@ pub struct ShellSessionPlugin {
     facts: Key<crate::file_access::FileAccessFacts>,
     session: Key<ShellSession>,
     host: Key<HostPlatform>,
-    lifecycle: Key<dim_agent_runtime::BranchLifecycle>,
-    session_config: Key<dim_agent_runtime::SessionConfig>,
-    identity: Key<dim_agent_runtime::TimelineIdentity>,
+    session_config: Key<SessionScope>,
+    branch_lifecycle: Key<dim_agent_runtime::BranchLifecycle>,
     config: Option<ShellSessionConfig>,
 }
 
@@ -1163,9 +1166,8 @@ impl ShellSessionPlugin {
             facts: names.key()?,
             session: names.key()?,
             host: names.key()?,
-            lifecycle: names.key()?,
             session_config: names.key()?,
-            identity: names.key()?,
+            branch_lifecycle: names.key()?,
             config: None,
         })
     }
@@ -1179,32 +1181,42 @@ impl DynPlugin for ShellSessionPlugin {
         vec![
             self.background.erase(),
             self.host.erase(),
-            self.lifecycle.erase(),
             self.session_config.erase(),
-            self.identity.erase(),
+            self.branch_lifecycle.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
             let background = ctx.require_at(&self.background)?;
-            let config = ctx.require_at(&self.session_config)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let config = Arc::new(
+                ctx.require_at(&self.session_config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
+            let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
             let owner = ctx.get::<SessionFiles>();
+            let home = host
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?
+                .home;
             let mut session = ShellSession::new(
                 self.config.clone().unwrap_or_else(|| ShellSessionConfig {
                     cwd: PathBuf::from(&config.cwd),
                     member: config.collaboration_role
                         == dim_agent_runtime::CollaborationRole::Member,
-                    output_dir: host
-                        .home
+                    output_dir: Path::new(&home)
                         .join(".dim/exec")
-                        .join(&identity.session_id)
-                        .join(&identity.branch_id),
+                        .join(branch_lifecycle.session_id())
+                        .join(branch_lifecycle.branch_id()),
                 }),
                 host,
                 owner,
-                identity.session_id.clone(),
+                branch_lifecycle.session_id().clone(),
                 background,
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));
@@ -1344,57 +1356,6 @@ fn shell_exit_note(signal: Option<&str>, exit_code: Option<i32>) -> String {
         (_, Some(code)) => format!("[shell exited: code {code}]"),
         _ => "[shell exited]".to_owned(),
     }
-}
-
-pub(crate) fn regularize_output(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next.is_ascii_alphabetic() {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == '\x07' {
-                            break;
-                        }
-                    }
-                }
-                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
-                    chars.next();
-                    chars.next();
-                }
-                _ => {}
-            }
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-                out.push('\n');
-            } else {
-                let mut segment = String::new();
-                while let Some(&next) = chars.peek() {
-                    if next == '\n' {
-                        break;
-                    }
-                    segment.push(next);
-                    chars.next();
-                }
-                out.push_str(&segment);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 struct MarkerPair {

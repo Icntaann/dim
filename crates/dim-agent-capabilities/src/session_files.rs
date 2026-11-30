@@ -140,17 +140,8 @@ pub async fn materialize(
     }
 }
 
-/// The most encoded image data one model request carries, user and
-/// tool-result images together.
-#[cfg(not(test))]
-const IMAGE_BUDGET: usize = 32 * 1024 * 1024;
-/// The unit-test target crosses the same rule at a cap it reaches without
-/// allocating production-sized images; integration tests see the real limit.
-#[cfg(test)]
-const IMAGE_BUDGET: usize = 128;
-
 pub(crate) fn check_image_budget(bytes: usize) -> Result<(), HostError> {
-    if bytes > IMAGE_BUDGET {
+    if bytes > crate::images::REQUEST_IMAGE_BYTES {
         return Err(HostError::classified(
             HostErrorKind::InvalidRequest,
             "Model request images exceed 32 MiB of encoded data",
@@ -284,7 +275,7 @@ fn decoded_len(data: &str) -> Result<u64, HostError> {
 impl rutis_bridge::session::HostDispatch for SessionFiles {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(
-            serde_json::json!({"put":"async", "import":"async", "read":"async", "register":"async", "owns":"async", "owned_paths":"async"}),
+            serde_json::json!({"put":"async", "import":"async", "read":"async", "size":"async", "register":"async", "owns":"async", "owned_paths":"async"}),
         )
     }
     fn invoke(
@@ -308,6 +299,12 @@ impl rutis_bridge::session::HostDispatch for SessionFiles {
                 session: String,
                 name: String,
                 source: String,
+            },
+            Size {
+                #[serde(rename = "sessionId")]
+                session: String,
+                #[serde(rename = "fileId")]
+                file: String,
             },
             Read {
                 #[serde(rename = "sessionId")]
@@ -362,6 +359,9 @@ impl rutis_bridge::session::HostDispatch for SessionFiles {
                         name,
                         source,
                     } => serde_json::json!(files.import(session, name, source, cancel).await?),
+                    Operation::Size { session, file } => {
+                        files.size(session, file, cancel).await?.into()
+                    }
                     Operation::Read {
                         session,
                         file,

@@ -781,10 +781,6 @@ fn declarations(root: &Path) -> Result<String> {
             "import('./plugin.js').SessionRef",
         )
         .declared(
-            "dim_agent_runtime::SessionIdentity",
-            "{ sessionId: string; restored: boolean }",
-        )
-        .declared(
             "dim_agent_runtime::SessionConfig",
             "import('./plugin.js').SessionConfig",
         )
@@ -792,6 +788,7 @@ fn declarations(root: &Path) -> Result<String> {
             "dim_agent_types::ModelConfig",
             "import('./plugin.js').ModelConfig",
         )
+        .declared("std::num::NonZeroU32", "number")
         .declared("std::num::NonZeroU64", "number | bigint")
         .declared(
             "dim_agent_types::ToolCall",

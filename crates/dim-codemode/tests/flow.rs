@@ -344,53 +344,59 @@ async fn a_child_ask_user_waits_and_returns_the_answer() {
         .submit("ask".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    let mut asked = None;
-    for _ in 0..1000 {
-        let events = branch_events(&session, "main", ..).await.unwrap();
-        asked = events.iter().find_map(|event| match &event.kind {
-            EventKind::ToolCall(data) if event.parent_call_id.as_deref() == Some("c1") => data
-                .calls
-                .iter()
-                .find(|call| call.name == "ask_user")
-                .map(|call| (data.request_id.clone(), call.id.clone())),
-            _ => None,
-        });
-        if asked.is_some() {
-            break;
+    let (request_id, call_id) = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut published = session
+            .publication("main")
+            .expect("main is a published line")
+            .watch();
+        loop {
+            let events = branch_events(&session, "main", ..).await.unwrap();
+            if let Some(asked) = events.iter().find_map(|event| match &event.kind {
+                EventKind::ToolCall(data) if event.parent_call_id.as_deref() == Some("c1") => data
+                    .calls
+                    .iter()
+                    .find(|call| call.name == "ask_user")
+                    .map(|call| (data.request_id.clone(), call.id.clone())),
+                _ => None,
+            }) {
+                return asked;
+            }
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the child ask_user batch");
+            }
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    let (request_id, call_id) = asked.expect("the child ask_user batch is committed");
-    let pending = session
-        .session_service::<SessionMethods>()
-        .unwrap()
-        .provider("session.question.pending")
-        .unwrap()
-        .accept(
-            "session.question.pending".into(),
-            json!({"sessionId": session.id(), "branchId": "main"}),
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
-        .unwrap();
-    let pending = pending.reply.await.unwrap().unwrap();
-    assert!(
-        pending["batches"].to_string().contains(&call_id),
-        "the child ask_user batch is pending"
-    );
-    respond(
-        &session,
-        json!({
-            "sessionId": session.id(),
-            "branchId": "main",
-            "requestId": request_id,
-            "callId": call_id,
-            "answers": [{"questionId": "q", "selected": ["A"]}],
-        }),
-    )
+    })
     .await
-    .unwrap();
+    .expect("the child ask_user batch is committed");
+    // The published batch is the history evidence, not readiness: the Questions
+    // waiter registers after the fact, so the answer is retried while the call
+    // is not pending yet, under a bounded deadline.
+    let answer = json!({
+        "sessionId": session.id(),
+        "branchId": "main",
+        "requestId": request_id,
+        "callId": call_id,
+        "answers": [{"questionId": "q", "selected": ["A"]}],
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match respond(&session, answer.clone()).await {
+            Ok(_) => break,
+            Err(error)
+                if error
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.app_error == "question_not_pending") =>
+            {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the child ask_user batch becomes answerable: {error:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("the answer is accepted: {error:?}"),
+        }
+    }
     let result = result(&session, "c1").await;
     let value: serde_json::Value = serde_json::from_str(text(&result)).unwrap();
     assert_eq!(

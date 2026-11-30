@@ -161,6 +161,9 @@ async fn entry_of(client: &mut Client, id: &str) -> Value {
 }
 
 async fn initial_title(client: &mut Client, id: &str, text: &str) {
+    // The launch title is written before this client attaches, and a notice is
+    // never replayed, so the entry itself is the only evidence; the read keeps
+    // its 10 s bound.
     let entry = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let entry = entry_of(client, id).await;

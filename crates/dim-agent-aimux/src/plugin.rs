@@ -1,6 +1,6 @@
 use crate::{AimuxModels, driver::AimuxDriver, identity::ModelIdentity};
 use dim_agent_capabilities::host::*;
-use dim_agent_runtime::{Names, SessionConfig, SessionIdentity};
+use dim_agent_runtime::{Names, SessionConfig, SessionScope};
 use dim_agent_types::{Message, SystemPrompt, ToolDefinition};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis::{Ctx, Plugin};
@@ -292,16 +292,14 @@ impl ResolveModalityConnection for ConfiguredConnection {
 pub struct ConfiguredModelPlugin {
     prepare: Key<PrepareModelHost>,
     models: Key<AimuxModels>,
-    config: Key<SessionConfig>,
-    identity: Key<SessionIdentity>,
+    scope: Key<SessionScope>,
 }
 impl ConfiguredModelPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             prepare: names.key()?,
             models: names.key()?,
-            config: names.key()?,
-            identity: names.key()?,
+            scope: names.key()?,
         })
     }
 }
@@ -310,19 +308,21 @@ impl DynPlugin for ConfiguredModelPlugin {
         "ConfiguredModel"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![
-            self.models.erase(),
-            self.config.erase(),
-            self.identity.erase(),
-        ]
+        vec![self.models.erase(), self.scope.erase()]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let models = ctx.require_at(&self.models)?;
-            let config = ctx.require_at(&self.config)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let scope = ctx.require_at(&self.scope)?;
+            let description = scope.describe().map_err(|error| {
+                rutis::Error::msg(format!("Session description unavailable: {error}"))
+            })?;
+            // The defaults are the selected Session model's, not the owning
+            // Agent's: the request is prepared for the Session's model.
+            let model = description.config.model.clone();
+            let config = Arc::new(description.config);
             let defaults = models
-                .get(&config.model.provider_id, &config.model.model_id)
+                .get(&model.provider_id, &model.model_id)
                 .map_err(|error| {
                     rutis::Error::from(ErrorKind::Validation {
                         issues: vec![error.to_string()],
@@ -334,7 +334,7 @@ impl DynPlugin for ConfiguredModelPlugin {
                 self.prepare.clone(),
                 Arc::new(PrepareModelHost(Arc::new(Prepare {
                     config,
-                    identity,
+                    identity: scope.clone(),
                     defaults,
                 }))),
             )?;
@@ -349,7 +349,7 @@ pub(crate) const REQUEST_ID_EXTENSION: &str = "requestId";
 
 struct Prepare {
     config: Arc<SessionConfig>,
-    identity: Arc<SessionIdentity>,
+    identity: Arc<SessionScope>,
     defaults: dim_agent_types::ModelConfig,
 }
 impl PrepareModel for Prepare {
@@ -371,7 +371,7 @@ impl PrepareModel for Prepare {
             .then(|| SystemPrompt::Text(self.config.system_prompt.clone()));
         settings.tools = Some(available_tools.to_vec());
         let mut metadata = self.config.model.metadata.clone().unwrap_or_default();
-        metadata.session_id = Some(self.identity.session_id.clone());
+        metadata.session_id = Some(self.identity.session_id().clone());
         metadata.turn_id = Some(turn_id.into());
         metadata
             .extensions

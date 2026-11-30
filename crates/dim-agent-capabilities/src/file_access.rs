@@ -1,12 +1,15 @@
 //! Session file facts and on-demand worktree membership.
 use crate::{
     host::{HostError, HostFuture, SessionFiles},
-    host_platform::{HostPlatform, ProcessSpec},
+    host_platform::{
+        HostPlatform, HostPlatformError, OutputLimits, SpawnWithStdinRequest, SpawnWithStdinStatus,
+    },
     session_grants::SessionGrantsHost,
     workspace_tools::files::canonical_prefix,
 };
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use dim_agent_runtime::{
-    AgentBuilder, Feature, Names, SessionConfig, SessionIdentity, SessionLifecycle, SessionPhase,
+    AgentBuilder, Feature, Names, SessionConfig, SessionLifecycle, SessionPhase, SessionScope,
 };
 use dim_agent_types::{FileAccess, grant::GrantMode};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -17,12 +20,8 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
-use tokio::{
-    io::AsyncReadExt,
-    sync::{Mutex, watch},
-};
+use tokio::sync::{Mutex, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// A canonical Git common directory and worktree root. This records a
@@ -170,14 +169,18 @@ impl ReadFileAccessFacts for Facts {
                 .owns(session_id, path.clone())
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;
+            let info = self
+                .platform
+                .info()
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))?;
             let grants = self.grants.0.grants(cancel.clone()).await?;
             let mut facts = FileFacts {
                 workspace: path.starts_with(&workspace),
-                system: self
-                    .platform
+                system: info
                     .platform_roots
                     .iter()
-                    .any(|root| path.starts_with(root)),
+                    .any(|root| path.starts_with(Path::new(root))),
                 owned,
                 grant: grants.iter().any(|grant| match mode {
                     GrantMode::Write => {
@@ -213,11 +216,11 @@ impl ReadFileAccessFacts for Facts {
 }
 
 struct FileAccessFactsPlugin {
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     platform: Key<HostPlatform>,
     files: Key<SessionFiles>,
     grants: Key<SessionGrantsHost>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     service: Key<FileAccessFacts>,
 }
@@ -250,13 +253,20 @@ impl DynPlugin for FileAccessFactsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let platform = ctx.require_at(&self.platform)?;
             let worktrees = Worktrees::new(
                 ctx.clone(),
                 platform.clone(),
                 ctx.require_at(&self.lifecycle)?,
-                ctx.require_at(&self.identity)?.session_id.clone(),
+                ctx.require_at(&self.identity)?.session_id().clone(),
                 PathBuf::from(&config.cwd),
             );
             let owner = worktrees.clone();
@@ -609,71 +619,60 @@ impl Worktrees {
         if self.stopping.is_cancelled() || self.lifecycle.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
-        let mut env: Vec<_> = self
-            .platform
-            .env
-            .iter()
-            .filter(|(key, _)| {
-                !key.to_string_lossy()
-                    .to_ascii_uppercase()
-                    .starts_with("GIT_")
+        let cwd_text = cwd.to_string_lossy().into_owned();
+        let request = SpawnWithStdinRequest {
+            command: String::new(),
+            program: Some("git".into()),
+            args: vec![
+                "-C".into(),
+                cwd_text.clone(),
+                "rev-parse".into(),
+                "--path-format=absolute".into(),
+                option.into(),
+            ],
+            cwd: cwd_text,
+            env: [("LC_ALL".to_owned(), Some("C".to_owned()))].into(),
+            remove_env_prefixes: vec!["GIT_".into()],
+            stdin: None,
+            timeout_ms: 3_000,
+            limits: OutputLimits {
+                stdout: METADATA_LIMIT as usize,
+                stderr: 16 * 1024,
+            },
+        };
+        let stop = self.stopping.clone();
+        let lifecycle = self.lifecycle.clone();
+        let cancelled_by: crate::host::CancelledFn = Arc::new(move || {
+            let stop = stop.clone();
+            let lifecycle = lifecycle.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {}
+                    _ = lifecycle.closing() => {}
+                }
+                Ok(())
             })
-            .cloned()
-            .collect();
-        env.retain(|(key, _)| key != "LC_ALL");
-        env.push(("LC_ALL".into(), "C".into()));
-        let mut tree = self
-            .platform
-            .spawn_tree(ProcessSpec {
-                executable: "git".into(),
-                args: vec![
-                    "-C".into(),
-                    cwd.as_os_str().to_owned(),
-                    "rev-parse".into(),
-                    "--path-format=absolute".into(),
-                    option.into(),
-                ],
-                cwd: cwd.to_path_buf(),
-                env,
-            })
-            .map_err(failed)?;
-        let mut stdout = tree.stdout().take(METADATA_LIMIT + 1);
-        let mut stderr = tree.stderr().take(16 * 1024);
-        let mut output = Vec::new();
-        let mut errors = Vec::new();
-        let read = async {
-            tokio::try_join!(
-                stdout.read_to_end(&mut output),
-                stderr.read_to_end(&mut errors)
-            )
-            .map_err(failed)?;
-            if output.len() as u64 > METADATA_LIMIT {
-                return Err(HostError::failed("Git metadata exceeds the path limit"));
+        });
+        let reply = match self.platform.spawn_with_stdin(request, cancelled_by).await {
+            Ok(reply) => reply,
+            Err(HostPlatformError::Cancelled) => return Err(cancelled()),
+            Err(error) => return Err(failed(error.to_string())),
+        };
+        match reply.status {
+            SpawnWithStdinStatus::Exited => {}
+            SpawnWithStdinStatus::Cancelled => return Err(cancelled()),
+            SpawnWithStdinStatus::TimedOut => {
+                return Err(HostError::failed("Git worktree discovery timed out"));
             }
-            tree.wait().await.map_err(failed)
-        };
-        let status = tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(3), read) => match result {
-                Ok(status) => status,
-                Err(_) => { tree.terminate().await.map_err(failed)?; return Err(HostError::failed("Git worktree discovery timed out")); }
-            },
-            _ = self.stopping.cancelled() => {
-                tree.terminate().await.map_err(failed)?;
-                return Err(cancelled());
-            },
-            _ = self.lifecycle.closing() => {
-                tree.terminate().await.map_err(failed)?;
-                return Err(cancelled());
-            },
-        };
-        let status = match status {
-            Ok(status) => status,
-            Err(error) => {
-                tree.terminate().await.map_err(failed)?;
-                return Err(error);
+            SpawnWithStdinStatus::Signaled => {
+                return Err(HostError::failed("Git worktree discovery was killed"));
             }
-        };
-        if !status.success() {
+        }
+        if reply.stdout_truncated {
+            return Err(HostError::failed("Git metadata exceeds the path limit"));
+        }
+        if reply.exit_code != Some(0) {
+            let errors = BASE64.decode(&reply.stderr).unwrap_or_default();
             let diagnostic = String::from_utf8_lossy(&errors);
             if diagnostic.contains("not a git repository")
                 || diagnostic.contains("must be run in a work tree")
@@ -681,9 +680,13 @@ impl Worktrees {
                 return Ok(None);
             }
             return Err(HostError::failed(format!(
-                "Git rejected worktree metadata: {status}"
+                "Git rejected worktree metadata: exited with {}",
+                reply
+                    .exit_code
+                    .map_or_else(|| "unknown status".to_owned(), |code| code.to_string())
             )));
         }
+        let output = BASE64.decode(&reply.stdout).unwrap_or_default();
         let text = String::from_utf8(output).map_err(failed)?;
         let path = path_line(&text)?;
         if !path.is_absolute() {

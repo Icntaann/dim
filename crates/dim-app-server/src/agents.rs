@@ -1,11 +1,11 @@
 use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
-    protocol::{AgentInfo, CreateWorktree, SessionOrigin},
+    protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
     storage::{PreparedWorktree, SessionMetadataService, SessionStore, SqliteStorage, Store},
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
-use dim_agent_capabilities::{host::ModelSelectionHost, methods::RpcError};
+use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
     Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
@@ -35,6 +35,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+mod attention;
 mod configuration;
 pub(crate) use configuration::check_configuration;
 mod fork;
@@ -59,6 +60,8 @@ impl From<CreateSessionError> for RpcError {
 /// The member a `sessions.launch` caller's title is stored under in a stored
 /// `SessionConfig`, whose serde form is camelCase.
 const INITIAL_TITLE: &str = "initialTitle";
+
+const ATTENTION_CHANGE_CAPACITY: usize = 128;
 
 /// The process default profile carries the process Session defaults.
 fn process_default(defaults: &SessionConfig) -> AgentProfile {
@@ -383,6 +386,7 @@ impl Inner {
 /// dependencies and is not restartable: Agents register here, so they and
 /// this state outlive a reload of the `Agents` directory logic.
 pub(crate) struct AgentDirectory {
+    pub(crate) attention_changes: tokio::sync::broadcast::Sender<String>,
     inner: Mutex<Inner>,
     /// The Settings of the newest generation that provided one. An ownership
     /// can settle after that generation reloaded, so the directory keeps the
@@ -539,7 +543,14 @@ impl Plugin for AgentDirectoryPlugin {
         "AgentDirectory"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let (attention_changes, _) = tokio::sync::broadcast::channel(ATTENTION_CHANGE_CAPACITY);
+        let changes = attention_changes.clone();
+        ctx.on::<dim_agent_capabilities::session_broadcast::AttentionChanged>(move |event, _| {
+            let _ = changes.send(event.session_id.clone());
+            async { Ok(None) }
+        })?;
         ctx.provide_as::<AgentDirectory>(Arc::new(AgentDirectory {
+            attention_changes,
             inner: Mutex::new(Inner::default()),
             settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
@@ -559,7 +570,7 @@ impl Plugin for AgentDirectoryPlugin {
 /// lookups, Session admission and creating and closing Agents through the
 /// loader. A reload of it is a reload of the directory logic only.
 pub struct AgentIndex {
-    directory: Arc<AgentDirectory>,
+    pub(crate) directory: Arc<AgentDirectory>,
     activity: Arc<ProcessActivity>,
     builder: AgentBuilder,
     session_defaults: SessionConfig,
@@ -1432,28 +1443,92 @@ impl AgentIndex {
             closed.iter().cloned().collect()
         };
         let mut page = store
-            .catalog(request, agent, version, hosts, excluded, cancel)
+            .catalog(request, agent, version, hosts, excluded, cancel.clone())
             .await?;
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
-            if let Some((_, session)) = self.session(&summary.session.session_id) {
-                // The row's `sequence` stays the root's, as the persisted row
-                // stores it, so loading or unloading never changes it; the
-                // running state follows the line the conversation is on
-                // (design §14, §15).
-                match session.default_branch().and_then(|default| {
-                    self.line(&summary.session.session_id, &default)
-                        .and_then(|line| line.context().state())
-                }) {
-                    Ok(state) => summary.session.running = state.running,
-                    Err(_) if session.is_unloading() => {}
-                    Err(error) => {
-                        tracing::warn!(session_id=%summary.session.session_id, %error, "Session state was not read for the catalog");
+            let Some((_, session)) = self.session(&summary.session.session_id) else {
+                summary.attention = Some(SessionAttention::default());
+                continue;
+            };
+            summary.attention = Some(SessionAttention::read(&session));
+            // The row's `sequence` stays the root's, as the persisted row
+            // stores it, so loading or unloading never changes it; the
+            // running state follows the line the conversation is on
+            // (design §14, §15).
+            match session.default_branch().and_then(|default| {
+                self.line(&summary.session.session_id, &default)
+                    .and_then(|line| line.context().state())
+            }) {
+                Ok(state) => summary.session.running = state.running,
+                Err(_) if session.is_unloading() => {}
+                Err(error) => {
+                    tracing::warn!(session_id=%summary.session.session_id, %error, "Session state was not read for the catalog");
+                }
+            }
+        }
+        if !page.sessions.is_empty()
+            && let Some(managed) = self
+                .ctx
+                .get()
+                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>())
+        {
+            let sessions: Vec<String> = page
+                .sessions
+                .iter()
+                .map(|summary| summary.session.session_id.clone())
+                .collect();
+            match managed.session_sources(&sessions, &cancel).await {
+                Ok(sources) => {
+                    let sources: HashMap<_, _> = sources.into_iter().collect();
+                    for summary in &mut page.sessions {
+                        summary.source_cwd = sources.get(&summary.session.session_id).cloned();
                     }
+                }
+                Err(crate::worktrees::WorktreeError::Interrupted(reason)) => {
+                    return Err(AgentError::Cancelled(reason));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = error.message(),
+                        "worktree sources were not read for the catalog"
+                    );
                 }
             }
         }
         Ok(page)
+    }
+
+    /// The workspace aggregate (session catalog §3.7): the process's stored
+    /// catalog rows grouped by workspace, with the closed Sessions this
+    /// process holds left out, as the catalog read leaves them out.
+    pub(crate) async fn session_workspace_summaries(
+        &self,
+        request: crate::protocol::WorkspaceSummaries,
+        version: u32,
+        cancel: CancellationToken,
+    ) -> dim_agent_runtime::Result<crate::protocol::WorkspaceSummariesResult> {
+        let store = self.session_store.as_ref().ok_or_else(|| {
+            AgentError::InvalidInput("a workspace aggregate needs the native store".into())
+        })?;
+        let hosts = self
+            .hosts()
+            .into_iter()
+            .map(|host| host.agent_id.clone())
+            .collect();
+        let closed: Vec<String> = self
+            .directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .iter()
+            .filter(|(_, slot)| slot.closed.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        store
+            .workspace_summaries(request, version, hosts, closed, cancel)
+            .await
     }
 
     /// The directory record of one Session whose lease the caller holds, with

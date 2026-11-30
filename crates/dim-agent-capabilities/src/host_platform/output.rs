@@ -6,6 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use dim_agent_runtime::AgentError;
+
 use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
@@ -213,4 +215,193 @@ pub async fn pump(
         }
     }
     output.push(&decoder.end()).await;
+}
+
+/// Why one paged read of a task's output answered nothing.
+#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputPageError {
+    /// Required task facts could not be read.
+    #[error("{0}")]
+    Read(#[serde(skip)] AgentError),
+    /// No matching task on this branch.
+    #[error("no such task is known on this branch")]
+    Unknown,
+    /// The registered output file is gone or unreadable: it was cleaned, or
+    /// the task's Session was deleted.
+    #[error("the task's output file is no longer available")]
+    Unavailable,
+    /// This instance was unloaded.
+    #[error("BackgroundExec is closed")]
+    Closed,
+    /// The page budget was zero.
+    #[error("limit must be at least 1")]
+    InvalidLimit,
+}
+
+/// How far a page may exceed its budget to hold a whole character: a UTF-8
+/// character is at most four bytes, so at most three lie past the limit.
+pub(crate) const PAGE_CHAR_TRAILING_BYTES: usize = 3;
+
+/// One page of a task's registered output file, as
+/// `session.exec.output.page` answers it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputPage {
+    /// The page's text, sanitized like the tail preview.
+    pub text: String,
+    /// The file bytes this page consumed; a client's next cursor is always
+    /// `cursor + bytes`. `text` can be shorter because sanitization drops
+    /// control characters.
+    pub bytes: u64,
+    /// The total bytes in the source capture or file.
+    pub total_bytes: u64,
+    /// Present when the read found at least `limit` bytes, so the client may
+    /// continue immediately; always `cursor + bytes`. Absent on a shorter or
+    /// empty page, which does not mean the file ended: the client advances by
+    /// `bytes` and asks again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<u64>,
+    /// Whether the output file reached `OUTPUT_FILE_BYTE_LIMIT`.
+    pub truncated: bool,
+}
+
+pub(crate) fn decode_page(
+    buffer: &[u8],
+    cursor: u64,
+    limit: usize,
+    truncated: bool,
+) -> Result<OutputPage, OutputPageError> {
+    // The file holds the pipe decoder's output, so its bytes are valid
+    // UTF-8; every completed write ends on a character boundary, though a
+    // reader can catch a write while it is in progress and see the file
+    // end inside a character. The page ends at the last character
+    // boundary at or before `limit`, so a character the limit splits is
+    // served whole: at the start of the next page when the cut falls
+    // after other characters, and whole in this page when the budget cuts
+    // the very first character. A page therefore consumes at least one
+    // character while the file holds one, and can carry up to `limit`
+    // plus three bytes. Complete characters before a trailing partial one
+    // are served normally; only a cursor opening inside a character, or a
+    // file ending inside the first character at the cursor, leaves the
+    // page with nothing whole to serve, and it stays empty for that call.
+    let read = buffer.len();
+    let budget = read.min(limit);
+    let mut end = std::str::from_utf8(&buffer[..budget]).map_or_else(|e| e.valid_up_to(), str::len);
+    if end == 0 && read > 0 {
+        let whole = match buffer[0] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => 0,
+        };
+        // Only a character the read completed is served whole; one the
+        // read cut short stays for the next call, which sees the write
+        // finish.
+        if whole <= read {
+            end = whole;
+        }
+    }
+    // The writer appends only valid UTF-8, and the loop above ends the slice on a boundary.
+    let text =
+        sanitize(std::str::from_utf8(&buffer[..end]).map_err(|_| OutputPageError::Unavailable)?);
+    // A read that reached the page budget found at least `limit` bytes,
+    // so `nextCursor` lets the client continue immediately; a shorter
+    // read ended at the file's current length, which a running task may
+    // extend later, so the client advances by `bytes` and asks again.
+    // The read length decides it: the file's size races with the
+    // appender. An empty page (caught up, ended, or a client cursor
+    // inside a character) carries no `nextCursor`.
+    let next_cursor = (read >= limit && end > 0).then_some(cursor + end as u64);
+    Ok(OutputPage {
+        text,
+        bytes: end as u64,
+        total_bytes: 0,
+        next_cursor,
+        truncated,
+    })
+}
+
+/// The text a terminal shows for raw shell output: ANSI escapes removed and a
+/// carriage return that overwrites its line resolved to its last segment.
+pub fn regularize_output(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next.is_ascii_alphabetic() {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if next == '\x07' {
+                            break;
+                        }
+                    }
+                }
+                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
+                    chars.next();
+                    chars.next();
+                }
+                _ => {}
+            }
+        } else if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+                out.push('\n');
+            } else {
+                let mut segment = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next == '\n' {
+                        break;
+                    }
+                    segment.push(next);
+                    chars.next();
+                }
+                out.push_str(&segment);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(crate) async fn page_file(
+    path: &std::path::Path,
+    cursor: u64,
+    limit: usize,
+) -> Result<OutputPage, OutputPageError> {
+    use std::io::SeekFrom;
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| OutputPageError::Unavailable)?;
+    file.seek(SeekFrom::Start(cursor))
+        .await
+        .map_err(|_| OutputPageError::Unavailable)?;
+    let mut buffer = vec![0u8; limit + PAGE_CHAR_TRAILING_BYTES];
+    let mut read = 0;
+    while read < buffer.len() {
+        match file.read(&mut buffer[read..]).await {
+            Ok(0) => break,
+            Ok(bytes) => read += bytes,
+            Err(_) => return Err(OutputPageError::Unavailable),
+        }
+    }
+    let metadata = file.metadata().await.ok();
+    let truncated = metadata
+        .as_ref()
+        .is_some_and(|m| m.len() >= OUTPUT_FILE_BYTE_LIMIT);
+    let mut page = decode_page(&buffer[..read], cursor, limit, truncated)?;
+    page.total_bytes = metadata.map(|m| m.len()).unwrap_or(0);
+    Ok(page)
 }

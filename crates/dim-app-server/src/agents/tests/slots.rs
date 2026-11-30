@@ -8,7 +8,7 @@
 use super::{AgentIndex, builder, config};
 use crate::{RunningServer, ServerConfig, agents::SessionSlot};
 use dim_agent_runtime::testing::chain_events;
-use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionIdentity};
+use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionScope};
 use dim_agent_types::EventKind;
 use futures_util::{SinkExt, StreamExt};
 use rutis::Ctx;
@@ -120,6 +120,36 @@ impl Client {
     async fn app_error(&mut self, method: &str, id: &str) -> Value {
         self.rpc(method, json!({"sessionId":id})).await["error"]["data"]["appError"].clone()
     }
+}
+
+#[tokio::test]
+async fn a_lagging_attention_watch_can_refresh_without_attaching() {
+    let store = Store::new();
+    let server = store.serve(builder()).await;
+    let mut client = Client::new(&server).await;
+    let id = client.create(&store).await;
+    client.ok("session.attention.watch", json!({})).await;
+    let index = server.root.get::<AgentIndex>().unwrap();
+    for _ in 0..=crate::agents::ATTENTION_CHANGE_CAPACITY {
+        index.directory.attention_changes.send(id.clone()).unwrap();
+    }
+    let frame = tokio::time::timeout(DEADLINE, client.0.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let notice: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(
+        notice,
+        json!({"jsonrpc":"2.0","method":"session.attention.reset","params":{}})
+    );
+    assert_eq!(
+        client.ok("session.attention.list", json!({})).await,
+        json!({"branches":[]})
+    );
+    assert_eq!(uses(&index, &id), Some(0));
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 /// The slots the index keeps, and how many of them are closed.
@@ -524,7 +554,7 @@ impl HeldRestore {
 }
 struct HeldRestorePart {
     held: HeldRestore,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl HeldRestorePart {
     fn new(names: &Names<'_>, held: HeldRestore) -> rutis::Result<Self> {
@@ -545,12 +575,12 @@ impl DynPlugin for HeldRestorePart {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             let state = &self.held.0;
-            let held = identity.restored
+            let held = identity.describe().expect("the Session is live").restored
                 && state
                     .held
                     .lock()
                     .unwrap()
-                    .take_if(|id| *id == identity.session_id)
+                    .take_if(|id| *id == identity.session_id())
                     .is_some();
             if held {
                 state.entered.notify_one();

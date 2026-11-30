@@ -785,8 +785,13 @@ impl SkillsCatalogPlugin {
             .skills(lifecycle.child_token())
             .await
             .map_err(|error| SkillsError::SettingsRead(error.to_string()));
+        let home = platform
+            .info()
+            .await
+            .map_err(|error| Error::msg(error.to_string()))?
+            .home;
         let catalog = Arc::new(SkillsCatalog {
-            user_root: platform.home.join(SKILLS_DIR),
+            user_root: PathBuf::from(home).join(SKILLS_DIR),
             settings: settings.clone(),
             state: tokio::sync::Mutex::new(CatalogState {
                 user: None,

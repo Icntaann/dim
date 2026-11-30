@@ -629,7 +629,13 @@ impl DynPlugin for SkillsCatalogPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
             let parts = ctx.require_at(&self.parts)?;
-            let home = platform.home.clone();
+            let home = PathBuf::from(
+                platform
+                    .info()
+                    .await
+                    .map_err(|error| rutis::Error::msg(error.to_string()))?
+                    .home,
+            );
             clean_staging(&home);
             settings.register::<SkillDocument>(ctx)?;
             let settings = Arc::new(SkillSettingsHost(Arc::new(SkillStorage { settings })));

@@ -219,7 +219,7 @@ fn a_pending_question_keeps_the_interface_from_asking() {
     terminal.until("Which database should the service use?");
     arm.send(()).unwrap();
     settle.recv_timeout(PATIENCE).unwrap();
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -470,8 +470,20 @@ fn settings_shows_no_suggestion_row_without_the_methods() {
     let daemon = home.daemon(move |wire| {
         opened_with_methods(wire, &["settings.read", "settings.update"], vec![], false);
         ready.recv_timeout(PATIENCE).unwrap();
-        // The settings panel reads the prompt texts too; this test is about
-        // the absent suggestion source.
+        // The settings panel reads the compaction and prompt sources too;
+        // this test is about the absent suggestion source.
+        let compaction = wire.read("settings.read");
+        assert_eq!(compaction["params"]["source"], "compaction");
+        wire.reply(
+            &compaction,
+            json!({"revision":"r1","document":{"default":"auto"}}),
+        );
+        // The capacity probe the compaction row's read resolves with
+        // (#2235 PR 1b r4): the usage fact answers unknown on this daemon.
+        let usage = wire.read("session.context.usage");
+        wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{
+            "code":-32601,"message":"Unknown method",
+            "data":{"appError":"unknown_method"}}}));
         let read = wire.read("settings.read");
         assert_eq!(read["params"]["source"], "prompts");
         wire.reply(&read, json!({"revision":"r1","document":{}}));
@@ -488,7 +500,7 @@ fn settings_shows_no_suggestion_row_without_the_methods() {
     arm.send(()).unwrap();
     settle.recv_timeout(PATIENCE).unwrap();
     terminal.until("Startup UI form");
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -515,6 +527,19 @@ fn settings_toggles_the_switch_through_the_daemon() {
             &read,
             json!({"revision":"r1","document":{"enabled":false,"maxChars":80}}),
         );
+        // `/settings` reads the compaction source before the prompt texts.
+        let compaction = wire.read("settings.read");
+        assert_eq!(compaction["params"]["source"], "compaction");
+        wire.reply(
+            &compaction,
+            json!({"revision":"r1","document":{"default":"auto"}}),
+        );
+        // The capacity probe the compaction row's read resolves with
+        // (#2235 PR 1b r4): the usage fact answers unknown on this daemon.
+        let usage = wire.read("session.context.usage");
+        wire.send(json!({"jsonrpc":"2.0","id":usage["id"],"error":{
+            "code":-32601,"message":"Unknown method",
+            "data":{"appError":"unknown_method"}}}));
         // `/settings` also reads the prompt texts when it opens.
         let prompts = wire.read("settings.read");
         assert_eq!(prompts["params"]["source"], "prompts");
@@ -544,7 +569,7 @@ fn settings_toggles_the_switch_through_the_daemon() {
         terminal.raw(b"\x1b[B");
     }
     terminal.raw(b"\r");
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("Ask anything...");
     terminal.write(b"/exit\r");
     terminal.until("Bye!");

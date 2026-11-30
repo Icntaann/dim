@@ -6,8 +6,7 @@
 //! unloads ([rutis usage R6](../../../docs/design/rutis-usage.md#r6-contributions-register-with-their-owner)).
 use crate::host::*;
 use dim_agent_runtime::{
-    AgentError, Names, Registration, Registrations, SessionConfig, SessionIdentity,
-    SessionLifecycle,
+    AgentError, Names, Registration, Registrations, SessionConfig, SessionLifecycle, SessionScope,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -58,6 +57,49 @@ pub enum ToolConcurrency {
     Exclusive,
 }
 
+/// Tracks when the Timeline publishes the batch that owns a tool call.
+#[derive(Clone, Default)]
+pub struct ToolCallPublication(watch::Sender<Option<BatchPosition>>);
+
+#[derive(Clone, Debug)]
+struct BatchPosition {
+    sequence: u64,
+    head: watch::Receiver<(u64, bool)>,
+}
+
+impl ToolCallPublication {
+    pub(crate) fn assign(&self, timeline: &dim_agent_runtime::Timeline, sequence: u64) {
+        let previous = self.0.send_replace(Some(BatchPosition {
+            sequence,
+            head: timeline.watch(),
+        }));
+        assert!(previous.is_none(), "a batch is assigned once");
+    }
+
+    pub fn is_published(&self) -> bool {
+        self.0
+            .borrow()
+            .as_ref()
+            .is_some_and(|batch| batch.head.borrow().0 >= batch.sequence)
+    }
+
+    /// Resolves at this batch's publication, or returns false if its Timeline closes first.
+    pub async fn published(&self) -> bool {
+        let mut assigned = self.0.subscribe();
+        let mut batch = {
+            let Ok(position) = assigned.wait_for(Option::is_some).await else {
+                return false;
+            };
+            position.clone().expect("assigned batch")
+        };
+        batch
+            .head
+            .wait_for(|(head, closed)| *head >= batch.sequence || *closed)
+            .await
+            .is_ok_and(|head| head.0 >= batch.sequence)
+    }
+}
+
 pub trait ToolHandler: Send + Sync + 'static {
     /// Resolve a filesystem write's target without effects before admission.
     fn resolve_write(&self, call: ToolCall, _: CancellationToken) -> HostFuture<'_, ToolCall> {
@@ -90,6 +132,26 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// one; a claim that returns `None` leaves the first in place.
     fn claim(&self, _: &ToolCall, _: &ToolExecutionContext) -> Option<Box<dyn ToolClaim>> {
         None
+    }
+    /// Claims a call before append with a receipt for its batch's publication.
+    fn claim_in_batch(
+        &self,
+        call: &ToolCall,
+        context: &ToolExecutionContext,
+        _: &ToolCallPublication,
+    ) -> Option<Box<dyn ToolClaim>> {
+        self.claim(call, context)
+    }
+    /// Executes an unclaimed call. A nested batch can still be publishing when
+    /// it reaches execution; a dispatched top-level batch is already published.
+    fn execute_in_batch(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+        _: Option<ToolCallPublication>,
+    ) -> HostFuture<'_, ToolResult> {
+        self.execute(call, context, cancel)
     }
     fn execute(
         &self,
@@ -964,8 +1026,8 @@ pub struct ToolRegistryPlugin {
     registry: Key<ToolRegistry>,
     view: Key<ToolSourcesView>,
     host: Key<ToolHost>,
-    config: Key<SessionConfig>,
-    identity: Key<SessionIdentity>,
+    config: Key<SessionScope>,
+    identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
 }
 impl ToolRegistryPlugin {
@@ -996,7 +1058,14 @@ impl DynPlugin for ToolRegistryPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let host_tools = host
@@ -1029,7 +1098,7 @@ impl DynPlugin for ToolRegistryPlugin {
                 missing: Mutex::default(),
                 mode: Mutex::new(config.tool_mode),
                 mode_update: tokio::sync::Mutex::new(()),
-                session_id: identity.session_id.clone(),
+                session_id: identity.session_id().clone(),
                 config: config.clone(),
                 refreshing: Mutex::default(),
                 sources: Mutex::default(),

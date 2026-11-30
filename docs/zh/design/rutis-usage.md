@@ -283,7 +283,7 @@ P3 删除了旧形式（[#375](https://github.com/arcships/dim/issues/375)）；
 | 旧形式 | 替代 |
 | --- | --- |
 | `impl Capability for P { fn keys(&self) }` | 没有 Dim trait。部件是 rutis `Plugin`；依赖名字时是 `host::DynPlugin` |
-| 传给工厂的 `SessionScope`、`BranchScope` | 工厂需要实例时用 `Names::instance(group)`；标识来自 `sessionIdentity` 或 `timelineIdentity` |
+| 传给工厂的 `SessionScope`、`BranchScope` | 工厂需要实例时用 `Names::instance(group)`；标识来自 `sessionScope` 或 `timelineContext` |
 | `InSession<T>`、`InBranch<T>` | 部件保存的 key `names.key::<T>()`，列在 `injects` 中并用 `require_at` 读取：对 `T` 的名字的依赖，key 用这个副本实例链中该名字所属组的实例限定（§3.5） |
 | `SessionGate<T>`、`BranchGate<T>` | 该名字的 key 列在 `injects` 中，但不读取 |
 | 提供服务时的 `scope.key::<T>()` | `names.key::<T>()`，与该名字的消费方拿到的 key 相同 |
@@ -463,10 +463,10 @@ from rutis import define_plugin
 
 async def apply_branch(ctx, config):
     dispatcher = ctx.use("dispatcher")
-    identity = await ctx.use("timelineIdentity").get()
+    identity = await ctx.use("timelineContext").identity()
     ...
 
-branch = define_plugin(apply_branch, inject=["dispatcher", "timelineIdentity", "treeCommands"])
+branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "treeCommands"])
 
 inject = ["partRegistry"]
 provides = {}

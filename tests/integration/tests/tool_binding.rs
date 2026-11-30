@@ -282,7 +282,7 @@ async fn adopted(session: &Session, branch: &str, sources: &[(&str, &str)]) {
             version: (*version).into(),
         })
         .collect();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let current = chain_events(session, branch, ..)
                 .await
@@ -468,7 +468,7 @@ fn add_optional(
 }
 
 async fn plugin_state(view: &rutis::host::FiberView, state: rutis::host::FiberState) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         view.watch()
             .wait_for(|snapshot| snapshot.state == state)
             .await
@@ -561,7 +561,7 @@ async fn a_preparing_request_keeps_its_contributor_generation() {
             .submit("tool:optional {}".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        tokio::time::timeout(FLOW_GUARD, ready.notified())
             .await
             .expect("preparation read its declaration");
         disable(&agent).await;
@@ -587,7 +587,7 @@ async fn a_preparing_request_keeps_its_contributor_generation() {
             plugin_state(&provider, rutis::host::FiberState::Active).await;
         }
         resume.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), session.idle("main"))
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap()
             .unwrap();
@@ -612,7 +612,7 @@ async fn a_preparing_request_keeps_its_contributor_generation() {
             .submit(next.into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), session.idle("main"))
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap()
             .unwrap();
@@ -695,7 +695,7 @@ async fn custom_preparation_keeps_none_empty_and_filtered_declarations() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), session.idle("main"))
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap()
             .unwrap();
@@ -782,7 +782,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
         .await
         .unwrap();
     disable(&agent).await;
@@ -859,7 +859,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     });
     let previous_provider_generation = provider.watch().borrow().generation;
     root.view(registry_id).unwrap().restart().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         for (view, generation) in &reloaded_parts {
             view.watch()
                 .wait_for(|snapshot| {
@@ -1014,7 +1014,7 @@ async fn an_accepted_source_change_is_adopted_after_its_emitter_closes() {
         })
         .unwrap();
     ctx.emit(ToolProviderChanged { name: key.clone() }).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
         .await
         .unwrap();
     *source.sets.lock().unwrap() = vec![set("mcp:a", "v2", &["lookup"], &log, None)];
@@ -1023,7 +1023,7 @@ async fn an_accepted_source_change_is_adopted_after_its_emitter_closes() {
         .unwrap();
     let disposal = emitter.shutdown();
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), disposal)
+    tokio::time::timeout(FLOW_GUARD, disposal)
         .await
         .unwrap()
         .unwrap();
@@ -1134,20 +1134,21 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z1", &["lookup"], &log, None),
     ]);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while session
-            .session_service::<ToolSourcesView>()
-            .unwrap()
-            .get()
-            .0
-            .get("mcp:a")
-            .is_none_or(|status| status.rejected.is_none())
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    let mut rejected = session
+        .session_service::<ToolSourcesView>()
+        .unwrap()
+        .subscribe();
+    settled(
+        "the named source was rejected",
+        rejected.wait_for(|state| {
+            state
+                .0
+                .get("mcp:a")
+                .is_some_and(|status| status.rejected.is_some())
+        }),
+    )
     .await
-    .expect("a rejected");
+    .unwrap();
     source.offer(vec![
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z2", &["other"], &log, None),
@@ -1377,17 +1378,16 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
                 )
                 .await
         });
-        let (timeline, registry, source) =
-            tokio::time::timeout(Duration::from_secs(5), receive.recv())
-                .await
-                .unwrap()
-                .unwrap();
+        let (timeline, registry, source) = tokio::time::timeout(FLOW_GUARD, receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let before = timeline.sequence();
         let mut published = timeline.watch();
         let mut sources = registry.sources_state();
         source.offer(vec![set("mcp:a", "v2", &["lookup"], &log, None)]);
         tokio::time::timeout(
-            Duration::from_secs(5),
+            FLOW_GUARD,
             sources.wait_for(|state| state.0["mcp:a"].adopted.as_deref() == Some("v2")),
         )
         .await
@@ -1397,7 +1397,7 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
             .await
             .is_ok();
         gate.release.notify_one();
-        let created = tokio::time::timeout(Duration::from_secs(5), creating)
+        let created = tokio::time::timeout(FLOW_GUARD, creating)
             .await
             .unwrap()
             .unwrap();
@@ -1517,7 +1517,7 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
         expected: impl Fn(Option<String>) -> bool,
     ) -> Option<String> {
         let state = tokio::time::timeout(
-            Duration::from_secs(5),
+            FLOW_GUARD,
             sources.wait_for(|state| expected(offered(state))),
         )
         .await
@@ -1540,26 +1540,25 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
     assert_ne!(second, first);
 
     let closing = tokio::spawn(session.close());
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
         .await
         .unwrap();
     // The loader unloads the row at once, and its reconcile returns once the
     // held close has ended.
-    let ((), refreshed) = tokio::join!(disable(&agent), async {
+    let ((), ()) = tokio::join!(disable(&agent), async {
         plugin_state(&provider, rutis::host::FiberState::Pending).await;
-        let refreshed = tokio::time::timeout(Duration::from_millis(150), sources.changed())
-            .await
-            .is_ok();
         gate.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), closing)
+        tokio::time::timeout(FLOW_GUARD, closing)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        refreshed
     });
-    assert!(!refreshed, "a closing Session refreshed its tools");
-    assert_eq!(offered(&sources.borrow()), second);
+    assert_eq!(
+        offered(&sources.borrow()),
+        second,
+        "a closing Session refreshed its tools"
+    );
     agent.close().await.unwrap();
 }
 

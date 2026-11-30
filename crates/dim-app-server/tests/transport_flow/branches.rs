@@ -630,18 +630,18 @@ async fn launch_prompt_sources(
 }
 
 fn prompt_platform(home: &std::path::Path) -> dim_agent_capabilities::host_platform::HostPlatform {
-    use dim_agent_capabilities::host_platform::{HostPlatform, Os, ShellStatus};
-    let mut platform = HostPlatform::current(ShellStatus::Unavailable {
-        code: "PROMPT_BRANCH",
-        reason: "the flow runs no command".into(),
+    use dim_agent_capabilities::host_platform::{HostFacts, Os, ShellStatus, testing};
+    testing::platform_with(HostFacts {
+        home: home.to_owned(),
+        os: Os::Linux,
+        arch: "x64".into(),
+        timezone: Some("Asia/Shanghai".into()),
+        shell: ShellStatus::Unavailable {
+            code: "PROMPT_BRANCH",
+            reason: "the flow runs no command".into(),
+        },
+        ..HostFacts::default()
     })
-    .unwrap();
-    platform.home = home.to_owned();
-    platform.os = Os::Linux;
-    platform.arch = "x64".into();
-    platform.timezone = Some("Asia/Shanghai".into());
-    platform.env.clear();
-    platform
 }
 
 struct PromptPlatform(Arc<dim_agent_capabilities::host_platform::HostPlatform>);

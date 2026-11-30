@@ -1838,3 +1838,89 @@ async fn a_wait_for_response_headers_past_the_idle_allowance_fails_as_a_network_
 
 #[path = "model_flow/native.rs"]
 mod native;
+
+/// A catalog of two models whose catalog defaults differ, so a request shows
+/// which one supplied them.
+fn two_model_configuration(url: &str) -> ModelConfigFile {
+    serde_json::from_value(json!({
+        "defaultModel": {"providerId": "local", "modelId": "agent-model"},
+        "providers": [{
+            "id": "local",
+            "kind": "openai-compatible",
+            "baseUrl": url,
+            "models": [
+                {"id": "agent-model", "contextWindow": 128000, "maxOutputTokens": 4096, "config": {"maxTokens": 1111}},
+                {"id": "session-model", "contextWindow": 64000, "maxOutputTokens": 2048, "config": {"maxTokens": 2222}}
+            ]
+        }]
+    }))
+    .unwrap()
+}
+
+/// The prepared request takes its defaults from the Session's own model, not
+/// from the owning Agent's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_models_defaults_prepare_its_request() {
+    let server = TestServer::start().await;
+    let models = Arc::new(AimuxModels::from_config(two_model_configuration(&server.url)).unwrap());
+    let host = model_agent(models, None).await;
+    let agent = host.agent();
+    let mut session = session_config();
+    session.model.model_id = "session-model".into();
+    session.model.config = None;
+    let session = agent
+        .create_session(session, Default::default())
+        .await
+        .unwrap();
+    session
+        .submit("text".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let call = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelCall(call) => Some(call),
+            _ => None,
+        })
+        .expect("the turn calls the model");
+    assert_eq!(
+        call.request.config.as_ref().unwrap().max_tokens,
+        Some(2048.0),
+        "the Session model's catalogue defaults (2048), not the Agent model's (4096)"
+    );
+    assert_eq!(
+        call.request.model_id, "session-model",
+        "the request is prepared for the Session's model"
+    );
+    session.close().await.unwrap();
+    host.close().await.unwrap();
+    server.close().await;
+}
+
+/// A model the catalog does not know is refused instead of falling back to the
+/// Agent's model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unknown_session_model_is_refused() {
+    let server = TestServer::start().await;
+    let models = Arc::new(AimuxModels::from_config(two_model_configuration(&server.url)).unwrap());
+    let host = model_agent(models, None).await;
+    let agent = host.agent();
+    let mut session = session_config();
+    session.model.model_id = "missing-model".into();
+    let error = match agent.create_session(session, Default::default()).await {
+        Ok(session) => {
+            session.close().await.unwrap();
+            panic!("an unknown model must be refused");
+        }
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("missing-model"),
+        "the refusal names the model: {message}"
+    );
+    host.close().await.unwrap();
+    server.close().await;
+}

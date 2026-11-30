@@ -57,8 +57,8 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | --- | --- | --- | --- |
 | 进程（根） | 宿主启动 | 宿主关闭 | —（进程部件自行提供） |
 | Agent（`agent`） | Agents 创建一个 Agent | Agent 关闭、宿主关闭 | 宿主内部 |
-| Session（`session`） | 某个 Agent 创建或恢复一个 Session | Session 关闭、空闲卸载 | `sessionIdentity`、`sessionLifecycle`、`treeCommands` |
-| 分支（`branch`） | TimelineTree 创建一条分支 | 分支结束，或其 Session 关闭 | `timeline`、`dispatcher`、`branchLifecycle`、`timelineIdentity` |
+| Session（`session`） | 某个 Agent 创建或恢复一个 Session | Session 关闭、空闲卸载 | `sessionScope`、`sessionLifecycle`、`treeCommands` |
+| 分支（`branch`） | TimelineTree 创建一条分支 | 分支结束，或其 Session 关闭 | `timeline`、`dispatcher`、`branchLifecycle`、`timelineContext` |
 
 可见性沿树，与[原则 §2](../../architecture/rust-agent/principles.md) 一致：
 
@@ -102,14 +102,12 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | `eventHub` | 进程 | EventHub | 已设计，未实现 | 生产方声明来源并发布事件；EventHub 经 Agents 的 `sessions` 把它投递给订阅了的 Session ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers:<kind>` | 进程 | 成员提供者 | 已设计，未实现 | [ExternalAgent](plugins/ExternalAgent.md)；实现时向 Collaboration 登记（rutis 使用 R6） |
 | `treeCommands` | `session` | TimelineTree | 是 | 按分支 id 的 `input`、`create`、`list`、`info` |
-| `sessionIdentity` | `session` | SessionScope | 是 | `get()`：`{sessionId, restored}` |
-| `sessionLifecycle` | `session` | SessionScope | 是 | `activated`、`closing`、`hold`、`release`：hold 是调用方的行拥有的 id，由 `release(id)` 或该行卸载结束。`reportFault` 上报故障，`failure` 读取当前故障，`observeFault` 订阅。调用 `release(id)` 或卸载该行会结束订阅。 |
-| `sessionConfig` | `session` | SessionScope | 是 | `get()`：创建时的配置，即工具调用携带的快照 |
-| `agentConfig` | `session` | SessionScope | 是 | `get()`：Agent 的身份与默认模型 |
+| `sessionScope` | `session` | SessionScope | 是 | `describe()`：`{sessionId, restored, config, agent}`（身份、是否恢复、创建配置、所属 Agent） |
+| `sessionLifecycle` | `session` | SessionScope | 是 | `activated`、`closing`、`unloading`、`hold`、`release`：hold 是调用方的行拥有的 id，由 `release(id)` 或该行卸载结束。`reportFault` 上报故障，`failure` 读取当前故障，`observeFault` 订阅。调用 `release(id)` 或卸载该行会结束订阅。 |
 | `timeline` | `branch` | BranchScope | 是，`before` 除外 | `append`、已发布序号与事件查询（§5.4）；查询随其声明到达其他语言 |
 | `dispatcher` | `branch` | BranchScope | 是，`consume`、`listen` 和读取；它们的 Rust 形式就是同一个 `consume`，以及仅限 Rust 的 `subscribe` | 有序消费（§5.2） |
 | `branchLifecycle` | `branch` | BranchScope | 是 | `activated`、`closing`。开场回执仅限 Rust：分支私有的 `BranchOpening` 键不是服务名。 |
-| `timelineIdentity` | `branch` | BranchScope | 是 | `{sessionId, branchId}` |
+| `timelineContext` | `branch` | BranchScope | 是 | `{sessionId, branchId}` |
 
 Rust 宿主端口和注册表在阶段 2 获得名称和组。
 它们的公开契约遵循[服务面 §2](../../design/service-faces.md)，包括开启回执和状态观察。
@@ -304,10 +302,10 @@ Dispatcher 处理函数可能在发布（`activated`）之前收到开启阶段�
   `SessionLifecycle`（[作者指南](../../typescript-plugin-authoring.md#plugin-shape-and-lifetime)）。
   该行从 C4 的 setup 而不是从服务得知自己的 Session id。
 - **考虑过的现有机制：**C4 的逐行 setup 带有 id，但不带阶段。分支行已有 `branchLifecycle`。
-- **所需机制：**`sessionLifecycle`（`activated`、`closing`、`hold`）和 `sessionIdentity`
+- **所需机制：**`sessionLifecycle`（`activated`、`closing`、`hold`）和 `sessionScope`
   （`{sessionId, restored}`）作为 `session` 中的服务目录服务，带 serde 形状，与 `branch` 中已有的
-  `branchLifecycle` 和 `timelineIdentity` 并列。`hold` 返回一个句柄，由一次调用或该行的卸载释放；在 serde 形式中，
-  句柄是一个 hold id，由 `release(id)` 结束，hold 本身是调用方的行的一项清理。`sessionConfig` 暴露 C4 的 setup 携带的创建时配置，
+  `branchLifecycle` 和 `timelineContext` 并列。`hold` 返回一个句柄，由一次调用或该行的卸载释放；在 serde 形式中，
+  句柄是一个 hold id，由 `release(id)` 结束，hold 本身是调用方的行的一项清理。`sessionScope` 暴露 C4 的 setup 携带的创建时配置，
   因此 setup 随之去掉。进程作用域没有：进程部件经 rutis 生命周期跟随宿主的启动与关闭。
 - **影响：**对 Timeline 没有影响。它暴露现有的阶段。
 - **所有者：**Dim 运行时（SessionScope）和 App Server（服务目录）。已在阶段 4 交付

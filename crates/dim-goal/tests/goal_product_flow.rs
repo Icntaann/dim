@@ -839,27 +839,25 @@ async fn goal_settings_resume_unload_and_fork() {
     fixture.idle_on(&id, "main").await;
     fixture.set_limit(3).await;
     fixture.goal_on(&id, "resume", json!({})).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let writes = goal_writes(&session, "main").await;
-            let limits = writes
+    let events = wait_facts(&session, "main", |events| {
+        let writes: Vec<Block> = events.iter().filter_map(|event| block_of(event)).collect();
+        let limits = writes
+            .iter()
+            .filter(|block| block.marker.contains(r#"reason="limit""#))
+            .count();
+        limits == 2
+            && writes
                 .iter()
-                .filter(|block| block.marker.contains(r#"reason="limit""#))
-                .count();
-            if limits == 2 {
-                assert!(
-                    writes
-                        .iter()
-                        .any(|block| block.marker.contains(r#"count="3" limit="3""#)),
-                    "{writes:#?}"
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+                .any(|block| block.marker.contains(r#"count="3" limit="3""#))
     })
-    .await
-    .expect("the resumed goal pauses at the new limit");
+    .await;
+    let writes: Vec<Block> = events.iter().filter_map(|event| block_of(event)).collect();
+    assert!(
+        writes
+            .iter()
+            .any(|block| block.marker.contains(r#"count="3" limit="3""#)),
+        "the resumed goal pauses at the new limit: {writes:#?}"
+    );
     fixture.idle_on(&id, "main").await;
 
     // Appendix D 8: an unloaded Session is restored by a goal method, which
@@ -1030,29 +1028,31 @@ async fn goal_on_a_line_behaves_as_on_main() {
         .unwrap()
         .sequence;
     model.permits.add_permits(2);
-    let (reset, expected) = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let writes = goal_writes(&session, &child).await;
-            let reset = writes.iter().find(|block| {
-                block.marker.contains(r#"kind="continuation""#)
-                    && after_of(&block.marker).is_some_and(|after| after > operator)
-            });
-            if let Some(block) = reset {
-                let raced = writes
-                    .iter()
-                    .filter(|other| {
-                        other.marker.contains(r#"kind="continuation""#)
-                            && other.sequence > operator
-                            && other.sequence < block.sequence
-                    })
-                    .count();
-                return (block.marker.clone(), 1 + raced);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+    fn continuation_after(block: &Block, operator: u64) -> bool {
+        block.marker.contains(r#"kind="continuation""#)
+            && after_of(&block.marker).is_some_and(|after| after > operator)
+    }
+    let events = wait_facts_within(&session, &child, Duration::from_secs(20), |events| {
+        events
+            .iter()
+            .filter_map(|event| block_of(event))
+            .any(|block| continuation_after(&block, operator))
     })
-    .await
-    .expect("a continuation after the operator input");
+    .await;
+    let writes: Vec<Block> = events.iter().filter_map(|event| block_of(event)).collect();
+    let block = writes
+        .iter()
+        .find(|block| continuation_after(block, operator))
+        .unwrap_or_else(|| panic!("a continuation after the operator input: {writes:#?}"));
+    let raced = writes
+        .iter()
+        .filter(|other| {
+            other.marker.contains(r#"kind="continuation""#)
+                && other.sequence > operator
+                && other.sequence < block.sequence
+        })
+        .count();
+    let (reset, expected) = (block.marker.clone(), 1 + raced);
     assert!(
         reset.contains(&format!(r#"count="{expected}""#)),
         "the continuation after the operator input counts {expected}: {reset}"
@@ -1696,6 +1696,7 @@ fn request_text(request: &ModelRequest) -> String {
 /// asks for the `wait` tool, and the later ones answer with text.
 struct OrderingModel {
     requests: Mutex<Vec<Arc<ModelRequest>>>,
+    requests_built: tokio::sync::watch::Sender<usize>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     calls: AtomicUsize,
@@ -1704,6 +1705,7 @@ impl Default for OrderingModel {
     fn default() -> Self {
         Self {
             requests: Mutex::new(Vec::new()),
+            requests_built: tokio::sync::watch::channel(0).0,
             entered: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
             calls: AtomicUsize::new(0),
@@ -1719,6 +1721,7 @@ impl ModelDriver for OrderingModel {
     ) -> HostFuture<'_, ModelStream> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.requests.lock().unwrap().push(request);
+        self.requests_built.send_modify(|built| *built += 1);
         let entered = self.entered.clone();
         let release = self.release.clone();
         Box::pin(async move {
@@ -1765,6 +1768,7 @@ impl ModelDriver for OrderingModel {
 struct ScheduledModel {
     hold: Vec<usize>,
     requests: Mutex<Vec<Arc<ModelRequest>>>,
+    requests_built: tokio::sync::watch::Sender<usize>,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
     calls: AtomicUsize,
@@ -1775,6 +1779,7 @@ impl ScheduledModel {
         Self {
             hold,
             requests: Mutex::new(Vec::new()),
+            requests_built: tokio::sync::watch::channel(0).0,
             entered: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
             calls: AtomicUsize::new(0),
@@ -1792,6 +1797,7 @@ impl ModelDriver for ScheduledModel {
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
         let hold = self.hold.contains(&index);
         self.requests.lock().unwrap().push(request);
+        self.requests_built.send_modify(|built| *built += 1);
         let entered = self.entered.clone();
         let release = self.release.clone();
         Box::pin(async move {
@@ -1884,17 +1890,11 @@ async fn goal_a_queued_set_overtaken_by_a_pause_reads_as_paused_everywhere() {
     // The request the running turn builds next reads the paused record last,
     // and the held `set` is not in it.
     model.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let len = model.requests.lock().unwrap().len();
-            if len >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the second request");
+    let mut built = model.requests_built.subscribe();
+    tokio::time::timeout(Duration::from_secs(15), built.wait_for(|built| *built >= 2))
+        .await
+        .expect("the second request")
+        .expect("the model is still loaded");
     let request = request_text(&model.requests.lock().unwrap()[1]);
     let newest = request
         .rsplit(r#"<dim-goal kind="state""#)
@@ -2022,16 +2022,11 @@ async fn goal_a_compaction_inside_a_turn_carries_the_record_from_the_baseline() 
     // The next request of the turn is rendered from the compaction and
     // carries the snapshot from the baseline, exactly once.
     model.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if model.requests.lock().unwrap().len() >= 4 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the request after the compaction");
+    let mut built = model.requests_built.subscribe();
+    tokio::time::timeout(Duration::from_secs(15), built.wait_for(|built| *built >= 4))
+        .await
+        .expect("the request after the compaction")
+        .expect("the model is still loaded");
     let request = request_text(&model.requests.lock().unwrap()[3]);
     assert!(request.contains("compacted"), "{request}");
     assert_eq!(
@@ -2189,21 +2184,16 @@ async fn a_goal_change_without_a_branch_reaches_the_default_branch() {
             r#"tool:branch {"action":"create","prompt":"the line"}"#,
         )
         .await;
-    let line = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(id) = session
-                .branches()
-                .into_iter()
-                .map(|info| info.id)
-                .find(|id| !before.contains(id))
-            {
-                return id;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_event(&session, "main", |kind| {
+        matches!(kind, EventKind::BranchCreate(_))
     })
-    .await
-    .expect("main opens the line");
+    .await;
+    let line = branch_creates(&session, "main")
+        .await
+        .into_iter()
+        .map(|(_, data)| data.branch)
+        .find(|id| !before.contains(id))
+        .expect("main opens the line");
     fixture.idle_on(&id, "main").await;
     fixture.idle_on(&id, &line).await;
     session
@@ -2279,7 +2269,7 @@ async fn a_continuation_is_not_written_after_the_report_turn_starts() {
     .await;
     fixture.idle_on(&id, "main").await;
 
-    let writes = settled_goal_writes(&session).await;
+    let writes = goal_writes(&session, "main").await;
     let request = writes
         .iter()
         .find(|block| block.marker.contains(r#"kind="goal" op="completed""#))
@@ -2338,39 +2328,12 @@ impl ModelDriver for HeldEvaluator {
     }
 }
 
-/// The Goal writes on the flow's `main` once they stop changing.
-async fn settled_goal_writes(session: &Session) -> Vec<Block> {
-    let mut last = Vec::new();
-    let mut stable = 0;
-    for _ in 0..1200 {
-        let writes = goal_writes(session, "main").await;
-        if !writes.is_empty() && writes.len() == last.len() {
-            stable += 1;
-            if stable >= 10 {
-                return writes;
-            }
-        } else {
-            stable = 0;
-        }
-        last = writes;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    last
-}
-
 /// Waits until a turn starts on `main` after `after`.
 async fn wait_turn_start_after(session: &Session, after: u64) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let events = branch_events(session, "main", ..).await.unwrap();
-            if events.iter().any(|event| {
-                matches!(event.kind, EventKind::TurnStart(_)) && event.sequence > after
-            }) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_facts(session, "main", |events| {
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::TurnStart(_)) && event.sequence > after)
     })
-    .await
-    .expect("a turn starts after the report input");
+    .await;
 }

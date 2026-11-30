@@ -163,15 +163,18 @@ fn build(
     dim_app_server::collaboration::install(&mut builder);
     dim_agent_capabilities::prompt_sources::install(&mut builder);
     skills::install(&mut builder);
-    let mut platform = dim_agent_capabilities::host_platform::HostPlatform::current(
-        dim_agent_capabilities::host_platform::ShellStatus::Unavailable {
-            code: "SKILL_REFERENCES",
-            reason: "The flow runs no command".into(),
-        },
-    )
-    .unwrap();
-    platform.home = home.to_owned();
-    let platform = Arc::new(platform);
+    let platform = Arc::new(
+        dim_agent_capabilities::host_platform::testing::platform_with(
+            dim_agent_capabilities::host_platform::HostFacts::from_process(
+                dim_agent_capabilities::host_platform::ShellStatus::Unavailable {
+                    code: "SKILL_REFERENCES",
+                    reason: "The flow runs no command".into(),
+                },
+            )
+            .unwrap()
+            .with_home(home.to_owned()),
+        ),
+    );
     let settings: Arc<dyn SkillSettings> = Arc::new(MemorySkillSettings::default());
     builder.plugin({
         let catalog = catalog.clone();

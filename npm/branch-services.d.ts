@@ -24,6 +24,12 @@ export type ApprovalRequestData = {
   reason: string
 }
 
+/** Live requests held by one owner and the earliest start among them, in Unix milliseconds. */
+export type PendingRequestSummary = {
+  count: number | bigint
+  oldestAt?: number | bigint | null
+}
+
 export type ApprovalDecision = "allow" | "deny"
 
 export interface Approval {
@@ -32,6 +38,8 @@ export interface Approval {
    * order: what the `approval` face's `pending` reads.
    */
   pending(): Promise<ApprovalRequestData[]>
+  /** Counts published, unanswered requests on this branch, with their oldest creation time. */
+  pendingSummary(): Promise<PendingRequestSummary>
   /**
    * Answers request `request_id` with `decision`: what the `approval`
    * face's `decide` calls, and answered once the branch dispatched the
@@ -225,9 +233,16 @@ export type RemoveOutputDirectoryRequest = {
  * non-UTF-8 environment belongs to the in-process binding.
  */
 export type SpawnWithStdinRequest = {
-  command: string
+  /** A shell command. Empty when `program` names the command instead. */
+  command?: string
+  /** A program started without a shell; exclusive with `command`. */
+  program?: string | null
+  /** The program's arguments, used only with `program`. */
+  args?: string[]
   cwd: string
   env: Record<string, string | null>
+  /** Environment names whose values are removed before `env` applies. */
+  removeEnvPrefixes?: string[]
   stdin?: string | null
   timeoutMs: number | bigint
   limits: OutputLimits
@@ -287,20 +302,54 @@ export type HostInfo = {
   execShell: ShellStatus
 }
 
+/** Whether a started command is confined by the Process isolation switch. */
+export type SpawnConfine =
+  | /** Follow the host's execution settings. */ "settings"
+  | /** Run without the sandbox; for a command the user typed themselves. */ "none"
+
+/** Whether a started command's stdin is connected to a pipe. */
+export type SpawnStdin =
+  | /** Standard input is closed. */ "null"
+  | /** Standard input is a pipe the caller writes with `write`. */ "pipe"
+
+/** Whether a started command's stdout is captured or consumed as a byte stream. */
+export type StdoutSink =
+  | /** Captured into the task's output and read with `read`/`output`/`tail`. */ "capture"
+  | /** A byte stream consumed by `readOutput`; the task captures no stdout. */ "pipe"
+
+/** Where a started command's stderr goes. */
+export type StderrSink =
+  | /** Merged into the task's captured output, as `exec` reports it. */ "merge"
+  | /** The last `bytes` of stderr are kept in memory for `stderrTail`. */ { tail: { bytes: number | bigint } }
+
 /** A request to start a command on this execution node. */
 export type SpawnRequest = {
   taskId: string
-  command: string
+  /** A shell command. Empty when `program` names the command instead. */
+  command?: string
+  /** A program started without a shell; exclusive with `command`. */
+  program?: string | null
+  /** The program's arguments, used only with `program`. */
+  args?: string[]
   cwd: string
   workspace: string
   roots: string[]
   outputDir: string
   timeoutMs?: number | bigint | null
+  confine?: SpawnConfine
+  stdin?: SpawnStdin
+  stdout?: StdoutSink
+  stderr?: StderrSink
+  /** Environment overrides; a `None` value removes the name. */
+  env?: Record<string, string | null>
+  /** Environment names whose values are removed before `env` applies. */
+  removeEnvPrefixes?: string[]
 }
 
 export type SpawnReply = {
   taskId: string
-  outputPath: string
+  /** The capture path for `stdout: Capture`; absent for `stdout: Pipe`. */
+  outputPath?: string | null
 }
 
 export type WaitRequest = {
@@ -329,7 +378,8 @@ export type WaitReply = {
   exitCode?: number | null
   signal?: string | null
   durationMs: number | bigint
-  outputPath: string
+  /** The capture path; absent for a piped stdout. */
+  outputPath?: string | null
   outputBytes: number | bigint
   outputTruncated: boolean
   preview: string
@@ -396,6 +446,33 @@ export type OutputPageReply = {
   reset?: boolean | null
 }
 
+/** A request to consume a task's piped stdout. */
+export type ReadOutputRequest = {
+  taskId: string
+  waitMs?: number | bigint | null
+  limit?: number | bigint | null
+}
+
+export type ReadOutputReply = {
+  /** The consumed bytes, base64. */
+  data: string
+  /** Stdout closed and this reply drained the last bytes. */
+  eof: boolean
+}
+
+/** A request for a task's retained stderr tail. */
+export type StderrTailRequest = {
+  taskId: string
+  limit?: number | bigint | null
+}
+
+export type StderrTailReply = {
+  /** The retained tail bytes, base64. */
+  data: string
+  /** Bytes before the returned tail were dropped. */
+  truncated: boolean
+}
+
 export type OutputPathReply = {
   outputPath: string
 }
@@ -409,9 +486,6 @@ export type OutputTail = {
 /** Process facts and the source of the exec shell preference. */
 export interface HostPlatform {
   /**
-   * [`Self::spawn`] with `stdin` written to the child's standard input,
-   * which then closes. A child that exits before reading it does not fail
-   * the start.
    * Runs one confined helper and returns its bounded result.
    * @throws {HostPlatformErrorThrown}
    */
@@ -455,7 +529,7 @@ export interface HostPlatform {
    * Requires the plugin-built owner.
    * @throws {HostPlatformErrorThrown}
    */
-  spawn(request: SpawnRequest): Promise<SpawnReply>
+  spawn(request: SpawnRequest, cancelled: () => void | Promise<void>): Promise<SpawnReply>
   /**
    * Waits for a task's terminal record. `timeoutMs` stops the wait and
    * answers `running`; it never kills the task. `cancelled` ends only the
@@ -463,6 +537,12 @@ export interface HostPlatform {
    * @throws {HostPlatformErrorThrown}
    */
   wait(request: WaitRequest, cancelled: () => void | Promise<void>): Promise<WaitReply>
+  /**
+   * Closes a started command's stdin pipe, if it has one, so a server that
+   * reads until EOF can exit on its own.
+   * @throws {HostPlatformErrorThrown}
+   */
+  closeStdin(request: TaskRequest): Promise<void>
   /**
    * Kills a task's process tree.
    * @throws {HostPlatformErrorThrown}
@@ -495,6 +575,17 @@ export interface HostPlatform {
    */
   output(request: OutputRequest): Promise<OutputPageReply>
   /**
+   * Consumes a task's piped stdout. Only a task started with
+   * `stdout: "pipe"` has a readable stream.
+   * @throws {HostPlatformErrorThrown}
+   */
+  readOutput(request: ReadOutputRequest, cancelled: () => void | Promise<void>): Promise<ReadOutputReply>
+  /**
+   * Answers the stderr tail a task kept with `stderr: { tail: { bytes } }`.
+   * @throws {HostPlatformErrorThrown}
+   */
+  stderrTail(request: StderrTailRequest): Promise<StderrTailReply>
+  /**
    * Writes the captured output to the task's log file and returns its path.
    * @throws {HostPlatformErrorThrown}
    */
@@ -509,6 +600,59 @@ export interface HostPlatform {
    * Other shells fall back per the platform rules.
    */
   persistentShell(): Promise<ShellStatus>
+}
+
+/** The request of an operation that takes none: the documented `{}`. */
+export type Empty = {
+}
+
+export type ShellChoice = {
+  executablePath: string
+  name: string
+}
+
+export type ExecShellSettings = {
+  revision: string
+  executablePath?: string | null
+  shells: ShellChoice[]
+  configError?: string | null
+}
+
+export type ExecShellSettingsError =
+  | { code: "invalid"; message: string }
+  | { code: "conflict" }
+  | { code: "unavailable" }
+  | { code: "storage"; message: string }
+
+/**
+ * What `execShellSettingsHost.update` selects. An absent `executablePath`
+ * restores automatic detection.
+ */
+export type UpdateExecShellSettings = {
+  expectedRevision: string
+  executablePath?: string | null
+}
+
+/**
+ * The `execShellSettingsHost` face: `read` and `update` are its operations,
+ * served under the name for any language and called directly by a Rust reader
+ * through the binding that holds it. It owns the persisted shell preference
+ * and no process.
+ */
+export interface ExecShellSettingsHost {
+  /**
+   * Reads the persisted preference and detected choices without changing
+   * running shells.
+   * @throws {ExecShellSettingsErrorThrown}
+   */
+  read(request: Empty, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
+  /**
+   * Atomically selects an available shell, or automatic detection when the
+   * path is absent. New invocations read this preference; existing processes
+   * keep their shell.
+   * @throws {ExecShellSettingsErrorThrown}
+   */
+  update(request: UpdateExecShellSettings, cancelled: () => void | Promise<void>): Promise<ExecShellSettings>
 }
 
 export type ImageSourceType = "base64" | "url" | "file"
@@ -654,6 +798,12 @@ export type ModelId = {
   modelId: string
 }
 
+/** Declared limits of one model request on the selected provider. */
+export type ModelInputLimits = {
+  maxImages?: number | null
+  maxRequestBytes?: number | null
+}
+
 /**
  * The adopted capabilities of a model: an exact value a Session carries and
  * ContextCompaction reads. Both limits are required and positive; absence is
@@ -661,6 +811,7 @@ export type ModelId = {
  * converts through [`CatalogCapabilities::declared`].
  */
 export type ModelCapabilities = {
+  inputLimits?: ModelInputLimits | null
   modalities: string[]
   toolCalling: boolean
   streaming: boolean
@@ -718,6 +869,9 @@ export type ModelCapabilitySnapshot = {
   serviceTier?: ModelServiceTier | null
 }
 
+/** The active turn's adopted operator input in the projected model request. */
+export type TurnInput = "background" | { operator: number | bigint }
+
 export type ModelProtocol =
   | "openai-chat"
   | "openai-compatible"
@@ -749,9 +903,19 @@ export type StartupConnectionSource = {
 export type ModelStartup = {
   connection?: StartupConnectionSource | null
   autoCompactWindow?: number | bigint | null
+  /**
+   * The startup window was adopted from an explicit `--autocompact auto`:
+   * it holds no value, yet it is a deliberate choice a persisted
+   * compaction setting may not override (#2235 PR 1b). False for explicit
+   * token and percentage values, which `auto_compact_window` already
+   * carries, so their serialization stays unchanged.
+   */
+  autoCompactWindowExplicit?: boolean
 }
 
 export type RequestMetadata = {
+  /** Operator message position for this turn, or background when it has no operator input. */
+  turnInput?: TurnInput | null
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null
@@ -1054,6 +1218,41 @@ export interface BranchLine {
   resolved(): Promise<[LineRole, string | null] | null>
 }
 
+/**
+ * One installed runtime in the `list` reply. The two directories are UTF-8
+ * paths, as every path that crosses is
+ * ([service faces §1](../../../docs/design/service-faces.md#1-规则)).
+ */
+export type ToolchainView = {
+  bin: string
+  root: string
+}
+
+/**
+ * The `list` reply of `toolchainSourceHost`: the installed runtimes, in the
+ * fixed order node, python, then uv. An entry whose directory is not a UTF-8
+ * path cannot cross: it is left out, so the others still reach a child.
+ */
+export type ToolchainSourceReply = {
+  toolchains: ToolchainView[]
+}
+
+/** What `toolchainSourceHost` fails with: `{code, message}`. */
+export type ToolchainSourceError = { code: "failed"; message: string }
+
+/**
+ * The `toolchainSourceHost` face: `list` is the one operation, served under
+ * the name for any language and called directly by a Rust reader through the
+ * binding that holds it.
+ */
+export interface ToolchainSourceHost {
+  /**
+   * The installed runtimes, in order.
+   * @throws {ToolchainSourceErrorThrown}
+   */
+  list(request: Empty): Promise<ToolchainSourceReply>
+}
+
 export type WaitResult =
   | { reason: "notification"; taskIds: string[]; waitedMs: number | bigint }
   | { reason: "user_steer"; waitedMs: number | bigint }
@@ -1081,7 +1280,7 @@ export type TaskError =
   | /** Required task facts could not be read. */ { read: [] }
   | /** No matching task or live output on this branch. */ "unknown"
   | /** This instance was unloaded. */ "closed"
-  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running and its terminal will follow. */ "running"
+  | /** The stop is pending: the owner has not confirmed the task's release, so the task is still running; a later stop reads its result. */ "running"
 
 /**
  * One page of a task's registered output file, as
@@ -1109,7 +1308,7 @@ export type OutputPage = {
   truncated: boolean
 }
 
-/** Why one paged read of a task's registered output file answered nothing. */
+/** Why one paged read of a task's output answered nothing. */
 export type OutputPageError =
   | /** Required task facts could not be read. */ { read: [] }
   | /** No matching task on this branch. */ "unknown"
@@ -1166,39 +1365,11 @@ export interface BackgroundExec {
   stop(taskId: string): Promise<ExecEndedData>
 }
 
-export type AgentConfig2 = {
-  name: string
-  systemPrompt: string
-  model: ModelId
-}
-
-export interface AgentConfig {
-  /**
-   * The Agent's identity and default model as data, for parts in other
-   * languages.
-   */
-  get(): Promise<AgentConfig2>
-}
-
-export interface SessionConfig {
-  /**
-   * The creation-time configuration as data, for parts in other
-   * languages.
-   */
-  get(): Promise<import('./plugin.js').SessionConfig>
-}
-
-export interface TimelineIdentity {
-  /** The identity as data, for parts in other languages. */
-  get(): Promise<import('./plugin.js').SessionRef>
-}
-
-export interface SessionIdentity {
-  /**
-   * The identity as data, `{sessionId, restored}`, for parts in other
-   * languages.
-   */
-  get(): Promise<{ sessionId: string; restored: boolean }>
+export interface Questions {
+  /** Counts answerable `ask_user` calls across the Session, with the oldest registration time. */
+  pendingSummary(): Promise<PendingRequestSummary>
+  /** Counts published waiters by branch, omitting branches without a pending call. */
+  pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
 }
 
 /**
@@ -1273,6 +1444,11 @@ export type FaultQuery = {
  * parts in other languages use [`Self::hold`].
  */
 export interface SessionLifecycle {
+  /**
+   * Whether this Session is leaving by idle instance release rather than by
+   * a business close. A part reads it instead of a flag on the identity.
+   */
+  unloading(): Promise<boolean>
   reportFault(error: SessionFault): Promise<void>
   failure(request: FaultQuery): Promise<SessionFault | null>
   /**
@@ -1391,6 +1567,23 @@ export interface PartRegistry {
   registerDefinition(scope: PartScope, name: string, definition: import('@arcships/rutis').Plugin | ((ctx: any, config: any) => unknown) | { apply(ctx: any, config: any): unknown }): Promise<void>
 }
 
+export type AgentConfig = {
+  name: string
+  systemPrompt: string
+  model: ModelId
+}
+
+/**
+ * One Session as its own scope describes it: its identity, whether it was
+ * restored, the configuration it was created with, and the Agent that owns it.
+ */
+export type SessionDescription = {
+  sessionId: string
+  /** True when this Session was loaded from storage rather than newly created. */
+  restored: boolean
+  config: import('./plugin.js').SessionConfig
+  agent: AgentConfig
+}
 
 /** Why a routed call did not reach a reply. */
 export type RouteError =
@@ -1406,6 +1599,7 @@ export type RouteError =
   | /** The owner's own failure, with the name, the code it reported and the message it wrote; routing does not restate them. `reloading` is that code's "try again later", so a caller retries exactly what the owner says it may retry. */ { owner: { name: string; code?: string | null; message: string; data?: import('./plugin.js').BridgeJsonValue | null; reloading: boolean } }
 
 
+
 /**
  * One Session's own lines and data faces, provided to the Session's parts and
  * their runtimes as the Session name `sessionScope`.
@@ -1414,6 +1608,16 @@ export type RouteError =
  * Session's lines only. `describe` joins it with base-3.
  */
 export interface SessionScope {
+  /** This Session's id. */
+  sessionId(): Promise<string>
+  /**
+   * This Session as its own scope describes it: identity, whether it was
+   * restored, the configuration it was created with, and the Agent that owns
+   * it. The values are the ones the Session was assembled from, so a part
+   * reads them without a second lookup.
+   * @throws {RouteErrorThrown}
+   */
+  describe(): Promise<SessionDescription>
   /**
    * Calls one of this Session's own data faces.
    * @throws {RouteErrorThrown}
@@ -1476,6 +1680,12 @@ export type BranchStatus = {
  * part (`sessionScope.lineCall`) and a process caller (`sessions.call`).
  */
 export interface TimelineContext {
+  /** This line's identity as data, for parts in other languages. */
+  identity(): Promise<import('./plugin.js').SessionRef>
+  /** The Session this line belongs to. */
+  sessionId(): Promise<string>
+  /** This line's id, which is its branch id. */
+  branchId(): Promise<string>
   /**
    * Commits validated input ([`Timeline::input_checked`]), and says whether
    * this call wrote it. Whether it starts a turn is Loop's decision when
@@ -1577,7 +1787,7 @@ export type SessionsError =
   | { code: "publication_unknown"; message: string }
   | { code: "failed"; message: string }
 
-export type Empty = {
+export type Empty2 = {
 }
 
 /** Read-only policy access through the stable Agents directory. */
@@ -1591,7 +1801,7 @@ export interface SessionPermissions {
    * Reads the current host bound without creating or choosing a Session.
    * @throws {SessionsErrorThrown}
    */
-  permissionDefaults(request: Empty): Promise<import('./plugin.js').PermissionPolicy>
+  permissionDefaults(request: Empty2): Promise<import('./plugin.js').PermissionPolicy>
 }
 
 /**
@@ -1876,6 +2086,9 @@ export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unkn
 /** What a method returning `Err(Error)` throws. */
 export type ErrorThrown = RustError<"Error", string, undefined>
 
+/** What a method returning `Err(ExecShellSettingsError)` throws. */
+export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
+
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
 
@@ -1912,6 +2125,9 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
 
+/** What a method returning `Err(ToolchainSourceError)` throws. */
+export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
+
 /** What a method returning `Err(WaitCallError)` throws. */
 export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | "Reloading", undefined>
 
@@ -1932,6 +2148,7 @@ export interface Services {
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost
   hostPlatform: HostPlatform
+  execShellSettingsHost: ExecShellSettingsHost
   inputQueue: InputQueue
   reservedMethods: ReservedMethods
   permission: Permission
@@ -1940,12 +2157,10 @@ export interface Services {
   skillsConfig: SkillsConfig
   treeCommands: TreeCommands
   branchLine: BranchLine
+  toolchainSourceHost: ToolchainSourceHost
   wait: Wait
   backgroundExec: BackgroundExec
-  agentConfig: AgentConfig
-  sessionConfig: SessionConfig
-  timelineIdentity: TimelineIdentity
-  sessionIdentity: SessionIdentity
+  questions: Questions
   branchLifecycle: BranchLifecycle
   sessionLifecycle: SessionLifecycle
   dispatcher: Dispatcher
@@ -1974,18 +2189,15 @@ export type LineFaces = {
   permission: Omit<Permission, 'check'>
   timeline: Timeline
   timelineContext: TimelineContext
-  timelineIdentity: TimelineIdentity
   wait: Omit<Wait, 'wait'>
 }
 
 /** The data faces a Session reaches. */
 export type SessionFaces = {
-  agentConfig: AgentConfig
   collaborationConfig: CollaborationConfig
   initialPromptConfiguration: InitialPromptConfiguration
   mcpSession: McpSession
-  sessionConfig: SessionConfig
-  sessionIdentity: SessionIdentity
+  questions: Questions
   sessionLanguage: SessionLanguage
   sessionLoader: SessionLoader
   skillsConfig: SkillsConfig

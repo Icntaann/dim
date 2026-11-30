@@ -12,7 +12,8 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus,
     },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
@@ -26,6 +27,17 @@ use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+pub const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits for `fact` and fails the flow with `what` when it never holds.
+pub async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FLOW_GUARD, fact)
+        .await
+        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+}
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -95,21 +107,21 @@ pub fn skill_file(name: &str, description: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 }
 
-pub fn platform(home: &Path) -> HostPlatform {
-    let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+pub fn platform(home: &Path) -> HostFacts {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/zsh".into(),
         edition: ShellEdition::Zsh,
         source: ShellSource::Login,
         output_encoding: OutputEncoding::Utf8,
     }))
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.home = home.to_owned();
-    platform.os = Os::Linux;
-    platform.arch = "x64".into();
-    platform.timezone = Some("Asia/Shanghai".into());
-    platform.env.clear();
-    platform
+    .unwrap();
+    facts.home = home.to_owned();
+    facts.os = Os::Linux;
+    facts.arch = "x64".into();
+    facts.timezone = Some("Asia/Shanghai".into());
+    facts.env.clear();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts
 }
 
 pub enum Step {
@@ -374,7 +386,7 @@ impl LifecycleProbe {
 struct LifecycleProbePlugin {
     probe: Arc<LifecycleProbe>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     tree: Key<TreeCommands>,
 }
 impl LifecycleProbePlugin {
@@ -404,7 +416,7 @@ impl DynPlugin for LifecycleProbePlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let probe = self.probe.clone();
-            let id = identity.session_id.clone();
+            let id = identity.session_id();
             probe
                 .lifecycles
                 .lock()
@@ -429,6 +441,126 @@ impl DynPlugin for LifecycleProbePlugin {
                 let _ = task.await;
                 Ok(())
             })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// A required Session part that records faults the way a native part does when
+/// it cannot continue, and returns from `apply` as a success (#1955).
+pub struct StartupFault {
+    faults: Vec<FaultKind>,
+    after_publication: bool,
+    session: Mutex<Option<String>>,
+    lifecycle: Mutex<Option<Arc<SessionLifecycle>>>,
+    pub reported: Arc<Notify>,
+}
+impl StartupFault {
+    /// Records a component fault during `apply`, before the Session publishes.
+    pub fn while_assembling() -> Self {
+        Self::recorded(vec![FaultKind::Component])
+    }
+    /// Records a component fault and then a storage fault during `apply`.
+    pub fn storage_after_component() -> Self {
+        Self::recorded(vec![FaultKind::Component, FaultKind::Storage])
+    }
+    /// Records nothing itself: the test reports through [`Self::lifecycle`].
+    pub fn reported_by_hand() -> Self {
+        Self::recorded(vec![])
+    }
+    /// Records its component fault from its own task once the Session publishes.
+    pub fn after_publication() -> Self {
+        Self {
+            after_publication: true,
+            ..Self::while_assembling()
+        }
+    }
+    fn recorded(faults: Vec<FaultKind>) -> Self {
+        Self {
+            faults,
+            after_publication: false,
+            session: Mutex::default(),
+            lifecycle: Mutex::default(),
+            reported: Arc::default(),
+        }
+    }
+    /// The Session the part applied in, read through its Session identity.
+    pub fn session(&self) -> String {
+        self.session
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fault part applied")
+    }
+    /// The lifecycle the part injects in that Session.
+    pub fn lifecycle(&self) -> Arc<SessionLifecycle> {
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fault part applied")
+    }
+}
+#[derive(Clone, Copy)]
+enum FaultKind {
+    Component,
+    Storage,
+}
+impl FaultKind {
+    fn fault(self) -> SessionFault {
+        match self {
+            Self::Component => SessionFault::Fault {
+                component: "StartupFault".into(),
+                message: "the part reported a fault".into(),
+            },
+            Self::Storage => SessionFault::Storage("the probe store failed".into()),
+        }
+    }
+}
+struct StartupFaultPlugin {
+    fault: Arc<StartupFault>,
+    lifecycle: Key<SessionLifecycle>,
+    identity: Key<SessionScope>,
+}
+impl StartupFaultPlugin {
+    fn new(names: &Names<'_>, fault: Arc<StartupFault>) -> rutis::Result<Self> {
+        Ok(Self {
+            fault,
+            lifecycle: names.key()?,
+            identity: names.key()?,
+        })
+    }
+}
+impl DynPlugin for StartupFaultPlugin {
+    fn name(&self) -> &str {
+        "StartupFault"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.lifecycle.erase(), self.identity.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let id = ctx.require_at(&self.identity)?.session_id();
+            *self.fault.session.lock().unwrap() = Some(id);
+            *self.fault.lifecycle.lock().unwrap() = Some(lifecycle.clone());
+            if self.fault.after_publication {
+                let reported = self.fault.reported.clone();
+                let faults = self.fault.faults.clone();
+                tokio::spawn(async move {
+                    if lifecycle.activated().await {
+                        for fault in faults {
+                            lifecycle.report_fault(fault.fault());
+                        }
+                        reported.notify_one();
+                    }
+                });
+            } else {
+                for fault in &self.fault.faults {
+                    lifecycle.report_fault(fault.fault());
+                }
+                self.fault.reported.notify_one();
+            }
             Ok(Effect::Done)
         })
     }
@@ -476,6 +608,8 @@ pub struct Options {
     /// The inactivity budget of every Session and branch opening.
     pub startup_timeout: Option<std::time::Duration>,
     pub probe: Option<Arc<LifecycleProbe>>,
+    /// A required Session part that reports a fault and returns success.
+    pub startup_fault: Option<Arc<StartupFault>>,
     /// Skills' factory configuration: the text replacing the built-in
     /// instructions.
     pub instructions: Option<Arc<str>>,
@@ -516,6 +650,7 @@ impl Default for Options {
             opening_dispatch_hold: None,
             startup_timeout: None,
             probe: None,
+            startup_fault: None,
             instructions: None,
             require_without_install: false,
             clients: None,
@@ -565,11 +700,12 @@ impl DynPlugin for EnvironmentPartsPlugin {
 }
 
 pub async fn env(dirs: &Dirs, options: Options) -> Env {
-    let mut host = platform(&dirs.home);
-    host.timezone = Some(options.timezone.into());
+    let mut facts = platform(&dirs.home);
+    facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        host = host.with_execution_settings((*execution).clone());
+        facts.execution = Some((*execution).clone());
     }
+    let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
     let model = Arc::new(ScriptedModel::default());
     let gate = Arc::new(Gate::default());
@@ -696,6 +832,13 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
         builder.require_feature(
             Feature::new("LifecycleProbe").session("LifecycleProbe", move |names| {
                 Ok(Box::new(LifecycleProbePlugin::new(names, probe.clone())?))
+            }),
+        );
+    }
+    if let Some(fault) = options.startup_fault {
+        builder.require_feature(
+            Feature::new("StartupFault").session("StartupFault", move |names| {
+                Ok(Box::new(StartupFaultPlugin::new(names, fault.clone())?))
             }),
         );
     }

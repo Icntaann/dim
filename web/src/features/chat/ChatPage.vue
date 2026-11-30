@@ -81,6 +81,7 @@ const composer = ref<InstanceType<typeof ComposerPanel>>()
 /** The centre as it is now, read by a composer a prompt has cached: its props keep the line it was hidden on. */
 const liveCentre = () => centred.value
 const lineCount = computed(() => view.value?.lines.filter((line) => line.id !== ROOT_BRANCH_ID).length ?? 0)
+const linePanelOpen = computed(() => ui.detailOpen && ui.extension === undefined && ui.activeLineTab[props.sessionId] === undefined)
 const linesBusy = computed(() => {
   const approvals = view.value?.approvals ?? []
   return view.value?.lines.some((line) => line.id !== ROOT_BRANCH_ID && (line.state.kind === "working" || approvals.some((request) => request.branchId === line.id))) ?? false
@@ -441,6 +442,7 @@ async function fork(): Promise<void> {
         :select-model="selectModel"
         :create-branch="canNewLine ? createBranch : undefined"
         :open-lines="branchable ? () => ui.openLines(sessionId) : undefined"
+        :lines-open="linePanelOpen"
         :session-commands="sessionCommands"
         :skills="skills"
         :centre="liveCentre"

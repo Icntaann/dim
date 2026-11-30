@@ -1044,7 +1044,9 @@ impl McpServer {
             }
             TransportConfig::Stdio(config) => {
                 self.initialize(
-                    config.spawn(self.failure.clone(), self.platform.as_deref())?,
+                    config
+                        .spawn(self.failure.clone(), self.platform.clone())
+                        .await?,
                     cancel,
                     handshake_cancel,
                     deadline,

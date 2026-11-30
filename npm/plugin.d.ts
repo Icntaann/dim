@@ -202,12 +202,16 @@ export interface WorktreeRequest {
   branch?: string;
 }
 /** The created worktree (worktree management §3): the task id, the management
- * root and the directory the Session starts in. */
+ * root, the directory the Session starts in and the canonical source workspace
+ * it was created from. */
 export interface WorktreeReply {
   taskId: string;
   root: string;
   cwd: string;
   repository: string;
+  /** The canonical source workspace the creation started from; absent only in a
+   * reply from a daemon that predates the field. */
+  sourceCwd?: string;
   base: string;
   branch: string;
 }
@@ -246,8 +250,8 @@ export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
 /** The services Dim's Rust types serve to other languages, by name:
  * `ctx.use<Services['name']>('name')`. */
 export type {
-  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionFault, SessionIdentity, SessionLifecycle,
-  TimelineIdentity, TreeCommands, PermissionState, SessionPermissions, SessionsErrorThrown,
+  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionDescription, SessionFault, SessionLifecycle,
+  TreeCommands, PermissionState, SessionPermissions, SessionsErrorThrown,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
   SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,
@@ -621,6 +625,7 @@ export interface SessionFiles {
   put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
+  size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
   register(request: { sessionId: string; path: string }): Promise<Record<string, never>>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
   owned_paths(request: { sessionId: string }): Promise<{ paths: string[] }>;
@@ -636,6 +641,8 @@ export interface ManagedSearch {
 }
 
 export interface WorktreeDirectory { repository: string; root: string }
+/** One Session's recorded managed-worktree creation: the Session, the directory's Git common directory and root, and the canonical source workspace the worktree was created from. */
+export type WorktreeOrigin = { sessionId: string; repository: string; root: string; source: string }
 export interface TimelineReadScope {
   key: { sessionId: string; branchId: string };
   through: number;
@@ -675,7 +682,7 @@ export interface SqliteStorage extends Pick<TimelineStore, "createSession" | "se
   storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
 }
 
-/** Process repository operations for trusted plugins; ids are not scoped to the caller. Create/fork/delete reject ids that are not one normal path component. */
+/** Process repository operations for trusted plugins; ids are not scoped to the caller. Create/fork admit only lowercase ASCII ids — one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name — and reject an id that differs from a stored one only by case or would share its output directory with a stored legacy id under a supported filesystem's identity rules; delete applies only the single normal path component check. */
 export interface Store {
   query(request: { scope: TimelineReadScope; query: import('./branch-services.js').QuerySpec; page?: import('./branch-services.js').QueryPage | null }): Promise<{ result: import('./branch-services.js').QueryOutput; next: import('./branch-services.js').QueryCursor | null }>;
   /** Stored page: database sequence and closed=false; the lifecycle owner supplies live enrichment. */
@@ -695,11 +702,13 @@ export interface Store {
   sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string }) | null }): Promise<{}>;
+  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
   worktreeDirectories(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
   sessionsUnderWorkspace(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;
   worktreeUsages(request: WorktreeDirectory): Promise<{ usages: { sessionId: string; subtree: string }[] }>;
+  /** Each given Session's recorded managed-worktree creation, with its canonical source workspace; Sessions without one are absent. */
+  worktreeOrigins(request: { sessionIds: string[] }): Promise<{ origins: WorktreeOrigin[] }>;
   /** The root is checked and registered under the native ownership mutex, then the callback runs outside it; creation, fork, association, directory-record deletion and removal at, under or above the root stay refused until it returns. */
   removeWorktree(request: WorktreeDirectory, remove: (path: string) => Promise<void>): Promise<{ removed: boolean }>;
   /** Removes an unregistered directory after the final workspace check; the callback runs outside the native ownership mutex and the path stays refused as above until it returns. */
@@ -741,7 +750,8 @@ export interface TimelineStore {
   /** Registration completes before return; observe later admissions, without replay of earlier batches. */
   commits(request: { sessionId: string }, listener: (completion: TimelineStoreCompletion) => void | Promise<void>): Promise<{ subscriptionId: string }>;
   closeCommits(request: { subscriptionId: string }): Promise<{}>;
-  /** Prepare the backend record; the lifecycle owner initializes and publishes the Agent Session. */
+  /** Prepare the backend record; the lifecycle owner initializes and publishes the Agent Session.
+   * The id is caller-selected and admits the same rule as create/fork targets: one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name, rejected with `invalid` before anything is written, as is an id differing from a stored one only by case or sharing its output directory with a stored legacy id; a byte-identical duplicate rejects `storage`. Ids already stored stay readable, deletable and usable as fork sources unchanged. */
   createSession(request: { sessionId: string; config: SessionConfig }): Promise<{}>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Drain accepted storage writes; does not close the Agent Session or its admission. */

@@ -19,7 +19,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 /// The native store format this daemon creates and opens.
-pub const FORMAT: u32 = 53;
+pub const FORMAT: u32 = 56;
 /// The oldest schema the startup transaction upgrades: the first step of
 /// `UPGRADES`, which is ordered oldest first.
 const MIN_FORMAT: u32 = UPGRADES[0].0;
@@ -95,7 +95,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 53))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 56))",
     ),
     (
         "settings_documents",
@@ -275,11 +275,15 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     ),
     (
         "session_worktrees",
-        "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
+        "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, source_cwd TEXT, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
     ),
     (
         "session_worktrees_by_directory",
         "CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id)",
+    ),
+    (
+        "session_worktrees_origins",
+        "CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL",
     ),
     (
         "session_metadata",
@@ -296,6 +300,10 @@ pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "session_catalog_with_preview",
         "CREATE INDEX session_catalog_with_preview ON session_catalog(updated_at_ms DESC, session_id) WHERE preview IS NOT NULL",
+    ),
+    (
+        "session_catalog_by_workspace",
+        "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
     ),
 ];
 /// The text of a table before v27 adds a column to it; `schema_of` uses it
@@ -351,10 +359,17 @@ const WORKTREE_DIRECTORIES_BEFORE_V45: &str = "CREATE TABLE worktree_directories
 /// write and removal: an upgrade cannot fill the rows it never recorded, so
 /// the column is nullable and a `NULL` time is unknown.
 const V45_COLUMNS: &str = "ALTER TABLE worktree_directories ADD COLUMN last_used_at_ms INTEGER";
+/// The text of `session_worktrees` before v55 records the source workspace;
+/// `schema_of` uses it to recognize a store older than v55.
+const SESSION_WORKTREES_BEFORE_V55: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
+/// v55 adds the canonical source workspace a managed creation started from.
+/// Only creation writes it; an upgrade cannot recover it for the rows it never
+/// recorded, so the column is nullable and `NULL` means no recorded source.
+const V55_COLUMNS: &str = "ALTER TABLE session_worktrees ADD COLUMN source_cwd TEXT";
 /// The one-way upgrade steps, oldest first: the format a step starts from
 /// and the `SCHEMA` entries it adds, which are created in `SCHEMA` order,
 /// tables before their indexes. An upgrade also replaces the marker table.
-const UPGRADES: [(u32, &[&str]); 39] = [
+const UPGRADES: [(u32, &[&str]); 42] = [
     (
         13,
         &[
@@ -513,6 +528,21 @@ const UPGRADES: [(u32, &[&str]); 39] = [
     // marker only. Startup decodes no stored event, so without this a v52
     // daemon would accept the store and fail on the first row of either.
     (52, &[]),
+    // #2235 PR 1b: the `auto_compact_window_explicit` startup marker a
+    // `context/configured` event carries for an explicit `--autocompact
+    // auto`, which a v53 daemon cannot decode; the marker only. The same
+    // field enters `agent_sessions.config` and the strict `context/prepare`
+    // and `model/call` records, so without this a v53 daemon accepts the
+    // store and fails on the first decode of either.
+    (53, &[]),
+    // #1956: the source workspace a managed worktree creation started from.
+    // Only creation records it; a store from before this format keeps `NULL`
+    // because the source cannot be recovered, and the index covers the rows
+    // that recorded one.
+    (54, &["session_worktrees_origins"]),
+    // #2245: the workspace aggregate reads one workspace's catalog rows at a
+    // time; the index only, no row is rewritten.
+    (55, &["session_catalog_by_workspace"]),
 ];
 
 fn format_table(version: u32) -> String {
@@ -553,6 +583,7 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
                 "worktree_directories" if version < 45 => {
                     WORKTREE_DIRECTORIES_BEFORE_V45.to_owned()
                 }
+                "session_worktrees" if version < 55 => SESSION_WORKTREES_BEFORE_V55.to_owned(),
                 "session_owners" if version < 41 => SESSION_OWNERS_BEFORE_V38.to_owned(),
                 "agents" if version < 27 => AGENTS_BEFORE_V27.to_owned(),
                 "timeline_events" if version < 31 => TIMELINE_EVENTS_BEFORE_V31.to_owned(),
@@ -628,10 +659,13 @@ fn same_schema(actual: &[(String, String)], mut expected: Vec<(&str, String)>) -
 }
 /// The read indexes the daemon creates at open: the latest-turn window's
 /// ([session-history-window §5.1](../../../../docs/design/appserver/session-history-window.md#51-the-derived-index)),
-/// the policy window's turn starts, and the event query's by kind, which carries
-/// the event id so a kind read needs no table body for it (ADR 019 D4). They
-/// carry no data and no decode rule, so they are not part of the format: `schema`
-/// and the format gate ignore them, and every open recreates them.
+/// the policy window's turn starts, the event query's by kind, which carries
+/// the event id so a kind read needs no table body for it (ADR 019 D4), the
+/// case-insensitive Session id lookup the creation collision checks run, and
+/// the stored ids outside the newly admitted alphabet, which the
+/// output-directory conflict lookup reads (#2204). They carry no data and no
+/// decode rule, so they are not part of the format: `schema` and the format
+/// gate ignore them, and every open recreates them.
 const DERIVED_INDEXES: &[(&str, &str)] = &[
     (
         "timeline_history_anchors",
@@ -644,6 +678,14 @@ const DERIVED_INDEXES: &[(&str, &str)] = &[
     (
         "timeline_policy_turns",
         "CREATE INDEX IF NOT EXISTS timeline_policy_turns ON timeline_events(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start'",
+    ),
+    (
+        "agent_sessions_session_id_nocase",
+        "CREATE INDEX IF NOT EXISTS agent_sessions_session_id_nocase ON agent_sessions(session_id COLLATE NOCASE)",
+    ),
+    (
+        "agent_sessions_session_id_non_ascii_word",
+        "CREATE INDEX IF NOT EXISTS agent_sessions_session_id_non_ascii_word ON agent_sessions(session_id) WHERE session_id GLOB '*[^0-9A-Za-z_-]*'",
     ),
 ];
 /// The schema objects of `connection`'s database that belong to the format,
@@ -946,6 +988,12 @@ struct AssemblyNote {
 
 /// At most one assembly note per this interval, plus the first one at once.
 const ASSEMBLY_REPORT_INTERVAL: Duration = Duration::from_millis(500);
+
+/// The coalescing interval an assembly note observes. Feature `testing` only.
+#[cfg(feature = "testing")]
+pub fn assembly_report_interval() -> Duration {
+    ASSEMBLY_REPORT_INTERVAL
+}
 
 impl AssemblyProgress {
     pub(crate) fn new(database: &Path, handle: tokio::runtime::Handle) -> Self {
@@ -1269,6 +1317,12 @@ pub struct SqliteStorage {
     admission: Mutex<Admission>,
     idle: tokio::sync::Notify,
     pub(super) path: PathBuf,
+    /// The root Session output directories join under (session files §3.1):
+    /// `<database directory>/command-output`, or the root an embedding host
+    /// names through [`SqliteStorage::open_with_output_root`] when its
+    /// command-output layout differs. The Session-id admission compares a
+    /// stored id's resolved output directory against this root (#2204).
+    pub(super) output_root: PathBuf,
     upgraded_from: Option<u32>,
     /// What the v50 image conversion measured about its own work, kept for a
     /// flow test that bounds it; feature `testing` only.
@@ -1462,11 +1516,22 @@ impl Drop for Operation {
 }
 impl SqliteStorage {
     pub fn open(path: PathBuf) -> Result<Arc<Self>> {
-        Self::open_reporting(path, None)
+        Self::open_reporting(path, None, None)
+    }
+    /// Opens the store with the output root its Sessions write under, when
+    /// the host's command-output layout is not `<database directory>/command-output`.
+    /// The admission boundary compares resolved output directories against
+    /// this root (#2204); every write path of the store shares it.
+    pub fn open_with_output_root(path: PathBuf, output_root: PathBuf) -> Result<Arc<Self>> {
+        Self::open_reporting(path, None, Some(output_root))
     }
     /// Opens the store; with `ctx`, a format upgrade reports its progress to
     /// that plugin's opening and keeps the CLI's progress note current.
-    pub(crate) fn open_reporting(path: PathBuf, ctx: Option<&Ctx>) -> Result<Arc<Self>> {
+    pub(crate) fn open_reporting(
+        path: PathBuf,
+        ctx: Option<&Ctx>,
+        output_root: Option<PathBuf>,
+    ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
@@ -1636,6 +1701,13 @@ impl SqliteStorage {
                         })
                     {
                         connection.execute_batch(V45_COLUMNS).map_err(storage)?;
+                    }
+                    if *from == 54
+                        && actual.iter().any(|(name, sql)| {
+                            name == "session_worktrees" && sql == SESSION_WORKTREES_BEFORE_V55
+                        })
+                    {
+                        connection.execute_batch(V55_COLUMNS).map_err(storage)?;
                     }
                     if *from == 30 {
                         connection.execute_batch(V31_COLUMNS).map_err(storage)?;
@@ -1890,6 +1962,11 @@ impl SqliteStorage {
                 lease: Some(admission),
             }),
             idle: tokio::sync::Notify::new(),
+            output_root: output_root.unwrap_or_else(|| {
+                path.parent()
+                    .map(|directory| directory.join(super::COMMAND_OUTPUT_DIRECTORY))
+                    .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY))
+            }),
             path,
             upgraded_from,
             #[cfg(feature = "testing")]
@@ -1941,6 +2018,10 @@ impl SqliteStorage {
                     lease: None,
                 }),
                 idle: tokio::sync::Notify::new(),
+                output_root: path
+                    .parent()
+                    .map(|directory| directory.join(super::COMMAND_OUTPUT_DIRECTORY))
+                    .unwrap_or_else(|| PathBuf::from(super::COMMAND_OUTPUT_DIRECTORY)),
                 path,
                 upgraded_from: None,
                 #[cfg(feature = "testing")]
@@ -2966,14 +3047,24 @@ fn storage_failure(error: AgentError) -> BridgeError {
 
 pub struct SqliteStoragePlugin {
     path: PathBuf,
+    output_root: Option<PathBuf>,
     assembly: Option<Arc<AssemblyProgress>>,
 }
 impl SqliteStoragePlugin {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            output_root: None,
             assembly: None,
         }
+    }
+    /// The output root the host's Sessions write under, when it is not
+    /// `<database directory>/command-output` (#2204): the admission boundary
+    /// compares resolved output directories against the root the writing
+    /// side actually uses.
+    pub fn with_output_root(mut self, output_root: PathBuf) -> Self {
+        self.output_root = Some(output_root);
+        self
     }
     /// Reports the opening's progress in the startup note after this store's
     /// own note is gone; the host removes it when its listeners open.
@@ -2990,8 +3081,9 @@ impl Plugin for SqliteStoragePlugin {
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let path = self.path.clone();
         let reports = ctx.clone();
+        let output_root = self.output_root.clone();
         let storage = tokio::task::spawn_blocking(move || {
-            SqliteStorage::open_reporting(path, Some(&reports))
+            SqliteStorage::open_reporting(path, Some(&reports), output_root)
         })
         .await
         .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))??;

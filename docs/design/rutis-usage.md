@@ -374,7 +374,7 @@ P3 deleted the old forms ([#375](https://github.com/arcships/dim/issues/375)); t
 | Old form | Replacement |
 | --- | --- |
 | `impl Capability for P { fn keys(&self) }` | No Dim trait. A part is a rutis `Plugin`, or a `host::DynPlugin` when it depends on names |
-| `SessionScope`, `BranchScope` passed to factories | `Names::instance(group)` when a factory needs an instance; identity from `sessionIdentity` or `timelineIdentity` |
+| `SessionScope`, `BranchScope` passed to factories | `Names::instance(group)` when a factory needs an instance; identity from `sessionScope` or `timelineContext` |
 | `InSession<T>`, `InBranch<T>` | The key `names.key::<T>()` kept by the part, listed in `injects` and read with `require_at`: a dependency on `T`'s name, keyed by the instance of the name's group in this copy's chain (§3.5) |
 | `SessionGate<T>`, `BranchGate<T>` | The name's key listed in `injects` and not read |
 | `scope.key::<T>()` when providing | `names.key::<T>()`, the same key a consumer of the name gets |
@@ -592,10 +592,10 @@ from rutis import define_plugin
 
 async def apply_branch(ctx, config):
     dispatcher = ctx.use("dispatcher")
-    identity = await ctx.use("timelineIdentity").get()
+    identity = await ctx.use("timelineContext").identity()
     ...
 
-branch = define_plugin(apply_branch, inject=["dispatcher", "timelineIdentity", "treeCommands"])
+branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "treeCommands"])
 
 inject = ["partRegistry"]
 provides = {}

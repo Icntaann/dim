@@ -86,7 +86,7 @@ flowchart LR
 
 **节点。** 资源节点离线时，启动进程以 `node_unavailable` 失败；每个 Hook 点把它当作 Hook 失败处理（附录 C）。
 
-**依赖的契约：** `Approval::admit` 与 `AdmitCall.source`、`Permission::decide` 与 `permission.registerAdvice`（A.6.1）；Approval 的 `respond` 与 `approval/request`、`approval/respond`、`approval/cancelled` 事实；Rpc `session.submit` 与 `session.branch_create`，以及 InputQueue 的 `session.input.withdraw {steer}`，和 Session 表 `submitChecks`（A.6.2）；`InputMessageData.user`（上下文追加在操作者自己的内容之后）；`step/tool-result`、`turn/start`、`turn/end`、`stop/interrupt`、`context/configured`（只读）；来源输入约定（[Session 访问 A.2](../contracts/session-access.md#a2-来源输入约定)）；Settings 的 `BusinessDocument`、`settings.changed` 与已授权的项目根；FileStorage 读取；App Server 的 `ManagementMethods`；HostPlatform 的 `build_process_spec`、进程监管，以及把给定字节写入 stdin 的进程启动（A.6.3）。**本文定义的契约：** Hook 文档格式、命令协议、Hooks 的 `hooks` 登记给出的建议与检查回复、`hooks.*` 方法、`HookSources`、来源名 `hooks`（标记 `dim-hooks`，键命名空间 `hooks:`）。Hooks 不声明任何事件。
+**依赖的契约：** `Approval::admit` 与 `AdmitCall.source`、`Permission::decide` 与 `permission.registerAdvice`（A.6.1）；Approval 的 `respond` 与 `approval/request`、`approval/respond`、`approval/cancelled` 事实；Rpc `session.submit` 与 `session.branch_create`，以及 InputQueue 的 `session.input.withdraw {steer}`，和 Session 表 `submitChecks`（A.6.2）；`InputMessageData.user`（上下文追加在操作者自己的内容之后）；`step/tool-result`、`turn/start`、`turn/end`、`stop/interrupt`、`context/configured`（只读）；来源输入约定（[Session 访问 A.2](../contracts/session-access.md#a2-来源输入约定)）；Settings 的 `BusinessDocument`、`settings.changed` 与已授权的项目根；FileStorage 读取；App Server 的 `ManagementMethods`；HostPlatform 的 `spawnWithStdin`、进程监管，以及把给定字节写入 stdin 的进程启动（A.6.3）。**本文定义的契约：** Hook 文档格式、命令协议、Hooks 的 `hooks` 登记给出的建议与检查回复、`hooks.*` 方法、`HookSources`、来源名 `hooks`（标记 `dim-hooks`，键命名空间 `hooks:`）。Hooks 不声明任何事件。
 
 ## 2. 数据与状态
 
@@ -317,7 +317,7 @@ Hook 命令因配置而运行，不是 agent 的决定，因此无需批准，�
 - InputQueue（Session 表 `submitChecks`，以及负责 `session.input.withdraw {steer}` 的 `InputMethods`）、Rpc（`session.submit`、`session.branch_create`）与原生 CLI：向 `submitChecks` 登记并在写入操作者输入之前调用的检查、`input_blocked` 错误，以及它在保证未提交任何东西的 `session.submit` 错误中的位置（A.6.2）。
 - HostPlatform：启动进程时把给定字节写入其 stdin，然后关闭（A.6.3）。
 
-AcpGateway 自己的设计把 Hooks 对 `session.submit` 的 `input_blocked` 拒绝报告为拒绝消息加停止原因 `refusal`（[AcpGateway §4.2](AcpGateway.md#42-prompt-与取消)），因此 Hooks 不对它提出需求（决定 9）。不属于需求的：Settings 来源 `hooks`（仅用户作用域）、`hooks-projects` 与 `hooks-plugins` 是 `BusinessDocument` 来源（现有机制，v13 中新增 `user/<source>` 行），且 `hooks-plugins` 只由所有者操作写入，任何 `hooks.*` 方法都不写它；`.dimcode/hooks.json` 是目录中的项目文件，由其所有者在 Settings 授权的根下经 FileStorage 读取，与 Workflow 的定义文件相同（[总览](../overview.md)，配置）；`hooks.*` 方法使用现有的 `ManagementMethods`；HostPlatform 的 shell 形式 `build_process_spec` 已覆盖 `command`（不支持 exec 形式的 `args`，附录 G）。
+AcpGateway 自己的设计把 Hooks 对 `session.submit` 的 `input_blocked` 拒绝报告为拒绝消息加停止原因 `refusal`（[AcpGateway §4.2](AcpGateway.md#42-prompt-与取消)），因此 Hooks 不对它提出需求（决定 9）。不属于需求的：Settings 来源 `hooks`（仅用户作用域）、`hooks-projects` 与 `hooks-plugins` 是 `BusinessDocument` 来源（现有机制，v13 中新增 `user/<source>` 行），且 `hooks-plugins` 只由所有者操作写入，任何 `hooks.*` 方法都不写它；`.dimcode/hooks.json` 是目录中的项目文件，由其所有者在 Settings 授权的根下经 FileStorage 读取，与 Workflow 的定义文件相同（[总览](../overview.md)，配置）；`hooks.*` 方法使用现有的 `ManagementMethods`；HostPlatform 的 `spawnWithStdin` shell 形式已覆盖 `command`（程序加参数是请求里的另一组字段，附录 G）。
 
 ## 10. 决定
 
@@ -517,7 +517,7 @@ AcpGateway 自己的设计把 Hooks 对 `session.submit` 的 `input_blocked` 拒
 | 项 | 内容 |
 | --- | --- |
 | 被什么挡住 | Hook 命令从 stdin 收到一个 JSON 对象，然后 EOF（A.3）。HostPlatform 的 `spawn` 启动进程时关闭 stdin，`ProcessTree` 也没有暴露 stdin，所以无法把该对象交给命令。 |
-| 考虑过的现有机制 | 命令行参数：会出现在进程列表中，而且各 shell 的引号规则会改变它。命令读取的临时文件：协议改变，命令还必须知道路径，并需要权限与清理，粘贴过来的 Claude/Codex 脚本于是不再可移植（G.3）。HostPlatform 的 `spawn_pty`（`crates/dim-agent-capabilities/src/host_platform.rs:1913`）：是终端而不是管道，回显与行规程会改变字节，也没有单纯的 EOF。 |
+| 考虑过的现有机制 | 命令行参数：会出现在进程列表中，而且各 shell 的引号规则会改变它。命令读取的临时文件：协议改变，命令还必须知道路径，并需要权限与清理，粘贴过来的 Claude/Codex 脚本于是不再可移植（G.3）。HostPlatform 的持久 shell PTY：是终端而不是管道，回显与行规程会改变字节，也没有单纯的 EOF。 |
 | 需要的通用能力 | HostPlatform 的进程启动接受可选的 stdin 字节：启动进程，把字节写入子进程的 stdin，然后关闭它。不传的调用方得到今天的行为，即启动时关闭 stdin。不带业务含义：任何调用方都可以带初始 stdin 启动进程。 |
 | 对序号、批次、中断、重载的影响 | 不涉及事件、批次或锁；写入发生在调用方自己的进程任务中，从不在 Dispatcher 处理器内或提交锁下。Hook 的写入受与这次运行相同的等待与取消约束，终止进程树即结束它。 |
 | 由谁实现与 issue | HostPlatform（`dim-agent-capabilities`）；属于核心实现（[#755](https://github.com/arcships/dim/issues/755)）。 |
@@ -693,4 +693,4 @@ Codex 的 `apply_patch` 没有别名：它的输入是补丁，而 Dim 的 `writ
 | `.dimcode/hooks.json` | 由 `HooksSettings` 经 `FileStorage::path(root, ".dimcode/hooks.json")` 与 `read_limited` 读取，`root` 来自 `SettingsService::project_root(cwd)`，解析为 `hooks` 文档类型 |
 | `register`、`withdraw`、`plugins()` | `HooksService::register_plugin(plugin: String, dir: PathBuf, document: serde_json::Value, cancel: &CancellationToken) -> Result<()>`、`withdraw_plugin(plugin: String, cancel: &CancellationToken) -> Result<()>`、`plugins(cancel: &CancellationToken) -> Result<Vec<String>>` 与 `plugin_refusal(&self, plugin: &str) -> Option<(String, Option<&'static str>)>`，如同 `McpService` 的（`crates/dim-app-server/src/mcp.rs`）：被拒绝的文档不留条目，`plugin_refusal` 报告其错误文本以及原因携带的静态 reason，两者在同一把锁下读取；PluginManager 在其 `Owners` 中经 `names.key()` 读取该服务，`Kind::Hooks` 加入 `OWNERS` 与 `CONTENT`（[PluginManager §3.7](PluginManager.md#37-内容登记)） |
 | `hooks.*` | `Keyed<ManagementMethods>`；`methods.register(ctx, "hooks", …)` |
-| 执行器 | Session 服务 `HooksRuntime`，Hooks 私有；进程来自 `HostPlatform::build_process_spec` 与 `spawn`，事件的 stdin 对象（A.3）作为初始 stdin（A.6.3），由 `ctx.effect` 持有 |
+| 执行器 | Session 服务 `HooksRuntime`，Hooks 私有；进程来自 `HostPlatform::spawnWithStdin`，事件的 stdin 对象（A.3）作为初始 stdin（A.6.3），由 `ctx.effect` 持有 |

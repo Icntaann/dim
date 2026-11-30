@@ -257,18 +257,25 @@ async fn turns(session: &Session, texts: &[&str]) {
     }
 }
 
-/// Waits until the branch history satisfies `done`.
+/// Waits until the branch history satisfies `done`, waking on the branch's
+/// next publication instead of polling.
 async fn until(
     session: &Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
             if done(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the expected facts");
+            }
         }
     })
     .await
@@ -1086,7 +1093,7 @@ struct OpeningReads {
     armed: Arc<AtomicBool>,
     reads: Arc<std::sync::Mutex<Option<ContextReads>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl OpeningReads {
     fn new(
@@ -1127,7 +1134,7 @@ impl DynPlugin for OpeningReads {
                 .await?;
                 return Ok(Effect::Done);
             }
-            if identity.branch_id != "main" {
+            if identity.branch_id() != "main" {
                 timeline_events(&timeline, TimelineQueryScope::Chain, ..=0).await?;
                 let (context, reads) = TASK_READS
                     .scope(Default::default(), async {

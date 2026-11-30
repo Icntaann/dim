@@ -19,7 +19,8 @@ Resource and state operations use these public services:
 
 | Face | Operations | Provided by | Issue |
 | --- | --- | --- | --- |
-| `hostPlatform` | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | the process owner | #1295 |
+| `execShellSettingsHost` | `read`, `update` | the process owner | #1295 |
+| `hostPlatform` | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput`, `stderrTail`, `closeStdin`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | the process owner | #1295 |
 | `fsHost` | tool family: `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions`; storage family: `stat`, `readBytes`, `openRead`, `readAt`, `closeRead`, `lock`, `unlock`, `backup`, `createDirectory`, `replace`, `list`, `remove` | the file-operations owner | #1297 |
 | `store` | Session-row repository operations (§5.2) | the process state owner | #1298 |
 | `timelineStore` | Timeline operations and completion notifications (§5.1) | the Session state owner | #1298 |
@@ -100,16 +101,18 @@ The process operations are split by their owners:
 
 | Service | Scope | Public operations | Owner document |
 | --- | --- | --- | --- |
-| `hostPlatform` | process | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | [HostPlatform](../architecture/rust-agent/plugins/HostPlatform.md) |
+| `execShellSettingsHost` | process | `read`, `update` | [HostPlatform](../architecture/rust-agent/plugins/HostPlatform.md) |
+| `hostPlatform` | process | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput`, `stderrTail`, `closeStdin`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | [HostPlatform](../architecture/rust-agent/plugins/HostPlatform.md) |
 | `toolHost` | session | `execute` | [tool contributions §2.1](../architecture/rust-agent/tool-contributions.md#21-宿主工具的-toolhost-数据面) |
 | `backgroundExec` | branch | `output`, `outputPage`, `wait`, `stop` | [WorkspaceTools data face](../architecture/rust-agent/plugins/WorkspaceTools.md#data-face) |
 | `sessionMethods.shell` / `ShellSession` | session, branch | the shell operations | [ShellInput](../architecture/rust-agent/plugins/ShellInput.md) |
 
 `hostPlatform`'s handle methods (`spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`,
-`build_process_spec`, `child_path_process`) stay `#[service(skip)]`; they carry process handles and
-cannot cross. The service serves the command task operations on `hostPlatform`: `spawn` returns a task id and
-the process/output state stays with the owner; `wait`, `kill`, `settle`, `output`, `retainOutput`
-and `tail` work by that id. `WorkspaceTools` and `backgroundExec` use the task id; the branch keeps
+`build_process_spec`, `child_path_process`, `prepare_isolated_process`, `installed_toolchains`)
+are private execution mechanics: they carry process handles or build what the face starts. The
+service serves the command task operations on `hostPlatform`: `spawn` returns a task id and the
+process/output state stays with the owner; `wait`, `kill`, `settle`, `output`,
+`retainOutput`, `tail` and `closeStdin` work by that id. `WorkspaceTools` and `backgroundExec` use the task id; the branch keeps
 the task record and the facts. `shell`/`write`/`resize` are served by the same owner; the owner
 records the command capture and `ShellSession` keeps only queue, timeout and occupancy policy. `spawnWithStdin` and `spawnConfined` are the existing methods
 Hooks and OCR call, now with data requests and replies. `removeOutputDirectory` and `childPath`
@@ -393,7 +396,7 @@ or changed one:
 ### 4.4 `glob`, `grep` and `mentions`
 
 - `glob {pattern, path, limit?}` walks the node's tree once and returns the bounded preview it
-  returns today (at most 100 records, `limit` 1–100).
+  returns today (at most 100 records, `limit` clamped to 1–100).
 - `grep {pattern, path, include?, outputMode?, lineNumbers?, limit?, multiline?, literal?,
   timeoutMs?}` searches the node's tree once, with the existing per-file match cap, preview byte
   cap, deadline and smart-case rules.
@@ -509,11 +512,17 @@ operation, without repeated remote probes. `trace` takes the same position and r
 and `saveSnapshot {sessionId,branchId,snapshot}` return `{}`. `sessionConfig {sessionId}` returns
 `{config}`. `latestSnapshot {sessionId,branchId,through,interpreter}` returns `{snapshot}`.
 These are storage lifecycle steps. `createSession` prepares the backend record; it does not
-initialize or publish an Agent Session. `rollbackSession` undoes a successfully prepared creation
-whose initialization failed, after its producers have stopped; it is not the general deletion
-workflow. `releaseSession` drains accepted backend writes and releases their resources without
-closing the Agent Session or its admission. App Server creation/deletion retain the repository
-and lifecycle obligations in §5.2.
+initialize or publish an Agent Session. Its id is caller-selected, so the native store's shared
+insertion boundary applies the same admission as the creation entries in §5.2: one to sixty-four
+characters of `[a-z0-9_-]`, never a Windows reserved device name, rejected with `invalid` before
+anything is written, as is an id differing from a stored one only by case or sharing its output
+directory with a stored legacy id; a byte-identical duplicate keeps its `storage` error. Ids
+already stored are never re-validated: restoration reads them as written, and deletion plus use
+as a fork source keep the single normal path component check (#2204). `rollbackSession` undoes a
+successfully prepared creation whose initialization failed, after its producers have stopped; it
+is not the general deletion workflow. `releaseSession` drains accepted backend writes and releases
+their resources without closing the Agent Session or its admission. App Server creation/deletion
+retain the repository and lifecycle obligations in §5.2.
 
 Snapshots retain their canonical fields (`sequence`, `event_id`, `interpreter`, `state`), optional
 acceleration semantics and owner validation. Domain errors preserve `{code,message}` using
@@ -589,9 +598,17 @@ per-caller Session ownership or grant scoping. The lifecycle owner remains respo
   then initialize the fork under the source Agent/protocol. The repository copies the supplied
   text without applying live protocol exclusions or rebuilding the configuration.
 
-`createOwnedSession`, `fork` and `delete` reject Session ids that are not a single normal path
-component with `invalid`, before acquiring ownership or touching rows or output paths. These
-checks are shared with the native Session admission/deletion boundary.
+`createOwnedSession` and `fork` targets admit only lowercase ASCII Session ids — one to
+sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name — rejecting any
+other shape with `invalid` before acquiring ownership or touching rows or output paths. They
+also reject with `invalid` an id that differs from a stored one only by case, and an id that
+would share an output directory with a stored legacy id under a supported filesystem's
+identity rules — Unicode folding pairs, default-ignorable code points, and the Windows
+separators, trailing characters and 8.3 short names ([native storage
+format](appserver/native-storage-format.md), #2204); a byte-identical duplicate keeps its
+`storage` error. These creation checks are shared with the native Session admission boundary.
+`delete` applies only the single normal path component check, so ids stored before the
+admission rule stay deletable.
 
 Grant kind is `file` or `dir`, mode is `read` or `write`; adding read never downgrades
 an existing write grant. `language` is a ReplyLanguage code or null to clear it.

@@ -27,6 +27,10 @@ impl HeldWrite {
     pub async fn arrived(&mut self) -> u64 {
         self.arrived.recv().await.unwrap_or(0)
     }
+    /// Samples whether the write was reached, without waiting.
+    pub fn taken(&mut self) -> Option<u64> {
+        self.arrived.try_recv().ok()
+    }
     /// Lets the held write continue. Later writes of the branch pass through.
     pub fn release(&self) {
         self.release.send_replace(true);
@@ -155,6 +159,10 @@ impl HeldStage {
     pub async fn arrived(&mut self) -> u64 {
         self.arrived.recv().await.unwrap_or(0)
     }
+    /// Samples whether the step was reached, without waiting.
+    pub fn taken(&mut self) -> Option<u64> {
+        self.arrived.try_recv().ok()
+    }
     pub fn release(&self) {
         self.release.send_replace(true);
     }
@@ -252,6 +260,10 @@ pub struct HeldFold {
 impl HeldFold {
     pub async fn arrived(&mut self) -> u64 {
         self.arrived.recv().await.unwrap_or(0)
+    }
+    /// Samples whether the fold was reached, without waiting.
+    pub fn taken(&mut self) -> Option<u64> {
+        self.arrived.try_recv().ok()
     }
     pub fn release(&self) {
         let (opened, wake) = &*self.release;

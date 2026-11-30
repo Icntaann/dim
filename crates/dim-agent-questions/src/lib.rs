@@ -17,19 +17,21 @@
 use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
+    session_broadcast::AttentionSource,
     timeline_tree::TreeCommands,
     tool_registry::{
-        ToolClaim, ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition,
+        ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution, ToolHandler,
+        ToolRegistry, definition,
     },
 };
-use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig};
-use dim_agent_types::{ToolCall, ToolDefinition, ToolResult, ToolSource};
+use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig, SessionScope};
+use dim_agent_types::{PendingRequestSummary, ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 use tokio::sync::oneshot;
@@ -56,6 +58,10 @@ const CANCELLED: &str = "The question was cancelled before the user answered.";
 /// `ask_user` tool and the `session.question` namespace; installation never
 /// reads `interactive`.
 pub fn install(builder: &mut AgentBuilder) {
+    builder.catalog_mut().register_shared_instance(
+        dim_agent_runtime::names::name_of::<Questions>(),
+        dim_agent_runtime::SESSION_GROUP,
+    );
     builder.require_feature(
         dim_agent_runtime::Feature::new("Questions").session("Questions", |names| {
             Ok(Box::new(QuestionsPlugin::new(names)?))
@@ -264,6 +270,8 @@ fn result(questions: &[Question], answered: Answered) -> ToolResult {
 }
 
 struct Waiter {
+    started_at: u64,
+    publication: Option<ToolCallPublication>,
     questions: Arc<[Question]>,
     sender: oneshot::Sender<Answered>,
 }
@@ -279,6 +287,8 @@ struct Waiters {
 /// The waiter `ask_user` registered for one call before its batch was
 /// published. Dropping it unregisters the call.
 struct Claim {
+    attention: AttentionSource,
+    publication_task: Option<tokio::task::JoinHandle<()>>,
     /// The branch, the `request_id` of the call's `step/tool-call`, and its
     /// call id.
     key: (String, String, String),
@@ -306,6 +316,7 @@ impl ToolClaim for Claim {
                 answered = &mut answer => answered,
                 _ = cancel.cancelled() => {
                     if self.waiters.lock().unwrap().table.remove(&self.key).is_some() {
+                        self.attention.changed();
                         return Err(HostError::Cancelled(CANCELLED.into()));
                     }
                     answer.await
@@ -323,19 +334,72 @@ impl Drop for Claim {
     /// this is a no-op then; every path from the claim that does not reach its
     /// dispatch ends here.
     fn drop(&mut self) {
-        self.waiters.lock().unwrap().table.remove(&self.key);
+        if let Some(task) = &self.publication_task {
+            task.abort();
+        }
+        if self
+            .waiters
+            .lock()
+            .unwrap()
+            .table
+            .remove(&self.key)
+            .is_some()
+        {
+            self.attention.changed();
+        }
     }
 }
 
-struct Questions {
+pub struct Questions {
+    attention: AttentionSource,
     config: Arc<SessionConfig>,
     waiters: Arc<Mutex<Waiters>>,
+}
+
+impl dim_agent_runtime::PublicService for Questions {}
+
+#[rutis::service]
+impl Questions {
+    /// Counts answerable `ask_user` calls across the Session, with the oldest registration time.
+    pub fn pending_summary(&self) -> PendingRequestSummary {
+        let waiters = self.waiters.lock().unwrap();
+        PendingRequestSummary::from_start_times(waiters.published().map(|(_, time)| time))
+    }
+
+    /// Counts published waiters by branch, omitting branches without a pending call.
+    pub fn pending_by_branch(&self) -> BTreeMap<String, PendingRequestSummary> {
+        let waiters = self.waiters.lock().unwrap();
+        let mut branches = BTreeMap::<String, PendingRequestSummary>::new();
+        for (branch, time) in waiters.published() {
+            branches.entry(branch.to_owned()).or_default().include(time);
+        }
+        branches
+    }
+}
+
+impl Waiters {
+    fn published(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.table
+            .iter()
+            .filter(|(_, waiter)| {
+                waiter
+                    .publication
+                    .as_ref()
+                    .is_none_or(ToolCallPublication::is_published)
+            })
+            .map(|((branch, _, _), waiter)| (branch.as_str(), waiter.started_at))
+    }
 }
 
 impl Questions {
     /// Registers the waiter of one call, or says why it never waits; the
     /// reason is the result `ask` reports.
-    fn register(&self, call: &ToolCall, context: &ToolExecutionContext) -> Result<Claim, String> {
+    fn register(
+        &self,
+        call: &ToolCall,
+        context: &ToolExecutionContext,
+        publication: Option<ToolCallPublication>,
+    ) -> Result<Claim, String> {
         let questions: Arc<[Question]> = parse(call.input.clone())
             .map_err(|reason| format!("Invalid ask_user input: {reason}"))?
             .into();
@@ -361,35 +425,47 @@ impl Questions {
         waiters.table.insert(
             key.clone(),
             Waiter {
+                started_at: dim_agent_runtime::core::unix_millis(),
+                publication: publication.clone(),
                 questions: questions.clone(),
                 sender,
             },
         );
+        drop(waiters);
+        let publication_task = match publication {
+            Some(batch) if !batch.is_published() => {
+                let attention = self.attention.clone();
+                Some(tokio::spawn(async move {
+                    if batch.published().await {
+                        attention.changed();
+                    }
+                }))
+            }
+            _ => {
+                self.attention.changed();
+                None
+            }
+        };
         Ok(Claim {
+            attention: self.attention.clone(),
+            publication_task,
             key,
             questions,
             answer: Mutex::new(Some(answer)),
             waiters: self.waiters.clone(),
         })
     }
-    /// Claims a live call that has no retained claim.
-    fn claimed(
-        &self,
-        call: &ToolCall,
-        context: &ToolExecutionContext,
-    ) -> Option<Box<dyn ToolClaim>> {
-        Some(Box::new(self.register(call, context).ok()?))
-    }
     async fn ask(
         &self,
         call: ToolCall,
         context: ToolExecutionContext,
         cancel: CancellationToken,
+        publication: Option<ToolCallPublication>,
     ) -> Result<ToolResult, HostError> {
         if cancel.is_cancelled() {
             return Err(HostError::Cancelled(CANCELLED.into()));
         }
-        match self.register(&call, &context) {
+        match self.register(&call, &context, publication) {
             Ok(claim) => Box::new(claim).dispatch(call, context, cancel).await,
             Err(reason) if reason == CAPABILITY_RELOADING => {
                 Err(HostError::Cancelled(CAPABILITY_RELOADING.into()))
@@ -441,6 +517,8 @@ impl Questions {
             },
         };
         let waiter = waiters.table.remove(&key).expect("checked entry");
+        drop(waiters);
+        self.attention.changed();
         let _ = waiter.sender.send(answered);
         Ok(json!({}))
     }
@@ -454,7 +532,19 @@ impl ToolHandler for AskUser {
         ToolConcurrency::Concurrent
     }
     fn claim(&self, call: &ToolCall, context: &ToolExecutionContext) -> Option<Box<dyn ToolClaim>> {
-        self.0.claimed(call, context)
+        self.claim_in_batch(call, context, &ToolCallPublication::default())
+    }
+    fn claim_in_batch(
+        &self,
+        call: &ToolCall,
+        context: &ToolExecutionContext,
+        publication: &ToolCallPublication,
+    ) -> Option<Box<dyn ToolClaim>> {
+        Some(Box::new(
+            self.0
+                .register(call, context, Some(publication.clone()))
+                .ok()?,
+        ))
     }
     fn execute(
         &self,
@@ -462,7 +552,16 @@ impl ToolHandler for AskUser {
         context: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
-        Box::pin(self.0.ask(call, context, cancel))
+        self.execute_in_batch(call, context, cancel, Some(ToolCallPublication::default()))
+    }
+    fn execute_in_batch(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+        publication: Option<ToolCallPublication>,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(self.0.ask(call, context, cancel, publication))
     }
 }
 
@@ -509,7 +608,9 @@ fn ask_user_definition() -> ToolDefinition {
 /// The Questions Session part: `ask_user` registered with `toolRegistry` and
 /// `session.question` with `sessionMethods`.
 pub struct QuestionsPlugin {
-    config: Key<SessionConfig>,
+    identity: Key<dim_agent_runtime::SessionScope>,
+    questions: Key<Questions>,
+    config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     tree: Key<TreeCommands>,
@@ -517,6 +618,8 @@ pub struct QuestionsPlugin {
 impl QuestionsPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
+            questions: names.key()?,
+            identity: names.key()?,
             config: names.key()?,
             tools: names.key()?,
             methods: names.key()?,
@@ -530,6 +633,7 @@ impl DynPlugin for QuestionsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![
+            self.identity.erase(),
             self.config.erase(),
             self.tools.erase(),
             self.methods.erase(),
@@ -538,11 +642,20 @@ impl DynPlugin for QuestionsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
+            let scope = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                scope
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let tools = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;
             let tree = ctx.require_at(&self.tree)?;
             let questions = Arc::new(Questions {
+                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
                 config,
                 waiters: Arc::new(Mutex::default()),
             });
@@ -550,9 +663,15 @@ impl DynPlugin for QuestionsPlugin {
             ctx.effect(move || async move {
                 let mut waiters = owner.waiters.lock().unwrap();
                 waiters.closed = true;
+                let changed = !waiters.table.is_empty();
                 waiters.table.clear();
+                drop(waiters);
+                if changed {
+                    owner.attention.changed();
+                }
                 Ok(())
             })?;
+            ctx.provide_at(self.questions.clone(), questions.clone())?;
             tools.register(
                 ctx,
                 ToolContribution {

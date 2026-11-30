@@ -4,7 +4,7 @@
 )]
 use axum::{Json, body::Body, extract::State};
 use dim_app_server::{RunningServer, ServerConfig};
-use dim_client::{Client, ConnectionConfig, Server};
+use dim_client::{Client, ConnectionConfig, Message, Server};
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
 use tokio::sync::{mpsc, oneshot};
@@ -119,4 +119,52 @@ pub async fn import_image(client: &mut Client, session: &str, home: &std::path::
         .await
         .unwrap()["image"]
         .clone()
+}
+
+/// The `session.summaries` entry of `session`.
+pub async fn summary(client: &mut Client, session: &str) -> Value {
+    let listed = client.rpc("session.summaries", json!({})).await.unwrap();
+    listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["sessionId"] == session)
+        .unwrap_or_else(|| panic!("session.summaries lists {session}: {listed}"))
+        .clone()
+}
+
+/// Waits for the title notice that announces the revision `ready` accepts,
+/// then answers the summaries entry it announced. A notice is not replayed, so
+/// the entry is read before the first wait; messages the wait takes are put
+/// back for the tests that read them afterwards.
+pub async fn titled_by_notice(
+    client: &mut Client,
+    session: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    let mut held = std::collections::VecDeque::new();
+    let waited = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let entry = summary(client, session).await;
+            let announced = held.iter().chain(client.notices.iter()).any(|message| {
+                matches!(message,
+                    Message::Notice { method, params }
+                    if method == "session.notice" && params["sessionId"] == session
+                        && params["kind"] == "title"
+                        && params["data"]["titleRevision"] == entry["titleRevision"])
+            });
+            if announced && ready(&entry) {
+                return entry;
+            }
+            match client.next().await {
+                Ok(message) => held.push_back(message),
+                Err(error) => panic!("the title notice of {session}: {error}"),
+            }
+        }
+    })
+    .await;
+    for message in held {
+        client.notices.push_back(message);
+    }
+    waited.expect("the committed title and notice arrive")
 }

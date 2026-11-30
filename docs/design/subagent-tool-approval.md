@@ -170,16 +170,18 @@ Original termination, assignment cancellation and destination closure settle thr
 own facts; the member runs no wait on the leader. For a delivered request the terminal
 `input/message` uses `submission_id = "collaboration-approval-ended:<approvalId>"`, Append mode,
 and a raw `dim-agent-approval-ended` element containing the same `{approvalId, descriptor}`.
-One member-owned task submits the request before its terminal input, even if the member's ask
-ends during request submission. If request submission fails, it sends no terminal input.
+Process-level Collaboration submits the request to the leader and observes the member's termination
+signal. If the ask ends during submission, Collaboration records the terminal only after the request
+commits. It writes the terminal on the original leader line and retries a reload refusal with the
+same submission id. Member teardown can finish while either write awaits the leader.
 The owning leader consumes this committed terminal input to retire its route. Terminal inputs
 carry no authority and do not start a model turn. A request input the leader withdraws while
 still unconsumed is denied on the member branch from that same fold. Existing decision-tool
 results, turn-end, interrupt and delegation settlement facts also retire routes in the leader's
 own sequence.
 
-The forwarding resource is the member branch's own termination signal; its task owns the source
-and leader branch id and ends on the member's own terminal fact or branch unload.
+The member branch owns the termination signal and sets it on its own terminal fact or unload.
+The forwarding task holds the source and leader branch id through request and terminal delivery.
 No Approval generation is pinned; the decision tool resolves the member branch's public Approval
 at decision time, and a reloaded generation answers `Unknown` for an old request id. Removing a
 route under the owning branch's lock is its retirement: cleanup (terminal notice, denial and

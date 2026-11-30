@@ -862,8 +862,8 @@ Rows remain optional: a row genuinely Pending on a missing dependency does not d
 Session use; its methods may report `service_reloading` and its tools stay omitted until reload
 if absent at the first registry read. Successful submit/idle replies certify native processing,
 not execution of an omitted tool; the example prints durable history to show the actual result.
-A Session row reads its Session through `sessionIdentity` (`{sessionId, restored}`),
-`sessionConfig` (the creation configuration) and `sessionLifecycle` (`activated`, `closing`,
+A Session row reads its Session through `sessionScope` (`{sessionId, restored}`),
+`sessionScope` (the creation configuration) and `sessionLifecycle` (`activated`, `closing`,
 `hold`). It registers ``ctx.on(`session/${sessionId}`, ...)`` in its `apply` with that Session id. Its records are
 `SessionBroadcast`: `{kind: 'event', branchId, event}`, with the existing native AgentEvent
 serialization, or a `notice`, `fence` or `closed` record that an observer skips. Records of one

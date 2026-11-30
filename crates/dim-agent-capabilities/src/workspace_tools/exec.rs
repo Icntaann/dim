@@ -10,10 +10,9 @@ use super::{
 use crate::{
     host::{HostError, ToolExecutionContext},
     host_platform::{
-        HostPlatform, HostPlatformError, ISOLATION_SUMMARY, Isolation, Os, OutputRecord,
-        ProcessSpec, ProcessSpecError, ProcessTree, ShellEdition, ShellKind, ShellStatus,
-        SpawnReply, SpawnRequest, TaskFailure, TaskKind, TaskRecord, TaskRequest, TaskStatus,
-        Terminal, WaitReply, WaitRequest, WaitStatus, signal_name,
+        HostInfo, HostPlatform, HostPlatformError, ISOLATION_SUMMARY, Os, ShellEdition, ShellKind,
+        ShellStatus, SpawnConfine, SpawnReply, SpawnRequest, SpawnStdin, StderrSink, StdoutSink,
+        TaskFailure, TaskRequest, WaitReply, WaitRequest, WaitStatus,
     },
     tool_registry::definition,
 };
@@ -22,30 +21,22 @@ use dim_agent_types::*;
 use rutis::host::CtxHost;
 use serde_json::{Value, json};
 use std::{
-    io,
     path::{Component, Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
-use crate::host_platform::output::head_bytes;
-pub use crate::host_platform::output::{
-    Decoder, EXIT_STDIO_GRACE, OUTPUT_FILE_BYTE_LIMIT, OutputSink, bounded_preview,
-    capture_preview, pump, sanitize, tail_bytes, truncate_preview,
-};
-
+use crate::host_platform::command::{CommandExit, Settled};
+use crate::host_platform::output::OUTPUT_FILE_BYTE_LIMIT;
 /// Default foreground wait before a command moves to the background.
 const DEFAULT_WAIT_TIME: Duration = Duration::from_millis(30_000);
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 300_000;
 const MIN_EXEC_TIMEOUT_MS: u64 = 1_000;
 const MAX_EXEC_TIMEOUT_MS: u64 = 3_600_000;
 /// Foreground output stays inline until this UTF-16 length is exceeded.
-const INLINE_OUTPUT_CHAR_LIMIT: usize = 30_000;
 const DESCRIPTION_CHARS: usize = 200;
 
-pub fn definition_for(platform: &crate::host_platform::HostPlatform) -> ToolDefinition {
+pub fn definition_for(platform: &HostInfo) -> ToolDefinition {
     let mut env_line = format!(
         "Environment: {}/{}",
         platform.os.node_platform(),
@@ -136,7 +127,7 @@ pub(super) async fn stop(
             dim_agent_runtime::CAPABILITY_RELOADING.into(),
         )),
         Err(super::background::TaskError::Running) => Ok(failed(
-            "The stop was requested; the command is still running because the owner has not confirmed its release. It is not stopped yet, and its result will follow.",
+            "The stop was requested; the command is still running because the owner has not confirmed its release. It is not stopped yet. Call exec_stop again to read its result once it has ended; if the shell cleans it up first, you receive a failure notice.",
             "exec_task_running",
         )),
     }
@@ -1663,535 +1654,13 @@ fn correct_windows_path(value: &str) -> String {
     value.to_owned()
 }
 
-/// Merged canonical output of one command, inline until it outgrows the
-/// budget, then in the output file (TS `ExecOutputCapture`).
-struct Capture {
-    path: PathBuf,
-    inline: String,
-    inline_units: usize,
-    preview: String,
-    file: Option<tokio::fs::File>,
-    file_bytes: u64,
-    output_bytes: u64,
-    truncated: bool,
-    failure: Option<TaskFailure>,
-}
-impl Capture {
-    async fn process(&mut self, text: &str) -> io::Result<()> {
-        self.output_bytes += text.len() as u64;
-        if self.file.is_none() {
-            self.inline.push_str(text);
-            self.inline_units += text.encode_utf16().count();
-            if self.inline_units > INLINE_OUTPUT_CHAR_LIMIT {
-                self.create_file().await?;
-            }
-            return Ok(());
-        }
-        self.append(text).await
-    }
-    async fn create_file(&mut self) -> io::Result<()> {
-        if self.file.is_some() {
-            return Ok(());
-        }
-        let initial = head_bytes(&self.inline, OUTPUT_FILE_BYTE_LIMIT as usize);
-        let mut directory = tokio::fs::DirBuilder::new();
-        directory.recursive(true);
-        #[cfg(unix)]
-        directory.mode(0o700);
-        directory
-            .create(self.path.parent().expect("output file has a directory"))
-            .await?;
-        let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(&self.path).await?;
-        tokio::io::AsyncWriteExt::write_all(&mut file, initial.as_bytes()).await?;
-        file.sync_all().await?;
-        self.file_bytes = initial.len() as u64;
-        if initial.len() < self.inline.len() {
-            self.truncated = true;
-        }
-        self.file = Some(file);
-        self.inline = String::new();
-        self.inline_units = 0;
-        Ok(())
-    }
-    async fn append(&mut self, text: &str) -> io::Result<()> {
-        if self.truncated {
-            return Ok(());
-        }
-        let remaining = OUTPUT_FILE_BYTE_LIMIT.saturating_sub(self.file_bytes);
-        if remaining == 0 {
-            self.truncated = true;
-            return Ok(());
-        }
-        let writable = head_bytes(text, remaining as usize);
-        if !writable.is_empty() {
-            let file = self.file.as_mut().expect("appending needs the file");
-            tokio::io::AsyncWriteExt::write_all(file, writable.as_bytes()).await?;
-            self.file_bytes += writable.len() as u64;
-        }
-        if writable.len() < text.len() {
-            self.truncated = true;
-        }
-        Ok(())
-    }
-    fn output_path(&self) -> Option<String> {
-        self.file
-            .as_ref()
-            .map(|_| self.path.to_string_lossy().into_owned())
-    }
-}
-
-pub(crate) struct Output {
-    capture: Mutex<Capture>,
-    /// Cancelled when the capture failed; the command is then terminated.
-    failed: CancellationToken,
-}
-impl Output {
-    async fn ensure_file(&self) -> Result<String, String> {
-        let mut capture = self.capture.lock().await;
-        if let Some(failure) = &capture.failure {
-            return Err(failure.to_string());
-        }
-        match capture.create_file().await {
-            Ok(()) => Ok(capture.path.to_string_lossy().into_owned()),
-            Err(error) => {
-                let error = error.to_string();
-                capture.failure = Some(TaskFailure::OutputWriteFailed {
-                    message: error.clone(),
-                });
-                Err(error)
-            }
-        }
-    }
-}
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutputTail {
-    pub text: String,
-    pub total_bytes: u64,
-    pub truncated: bool,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum CaptureError {
-    #[error("Unknown execution task")]
-    Unknown,
-    #[error("{0}")]
-    Unavailable(String),
-}
-
-impl HostPlatform {
-    pub(crate) async fn start_command(
-        &self,
-        task_id: &str,
-        spec: ProcessSpec,
-        roots: &[PathBuf],
-        output_dir: &Path,
-        timeout: Option<u64>,
-    ) -> Result<(), ProcessSpecError> {
-        if tokio::fs::create_dir_all(output_dir).await.is_err() {
-            return Err(ProcessSpecError {
-                code: "invalid_request",
-                reason: "output directory is not usable".into(),
-            });
-        }
-        if std::fs::symlink_metadata(output_dir.join(format!("{task_id}.log"))).is_ok() {
-            return Err(ProcessSpecError {
-                code: "task_exists",
-                reason: "Execution task already exists".into(),
-            });
-        }
-        let (spec, temporary, isolation) = self.prepare_isolated_process(spec, roots, None).await?;
-        let path = output_dir.join(format!("{task_id}.log"));
-        let output = Arc::new(Output {
-            capture: Mutex::new(Capture {
-                path: path.clone(),
-                inline: String::new(),
-                inline_units: 0,
-                preview: String::new(),
-                file: None,
-                file_bytes: 0,
-                output_bytes: 0,
-                truncated: false,
-                failure: None,
-            }),
-            failed: CancellationToken::new(),
-        });
-        let task = Arc::new(CommandTask {
-            output: output.clone(),
-            path,
-            isolation,
-            kill: CancellationToken::new(),
-        });
-        let record = TaskRecord::new(task_id.to_owned(), TaskKind::Command(task.clone()));
-        {
-            let mut commands = self.commands.lock().unwrap();
-            if self.command_shutdown.is_cancelled() {
-                return Err(ProcessSpecError {
-                    code: "cancelled",
-                    reason: "Execution host closed".into(),
-                });
-            }
-            if commands.contains_key(task_id) {
-                return Err(ProcessSpecError {
-                    code: "task_exists",
-                    reason: "Execution task already exists".into(),
-                });
-            }
-            commands.insert(task_id.to_owned(), record.clone());
-        }
-        let mut tree = match self.spawn_tree(spec) {
-            Ok(tree) => tree,
-            Err(error) => {
-                let output = task.output_record().await;
-                record.finish(crate::host_platform::Terminal {
-                    status: crate::host_platform::TaskStatus::Failed,
-                    exit_code: None,
-                    signal: None,
-                    duration_ms: record.started.elapsed().as_millis() as u64,
-                    failure: Some(crate::host_platform::TaskFailure::CommandFailed),
-                    output,
-                    note: None,
-                });
-                self.commands.lock().unwrap().remove(task_id);
-                return Err(ProcessSpecError {
-                    code: "exec_invalid_request",
-                    reason: format!("Failed to spawn process: {error}"),
-                });
-            }
-        };
-        tree.hold(temporary);
-        let stop_pumps = CancellationToken::new();
-        let pumps = vec![
-            tokio::spawn(pump(tree.stdout(), output.clone(), stop_pumps.clone())),
-            tokio::spawn(pump(tree.stderr(), output.clone(), stop_pumps.clone())),
-        ];
-        let running = RunningCommand {
-            tree,
-            stop_pumps,
-            pumps,
-            output: output.clone(),
-        };
-        let worker = task.clone();
-        let supervised = record.clone();
-        let shutdown = self.command_shutdown.clone();
-        record.start();
-        self.command_workers.spawn(async move {
-            running
-                .supervise(supervised, &worker, timeout, shutdown)
-                .await;
-        });
-        Ok(())
-    }
-
-    pub(crate) fn command_task(&self, task_id: &str) -> Result<Arc<CommandTask>, CaptureError> {
-        match &self.task(task_id).ok_or(CaptureError::Unknown)?.kind {
-            TaskKind::Command(task) => Ok(task.clone()),
-            _ => Err(CaptureError::Unknown),
-        }
-    }
-
-    pub async fn retain_output_by_id(&self, task_id: &str) -> Result<String, CaptureError> {
-        self.command_task(task_id)?
-            .output
-            .ensure_file()
-            .await
-            .map_err(CaptureError::Unavailable)
-    }
-    pub async fn tail_by_id(&self, task_id: &str) -> Result<OutputTail, CaptureError> {
-        let task = self.command_task(task_id)?;
-        let output = &task.output;
-        let capture = output.capture.lock().await;
-        Ok(OutputTail {
-            text: truncate_preview(&capture.preview),
-            total_bytes: capture.output_bytes,
-            truncated: capture.truncated,
-        })
-    }
-}
-
-impl OutputSink for Output {
-    async fn push(&self, text: &str) {
-        if text.is_empty() {
-            return;
-        }
-        let mut capture = self.capture.lock().await;
-        capture_preview(&mut capture.preview, text);
-        if capture.failure.is_some() {
-            return;
-        }
-        if let Err(error) = capture.process(text).await {
-            capture.failure = Some(TaskFailure::OutputWriteFailed {
-                message: error.to_string(),
-            });
-            self.failed.cancel();
-        }
-    }
-}
-
-/// What ended the wait for a running command.
-#[derive(Clone, Debug)]
-pub(super) struct CommandExit {
-    pub(super) code: Option<i32>,
-    pub(super) signal: Option<String>,
-}
-impl CommandExit {
-    pub(super) fn success(&self) -> bool {
-        self.signal.is_none() && self.code == Some(0)
-    }
-}
-
-#[derive(Clone)]
-pub(super) enum Observed {
-    Cancelled,
-    OwnerUnloaded,
-    Exited(CommandExit),
-    TimedOut,
-    OutputFailed,
-}
-
-/// Summary of a settled command's output.
-#[derive(Clone)]
-struct Settled {
-    output_path: Option<String>,
-    output_bytes: u64,
-    truncated: bool,
-    preview: String,
-    /// The preview bounds left output out of `preview`.
-    preview_truncated: bool,
-    inline: String,
-    failure: Option<TaskFailure>,
-}
-impl Settled {
-    /// The output text that the result shows.
-    fn shown(&self) -> &str {
-        match self.output_path {
-            Some(_) => &self.preview,
-            None => &self.inline,
-        }
-    }
-}
-
-pub(crate) struct CommandTask {
-    pub(super) output: Arc<Output>,
-    pub(super) path: PathBuf,
-    pub(super) isolation: Option<Isolation>,
-    pub(crate) kill: CancellationToken,
-}
-
-struct RunningCommand {
-    tree: ProcessTree,
-    output: Arc<Output>,
-    pumps: Vec<JoinHandle<()>>,
-    stop_pumps: CancellationToken,
-}
-
-impl RunningCommand {
-    async fn supervise(
-        mut self,
-        record: Arc<TaskRecord>,
-        task: &CommandTask,
-        timeout: Option<u64>,
-        shutdown: CancellationToken,
-    ) {
-        let deadline = timeout.map(|ms| record.started + Duration::from_millis(ms));
-        let observed = tokio::select! {
-            biased;
-            status = self.tree.wait() => status
-                .map(|status| {
-                    let code = status.code();
-                    Observed::Exited(CommandExit { code, signal: signal_name(status) })
-                })
-                .map_err(|error| error.to_string()),
-            _ = async { tokio::time::sleep_until(deadline.expect("guarded").into()).await }, if deadline.is_some() => Ok(Observed::TimedOut),
-            _ = self.output.failed.cancelled() => Ok(Observed::OutputFailed),
-            _ = task.kill.cancelled() => Ok(Observed::Cancelled),
-            _ = shutdown.cancelled() => Ok(Observed::OwnerUnloaded),
-        };
-        let termination_error = if matches!(observed, Ok(Observed::Exited(_))) {
-            None
-        } else {
-            self.tree
-                .terminate()
-                .await
-                .err()
-                .map(|error| error.to_string())
-        };
-        let output = self.close().await;
-        drop(self);
-        record.finish(command_terminal(
-            &record,
-            observed,
-            termination_error,
-            output,
-            task,
-        ));
-    }
-
-    /// Starts the bounded pipe drain and waits for output writes to finish.
-    async fn close(&mut self) -> Settled {
-        let mut pumps = std::mem::take(&mut self.pumps);
-        let mut drained = Box::pin(futures_util::future::join_all(pumps.iter_mut()));
-        tokio::select! {
-            _ = &mut drained => {}
-            _ = tokio::time::sleep(EXIT_STDIO_GRACE) => {
-                self.stop_pumps.cancel();
-                drained.await;
-            }
-        }
-        let mut capture = self.output.capture.lock().await;
-        if let Some(file) = capture.file.as_mut()
-            && let Err(error) = tokio::io::AsyncWriteExt::flush(file).await
-            && capture.failure.is_none()
-        {
-            capture.failure = Some(TaskFailure::OutputWriteFailed {
-                message: error.to_string(),
-            });
-        }
-        let (preview, preview_truncated) = bounded_preview(
-            &capture.preview,
-            usize::try_from(capture.output_bytes).unwrap_or(usize::MAX),
-        );
-        Settled {
-            output_path: capture.output_path(),
-            output_bytes: capture.output_bytes,
-            truncated: capture.truncated,
-            preview,
-            preview_truncated,
-            inline: capture.inline.clone(),
-            failure: capture.failure.clone(),
-        }
-    }
-}
-
-fn command_terminal(
-    record: &TaskRecord,
-    observed: Result<Observed, String>,
-    termination_error: Option<String>,
-    output: Settled,
-    task: &CommandTask,
-) -> Terminal {
-    let (mut status, exit_code, signal, failed_exit) = match &observed {
-        Ok(Observed::Exited(exit)) => (
-            if exit.signal.is_some() {
-                TaskStatus::Signaled
-            } else {
-                TaskStatus::Exited
-            },
-            exit.code,
-            exit.signal.clone(),
-            !exit.success(),
-        ),
-        Ok(Observed::TimedOut) => (TaskStatus::TimedOut, None, None, false),
-        Ok(Observed::Cancelled) => (TaskStatus::Cancelled, None, None, false),
-        Ok(Observed::OwnerUnloaded) => (TaskStatus::Cancelled, None, None, false),
-        Ok(Observed::OutputFailed) | Err(_) => (TaskStatus::Failed, None, None, false),
-    };
-    if termination_error.is_some() || output.failure.is_some() {
-        status = TaskStatus::Failed;
-    }
-    let note = failed_exit
-        .then(|| {
-            task.isolation
-                .as_ref()
-                .and_then(|isolation| isolation.failure_hint(output.shown()))
-        })
-        .flatten();
-    let failure = if matches!(observed, Ok(Observed::OwnerUnloaded)) {
-        Some(TaskFailure::OwnerUnloaded)
-    } else {
-        match &observed {
-            Err(message) if termination_error.is_none() && output.failure.is_none() => {
-                Some(TaskFailure::TerminateFailed {
-                    message: message.clone(),
-                })
-            }
-            _ => termination_error
-                .map(|message| TaskFailure::TerminateFailed { message })
-                .or_else(|| output.failure.clone()),
-        }
-    };
-    let output = OutputRecord {
-        path: task.path.to_string_lossy().into_owned(),
-        bytes: output.output_bytes,
-        truncated: output.truncated,
-        text: output.output_path.is_none().then(|| output.inline.clone()),
-        preview: output.preview.clone(),
-        preview_truncated: output.preview_truncated,
-    };
-    Terminal {
-        status,
-        exit_code,
-        signal,
-        duration_ms: record.started.elapsed().as_millis() as u64,
-        failure,
-        output,
-        note,
-    }
-}
-
-impl CommandTask {
-    pub(crate) async fn output_record(&self) -> OutputRecord {
-        let capture = self.output.capture.lock().await;
-        let preview = truncate_preview(&capture.preview);
-        OutputRecord {
-            path: self.path.to_string_lossy().into_owned(),
-            bytes: capture.output_bytes,
-            truncated: capture.truncated,
-            text: capture.file.is_none().then(|| capture.inline.clone()),
-            preview: preview.clone(),
-            preview_truncated: preview.len() < capture.preview.len(),
-        }
-    }
-
-    pub(crate) async fn page(
-        &self,
-        cursor: u64,
-        limit: usize,
-    ) -> Result<super::background::OutputPage, super::background::OutputPageError> {
-        use super::background::{OutputPageError, PAGE_CHAR_TRAILING_BYTES, decode_page};
-        use tokio::io::AsyncSeekExt;
-        let capture = self.output.capture.lock().await;
-        let truncated = capture.truncated;
-        let total_bytes = capture.output_bytes;
-        let budget = limit + PAGE_CHAR_TRAILING_BYTES;
-        if capture.file.is_none() {
-            let bytes = capture.inline.as_bytes();
-            let start = usize::try_from(cursor)
-                .unwrap_or(usize::MAX)
-                .min(bytes.len());
-            let end = start.saturating_add(budget).min(bytes.len());
-            let mut page = decode_page(&bytes[start..end], cursor, limit, truncated)?;
-            page.total_bytes = total_bytes;
-            return Ok(page);
-        }
-        drop(capture);
-        let mut file = tokio::fs::File::open(&self.path)
-            .await
-            .map_err(|_| OutputPageError::Unavailable)?;
-        file.seek(io::SeekFrom::Start(cursor))
-            .await
-            .map_err(|_| OutputPageError::Unavailable)?;
-        let mut bytes = Vec::new();
-        file.take(budget as u64)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| OutputPageError::Unavailable)?;
-        let mut page = decode_page(&bytes, cursor, limit, truncated)?;
-        page.total_bytes = total_bytes;
-        Ok(page)
-    }
-}
-
 fn settled_from_reply(reply: &WaitReply) -> (Settled, Option<CommandExit>) {
     let settled = Settled {
         output_path: reply
             .text
             .is_none()
             .then(|| reply.output_path.clone())
+            .flatten()
             .filter(|path| std::path::Path::new(path).exists()),
         output_bytes: reply.output_bytes,
         truncated: reply.output_truncated,
@@ -2426,8 +1895,9 @@ pub(super) async fn execute(
         Err((message, code)) => return Ok(failed(message, code)),
     };
     let platform = &tools.platform;
+    let info = &tools.host;
     let cwd = match &input.cwd {
-        Some(value) => resolve_cwd(value, &tools.cwd, &tools.platform.home, tools.platform.os),
+        Some(value) => resolve_cwd(value, &tools.cwd, Path::new(&info.home), info.os),
         None => tools.cwd.clone(),
     };
     let shell = match platform.exec_shell().await {
@@ -2452,11 +1922,7 @@ pub(super) async fn execute(
         ));
     }
     let cwd_text = cwd.to_string_lossy().into_owned();
-    if let Some(refused) = check_heavy_search(
-        &input.command,
-        &cwd_text,
-        &tools.platform.home.to_string_lossy(),
-    ) {
+    if let Some(refused) = check_heavy_search(&input.command, &cwd_text, &info.home) {
         return Ok(refused);
     }
     let host_task_id = format!("exec-{}", uuid::Uuid::new_v4());
@@ -2474,18 +1940,29 @@ pub(super) async fn execute(
         None => vec![tools.cwd.clone()],
     };
     let spawn = match platform
-        .spawn(SpawnRequest {
-            task_id: host_task_id,
-            command: input.command.clone(),
-            cwd: request.cwd.clone(),
-            workspace: tools.cwd.to_string_lossy().into_owned(),
-            roots: roots
-                .iter()
-                .map(|root| root.to_string_lossy().into_owned())
-                .collect(),
-            output_dir: tools.output_dir.to_string_lossy().into_owned(),
-            timeout_ms: effective_timeout,
-        })
+        .spawn(
+            SpawnRequest {
+                task_id: host_task_id,
+                command: input.command.clone(),
+                cwd: request.cwd.clone(),
+                workspace: tools.cwd.to_string_lossy().into_owned(),
+                roots: roots
+                    .iter()
+                    .map(|root| root.to_string_lossy().into_owned())
+                    .collect(),
+                output_dir: tools.output_dir.to_string_lossy().into_owned(),
+                timeout_ms: effective_timeout,
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
         .await
     {
         Ok(spawn) => spawn,
@@ -2518,7 +1995,7 @@ async fn run_process(
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
     let platform = &tools.platform;
     let host_task_id = spawn.task_id;
-    let output_path = spawn.output_path;
+    let output_path = spawn.output_path.expect("a captured stdout names its path");
     if background {
         return hand_off(
             platform,

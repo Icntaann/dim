@@ -407,7 +407,9 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   function receive(notification: Notification): void {
-    if (notification.method === "ui.extensions.changed") return
+    if (notification.method === "ui.extensions.changed"
+      || notification.method === "session.attention.changed"
+      || notification.method === "session.attention.reset") return
     const sessionId = notification.method === "session.model.progress"
       ? notification.progress.sessionId
       : notification.method === "approval.request" ? notification.request.sessionId : notification.sessionId

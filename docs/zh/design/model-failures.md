@@ -15,11 +15,13 @@ aimux 桥接层是唯一持有提供方结构化错误、并看得到完整响�
 | `auth_rejected` | 401、403；条件码 `invalid_api_key`；类别标签 `authentication_error` | 否（保留现有的一次凭据恢复） | 提供方拒绝了凭据 | 重新登录或检查 API key |
 | `quota_exhausted` | 402；条件码 `insufficient_quota`、`quota_exceeded`、`billing_error`、`credit_exhausted` | 否 | 账户没有配额了 | 检查套餐或计费 |
 | `not_found` | 404 | 否 | 提供方找不到模型或端点 | 检查模型和提供方 base URL |
-| `context_too_long` | 413；条件码 `context_length_exceeded`、`context_too_long` | 否 | 对话超过模型可接受的长度 | 压缩对话或新开会话 |
+| `context_too_long` | 条件码 `context_length_exceeded`、`context_too_long` | 否 | 对话超过模型可接受的长度 | 压缩对话或新开会话 |
 | `content_filtered` | 条件码 `content_policy_violation`、`safety_block`、`moderation_block`；内容过滤的结束原因 | 否 | 提供方的内容过滤拦截了响应 | 改写请求 |
-| `invalid_request` | 传输层本地拒绝；400、409、422、501、505、其他 4xx；类别标签 `invalid_request_error`；条件码 `max_tokens_exceeded`；`InvalidArgument`、`InvalidPrompt`、`UnsupportedFunctionality` | 否 | 请求被拒绝 | 查看详情 |
+| `invalid_request` | 传输层本地拒绝；400、409、413、422、501、505、其他 4xx；类别标签 `invalid_request_error`；条件码 `max_tokens_exceeded`；`InvalidArgument`、`InvalidPrompt`、`UnsupportedFunctionality` | 否 | 请求被拒绝 | 查看详情 |
 | `output_limit` | `max_tokens` 停止 | 否 | 模型达到输出上限 | 提高输出 token 上限后重试 |
 | `unknown` | 其他，包括提供方的生成错误和无法识别的结束原因 | 否 | 模型请求失败 | 查看详情 |
+
+本地体积检查拒绝，或 HTTP 拒绝请求（413、通用 400、明确的图片数或体积错误码）时，可把历史图片改为引用再发一次。已经建立的响应流中出现同样的错误码，不触发这种重发。只有请求确实改变、可安全重放且仍有尝试预算时才重发。最近一条操作者消息保留原图，其后的状态或规则消息不改变这个选择。明确的上下文窗口错误仍走现有压缩流程。
 
 HTTP 连接或流的超时以传输 `ApiCall` 到达桥接层，是 `network`。`AiMuxError::Timeout` 在聊天调用中没有产生者；若它到达桥接层，是 `unknown`，且不重试。
 

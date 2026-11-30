@@ -284,10 +284,15 @@ presented as a successful empty list.
 Each editable composer opens a command menu for a leading `/` followed by an optional
 command-name prefix, not for a slash inside ordinary prose. Search filters the
 available commands; categories and canonical English command names follow the
-repository menu ordering convention. Arrow keys move selection, Enter executes,
-and Escape dismisses without sending or deleting the draft. Mouse selection has
-the same behavior. Command handling does not run during IME composition. Known
-commands are handled locally rather than submitted as model input.
+repository menu ordering convention. Arrow keys move selection and Enter
+executes. Escape steps back one level, as the native menu does
+([CLI command menu](cli-commands.md#command-menu)): it clears a narrowed command
+filter, returns from a picker or panel the menu opened (the model picker's
+search clears before the picker closes), and dismisses the menu only at its
+unfiltered root, without sending or deleting the draft. Mouse selection has
+the same behavior.
+Command handling does not run during IME composition. Known commands are
+handled locally rather than submitted as model input.
 
 The menu lists Skills after the commands, by the same rule as the TUI: only an enabled,
 unshadowed, user-invocable Skill whose name the `/skill:` token can carry. A Skill row reads
@@ -329,9 +334,10 @@ never submit a recognized branch command as model input unless explicitly escape
 Only successful creation clears the submitted draft. The existing transcript
 actions and new-child buttons retain their point-based dialogs. `/btw` is not an
 alternate command name.
-Unknown slash-prefixed text remains ordinary input. Escape marks the current
-slash-prefixed draft as literal and preserves its text, including after the
-menu closes while typing `/branch <prompt>`; Enter then sends it as a message.
+Unknown slash-prefixed text remains ordinary input. When the menu has no
+command to filter, Escape marks the current slash-prefixed draft as literal and
+preserves its text, including after the menu closes while typing
+`/branch <prompt>`; Enter then sends it as a message.
 
 ```text
 ┌──────────────────────────────────────────────────┐
@@ -339,7 +345,7 @@ menu closes while typing `/branch <prompt>`; Enter then sends it as a message.
 │ session   /branch <prompt>    Open a line here    │
 │           /lines             Show Session lines  │
 │           /new               New Session         │
-│ ↑↓ select · Enter confirm · Esc close            │
+│ ↑↓ select · Enter confirm · Esc back · / closes  │
 ├──────────────────────────────────────────────────┤
 │ /branch review the patch                         │
 │                                 [model] [send]   │

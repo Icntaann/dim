@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 /// own account observation. The provider publishes the read through its watch;
 /// the bound ends the caller's wait and the observation it started, so a
 /// timed-out read leaves the last observation in place and no work behind.
-const ACCOUNT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
+pub const ACCOUNT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

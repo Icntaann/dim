@@ -6,7 +6,7 @@ use std::cell::Cell;
 use crate::ui::i18n::t;
 use crate::ui::line_input::LineInput;
 use crate::ui::render::panel::{bordered, follow_window, key_hints, visible_width, wrap_words};
-use crate::ui::rows::{Columns, Kind, Row, panel_row, title_plain};
+use crate::ui::rows::{Columns, Kind, Row, RowEdit, panel_row, panel_row_caret, title_plain};
 use crate::ui::terminal::{KeyCode, KeyEvent, Modifiers};
 use crate::ui::text::truncate_cells;
 use crate::ui::theme::Palette;
@@ -106,9 +106,19 @@ pub struct ListPanel {
     /// The row the last render drew the `> query` line on, `None` when it
     /// gave the line up.
     query_row: Cell<Option<usize>>,
+    /// A row's inline editor: the item it is bound to, its state, and the
+    /// caret's column the last render computed for it (#2235 PR 1b). The
+    /// editor consumes every key, so the selection cannot move away from
+    /// the row while it is open.
+    row_edit: std::cell::RefCell<Option<EditingRow>>,
     refreshable: bool,
     notes: Vec<String>,
 }
+
+/// A row with its inline editor open: the item the edit is bound to, the
+/// editor state, and the caret's column the last render computed (#2235 PR
+/// 1b).
+struct EditingRow(String, RowEdit, Cell<Option<(usize, usize)>>);
 
 impl ListPanel {
     pub fn new(
@@ -140,6 +150,7 @@ impl ListPanel {
             page: Cell::new(6),
             window: Cell::new(0),
             query_row: Cell::new(Some(2)),
+            row_edit: std::cell::RefCell::new(None),
             refreshable,
             notes: Vec::new(),
         }
@@ -385,12 +396,27 @@ impl ListPanel {
 
     /// Where the terminal cursor goes in the rendered rows of `width`
     /// columns: after the filter text of the `> query` row, on the row the
-    /// last render drew it on. A list without a filter has none.
+    /// last render drew it on. A list without a filter has none, unless a
+    /// row is inline-edited: then the caret the last render computed for
+    /// the draft, in the same coordinates (#2235 PR 1b).
     pub fn cursor(&self, width: usize) -> Option<(usize, usize)> {
+        if let Some(EditingRow(_, _, caret)) = self.row_edit.borrow().as_ref()
+            && let Some((row, column)) = caret.get()
+        {
+            return Some((row, column));
+        }
         let inner = width.saturating_sub(4).max(1);
         let row = self.query_row.get()?;
         self.filterable
             .then(|| (row, 4 + self.filter.view(inner.saturating_sub(2)).1))
+    }
+
+    /// Opens a row's inline editor on the item `id`, with the draft and its
+    /// cursor; `None` closes it. The editor draws in the detail column of
+    /// its row (#2235 PR 1b).
+    pub fn set_row_edit(&self, id: &str, edit: Option<RowEdit>) {
+        *self.row_edit.borrow_mut() =
+            edit.map(|edit| EditingRow(id.to_owned(), edit, Cell::new(None)));
     }
 
     /// `width` columns including borders; `rows` is the panel's row budget.
@@ -526,6 +552,13 @@ impl ListPanel {
             let current_at = selectable[self.selected.min(selectable.len() - 1)];
             let start = follow_window(self.window.get(), current_at, fitted.list, list.len());
             self.window.set(start);
+            let edit = self.row_edit.borrow();
+            let editing = edit
+                .as_ref()
+                .map(|EditingRow(id, edit, caret)| (id, edit, caret));
+            if let Some((_, _, caret)) = editing {
+                caret.set(None);
+            }
             for (offset, row) in list.iter().skip(start).take(fitted.list).enumerate() {
                 if matches!(row.kind, Kind::Heading) && self.section_headings {
                     content.push(title_plain(&row.label, inner, p));
@@ -535,13 +568,20 @@ impl ListPanel {
                         &p.muted,
                     ));
                 } else {
-                    content.push(panel_row(
-                        row,
-                        start + offset == current_at,
-                        inner,
-                        columns,
-                        p,
-                    ));
+                    let is_edit = editing.is_some_and(|(id, _, _)| *id == shown[start + offset].id);
+                    let is_selected = start + offset == current_at;
+                    let (drawn, caret) = if is_edit {
+                        let (_, edit, _) = editing.expect("checked");
+                        panel_row_caret(row, Some(edit), is_selected, inner, columns, p)
+                    } else {
+                        (panel_row(row, is_selected, inner, columns, p), None)
+                    };
+                    // The caret is a panel coordinate: the border's one
+                    // column and row, plus the row's place in the content.
+                    if let (Some((_, _, cell)), Some(column)) = (editing, caret) {
+                        cell.set(Some((content.len() + 1, column + 1)));
+                    }
+                    content.push(drawn);
                 }
             }
         }

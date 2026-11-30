@@ -97,6 +97,7 @@ fn failure(kind: ModelFailureKind, retry_after: Option<Duration>) -> HostError {
         budget: None,
         kind: HostErrorKind::Transport,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind,
             reason: Some("the provider rejected the request".into()),
             status: None,
@@ -119,6 +120,7 @@ fn malformed_cut() -> HostError {
         budget: None,
         kind: HostErrorKind::Transport,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind: ModelFailureKind::MalformedResponse,
             reason: Some("the stream ended without a finish reason".into()),
             status: None,
@@ -487,6 +489,7 @@ fn idle_timeout() -> HostError {
         budget: None,
         kind: HostErrorKind::Transport,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind: ModelFailureKind::Network,
             reason: Some(reason.into()),
             status: None,

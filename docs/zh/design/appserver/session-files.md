@@ -293,6 +293,7 @@ CREATE INDEX session_file_owners_by_file ON session_file_owners(file_id)
 | --- | --- | --- | --- |
 | `put` | async | `{sessionId: string, name: string, content: string}`，`content` 是字节的 base64 | `{fileId: string, path: string, bytes: u64}` |
 | `import` | async | `{sessionId: string, name: string, source: string}`；已授权的本地绝对源路径 | `{fileId: string, path: string, bytes: u64}` |
+| `size` | async | `{sessionId: string, fileId: string}` | 文件字节数（u64），与 `read` 使用相同的所有权和取消检查 |
 | `read` | async | `{sessionId: string, fileId: string, offset: u64}` | `{data: string, eof: bool}`；最多 64 KiB 字节的 base64，空块时 `eof` 为 true |
 | `register` | async | `{sessionId: string, path: string}`（ADR 013） | `{}`；Session 不存在时为 `not_found` |
 | `owns` | async | `{sessionId: string, path: string}` | `{owned: bool}` |
@@ -514,6 +515,8 @@ pub struct SessionFileError { pub code: SessionFileErrorCode, pub message: Strin
 pub trait SessionFilesService: Send + Sync + 'static {
     fn import(&self, session_id: String, name: String, source: String, cancel: CancellationToken)
         -> Pin<Box<dyn Future<Output = Result<StoredSessionFile, SessionFileError>> + Send + '_>>;
+    fn size(&self, session_id: String, file_id: String, cancel: CancellationToken)
+        -> Pin<Box<dyn Future<Output = Result<u64, SessionFileError>> + Send + '_>>;
     fn read(&self, session_id: String, file_id: String, offset: u64, cancel: CancellationToken)
         -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>>;
     fn put(&self, session_id: String, name: String, content: Vec<u8>, cancel: CancellationToken)

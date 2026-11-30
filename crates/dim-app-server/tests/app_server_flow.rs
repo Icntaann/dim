@@ -3,6 +3,7 @@ mod mcp_host;
 
 #[cfg(unix)]
 mod attachments_flow;
+mod compaction_settings_flow;
 mod hooks_settings_flow;
 mod legacy_port_faces;
 mod legacy_session_faces;
@@ -34,5 +35,7 @@ mod storage_flow;
 mod storage_session_flow;
 #[cfg(unix)]
 mod transport_limits;
+#[cfg(windows)]
+mod windows_output_isolation_flow;
 #[cfg(not(unix))]
 mod worktree_removal_flow;

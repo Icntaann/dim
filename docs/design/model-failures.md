@@ -20,11 +20,19 @@ never matches message text.
 | `auth_rejected` | 401, 403; the condition `invalid_api_key`; the label `authentication_error` | no (the existing one credential recovery stays) | the provider rejected the credentials | sign in again or check the API key |
 | `quota_exhausted` | 402; the conditions `insufficient_quota`, `quota_exceeded`, `billing_error`, `credit_exhausted` | no | the account has no quota left | check the plan or billing |
 | `not_found` | 404 | no | the provider did not find the model or endpoint | check the model and the provider's base URL |
-| `context_too_long` | 413; the conditions `context_length_exceeded`, `context_too_long` | no | the conversation is longer than the model accepts | compact the conversation or start a new session |
+| `context_too_long` | the conditions `context_length_exceeded`, `context_too_long` | no | the conversation is longer than the model accepts | compact the conversation or start a new session |
 | `content_filtered` | the conditions `content_policy_violation`, `safety_block`, `moderation_block`; the content-filter finish reason | no | the provider's content filter blocked the response | rephrase the request |
-| `invalid_request` | local transport refusal; 400, 409, 422, 501, 505, other 4xx; the label `invalid_request_error`; the condition `max_tokens_exceeded`; `InvalidArgument`, `InvalidPrompt`, `UnsupportedFunctionality` | no | the request was rejected | see the details |
+| `invalid_request` | local transport refusal; 400, 409, 413, 422, 501, 505, other 4xx; the label `invalid_request_error`; the condition `max_tokens_exceeded`; `InvalidArgument`, `InvalidPrompt`, `UnsupportedFunctionality` | no | the request was rejected | see the details |
 | `output_limit` | the `max_tokens` stop | no | the model stopped at its output limit | increase the output token limit and retry |
 | `unknown` | anything else, including a provider generation error and an unrecognized finish reason | no | the model request failed | see the details |
+
+A local size refusal or an HTTP rejection (413, generic 400, or an explicit
+image or payload limit code) permits one new attempt with historical pixels
+replaced by their references. An error inside an accepted stream cannot trigger
+this recovery. The newest operator message keeps its images across state and
+rule updates. Recovery requires a changed request, a
+replay-safe failure and room in the normal attempt budget. Explicit context
+window errors retain their existing compaction behavior.
 
 A timeout of the HTTP connection or of the stream reaches the bridge as a
 transport `ApiCall` and is `network`. `AiMuxError::Timeout` has no producer in a

@@ -5,7 +5,7 @@ import type { BranchEvent, Services } from '../../npm/plugin.js'
 export const part = definePlugin({
   name: 'BranchPartFixture',
   provides: {},
-  inject: ['dispatcher', 'timeline', 'timelineIdentity', 'treeCommands', 'branchLine'],
+  inject: ['dispatcher', 'timeline', 'timelineContext', 'treeCommands', 'branchLine'],
   async apply(ctx) {
     const dispatcher = ctx.use<Services['dispatcher']>('dispatcher')
     const timeline = ctx.use<Services['timeline']>('timeline')
@@ -14,7 +14,7 @@ export const part = definePlugin({
     const lineState = async () => JSON.stringify({
       resolved: await line.resolved(), ending: await line.ending(), cursor: await line.cursor('main'),
     })
-    const { branchId } = await ctx.use<Services['timelineIdentity']>('timelineIdentity').get()
+    const { branchId } = await ctx.use<Services['timelineContext']>('timelineContext').identity()
     const seen: string[] = []
     let written = false
     let reported = false

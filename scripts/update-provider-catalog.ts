@@ -12,6 +12,12 @@ const syncPolicyFile = join(resources, "provider-sync.json")
 const modelOverridesFile = join(resources, "model-overrides.json")
 const remoteBase = process.env.DIM_PROVIDER_REMOTE_BASE ?? "https://raw.githubusercontent.com/ThinkInAIXYZ/PublicProviderConf/refs/heads/dev/dist"
 
+type ChatUnavailableRule = {
+  ids?: string[]
+  patterns?: string[]
+  reason: string
+}
+
 type ProviderPolicy = {
   source: "remote" | "local"
   reason?: string
@@ -23,6 +29,7 @@ type ProviderPolicy = {
   keepBundledModels?: boolean
   failClosedUpstreamModels?: boolean
   vendorNamespace?: string
+  chatUnavailable?: ChatUnavailableRule[]
 }
 
 /// Every bundled provider has a policy: `remote` ones are refreshed from
@@ -51,6 +58,24 @@ async function loadPolicies(catalog): Promise<Record<string, ProviderPolicy>> {
     assertVendorNamespaceAgrees(provider, providers[provider.providerId])
   }
   return providers
+}
+
+/// The marker the offline run reads back must be the id set its policy states
+/// for the committed models. A sync computes it from the rows it just fetched,
+/// so this runs only when nothing is being synced: a new rule is allowed to
+/// arrive before the sync that emits it.
+function assertChatUnavailableAgrees(catalog, policies) {
+  for (const provider of catalog.providers) {
+    const stated = provider.metadata.chatUnavailable ?? []
+    const expected = chatUnavailableIds(
+      provider.providerId,
+      policies[provider.providerId].chatUnavailable,
+      provider.models.map((model) => model.modelId),
+    )
+    if (!isDeepStrictEqual(stated, expected)) {
+      throw new Error(`Provider ${provider.providerId}: metadata.chatUnavailable does not match its chatUnavailable policy`)
+    }
+  }
 }
 
 /// The catalog's own namespace is the policy's, so a hand edit of one file
@@ -103,6 +128,73 @@ function validatePolicy(id, policy) {
       throw new Error(`Provider ${id}: ${key} must be a non-empty string array`)
     }
   }
+  if (policy.chatUnavailable !== undefined) {
+    if (!Array.isArray(policy.chatUnavailable) || policy.chatUnavailable.length === 0) {
+      throw new Error(`Provider ${id}: chatUnavailable must be a non-empty array`)
+    }
+    policy.chatUnavailable.forEach((rule, index) => validateChatUnavailableRule(id, index, rule))
+  }
+}
+
+const CHAT_UNAVAILABLE_FIELDS = ["ids", "patterns", "reason"]
+
+/// A rule names the models its provider's bundled route does not serve for
+/// chat, by exact id, by pattern, or both. The reason is read by a reviewer,
+/// like a local policy's: it records why the route cannot serve the id.
+function validateChatUnavailableRule(id, index, rule) {
+  const at = `Provider ${id}: chatUnavailable[${index}]`
+  if (!isRecord(rule)) throw new Error(`${at} must be an object`)
+  const unknown = Object.keys(rule).filter((key) => !CHAT_UNAVAILABLE_FIELDS.includes(key))
+  if (unknown.length > 0) throw new Error(`${at}: unknown chatUnavailable field ${unknown.join(", ")}`)
+  if (normalizeString(rule.reason) === undefined) {
+    throw new Error(`${at}.reason must be a non-empty string`)
+  }
+  const ids = rule.ids === undefined ? undefined : stringArray(rule.ids)
+  if (rule.ids !== undefined && (ids === undefined || ids.length !== rule.ids.length)) {
+    throw new Error(`${at}.ids must be a non-empty string array`)
+  }
+  const patterns = rule.patterns === undefined ? undefined : stringArray(rule.patterns)
+  if (rule.patterns !== undefined && (patterns === undefined || patterns.length !== rule.patterns.length)) {
+    throw new Error(`${at}.patterns must be a non-empty string array`)
+  }
+  if (ids === undefined && patterns === undefined) {
+    throw new Error(`${at} needs ids or patterns`)
+  }
+  if (ids !== undefined && new Set(ids).size !== ids.length) {
+    throw new Error(`${at}.ids must not repeat a model`)
+  }
+  for (const pattern of patterns ?? []) {
+    try {
+      new RegExp(pattern)
+    } catch (error) {
+      throw new Error(`${at}: invalid chatUnavailable pattern ${JSON.stringify(pattern)}: ${error.message}`)
+    }
+  }
+}
+
+/// The model ids a provider's bundled route does not serve for chat, in the
+/// order the provider lists them. Every rule has to name a model: a rule that
+/// matches nothing is a stale claim, so the run fails by name instead of
+/// leaving a marker nothing reads.
+function chatUnavailableIds(providerId, rules, modelIds) {
+  if (rules === undefined) return []
+  const present = new Set(modelIds)
+  const matched = new Set()
+  for (const rule of rules) {
+    for (const id of rule.ids ?? []) {
+      if (!present.has(id)) throw new Error(`Provider ${providerId}: chatUnavailable names missing model ${id}`)
+      matched.add(id)
+    }
+    for (const pattern of rule.patterns ?? []) {
+      const expression = new RegExp(pattern)
+      const hits = modelIds.filter((id) => expression.test(id))
+      if (hits.length === 0) {
+        throw new Error(`Provider ${providerId}: chatUnavailable pattern ${pattern} matches no model`)
+      }
+      for (const id of hits) matched.add(id)
+    }
+  }
+  return modelIds.filter((id) => matched.has(id))
 }
 
 const POLICY_FIELDS = [
@@ -116,6 +208,7 @@ const POLICY_FIELDS = [
   "keepBundledModels",
   "failClosedUpstreamModels",
   "vendorNamespace",
+  "chatUnavailable",
 ]
 
 async function main() {
@@ -134,6 +227,7 @@ async function main() {
   const remote = Object.keys(policies).filter((id) => policies[id].source === "remote")
   const overrides = await loadModelOverrides(policies)
   if (command === undefined) {
+    assertChatUnavailableAgrees(catalog, policies)
     console.log(`Validated catalog: ${catalogOutput}`)
     return
   }
@@ -196,26 +290,32 @@ async function syncProvider(provider, policy: ProviderPolicy, reasoningOff, patc
   }
   const models = new Map(upstream.map((model) => [model.id.trim(), model]))
   for (const modelId of policy.localModels ?? []) models.set(modelId, local(modelId))
+  for (const modelId of policy.mediaModels ?? []) {
+    models.set(modelId, mediaOverlay(id, local(modelId), models.get(modelId)))
+  }
+  const rows = carryCanonicalIds(id, [...models.values()], previous, kept)
+  const chatUnavailable = chatUnavailableIds(id, policy.chatUnavailable, rows.map((model) => model.id.trim()))
+  const supported = rows.filter((model) => !chatUnavailable.includes(model.id.trim()))
   let defaultModelId = provider.metadata.defaultModelId
   if (policy.keepDefaultModel) {
     if (!models.has(defaultModelId)) {
       throw new Error(`Provider ${id}: local defaultModelId ${defaultModelId} is missing from merged models`)
     }
+    if (chatUnavailable.includes(defaultModelId)) {
+      throw new Error(`Provider ${id}: chatUnavailable marks the kept default model ${defaultModelId}`)
+    }
   } else {
-    defaultModelId = resolveDefaultModelId([...models.values()]) || undefined
+    defaultModelId = resolveDefaultModelId(supported) || undefined
     if (defaultModelId === undefined) delete raw.defaultModelId
     else raw.defaultModelId = defaultModelId
-  }
-
-  for (const modelId of policy.mediaModels ?? []) {
-    models.set(modelId, mediaOverlay(id, local(modelId), models.get(modelId)))
   }
   const metadata = { ...provider.metadata, defaultModelId, raw }
   if (defaultModelId === undefined) delete metadata.defaultModelId
   const vendorNamespace = normalizeString(policy.vendorNamespace)
   if (vendorNamespace === undefined) delete metadata.vendorNamespace
   else metadata.vendorNamespace = vendorNamespace
-  const rows = carryCanonicalIds(id, [...models.values()], previous, kept)
+  if (chatUnavailable.length === 0) delete metadata.chatUnavailable
+  else metadata.chatUnavailable = chatUnavailable
   const result = { ...provider, models: applyReasoningOffOverrides(id, rows, reasoningOff).map(toCatalogModel), metadata }
   if (!policy.keepBaseUrl) {
     const api = normalizeProviderApi(remote.api, metadata.adapter)
@@ -480,6 +580,7 @@ const READ_PATHS = [
   "metadata.raw.imageGeneration",
   "metadata.raw.realtime",
   "metadata.raw.canonical_model_id",
+  "metadata.chatUnavailable",
 ]
 
 function isReadPath(path) {
@@ -840,6 +941,7 @@ function validateCatalog(catalog) {
     validateRole(id, metadata, models)
     validateVendorNamespace(id, metadata, models)
     validatePlan(id, metadata, models)
+    validateChatUnavailableMarker(id, metadata, models)
     assertUniqueModelIds(models, id, "modelId")
     for (const { modelId, capabilities } of models) {
       for (const key of ["contextWindow", "maxOutputTokens"]) {
@@ -849,6 +951,30 @@ function validateCatalog(catalog) {
         }
       }
     }
+  }
+}
+
+/// The marker the App Server reads is an array of model ids the bundled route
+/// does not serve for chat. A hand edit that names a model the provider lacks
+/// is refused here, and the policy agreement check refuses one the policy would
+/// not emit.
+function validateChatUnavailableMarker(id, metadata, models) {
+  const stated = metadata.chatUnavailable
+  if (stated === undefined) return
+  const ids = Array.isArray(stated) ? stringArray(stated) : undefined
+  if (ids === undefined || ids.length !== stated.length) {
+    throw new Error(`Provider ${id}: metadata.chatUnavailable must be a non-empty string array`)
+  }
+  if (new Set(ids).size !== ids.length) {
+    throw new Error(`Provider ${id}: metadata.chatUnavailable repeats a model`)
+  }
+  for (const modelId of ids) {
+    if (!models.some((model) => model.modelId === modelId)) {
+      throw new Error(`Provider ${id}: chatUnavailable names missing model ${modelId}`)
+    }
+  }
+  if (metadata.defaultModelId !== undefined && ids.includes(metadata.defaultModelId)) {
+    throw new Error(`Provider ${id}: defaultModelId ${metadata.defaultModelId} is chat-unavailable`)
   }
 }
 

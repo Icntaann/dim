@@ -557,6 +557,21 @@ options, not those choices. Descriptor edits, route changes and refresh never
 automatically delete unsupported saved fields. Explicit adoption reports the
 rejected saved preferences; the user can set or clear each field explicitly.
 
+A service-tier declaration is a capability, not a hint: `supported: true` states
+a usable set, so `options` is non-empty and a `default` is one of them when the
+declaration names one. A declaration whose options neither the descriptor nor
+the row it is identified with enumerates is `supported: false` with no
+`default` and no `options`, and the preference patch then refuses every tier.
+An option is a tier name, so an empty one is no option. A declaration that
+states its own options keeps them and names a default only when it named one
+itself; a default the options do not offer is not stated, and an adoption of
+such a model sends no tier until a preference names one. A route whose protocol
+cannot send a service tier, or a model that declares no limits and so cannot be
+adopted, states no capability either, so every option a reply advertises is one
+that route accepts. A probe is a preview of that capability: the declaration it
+hides is still the source's, so saving it keeps the declaration and a later
+route that can send tiers serves it without a refresh.
+
 Existing `delete` keeps its builtin-disable/custom-delete behavior. `models.edit`
 keeps `ModelEdit` and adds `endpoint: {action:"set",value:NewApiEndpoint} |
 {action:"clear"}` for static New API models only, restricted to §6's executable subset.
@@ -773,6 +788,12 @@ New custom Providers use canonical UUIDs. Existing bundled and explicitly import
 non-UUID identities remain editable through their accepted partial-write paths.
 
 ### 3.5 Declared model limits
+
+A provider model descriptor may declare `capabilities.inputLimits` with optional
+positive integer fields `maxImages` and `maxRequestBytes`. The latter measures
+the full serialized HTTP body. A model edit can pin `inputLimits` on that
+route. The adopted capability snapshot carries the limits through restore and
+fork. An omitted field leaves that provider limit unknown.
 
 A model's context window and maximum output are facts a source declares. Provider
 never assumes either. Per limit, the declaring source is the one the catalog
@@ -994,6 +1015,23 @@ declare the limit itself. Probe, refresh and creation store only declared values
 and `models.reset` returns a model to its discovery result; when that result
 declares nothing, the model is undeclared again.
 
+A model's input modalities are resolved by one rule, whichever source the
+descriptor comes from: a listing, a user's descriptor, or the managed account
+catalog's own listing. An empty `modalities` array states nothing, so the array
+never narrows a declaration a source makes. The first non-empty array is the
+declaration — the descriptor's own, then the nested `capabilities` one — so an
+empty top-level array never hides a nested one, and an explicit non-empty array
+stays. A descriptor that states `vision: false`, itself or through the nested
+`capabilities` one, denies image input, so the identified row may not lend it one
+and, with no non-empty array of its own, the set is `["text"]`. Otherwise the
+row's non-empty set applies, and a descriptor that states neither takes the set
+its `vision` flag implies: `["text", "image"]` when its effective flag is true —
+its own boolean, else the nested `capabilities` one — and `["text"]` otherwise.
+A listing's `modalities.input` array states no `vision` flag either when it is
+empty (#1980). A stored entry that declares no modalities is resolved on every
+read by the same rule, so a record written before it keeps serving the set its
+identified row or its own `vision` flag gives, never the empty array.
+
 Format v24 stored what a client supplied without a mark, and its probe filled
 each missing field with the assumed pair (128000 context, 16384 output). The
 format upgrade and both legacy importers therefore decide each field of a user
@@ -1126,8 +1164,9 @@ model; a `type` of `image-edit` declares `image.edit` alone, and
 `imageGeneration: false` recognizes nothing. The connection rule below reads
 the same declaration. The read applies the same provider, account, model,
 route, credential and status rules as `selectableModels`, without its
-text-modality, chat-kind and declared-text-limit requirements: a model without
-a `text` modality, a non-chat model and a model with `limits_undeclared`
+text-modality, chat-kind, bundled-chat-route and declared-text-limit
+requirements: a model without a `text` modality, a non-chat model, a model the
+bundled route does not serve for chat and a model with `limits_undeclared`
 remain candidates when they declare a modality operation, while an unavailable
 status, a disabled Provider or model, a missing route, a signed-out account and
 a missing static credential still exclude them. It carries no reason field: the
@@ -1143,17 +1182,33 @@ included only when the existing
 `ProviderCatalog::selectable` accepts it: `unavailableReason` is absent and its ID
 is not in `disabledModelIds`. That reason already covers every exclusion: a model
 with `ModelStatus::Unavailable`, a model that declares no `text` modality, a
-non-chat model on a driver other than `new-api-router`, a disabled Provider
+non-chat model on a driver other than `new-api-router`, a model id the bundled
+provider states its destination does not serve for chat, a disabled Provider
 record, a model with no route, a signed-out account, a missing static credential,
 and an undeclared limit (`limits_undeclared`). The read adds no second predicate:
 it reads the one selection already applies. The modality read is that same rule
-minus the three requirements above, and both catalog builders derive an entry's
+minus the four requirements above, and both catalog builders derive an entry's
 conversational and modality reasons from one classification of the entry, so a
 new exclusion reason states its class once and the two reads cannot drift apart.
 A model appears only if `select`, `configuration`, `apply_preferences`, the
 per-request check and `auxiliaryModel` accept it at the same read. Execution
 remains authoritative: a later write can make a model unselectable, and the
 consumer passes the ID back to Provider, which re-checks.
+
+**Bundled chat availability.** A bundled provider's `metadata.chatUnavailable`
+names the model ids its bundled destination does not serve for real-time chat,
+as the catalog sync policy states them ([Build](../../architecture/build.md#bundled-provider-catalog)).
+The row stays in the catalog with its descriptor, so discovery is unchanged;
+only conversational selection refuses it, as `provider_unavailable`. The
+statement belongs to the destination and model id the selection uses. A builtin
+record re-pointed at another base URL, a route the user configures as a
+separate Provider, or a temporary route whose destination differs has no such
+statement; a temporary route that still names the bundled destination keeps it,
+so the bare id remains unavailable there while a deployment id the statement
+does not name is admitted. Session selection reads the route's destination, and
+a startup that names the route binds it before the first request. A normal
+startup with no route keeps the bundled statement. Availability follows the
+configured route and id, never the id alone.
 
 **Rules the configured profile applies.** Its candidates are every provider and
 model entry of the model file, ordered by provider and then model id. The file
@@ -1334,7 +1389,8 @@ It adds no second admission path.
 `ProviderCatalog::selectable`. The effective descriptor — bundled substitution, descriptor
 overrides, user models and declared limits — is the same one that catalog projects, and
 the existing reason covers every exclusion: `ModelStatus::Unavailable`, no `text`
-modality, a non-chat model on a driver other than `new-api-router`, a disabled Provider
+modality, a non-chat model on a driver other than `new-api-router`, a model id the
+bundled provider states its destination does not serve for chat, a disabled Provider
 record, no route (unsupported, missing or ambiguous New API endpoint), an unsupported
 driver, a missing static credential and an undeclared limit. Disabled model IDs are the
 catalog's `disabledModelIds`, not another list. The route is the catalog entry's

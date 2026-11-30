@@ -12,7 +12,7 @@ async def apply(ctx, config):
     dispatcher = ctx.use("dispatcher")
     timeline = ctx.use("timeline")
     tree = ctx.use("treeCommands")
-    identity = await ctx.use("timelineIdentity").get()
+    identity = await ctx.use("timelineContext").identity()
     session, branch = identity["sessionId"], identity["branchId"]
     seen = []
     state = {"written": False}
@@ -66,6 +66,6 @@ async def apply(ctx, config):
 
 part = define_plugin(
     apply,
-    inject=["dispatcher", "timeline", "timelineIdentity", "treeCommands"],
+    inject=["dispatcher", "timeline", "timelineContext", "treeCommands"],
     name="PythonBranchPart",
 )

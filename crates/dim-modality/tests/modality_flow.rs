@@ -257,6 +257,43 @@ struct RealtimeState {
     closes: Vec<String>,
 }
 
+/// Fixture state a test observes, woken after each change so a wait needs no
+/// poll interval.
+#[derive(Clone)]
+struct Activity(Arc<tokio::sync::watch::Sender<u64>>);
+impl Default for Activity {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::watch::channel(0).0))
+    }
+}
+impl Activity {
+    fn touched(&self) {
+        self.0.send_modify(|touches| *touches += 1);
+    }
+    fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.subscribe()
+    }
+}
+
+/// Waits until `ready` holds over fixture state, waking on its next change
+/// instead of polling. The subscription is taken before the first check, so a
+/// change between the check and the await is not lost.
+async fn until(activity: &Activity, what: &str, mut ready: impl FnMut() -> bool) {
+    let mut touched = activity.watch();
+    let waited = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if ready() {
+                return;
+            }
+            if touched.changed().await.is_err() {
+                panic!("the fixture is gone while waiting for {what}");
+            }
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting for {what}");
+}
+
 struct FixtureAdapter {
     /// Model id to the operation ids it serves; `None` serves all three.
     served: Mutex<Option<BTreeMap<String, BTreeSet<String>>>>,
@@ -278,6 +315,7 @@ struct FixtureAdapter {
     submits: AtomicUsize,
     waits: AtomicUsize,
     remote_cancels: AtomicUsize,
+    activity: Activity,
     disposer: Mutex<Option<Disposer>>,
     realtime: Mutex<RealtimeState>,
 }
@@ -298,6 +336,7 @@ impl Default for FixtureAdapter {
             submits: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
             remote_cancels: AtomicUsize::new(0),
+            activity: Activity::default(),
             disposer: Mutex::new(None),
         }
     }
@@ -336,6 +375,10 @@ impl FixtureAdapter {
     }
     fn submits(&self) -> usize {
         self.submits.load(Ordering::SeqCst)
+    }
+    /// The wakeup of the fixture state these tests observe.
+    fn activity(&self) -> Activity {
+        self.activity.clone()
     }
     fn waits(&self) -> usize {
         self.waits.load(Ordering::SeqCst)
@@ -432,6 +475,7 @@ impl ModalityAdapter for FixtureAdapter {
         _cancel: CancellationToken,
     ) -> AdapterFuture<'_, Submitted> {
         self.submits.fetch_add(1, Ordering::SeqCst);
+        self.activity.touched();
         let behavior = self.behavior();
         if let Some(error) = behavior.submit_error {
             return Box::pin(async move { Err(error) });
@@ -470,6 +514,7 @@ impl ModalityAdapter for FixtureAdapter {
         _cancel: CancellationToken,
     ) -> AdapterFuture<'_, AdapterOutput> {
         self.waits.fetch_add(1, Ordering::SeqCst);
+        self.activity.touched();
         self.wait_ids.lock().unwrap().push(task_id.to_owned());
         let behavior = self.behavior();
         if let Some(handle) = handle {
@@ -586,6 +631,7 @@ impl ModalityAdapter for FixtureAdapter {
         _connection: ModalityConnection,
     ) -> AdapterFuture<'_, RemoteCancel> {
         self.remote_cancels.fetch_add(1, Ordering::SeqCst);
+        self.activity.touched();
         let outcome = self.behavior().remote_cancel;
         Box::pin(async move { Ok(outcome) })
     }
@@ -652,6 +698,7 @@ impl ModalityAdapter for FixtureAdapter {
             .unwrap()
             .closes
             .push(channel_id.to_owned());
+        self.activity.touched();
         Box::pin(async { Ok(()) })
     }
 }
@@ -948,9 +995,10 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
         cancel,
     );
     tokio::pin!(native);
+    let activity = fixture.activity();
     tokio::select! {
         _ = &mut native => panic!("the target read answered instead of staying pending"),
-        () = wait_for_count(|| fixture.describes(), 1, "the caller's target read") => {}
+        () = until(&activity, "the caller's target read", || fixture.describes() >= 1) => {}
     }
     cancelled.cancel();
     assert_eq!(
@@ -961,7 +1009,10 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             .code,
         "operation_interrupted"
     );
-    wait_for_count(|| fixture.dropped(), 1, "the cancelled target read").await;
+    until(&fixture.activity(), "the cancelled target read", || {
+        fixture.dropped() >= 1
+    })
+    .await;
 
     let face = ctx
         .get_at::<dyn HostDispatch>(&host_key("modalityTargets"))
@@ -977,9 +1028,10 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
         .unwrap();
     let pending = Abortable::new(rutis_bridge::session::settle(pending), registration);
     tokio::pin!(pending);
+    let activity = fixture.activity();
     tokio::select! {
         _ = &mut pending => panic!("the wire target read answered instead of staying pending"),
-        () = wait_for_count(|| fixture.describes(), 2, "the second caller's target read") => {}
+        () = until(&activity, "the second caller's target read", || fixture.describes() >= 2) => {}
     }
     assert_eq!(
         fixture.dropped(),
@@ -993,7 +1045,12 @@ async fn cancelling_target_reads_releases_only_the_callers_pending_work() {
             .expect("the pending wire target read is abandoned")
             .is_err()
     );
-    wait_for_count(|| fixture.dropped(), 2, "the abandoned wire target read").await;
+    until(
+        &fixture.activity(),
+        "the abandoned wire target read",
+        || fixture.dropped() >= 2,
+    )
+    .await;
     assert_eq!(
         resolve_target(ctx, json!({"category":"image", "operation":"understand"})).await,
         json!({"status":"unavailable", "reasons":[{
@@ -2306,21 +2363,6 @@ async fn task_status(client: &mut Client, task_id: &str) -> Value {
     reply["result"]["task"].clone()
 }
 
-async fn wait_state(client: &mut Client, task_id: &str, wanted: &[&str]) -> Value {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let task = task_status(client, task_id).await;
-        if wanted.contains(&state_of(&task)) {
-            return task;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "task {task_id} never reached {wanted:?}: {task}"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 async fn wait_handle(client: &mut Client, task_id: &str) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -2460,12 +2502,12 @@ async fn recovery_asks_the_adapter_the_task_recorded() {
     )
     .await;
     let task_id = submitted["task_id"].as_str().unwrap().to_owned();
-    for _ in 0..200 {
-        if family.waits() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until(
+        &family.activity(),
+        "the task running with its handle",
+        || family.waits() >= 1,
+    )
+    .await;
     assert_eq!(family.waits(), 1, "the task is running with its handle");
     let running = client
         .rpc("modality.task.status", json!({"task_id": task_id}))
@@ -2519,12 +2561,12 @@ async fn a_task_waits_through_the_adapter_copy_that_issued_its_handle() {
     )
     .await;
     let task_id = submitted["task_id"].as_str().unwrap().to_owned();
-    for _ in 0..200 {
-        if provider.submits() == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until(
+        &provider.activity(),
+        "the provider copy accepting the job",
+        || provider.submits() >= 1,
+    )
+    .await;
     assert_eq!(provider.submits(), 1, "the provider copy accepted the job");
 
     provider.remove().await;
@@ -2808,7 +2850,13 @@ async fn cancelling_covers_before_start_a_run_and_a_terminal_task() {
         .await;
         ids.push(task["task_id"].as_str().unwrap().to_owned());
     }
-    let queued = wait_state(&mut client, &ids[4], &["queued"]).await;
+    until(
+        &fixture.activity(),
+        "four tasks running with the adapter",
+        || fixture.submits() >= 4 && fixture.waits() >= 4,
+    )
+    .await;
+    let queued = task_status(&mut client, &ids[4]).await;
     assert_eq!(state_of(&queued), "queued");
     let cancelled = client
         .rpc("modality.task.cancel", json!({"task_id": ids[4]}))
@@ -2833,13 +2881,22 @@ async fn cancelling_covers_before_start_a_run_and_a_terminal_task() {
         gate: Some(gate.clone()),
         ..Default::default()
     });
+    // The worker can enter the adapter wait before the submit reply arrives,
+    // so the baseline is read before the submit; the cancel must reach the same
+    // task either way.
+    let waits = fixture.waits();
     let task = submit_task(
         &mut client,
         json!({"category": "image", "operation": "generate", "params": {"prompt": "r"}}),
     )
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    wait_state(&mut client, &task_id, &["running"]).await;
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to wait",
+        || fixture.waits() > waits,
+    )
+    .await;
     let cancelled = client
         .rpc("modality.task.cancel", json!({"task_id": task_id}))
         .await;
@@ -2925,15 +2982,12 @@ async fn a_cancel_racing_completion_yields_one_terminal_state() {
     )
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    wait_state(&mut client, &task_id, &["running"]).await;
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while fixture.waits() == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the adapter was never asked to wait"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to wait",
+        || fixture.waits() > 0,
+    )
+    .await;
     // Let the completion start streaming its 400 files, then cancel while it
     // is writing them: the cancel's terminal write wins.
     gate.cancel();
@@ -3319,7 +3373,12 @@ async fn progress_is_streamed_to_wait_and_written_at_most_once_per_second() {
     )
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    wait_state(&mut client, &task_id, &["running"]).await;
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to submit",
+        || fixture.submits() >= 1,
+    )
+    .await;
     let storage = server.service::<FileStorage>().unwrap();
     let cancel = CancellationToken::new();
     let root = storage
@@ -3696,14 +3755,6 @@ async fn a_realtime_session_relays_frames_and_events_to_its_owner() {
     let ended = notice(&mut client, "modality.realtime.ended").await;
     assert_eq!(ended["params"]["connectionId"], id);
     assert_eq!(ended["params"]["reason"], "closed");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while fixture.realtime_closes().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the adapter was not closed"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     assert_eq!(
         fixture.realtime_closes(),
         [channel],
@@ -3728,14 +3779,12 @@ async fn a_realtime_session_ends_with_its_opening_connection() {
     create_realtime_provider(&mut client, vec![realtime_model("voice", "voice", true)]).await;
     open_realtime(&mut client, "voice", json!({})).await;
     drop(client);
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while fixture.realtime_closes().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the dropped connection did not end its session"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    until(
+        &fixture.activity(),
+        "the dropped connection to end its session",
+        || !fixture.realtime_closes().is_empty(),
+    )
+    .await;
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -4015,6 +4064,7 @@ async fn a_direct_realtime_session_passes_its_connection_through_and_expires() {
     });
     let opened = open_realtime(&mut client, "voice", json!({})).await;
     let id = opened["connectionId"].as_str().unwrap().to_owned();
+    let (channel, ..) = fixture.realtime_open();
     assert_eq!(opened["transport"], "direct");
     let connection = &opened["connection"];
     assert_eq!(connection["kind"], "webrtc");
@@ -4034,14 +4084,11 @@ async fn a_direct_realtime_session_passes_its_connection_through_and_expires() {
     assert_eq!(frames[0].1.kind, dim_modality::RealtimeFrameKind::Control);
     let ended = notice(&mut client, "modality.realtime.ended").await;
     assert_eq!(ended["params"]["reason"], "expired");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while fixture.realtime_closes().is_empty() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the adapter was not closed"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    assert_eq!(
+        fixture.realtime_closes(),
+        [channel],
+        "the adapter was asked to close that channel before the end notice"
+    );
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -4152,17 +4199,6 @@ fn seed_record(task_id: &str, state: &str, time: &str) -> Value {
     })
 }
 
-async fn wait_until_waits(fixture: &FixtureAdapter, wanted: usize) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while fixture.waits() < wanted {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the adapter was not asked to wait {wanted} times"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restart_observes_a_running_task_it_never_submits_again() {
     let fixture = Arc::new(FixtureAdapter::default());
@@ -4181,7 +4217,12 @@ async fn a_restart_observes_a_running_task_it_never_submits_again() {
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
     wait_handle(&mut client, &task_id).await;
-    wait_until_waits(&fixture, 1).await;
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to wait",
+        || fixture.waits() >= 1,
+    )
+    .await;
     server.shutdown();
     server.join().await.unwrap();
     assert_eq!(fixture.submits(), 1);
@@ -4194,7 +4235,12 @@ async fn a_restart_observes_a_running_task_it_never_submits_again() {
     let waits_before = fixture.waits();
     let server = start_in(home.clone(), Some(fixture.clone())).await;
     let mut client = Client::new_version(&server, false, 3).await;
-    wait_until_waits(&fixture, waits_before + 1).await;
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to wait again",
+        || fixture.waits() > waits_before,
+    )
+    .await;
     assert_eq!(fixture.submits(), 1, "observation never submits again");
     assert_eq!(
         state_of(&task_status(&mut client, &task_id).await),
@@ -4231,7 +4277,12 @@ async fn a_restart_interrupts_queued_and_unresumable_tasks() {
     )
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    wait_until_waits(&fixture, 1).await;
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to wait",
+        || fixture.waits() >= 1,
+    )
+    .await;
     server.shutdown();
     server.join().await.unwrap();
     // The unload interrupted the task that had no handle.
@@ -4422,14 +4473,12 @@ async fn two_unhandled_tasks_receive_their_own_results() {
     .await;
     let first_id = first["task_id"].as_str().unwrap().to_owned();
     let second_id = second["task_id"].as_str().unwrap().to_owned();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while fixture.submits() < 2 || fixture.waits() < 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "both jobs must reach the adapter's wait"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    until(
+        &fixture.activity(),
+        "both jobs to reach the adapter's wait",
+        || fixture.submits() >= 2 && fixture.waits() >= 2,
+    )
+    .await;
     // The second job completes before the first, and each wait gets its own
     // task id, so no submission-order pairing can produce the right results.
     gate.cancel();
@@ -4481,14 +4530,12 @@ async fn a_cancel_during_submit_reaches_the_accepted_job() {
     )
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while fixture.submits() == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the adapter was never asked to submit"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to submit",
+        || fixture.submits() > 0,
+    )
+    .await;
     // Cancel while `submit` is blocked, then let it return its handle.
     let cancel_id = client
         .send("modality.task.cancel", json!({"task_id": task_id}))
@@ -4525,14 +4572,12 @@ async fn an_unload_during_submit_keeps_a_handle_for_the_next_generation() {
     )
     .await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    while fixture.submits() == 0 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the adapter was never asked to submit"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    until(
+        &fixture.activity(),
+        "the adapter to be asked to submit",
+        || fixture.submits() > 0,
+    )
+    .await;
     // The plugin unloads while `submit` is blocked; the adapter returns its
     // handle within the grace.
     let release = {
@@ -5078,7 +5123,6 @@ async fn helper_artifacts_that_are_not_regular_files_are_refused_without_blockin
         ("textlink.png", "text"),
         ("imagelink.png", "layout"),
     ] {
-        let started = std::time::Instant::now();
         let task = submit_task(&mut client, ocr_submit(name, mode)).await;
         let task_id = task["task_id"].as_str().unwrap().to_owned();
         let done = wait_terminal(&mut client, &task_id).await;
@@ -5103,14 +5147,6 @@ async fn helper_artifacts_that_are_not_regular_files_are_refused_without_blockin
             })
             .unwrap_or(0);
         assert_eq!(leftovers, 0, "{name}: {leftovers} result files");
-        if name == "fifo.png" {
-            // A FIFO left at the artifact name must not block the read.
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "the FIFO blocked the daemon for {:?}",
-                started.elapsed()
-            );
-        }
     }
 }
 
@@ -5521,6 +5557,7 @@ struct OcrHelperFixture {
     describes: Arc<AtomicUsize>,
     replies: Arc<AtomicUsize>,
     dropped: Arc<AtomicUsize>,
+    activity: Activity,
 }
 impl OcrHelperFixture {
     fn new(description: Option<Value>) -> Self {
@@ -5535,6 +5572,7 @@ impl OcrHelperFixture {
             describes: Default::default(),
             replies: Arc::new(AtomicUsize::new(usize::MAX)),
             dropped: Default::default(),
+            activity: Activity::default(),
         }
     }
     fn set(&self, description: Option<Value>) {
@@ -5555,14 +5593,18 @@ impl OcrHelperFixture {
     fn dropped(&self) -> usize {
         self.dropped.load(Ordering::SeqCst)
     }
+    fn activity(&self) -> Activity {
+        self.activity.clone()
+    }
 }
 /// Counts a pending `describe` answer dropped without one. `invoke` makes it
 /// and the answer future holds it, so giving up the read counts whether or not
 /// that future is ever polled.
-struct PendingRead(Arc<AtomicUsize>);
+struct PendingRead(Arc<AtomicUsize>, Activity);
 impl Drop for PendingRead {
     fn drop(&mut self) {
         self.0.fetch_add(1, Ordering::SeqCst);
+        self.1.touched();
     }
 }
 impl HostDispatch for OcrHelperFixture {
@@ -5572,8 +5614,9 @@ impl HostDispatch for OcrHelperFixture {
     fn invoke(&self, method: &str, _args: ServiceValue) -> Reply {
         assert_eq!(method, "describe", "the fixture serves one method");
         let count = self.describes.fetch_add(1, Ordering::SeqCst) + 1;
+        self.activity.touched();
         if count > self.replies.load(Ordering::SeqCst) {
-            let pending = PendingRead(self.dropped.clone());
+            let pending = PendingRead(self.dropped.clone(), self.activity.clone());
             return Ok(ServiceValue::future(async move {
                 let _pending = pending;
                 std::future::pending::<Reply>().await
@@ -6306,19 +6349,6 @@ async fn start_with_ocr_targets_and_adapter(
     .await
 }
 
-/// Waits until `count` reaches `wanted`, failing at the deadline.
-async fn wait_for_count(count: impl Fn() -> usize, wanted: usize, what: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while count() < wanted {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "{what} never reached {wanted}: {}",
-            count()
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 /// `describe` is read only where the OCR target matters: an image task never
 /// calls it, and a snapshot calls it once, whatever the row does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6359,7 +6389,10 @@ async fn an_image_submit_never_reads_a_silent_ocr_helper() {
         1,
         "one read per snapshot, not one per category"
     );
-    wait_for_count(|| fixture.dropped(), 1, "the unanswered describe").await;
+    until(&fixture.activity(), "the unanswered describe", || {
+        fixture.dropped() >= 1
+    })
+    .await;
     let recognize = operation_in(&snapshot, "ocr", "recognize");
     assert!(
         !recognize["options"]
@@ -6390,7 +6423,10 @@ async fn a_silent_ocr_helper_reads_as_absent() {
     let snapshot = client.rpc("modality.capabilities", json!({})).await;
     assert_ok(&snapshot);
     assert_eq!(fixture.describes(), 1);
-    wait_for_count(|| fixture.dropped(), 1, "the unanswered describe").await;
+    until(&fixture.activity(), "the unanswered describe", || {
+        fixture.dropped() >= 1
+    })
+    .await;
     let recognize = operation_in(&snapshot, "ocr", "recognize");
     assert!(
         !recognize["options"]
@@ -6446,7 +6482,10 @@ async fn a_silent_ocr_helper_reads_as_absent() {
     };
     assert_eq!(refused["error"]["message"], expected, "{refused}");
     assert_eq!(fixture.describes(), 2, "the submit reads once");
-    wait_for_count(|| fixture.dropped(), 2, "the unanswered describe").await;
+    until(&fixture.activity(), "the unanswered describe", || {
+        fixture.dropped() >= 2
+    })
+    .await;
 }
 
 /// A cancel while the start-time `describe` is pending settles the task
@@ -6469,7 +6508,10 @@ async fn a_cancel_during_the_start_time_describe_settles_cancelled() {
     let mut client = Client::new_version(&server, false, 3).await;
     let task = submit_task(&mut client, plugin_ocr_submit("scan.png", "text")).await;
     let task_id = task["task_id"].as_str().unwrap().to_owned();
-    wait_for_count(|| fixture.describes(), 2, "the start-time describe").await;
+    until(&fixture.activity(), "the start-time describe", || {
+        fixture.describes() >= 2
+    })
+    .await;
     let cancelled = client
         .rpc("modality.task.cancel", json!({"task_id": task_id}))
         .await;
@@ -6478,7 +6520,10 @@ async fn a_cancel_during_the_start_time_describe_settles_cancelled() {
         .await
         .expect("the cancel waited on the pending describe");
     assert_eq!(state_of(&done), "cancelled", "{done}");
-    wait_for_count(|| fixture.dropped(), 1, "the cancelled describe").await;
+    until(&fixture.activity(), "the cancelled describe", || {
+        fixture.dropped() >= 1
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
     http::HeaderMap,
     response::sse::{Event, Sse},
@@ -20,7 +20,7 @@ use dim_app_server::{
     managed_provider::ManagedProvidersPlugin,
     model_catalog::{BundledCatalog, ModelEntry, ModelStatus, ProviderRole},
     provider::{
-        ConnectionInput, CreateProvider, CredentialUpdate, LegacyRow, ModelPreferences,
+        ConnectionInput, CreateProvider, CredentialUpdate, LegacyRow, ModelPreferences, ModelQuery,
         ProviderCatalog, ProviderError, ProviderModel, ProviderPlugin, ProviderService, StaticAuth,
         StaticProviderRecord, StoredSelectionError, convert_legacy_provider, stored_selection,
     },
@@ -1364,6 +1364,14 @@ fn declared_efforts(
         .and_then(|reasoning| reasoning.effort_options.clone())
 }
 
+/// A model's service-tier capability as a client reads it, in the shape the
+/// public reply carries.
+fn published_tier(
+    metadata: Option<&dim_app_server::model_catalog::ModelMetadata>,
+) -> Option<Value> {
+    Some(serde_json::to_value(metadata?.service_tier.as_ref()?).unwrap())
+}
+
 /// The effort list one bundled row declares for `id`.
 fn bundled_efforts(catalog: &BundledCatalog, provider_id: &str, id: &str) -> Vec<String> {
     catalog
@@ -1377,6 +1385,13 @@ fn bundled_efforts(catalog: &BundledCatalog, provider_id: &str, id: &str) -> Vec
 
 const LISTED: &str = "00000000-0000-4000-8000-000000000022";
 
+/// One listing request a served fixture answers: the request and where its
+/// reply goes.
+type ListingRequest = (
+    axum::http::Uri,
+    tokio::sync::oneshot::Sender<(axum::http::StatusCode, Json<Value>)>,
+);
+
 /// One served listing and the Provider that listed it, closed by the case.
 struct ServedListing {
     provider: Arc<ProviderService>,
@@ -1384,6 +1399,8 @@ struct ServedListing {
     root: Ctx,
     server: tokio::task::JoinHandle<()>,
     home: PathBuf,
+    base: String,
+    requests: tokio::sync::mpsc::Receiver<ListingRequest>,
     cancel: CancellationToken,
 }
 
@@ -1396,8 +1413,7 @@ impl ServedListing {
             routing::get,
         };
         use tokio::sync::{mpsc, oneshot};
-        type Exchange = (Uri, oneshot::Sender<(StatusCode, Json<Value>)>);
-        let (send, mut requests) = mpsc::channel::<Exchange>(8);
+        let (send, mut requests) = mpsc::channel::<ListingRequest>(8);
         let app = Router::new().route(
             "/{*path}",
             get(move |uri: Uri| {
@@ -1467,8 +1483,22 @@ impl ServedListing {
             root,
             server,
             home,
+            base,
+            requests,
             cancel,
         }
+    }
+
+    /// Answers one more listing the Provider asks for after the refresh, such
+    /// as a probe.
+    async fn serve(&mut self, models: Value) {
+        self.requests
+            .recv()
+            .await
+            .unwrap()
+            .1
+            .send((axum::http::StatusCode::OK, Json(json!({ "data": models }))))
+            .unwrap();
     }
 
     /// The efforts `id` offers, as the refresh reply reports them.
@@ -1493,6 +1523,38 @@ impl ServedListing {
             .unwrap();
         let models = management.providers[0].models.as_ref().unwrap();
         declared_efforts(
+            models
+                .iter()
+                .find(|model| model.model.model_id == id)
+                .unwrap()
+                .model
+                .metadata
+                .as_ref(),
+        )
+    }
+
+    /// The service tier `id` publishes, as the refresh reply reports it.
+    fn served_tier(&self, id: &str) -> Option<Value> {
+        published_tier(
+            self.catalog
+                .models
+                .iter()
+                .find(|model| model.id == id)
+                .unwrap()
+                .metadata
+                .as_ref(),
+        )
+    }
+
+    /// The same, as `provider.management` reports it from the stored record.
+    async fn tier_read_back(&self, id: &str) -> Option<Value> {
+        let management = self
+            .provider
+            .management(LISTED.into(), None, &self.cancel)
+            .await
+            .unwrap();
+        let models = management.providers[0].models.as_ref().unwrap();
+        published_tier(
             models
                 .iter()
                 .find(|model| model.model.model_id == id)
@@ -1554,6 +1616,97 @@ async fn a_listings_reasoning_levels_become_the_models_efforts() {
         listing.served("devin/swe-2").unwrap(),
         ["medium", "high"].map(str::to_owned)
     );
+    listing.close().await;
+}
+
+/// A listing that writes an empty `modalities.input` states nothing about the
+/// model's input, so the row the id identifies keeps its declaration instead
+/// of the empty array overwriting it (#1980).
+#[tokio::test]
+async fn an_empty_listing_modalities_input_keeps_the_identified_rows_declaration() {
+    let listing = ServedListing::refreshed(json!([
+        {"id":"gpt-5.5","modalities":{"input":[]}},
+        {"id":"zzzz-unlisted","modalities":{"input":[]}},
+        {"id":"zzzz-listed-text","modalities":{"input":["text"]}}
+    ]))
+    .await;
+    let model = |id: &str| {
+        listing
+            .catalog
+            .models
+            .iter()
+            .find(|model| model.id == id)
+            .unwrap()
+    };
+    assert!(model("gpt-5.5").capabilities.vision);
+    assert_eq!(model("gpt-5.5").capabilities.modalities, ["text", "image"]);
+    // No row declares this one, so it reads as the text-only model it is.
+    assert_eq!(model("zzzz-unlisted").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-unlisted").capabilities.vision);
+    // An explicit non-empty array stays authoritative.
+    assert_eq!(model("zzzz-listed-text").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-listed-text").capabilities.vision);
+    listing.close().await;
+}
+
+/// A stored catalog written before #1980 keeps the empty array the old
+/// projection saved for a live descriptor. Every read resolves it the way a
+/// fresh projection does — the identified row's set, else the stored `vision`
+/// flag — so a Provider that cannot refresh stops reporting a vision model with
+/// no input modality, which `chat_only_unavailable` refuses for conversation
+/// (#1980).
+#[tokio::test]
+async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
+    let listing = ServedListing::refreshed(json!([
+        {"id":"gemini-2.5-flash","modalities":{"input":["text"]}},
+        {"id":"zzzz-stored-vision","modalities":{"input":["text"]}},
+        {"id":"zzzz-stored-text","modalities":{"input":["text"]}}
+    ]))
+    .await;
+    {
+        let db = rusqlite::Connection::open(listing.home.join("native.sqlite")).unwrap();
+        let mut record: Value =
+            serde_json::from_str(&stored_record_json(&listing.home, LISTED)).unwrap();
+        for (id, vision) in [
+            ("gemini-2.5-flash", true),
+            ("zzzz-stored-vision", true),
+            ("zzzz-stored-text", false),
+        ] {
+            let row = record["models"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|model| model["modelId"] == id)
+                .unwrap_or_else(|| panic!("the listing wrote {id}"));
+            row["capabilities"]["modalities"] = json!([]);
+            row["capabilities"]["vision"] = json!(vision);
+        }
+        dim_app_server::provider::testing::replace_provider(
+            &db,
+            LISTED,
+            listing.catalog.version,
+            &record.to_string(),
+        )
+        .unwrap();
+    }
+    let reread = listing
+        .provider
+        .catalog_for(LISTED.into(), &listing.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let model = |id: &str| reread.models.iter().find(|model| model.id == id).unwrap();
+    assert_eq!(
+        model("gemini-2.5-flash").capabilities.modalities,
+        ["text", "image", "audio", "video"],
+        "the identified row's set, not only the vision fallback"
+    );
+    assert_eq!(
+        model("zzzz-stored-vision").capabilities.modalities,
+        ["text", "image"]
+    );
+    assert_eq!(model("zzzz-stored-text").capabilities.modalities, ["text"]);
+    assert!(!model("zzzz-stored-text").capabilities.vision);
     listing.close().await;
 }
 
@@ -1703,6 +1856,334 @@ async fn a_saved_effort_is_validated_against_the_listings_levels() {
     assert!(
         matches!(refused, Err(ProviderError::InvalidConfig(_))),
         "a level only the identified row states is refused: {refused:?}"
+    );
+    listing.close().await;
+}
+
+/// A service-tier declaration is a capability, not a hint: `supported: true`
+/// states a usable set, and a declaration whose options nothing enumerates is
+/// unavailable, so a client never offers a tier the model does not accept
+/// (#2248).
+#[tokio::test]
+async fn a_service_tier_declaration_states_only_a_usable_set() {
+    let function = |id: &str, service_tier: Value| {
+        json!({
+            "id": id,
+            "limit": {"context": 128000, "output": 16384},
+            "serviceTier": service_tier
+        })
+    };
+    let mut listing = ServedListing::refreshed(json!([
+        function(
+            "tier-declared",
+            json!({"supported": true, "default": "default", "options": ["default", "priority"]})
+        ),
+        function(
+            "tier-options-only",
+            json!({"supported": true, "options": ["default", "priority"]})
+        ),
+        function("tier-unenumerated", json!(true)),
+        function(
+            "tier-empty-options",
+            json!({"supported": true, "default": "priority", "options": []})
+        ),
+        function(
+            "tier-empty-option",
+            json!({"supported": true, "options": [""]})
+        ),
+        function("tier-off", json!(false)),
+        function("tier-blank", json!("")),
+        function(
+            "tier-default-outside",
+            json!({"supported": true, "default": "flex", "options": ["default", "priority"]})
+        ),
+        json!({
+            "id": "tier-no-limits",
+            "serviceTier": {"supported": true, "default": "priority", "options": ["priority"]}
+        }),
+    ]))
+    .await;
+    let declared =
+        json!({"supported": true, "default": "default", "options": ["default", "priority"]});
+    let options_only = json!({"supported": true, "options": ["default", "priority"]});
+    assert_eq!(listing.served_tier("tier-declared"), Some(declared.clone()));
+    assert_eq!(
+        listing.tier_read_back("tier-declared").await,
+        Some(declared.clone()),
+        "the edit-view read states the same capability as the catalog"
+    );
+    assert_eq!(
+        listing.served_tier("tier-options-only"),
+        Some(options_only.clone()),
+        "a declaration that names no default keeps none"
+    );
+    assert_eq!(
+        listing.served_tier("tier-default-outside"),
+        Some(options_only.clone()),
+        "a default outside the options is not stated as another tier"
+    );
+    for id in [
+        "tier-unenumerated",
+        "tier-empty-options",
+        "tier-empty-option",
+        "tier-off",
+        "tier-no-limits",
+    ] {
+        assert_eq!(
+            listing.served_tier(id),
+            Some(json!({"supported": false})),
+            "{id} states no usable set"
+        );
+        assert_eq!(
+            listing.tier_read_back(id).await,
+            Some(json!({"supported": false})),
+            "{id} states no usable set in the edit-view read either"
+        );
+    }
+    assert_eq!(
+        listing.served_tier("tier-blank"),
+        None,
+        "an empty tier is no declaration at all"
+    );
+    let stored: Value = serde_json::from_str(&stored_record_json(&listing.home, LISTED)).unwrap();
+    let stored_tier = |id: &str| {
+        stored["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["modelId"] == id)
+            .and_then(|model| model.get("metadata"))
+            .and_then(|metadata| metadata.get("serviceTier"))
+            .cloned()
+    };
+    assert_eq!(
+        stored_tier("tier-unenumerated"),
+        Some(json!({"supported": true})),
+        "the record keeps the unresolved declaration so a later row can enumerate it"
+    );
+    assert_eq!(
+        stored_tier("tier-off"),
+        Some(json!({"supported": false})),
+        "an explicit denial stays a denial"
+    );
+
+    let accepted = listing
+        .provider
+        .update_preferences(
+            LISTED.into(),
+            listing.catalog.version,
+            "tier-declared".into(),
+            serde_json::from_value(json!({"serviceTier":{"action":"set","value":"priority"}}))
+                .unwrap(),
+            &listing.cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        accepted.preferences["tier-declared"]
+            .service_tier
+            .as_deref(),
+        Some("priority"),
+        "an offered tier is accepted"
+    );
+    for (id, tier) in [
+        ("tier-unenumerated", "priority"),
+        ("tier-empty-options", "priority"),
+        ("tier-empty-option", "priority"),
+        ("tier-off", "default"),
+        ("tier-default-outside", "flex"),
+        ("tier-options-only", "flex"),
+        ("tier-no-limits", "priority"),
+    ] {
+        let refused = listing
+            .provider
+            .update_preferences(
+                LISTED.into(),
+                accepted.info.version.unwrap(),
+                id.into(),
+                serde_json::from_value(json!({"serviceTier":{"action":"set","value":tier}}))
+                    .unwrap(),
+                &listing.cancel,
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ProviderError::InvalidConfig(_))),
+            "{id} refuses the tier {tier} it does not offer: {refused:?}"
+        );
+    }
+    let mut version = accepted.info.version.unwrap();
+    for id in ["tier-default-outside", "tier-options-only"] {
+        let accepted = listing
+            .provider
+            .update_preferences(
+                LISTED.into(),
+                version,
+                id.into(),
+                serde_json::from_value(json!({"serviceTier":{"action":"set","value":"priority"}}))
+                    .unwrap(),
+                &listing.cancel,
+            )
+            .await
+            .unwrap();
+        version = accepted.info.version.unwrap();
+        assert_eq!(
+            accepted.preferences[id].service_tier.as_deref(),
+            Some("priority"),
+            "the options a declaration keeps are still offered: {id}"
+        );
+    }
+
+    let mut typed = model("tier-typed", 900);
+    typed.metadata = Some(
+        serde_json::from_value(json!({
+            "serviceTier":{"supported":true,"default":"flex","options":[""," priority "]}
+        }))
+        .unwrap(),
+    );
+    listing
+        .provider
+        .create_model(LISTED.into(), version, typed, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        listing.tier_read_back("tier-typed").await,
+        Some(json!({"supported": true, "options": ["priority"]})),
+        "a typed entry is held to the same set: no empty option, no unoffered default"
+    );
+
+    let probe = {
+        let provider = listing.provider.clone();
+        let cancel = listing.cancel.clone();
+        let input = serde_json::from_value(json!({
+            "providerId": "00000000-0000-4000-8000-0000000000a2",
+            "connection": {
+                "driverKind": "anthropic",
+                "auth": {"type": "api_key", "headerName": "x-api-key", "prefix": ""},
+                "baseUrl": format!("{}/v1", listing.base),
+                "credential": {"action": "set", "value": "probe-key"}
+            }
+        }))
+        .unwrap();
+        tokio::spawn(async move { provider.probe(input, &cancel).await })
+    };
+    let declared_set = json!({"supported":true,"default":"flex","options":["priority","flex"]});
+    listing
+        .serve(json!([{
+            "id": "probe-tier",
+            "limit": {"context": 9000, "output": 900},
+            "serviceTier": declared_set
+        }]))
+        .await;
+    let probed = probe.await.unwrap().unwrap();
+    assert_eq!(
+        published_tier(probed.models[0].metadata.as_ref()),
+        Some(json!({"supported": false})),
+        "a probe reply states only what the connection's route accepts"
+    );
+
+    // The Web form sends the probe's models into create. The declaration the
+    // listing made is recovered from the item the entry was projected from, so
+    // a route that can send it serves the choices and one that cannot keeps
+    // them for a later route instead of storing a denial.
+    let mut capable = input(
+        "00000000-0000-4000-8000-0000000000a3",
+        &format!("{}/v1", listing.base),
+        StaticAuth::Bearer,
+        Some("probe-key"),
+        "tiers",
+        900,
+    );
+    capable.models = probed.models.clone();
+    let created = listing
+        .provider
+        .create(capable, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(created.models.as_ref().unwrap()[0].model.metadata.as_ref()),
+        Some(declared_set.clone()),
+        "a saved probe preview keeps the declaration its route can send"
+    );
+
+    let id = "00000000-0000-4000-8000-0000000000a1";
+    let mut anthropic = input(
+        id,
+        "https://api.anthropic.example/v1",
+        StaticAuth::ApiKey {
+            header_name: "x-api-key".into(),
+            prefix: String::new(),
+        },
+        Some("fixture-key"),
+        "tiers",
+        900,
+    );
+    anthropic.connection.driver_kind = "anthropic".into();
+    anthropic.models = probed.models.clone();
+    let created = listing
+        .provider
+        .create(anthropic, &listing.cancel)
+        .await
+        .unwrap();
+    let view = listing
+        .provider
+        .management(id.into(), None, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(
+            view.providers[0].models.as_ref().unwrap()[0]
+                .model
+                .metadata
+                .as_ref(),
+        ),
+        Some(json!({"supported": false})),
+        "a protocol that cannot send a tier offers none"
+    );
+    let catalog = listing
+        .provider
+        .catalog_for(id.into(), &listing.cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        published_tier(catalog.models[0].metadata.as_ref()),
+        Some(json!({"supported": false})),
+        "the catalog states the same capability as the edit-view read"
+    );
+    listing
+        .provider
+        .update_model_config(
+            id.into(),
+            created.info.version.unwrap(),
+            "probe-tier".into(),
+            Some(serde_json::from_value(json!({"displayName":"Renamed"})).unwrap()),
+            &listing.cancel,
+        )
+        .await
+        .unwrap();
+    let stored: Value = serde_json::from_str(&stored_record_json(&listing.home, id)).unwrap();
+    assert_eq!(
+        stored["models"][0]["metadata"]["serviceTier"], declared_set,
+        "the record keeps the declaration a capable route can serve later"
+    );
+    assert_eq!(
+        stored["modelConfigOverrides"][0]["metadata"]["serviceTier"], declared_set,
+        "an edit on a route that cannot send tiers keeps the declaration too"
+    );
+    let view = listing
+        .provider
+        .management(id.into(), None, &listing.cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        published_tier(
+            view.providers[0].models.as_ref().unwrap()[0]
+                .model
+                .metadata
+                .as_ref(),
+        ),
+        Some(json!({"supported": false})),
+        "the renamed model still states only what its route can send"
     );
     listing.close().await;
 }
@@ -2136,6 +2617,409 @@ async fn selectable_models_match_execution_and_hide_unavailable_models() {
         "{error:?}"
     );
     server.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The bundled route states which of its rows it does not serve for chat. Those
+/// rows stay discoverable, the picker omits them and an explicit chat id is
+/// refused, while the provider's default and any unsuffixed counterpart stay
+/// selectable. The statement belongs to the bundled route: a separately
+/// configured route can still select the same id.
+#[tokio::test]
+async fn bundled_chat_unavailability_marks_the_route_without_ruling_out_another_one() {
+    let home = std::env::temp_dir().join(format!(
+        "provider-chat-unavailable-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let provider = root.get::<ProviderService>().unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let resolver = root.get::<ProviderConnectionResolver>().unwrap();
+    let cancel = CancellationToken::new();
+    let bundled = BundledCatalog::load().unwrap();
+    for id in ["openrouter", "fireworks", "huggingface"] {
+        let seeded = provider
+            .management(id.into(), None, &cancel)
+            .await
+            .unwrap()
+            .providers
+            .remove(0);
+        let base_url = bundled.provider(id).unwrap().default_base_url.unwrap();
+        provider
+            .update(
+                id.into(),
+                seeded.info.version.unwrap(),
+                serde_json::from_value(json!({
+                    "baseUrl": base_url,
+                    "credential": {"action": "set", "value": "route-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+    let routes = [
+        (
+            "openrouter",
+            "~anthropic/claude-fable-latest",
+            "mistralai/mistral-small-2603",
+            "mistralai/mistral-small-2603:batch",
+        ),
+        (
+            "fireworks",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+            "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex",
+            "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        ),
+        (
+            "huggingface",
+            "NousResearch/Hermes-4-405B",
+            "NousResearch/Hermes-4-405B",
+            "Qwen/Qwen3.8-Flash-Next",
+        ),
+    ];
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let is_listed = |provider_id: &str, model_id: &str| {
+        listed.iter().any(|model| {
+            model.target.provider_id == provider_id && model.target.model_id == model_id
+        })
+    };
+    for (provider_id, default, supported, excluded) in routes {
+        let catalog = provider
+            .catalog_for(provider_id.into(), &cancel)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = catalog
+            .models
+            .iter()
+            .find(|model| model.id == excluded)
+            .unwrap_or_else(|| panic!("{provider_id}/{excluded} must stay discoverable"));
+        assert_eq!(
+            row.unavailable_reason.as_deref(),
+            Some("provider_unavailable"),
+            "{provider_id}/{excluded}"
+        );
+        assert!(
+            !is_listed(provider_id, excluded),
+            "{provider_id}/{excluded} must not be listed"
+        );
+        assert!(
+            is_listed(provider_id, default),
+            "{provider_id}/{default} must stay listed"
+        );
+        assert!(
+            is_listed(provider_id, supported),
+            "{provider_id}/{supported} must stay listed"
+        );
+        let pageless = |model_id: &'static str| {
+            let provider = provider.clone();
+            let cancel = cancel.clone();
+            async move {
+                provider
+                    .query_models(
+                        ModelQuery {
+                            selectable_only: true,
+                            provider_id: Some(provider_id.into()),
+                            model_id: Some(model_id.into()),
+                            ..Default::default()
+                        },
+                        &cancel,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(
+            pageless(excluded).await.models.is_empty(),
+            "{provider_id}/{excluded} must not be in the picker"
+        );
+        for model_id in [default, supported] {
+            assert_eq!(
+                pageless(model_id).await.models.len(),
+                1,
+                "{provider_id}/{model_id} must be in the picker"
+            );
+        }
+        let error = provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: excluded.into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                &cancel,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Explicit model is unavailable",
+            "{provider_id}/{excluded}"
+        );
+        for model_id in [default, supported] {
+            provider
+                .configuration(
+                    Some(ModelId {
+                        provider_id: provider_id.into(),
+                        model_id: model_id.into(),
+                    }),
+                    None,
+                    ModelPreferences::default(),
+                    &cancel,
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    const DEDICATED: &str = "00000000-0000-4000-8000-000000000050";
+    let mut dedicated = input(
+        DEDICATED,
+        "http://127.0.0.1:1/v1",
+        StaticAuth::Bearer,
+        Some("dedicated-key"),
+        "dedicated",
+        1000,
+    );
+    dedicated.models = [
+        "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        "mistralai/mistral-small-2603:batch",
+        "Qwen/Qwen3.8-Flash-Next",
+    ]
+    .map(|id| model(id, 1000))
+    .to_vec();
+    provider.create(dedicated, &cancel).await.unwrap();
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    for model_id in [
+        "accounts/fireworks/models/nemotron-3-ultra-nvfp4",
+        "mistralai/mistral-small-2603:batch",
+        "Qwen/Qwen3.8-Flash-Next",
+    ] {
+        assert!(
+            listed.iter().any(|model| {
+                model.target.provider_id == DEDICATED && model.target.model_id == model_id
+            }),
+            "a separately configured route selects {model_id}"
+        );
+        provider
+            .configuration(
+                Some(ModelId {
+                    provider_id: DEDICATED.into(),
+                    model_id: model_id.into(),
+                }),
+                None,
+                ModelPreferences::default(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
+    // A builtin record re-pointed at another destination is that route: the
+    // bundled statement no longer applies, and catalog, picker and offline
+    // reads accept the id there.
+    const FIREWORKS: &str = "fireworks";
+    const NEMOTRON: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
+    let normal_startup = provider
+        .startup_configuration(
+            dim_app_server::protocol::ModelSelection {
+                provider: Some(FIREWORKS.into()),
+                model_id: Some(NEMOTRON.into()),
+            },
+            &home,
+            ModelPreferences::default(),
+            serde_json::from_value(json!({})).unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+        .await;
+    assert!(
+        normal_startup.is_err(),
+        "normal startup refuses the bundled destination"
+    );
+    let original = stored_record(&home, FIREWORKS);
+    assert!(
+        matches!(
+            stored_selection(&bundled, FIREWORKS, &original, NEMOTRON),
+            Err(StoredSelectionError::Unavailable { .. })
+        ),
+        "offline selection refuses the bundled destination"
+    );
+    let seeded = provider
+        .management(FIREWORKS.into(), None, &cancel)
+        .await
+        .unwrap()
+        .providers
+        .remove(0);
+    provider
+        .update(
+            FIREWORKS.into(),
+            seeded.info.version.unwrap(),
+            serde_json::from_value(json!({"baseUrl": "http://127.0.0.1:1/v1"})).unwrap(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let catalog = provider
+        .catalog_for(FIREWORKS.into(), &cancel)
+        .await
+        .unwrap()
+        .unwrap();
+    let row = catalog
+        .models
+        .iter()
+        .find(|model| model.id == NEMOTRON)
+        .unwrap();
+    assert!(
+        row.unavailable_reason.is_none(),
+        "a re-pointed route serves {NEMOTRON}"
+    );
+    let view = provider
+        .management(FIREWORKS.into(), None, &cancel)
+        .await
+        .unwrap();
+    let entry = view.providers[0]
+        .models
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|entry| entry.model.model_id == NEMOTRON)
+        .unwrap();
+    assert!(entry.unavailable_reason.is_none());
+    let listed = selectable
+        .selectable_models(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    assert!(listed.iter().any(|model| {
+        model.target.provider_id == FIREWORKS && model.target.model_id == NEMOTRON
+    }));
+    let page = provider
+        .query_models(
+            ModelQuery {
+                selectable_only: true,
+                provider_id: Some(FIREWORKS.into()),
+                model_id: Some(NEMOTRON.into()),
+                ..Default::default()
+            },
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        page.models.len(),
+        1,
+        "the re-pointed picker lists {NEMOTRON}"
+    );
+    provider
+        .configuration(
+            Some(ModelId {
+                provider_id: FIREWORKS.into(),
+                model_id: NEMOTRON.into(),
+            }),
+            None,
+            ModelPreferences::default(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let record = stored_record(&home, FIREWORKS);
+    assert!(
+        stored_selection(&bundled, FIREWORKS, &record, NEMOTRON).is_ok(),
+        "offline selection accepts a re-pointed route"
+    );
+
+    // A stored temporary binding is the route the user configured, whatever
+    // its base URL: the official URL may serve a dedicated deployment. Both
+    // resolve; the bundled destination is refused at selection and normal
+    // startup instead.
+    let bundled_fireworks = bundled
+        .provider(FIREWORKS)
+        .unwrap()
+        .default_base_url
+        .unwrap();
+    let binding = |base_url: &str| {
+        provider.startup_configuration(
+            dim_app_server::protocol::ModelSelection {
+                provider: None,
+                model_id: Some(NEMOTRON.into()),
+            },
+            &home,
+            ModelPreferences::default(),
+            serde_json::from_value(json!({
+                "connection": {
+                    "apiFormat": "openai-compatible",
+                    "baseUrl": base_url,
+                    "apiKey": "binding-key"
+                }
+            }))
+            .unwrap(),
+            None,
+            None,
+            &cancel,
+        )
+    };
+    let bundled_binding = binding(&bundled_fireworks).await.unwrap();
+    let mut metadata = bundled_binding.model.metadata.clone().unwrap();
+    metadata
+        .extensions
+        .insert("scopedRouteProvider".into(), json!(FIREWORKS));
+    let request = Arc::new(ModelRequest {
+        capability_snapshot: bundled_binding.model.capability_snapshot.clone(),
+        metadata: Some(metadata),
+        ..ModelRequest::new(
+            bundled_binding.model.provider_id.clone(),
+            bundled_binding.model.model_id.clone(),
+            vec![Message::text(Role::User, "hello")],
+        )
+    });
+    resolver.0.resolve(request, cancel.clone()).await.unwrap();
+    let alternative_binding = binding("http://127.0.0.1:1/v1").await.unwrap();
+    let mut metadata = alternative_binding.model.metadata.clone().unwrap();
+    metadata
+        .extensions
+        .insert("scopedRouteProvider".into(), json!(FIREWORKS));
+    let request = Arc::new(ModelRequest {
+        capability_snapshot: alternative_binding.model.capability_snapshot.clone(),
+        metadata: Some(metadata),
+        ..ModelRequest::new(
+            alternative_binding.model.provider_id.clone(),
+            alternative_binding.model.model_id.clone(),
+            vec![Message::text(Role::User, "hello")],
+        )
+    });
+    resolver.0.resolve(request, cancel.clone()).await.unwrap();
+    root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -5659,6 +6543,8 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 json!({"supportedEndpointTypes":["future-kind"]}),
                 None,
             ),
+            ("combined-endpoint", json!({"supportedEndpointTypes":["openai","openai-response"]}), Some("/v1/responses")),
+            ("combined-alias", json!({"endpointType":"openai"}), Some("/v1/chat/completions")),
             ("video", json!({"endpointType":"video-generation"}), None),
             (
                 "compact",
@@ -5680,7 +6566,18 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 );
                 input.connection.driver_kind = "new-api-router".into();
                 input.models = vec![entry];
-                provider.create(input, &cancel).await.unwrap();
+                let saved = provider.create(input, &cancel).await.unwrap();
+                let edit = match model_id {
+                    "combined-endpoint" => Some(json!({"endpoint":{"action":"set","value":"openai-response"},"inputLimits":{"maxImages":3}})),
+                    "combined-alias" => Some(json!({"alias":{"action":"set","value":"openai/gpt-5-nano"},"inputLimits":{"maxImages":3}})),
+                    _ => None,
+                };
+                if let Some(edit) = edit {
+                    provider.update_model_config(
+                        id.clone(), saved.info.version.unwrap(), model_id.into(),
+                        Some(serde_json::from_value(edit).unwrap()), &cancel,
+                    ).await.unwrap();
+                }
             }
             let target = ModelId {
                 provider_id: id.clone(),
@@ -5704,6 +6601,20 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
             };
             assert!(catalog.models[0].unavailable_reason.is_none(), "{model_id}");
             let selection = selection.unwrap();
+            if model_id.starts_with("combined-") {
+                let capabilities = &selection.capability_snapshot.as_ref().unwrap().capabilities;
+                let limits = capabilities.input_limits.unwrap();
+                assert_eq!(limits.max_images.unwrap().get(), 3);
+                assert_eq!(catalog.models[0].capabilities.input_limits, Some(limits));
+                if model_id == "combined-alias" {
+                    let mut management = provider.management(id.clone(), None, &cancel)
+                        .await.unwrap();
+                    let row = management.providers.remove(0);
+                    assert_eq!(
+                        row.models.as_ref().unwrap()[0].alias.as_deref(), Some("openai/gpt-5-nano")
+                    );
+                }
+            }
             let stored = stored.unwrap();
             assert_eq!(
                 Some(&stored.snapshot),
@@ -7801,8 +8712,14 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Never answers, so a call stays in flight until it is cancelled.
-async fn hang() -> &'static str {
+/// Never answers, so a call stays in flight until it is cancelled. Each
+/// request it receives is announced on the router's extension channel, so a
+/// test waits for the request to enter instead of for a fixed sleep.
+async fn hang(
+    Extension(entered): Extension<tokio::sync::mpsc::UnboundedSender<Value>>,
+    Json(body): Json<Value>,
+) -> &'static str {
+    let _ = entered.send(body);
     std::future::pending().await
 }
 
@@ -8462,12 +9379,26 @@ fn legacy_credentials_keep_their_native_shapes() {
 #[tokio::test]
 async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() {
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let (hang_entered, mut hang_requests) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/hang/{*path}", post(hang))
-        .route("/{*path}", post(completion))
-        .with_state(seen.clone());
+        .route(
+            "/{*path}",
+            post(|state, uri, headers, Json(body): Json<Value>| async move {
+                use axum::response::IntoResponse;
+                let limited = body["messages"][0]["content"] == "reject this batch";
+                let response = completion(state, uri, headers, Json(body)).await;
+                if limited {
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
+                } else {
+                    response.into_response()
+                }
+            }),
+        )
+        .with_state(seen.clone())
+        .layer(Extension(hang_entered));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base = format!("http://{address}");
     let home = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -8491,20 +9422,20 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let provider = root.get::<ProviderService>().unwrap();
     let auxiliary = root.get::<AuxiliaryModel>().unwrap();
     let cancel = CancellationToken::new();
-    let saved = provider
-        .create(
-            input(
-                AUX,
-                &base,
-                StaticAuth::Bearer,
-                Some("aux-secret"),
-                AUX,
-                4096,
-            ),
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let mut spec = input(
+        AUX,
+        &base,
+        StaticAuth::Bearer,
+        Some("aux-secret"),
+        AUX,
+        4096,
+    );
+    spec.models[0].capabilities.vision = true;
+    spec.models[0].capabilities.input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
+    let saved = provider.create(spec, &cancel).await.unwrap();
     provider
         .create(
             input(
@@ -8519,11 +9450,27 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         )
         .await
         .unwrap();
-    let request = |max_output_tokens| AuxiliaryRequest {
+    // Every call names its own user text, so the request that reached the
+    // hanging route is identified by content, not by arrival order.
+    let request = |text: &str, max_output_tokens| AuxiliaryRequest {
         system: Some("Title this conversation".into()),
-        messages: vec![Message::text(Role::User, "hello")],
+        messages: vec![Message::text(Role::User, text)],
         max_output_tokens,
     };
+    /// Waits until the request whose body carries `text` reached the hanging
+    /// route, skipping the ones another step sent.
+    async fn entered(requests: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, text: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let body = requests.recv().await.expect("the fixture records requests");
+                if body.to_string().contains(text) {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the request {text:?} reaches the provider"));
+    }
     let max_tokens = |body: &Value| {
         body.get("max_tokens")
             .or_else(|| body.get("max_completion_tokens"))
@@ -8532,7 +9479,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
 
     let reply = auxiliary
         .0
-        .complete(target(AUX), request(Some(32)), cancel.clone())
+        .complete(target(AUX), request("hello", Some(32)), cancel.clone())
         .await
         .unwrap();
     assert_eq!(reply.text, "ok");
@@ -8572,7 +9519,11 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     assert_eq!(seen.lock().unwrap().pop().unwrap().body, sent.body);
     auxiliary
         .0
-        .complete(target(AUX), request(Some(1_000_000)), cancel.clone())
+        .complete(
+            target(AUX),
+            request("hello", Some(1_000_000)),
+            cancel.clone(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -8580,9 +9531,46 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         Some(4096)
     );
 
-    let mut empty = request(None);
+    let mut explicit = request("images", None);
+    let image_message: Message = serde_json::from_value(json!({"role":"user","content":[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"aW1hZ2U="}}]})).unwrap();
+    explicit.messages = vec![image_message.clone(), image_message.clone()];
+    auxiliary
+        .0
+        .complete(target(AUX), explicit.clone(), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body
+            .to_string()
+            .matches("aW1hZ2U=")
+            .count(),
+        2
+    );
+    let mut limited = explicit.clone();
+    limited.system = Some("reject this batch".into());
+    auxiliary
+        .0
+        .complete(target(AUX), limited, cancel.clone())
+        .await
+        .unwrap_err();
+    let refused = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body.to_string().matches("aW1hZ2U=").count(), 2);
+    explicit.messages.push(image_message);
+    let refused = auxiliary
+        .0
+        .complete(target(AUX), explicit, cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, AuxiliaryErrorCode::InvalidRequest);
+    assert!(refused.message.contains("at most 2"));
+    let mut empty = request("hello", None);
     empty.messages.clear();
-    for invalid in [empty, request(Some(0))] {
+    for invalid in [empty, request("hello", Some(0))] {
         let error = auxiliary
             .0
             .complete(target(AUX), invalid, cancel.clone())
@@ -8595,11 +9583,11 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let call_cancel = CancellationToken::new();
     let call = auxiliary
         .0
-        .complete(target(HANG), request(None), call_cancel.clone());
+        .complete(target(HANG), request("first", None), call_cancel.clone());
     tokio::pin!(call);
     tokio::select! {
         result = &mut call => panic!("unexpected {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        _ = entered(&mut hang_requests, "first") => {}
     }
     call_cancel.cancel();
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), call)
@@ -8608,12 +9596,14 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::Cancelled);
     assert!(!error.message.contains("secret"));
+    // No reply within 100 ms is the assertion: a hanging provider has no
+    // completion to await, and this window is its own bound.
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
             auxiliary
                 .0
-                .complete(target(HANG), request(None), cancel.clone()),
+                .complete(target(HANG), request("second", None), cancel.clone()),
         )
         .await
         .is_err()
@@ -8625,7 +9615,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap();
     let error = auxiliary
         .0
-        .complete(target(AUX), request(None), cancel.clone())
+        .complete(target(AUX), request("hello", None), cancel.clone())
         .await
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
@@ -8636,7 +9626,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap();
     let error = auxiliary
         .0
-        .complete(target(AUX), request(None), cancel.clone())
+        .complete(target(AUX), request("hello", None), cancel.clone())
         .await
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
@@ -8647,11 +9637,15 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         async move {
             auxiliary
                 .0
-                .complete(target(HANG), request(None), CancellationToken::new())
+                .complete(
+                    target(HANG),
+                    request("third", None),
+                    CancellationToken::new(),
+                )
                 .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    entered(&mut hang_requests, "third").await;
     view.dispose().await.unwrap();
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
         .await
@@ -9866,6 +10860,7 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
         native
             .execute_batch(
                 "PRAGMA foreign_keys=OFF;
+                 DROP INDEX session_catalog_by_workspace;
                  DROP TABLE provider_model_state; DROP TABLE provider_name_keys;
                  DROP TABLE provider_names;
                  DROP TABLE provider_bases;

@@ -193,6 +193,22 @@ impl Serialize for ProductEvent {
                 view["data"]["capability_snapshot"] =
                     serde_json::to_value(snapshot).map_err(serde::ser::Error::custom)?;
             }
+            // The adopted startup compaction choice (#2235 PR 1b): clients
+            // resolve the session's effective window without re-deriving
+            // the startup exemption, on history the same as on the replies.
+            if let Some(startup) = configured
+                .settings
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.startup.as_ref())
+            {
+                if let Some(window) = startup.auto_compact_window {
+                    view["data"]["auto_compact_window"] = window.into();
+                }
+                if startup.auto_compact_window_explicit {
+                    view["data"]["auto_compact_window_explicit"] = true.into();
+                }
+            }
             view.serialize(serializer)
         } else {
             self.event.serialize(serializer)
