@@ -2,18 +2,6 @@
 //! sequences and other controls are removed, so they cannot move the cursor
 //! or rewrite the terminal.
 
-pub fn safe(text: &str) -> String {
-    let mut sanitizer = Sanitizer::default();
-    text.chars()
-        .filter_map(|ch| sanitizer.character(ch))
-        .collect()
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct Sanitizer {
-    escape: u8,
-}
-
 #[cfg(test)]
 thread_local! {
     /// Raw bytes fed through sanitizers in the current thread: the per-frame
@@ -26,6 +14,20 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn take_sanitized_bytes() -> usize {
     SANITIZE_INPUT_BYTES.with(|cell| cell.replace(0))
+}
+
+pub fn safe(text: &str) -> String {
+    #[cfg(test)]
+    SANITIZE_INPUT_BYTES.with(|cell| cell.set(cell.get() + text.len()));
+    let mut sanitizer = Sanitizer::default();
+    text.chars()
+        .filter_map(|ch| sanitizer.character(ch))
+        .collect()
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Sanitizer {
+    escape: u8,
 }
 
 impl Sanitizer {
