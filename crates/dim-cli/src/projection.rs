@@ -30,19 +30,23 @@ use crate::wire::{Event, EventContent, Progress, WorkflowRun, WorkflowState};
 mod tags;
 mod thinking;
 
-use tags::{Scan, ScanState, scan};
+use tags::{ScanState, Scanner};
 
 /// The tagged scan of one assistant text row: everything the row received
-/// and its scan so far. The state stays only while the row can still merge
-/// with an earlier page — the scan undecided or open, its tag closed, or its
-/// flush still joinable into one; a row whose scan is literal text drops it,
-/// since such a row scans to itself. The thought row carries the
+/// and its incremental scan. The state stays only while the row can still
+/// merge with an earlier page — the scan undecided or open, its tag closed,
+/// or its flush still joinable into one; a row whose scan is literal text
+/// drops it, since such a row scans to itself. The thought row carries the
 /// deterministic id `scan-thought-{row_id}`, so its place is never tracked
 /// here: a merge or a trim relocates rows without touching the scan, and
 /// whichever fragment drew the row is the one the scan keeps writing.
 struct RowScan {
     raw: String,
-    scan: Scan,
+    scanner: Scanner,
+    /// How much of the scan's answer the text row already carries.
+    shown_answer: usize,
+    /// How much of the scan's thought the thought row already carries.
+    shown_thought: usize,
 }
 
 /// Reasoning that is still arriving: the row shows what the Timeline holds
@@ -566,6 +570,20 @@ impl Projection {
                 if self.replaced_thought(&data.request_id, &event.id) {
                     self.discard_thinking(&data.request_id);
                 }
+                // A thought event cuts the request's text block: the text
+                // that follows opens a block of its own, the boundary the
+                // Timeline's block identity contract draws at a durable
+                // event of another kind. The close counts once per thought
+                // block — a settled aggregate is one, and of a streaming
+                // block only its first delta counts, since one block
+                // intervenes once whichever events it arrived as.
+                let first_thinking = self
+                    .thinking_rows
+                    .get(&data.request_id)
+                    .is_none_or(|thought| thought.written.is_empty());
+                if first_thinking {
+                    self.close_assistant(&data.request_id);
+                }
                 let index = self.open_thinking(&data.request_id);
                 let thought = self
                     .thinking_rows
@@ -606,10 +624,23 @@ impl Projection {
                     Some(index) => *index,
                     None => {
                         let block = self.text_closes.get(&data.request_id).copied().unwrap_or(0);
-                        let row_id = assistant_row_id(&data.request_id, block);
+                        let ordinal = assistant_row_id(&data.request_id, block);
+                        // A block is the durable id of its first event when
+                        // the event carries one; the ordinal spelling stays
+                        // for events that carry none, and the row hands its
+                        // transient id to the display as provisional so state
+                        // keyed by it crosses the rename.
+                        let row_id = if event.id.is_empty() {
+                            ordinal.clone()
+                        } else {
+                            format!("assistant-{}", event.id)
+                        };
                         let index =
                             self.push(row_id.clone(), RowKind::StreamingAssistant, String::new());
                         self.row(index).streaming = true;
+                        if row_id != ordinal {
+                            self.row(index).provisional_id = Some(ordinal);
+                        }
                         self.assistant_rows.insert(data.request_id.clone(), index);
                         self.text_rows
                             .insert(row_id, (data.request_id.clone(), block));
@@ -620,36 +651,32 @@ impl Projection {
                 let row_id = self.rows[index].row_id.clone();
                 if let Some(state) = self.scan_rows.get_mut(&row_id) {
                     state.raw.push_str(&data.delta);
-                    match state.scan.state {
-                        ScanState::Literal | ScanState::Grouped => {
-                            state.scan.answer.push_str(&data.delta);
-                        }
-                        ScanState::Undecided | ScanState::Open | ScanState::Flushed => {
-                            state.scan = scan(&state.raw, false);
-                        }
-                    }
+                    state.scanner.advance(data.delta.as_bytes());
                 } else if fresh {
                     // A scan reads the reply's own beginning: the delta that
                     // opens the row. A row that already carries text is past
                     // that decision, so a later delta appends as the literal
                     // text it is, whatever it opens with.
-                    let scan = scan(&data.delta, false);
-                    if scan.state != ScanState::Literal {
+                    let mut scanner = Scanner::default();
+                    scanner.advance(data.delta.as_bytes());
+                    if scanner.split(false).state != ScanState::Literal {
                         self.scan_rows.insert(
                             row_id.clone(),
                             RowScan {
                                 raw: data.delta.clone(),
-                                scan,
+                                scanner,
+                                shown_answer: 0,
+                                shown_thought: 0,
                             },
                         );
                     }
                 }
                 if self.scan_rows.contains_key(&row_id) {
-                    self.apply_scan(&row_id);
+                    self.apply_scan(&row_id, false, false);
                     if self
                         .scan_rows
                         .get(&row_id)
-                        .is_some_and(|state| state.scan.state == ScanState::Literal)
+                        .is_some_and(|state| state.scanner.split(false).state == ScanState::Literal)
                     {
                         self.scan_rows.remove(&row_id);
                     }
@@ -1424,7 +1451,14 @@ impl Projection {
         // Which end of the boundary a tool use or the output end sits on
         // does not matter: the close counts the same either way.
         let mut continuing: HashMap<String, bool> = HashMap::new();
-        for (request, block) in self.text_rows.values() {
+        for (row_id, (request, block)) in &self.text_rows {
+            // A row the durable id of its first event keys is never a
+            // continuation: the block's first event is in this page, so the
+            // block starts here. Only the ordinal spelling — the fallback a
+            // first event without id leaves — can continue an older block.
+            if *row_id != assistant_row_id(request, *block) {
+                continue;
+            }
             *continuing.entry(request.clone()).or_insert(false) |= *block == 0;
         }
         let open: Vec<(String, String)> = older
@@ -1440,6 +1474,11 @@ impl Projection {
         // numbers all rebuild from the finished map instead.
         let mut renames: HashMap<String, String> = HashMap::new();
         for (row_id, (request, block)) in &self.text_rows {
+            // A row keyed by the durable id of its first event is already the
+            // block's identity; only the ordinal spelling renumbers.
+            if *row_id != assistant_row_id(request, *block) {
+                continue;
+            }
             let shift = older.text_closes.get(request).copied().unwrap_or(0);
             if shift == 0 {
                 continue;
@@ -1451,9 +1490,59 @@ impl Projection {
             );
             renames.insert(row_id.clone(), new_id);
         }
+        // A block the boundary cuts opens in the older page and continues in
+        // the newer one, so the older page's open row and the newer page's
+        // first text row of the same request are one block. When their ids
+        // do not already collide — the ordinal spelling meets the durable id
+        // of the first event, which only the earlier fragment saw — the
+        // newer fragment takes the older row's id and yields its own as
+        // provisional, so the block keeps the identity its first event gave
+        // it and display state keyed by either id crosses the merge.
+        let mut provisionals: HashMap<String, String> = HashMap::new();
+        for (request, row_id) in &open {
+            let Some((continuation, _)) =
+                self.text_rows
+                    .iter()
+                    .find(|(_, (continued_request, block))| {
+                        continued_request == request && *block == 0
+                    })
+            else {
+                continue;
+            };
+            let shift = older.text_closes.get(request).copied().unwrap_or(0);
+            let collides = if renames.contains_key(continuation.as_str()) {
+                assistant_row_id(request, shift) == *row_id
+            } else {
+                *continuation == *row_id
+            };
+            if collides {
+                continue;
+            }
+            // Two fragments that each carry the durable id of a different
+            // first event are different blocks whatever the page boundary
+            // suggests; the durable identity wins over the pairing.
+            if *continuation != assistant_row_id(request, 0)
+                && *row_id != assistant_row_id(request, shift)
+            {
+                continue;
+            }
+            renames.insert(
+                format!("scan-thought-{continuation}"),
+                format!("scan-thought-{row_id}"),
+            );
+            renames.insert(continuation.clone(), row_id.clone());
+            provisionals.insert(row_id.clone(), continuation.clone());
+            provisionals.insert(
+                format!("scan-thought-{row_id}"),
+                format!("scan-thought-{continuation}"),
+            );
+        }
         for row in self.rows.iter_mut() {
             let row = Arc::make_mut(row);
             if let Some(new_id) = renames.get(&row.row_id) {
+                if let Some(provisional) = provisionals.get(new_id) {
+                    row.provisional_id = Some(provisional.clone());
+                }
                 row.row_id = new_id.clone();
             }
         }
@@ -1570,10 +1659,19 @@ impl Projection {
                     .unwrap_or_default(),
             };
             let raw = format!("{older_raw}{newer_raw}");
-            let scan = scan(&raw, !streaming);
-            let literal = scan.state == ScanState::Literal;
-            self.scan_rows.insert(row_id.clone(), RowScan { raw, scan });
-            self.apply_scan(&row_id);
+            let mut scanner = Scanner::default();
+            scanner.advance(raw.as_bytes());
+            let literal = scanner.split(!streaming).state == ScanState::Literal;
+            self.scan_rows.insert(
+                row_id.clone(),
+                RowScan {
+                    raw,
+                    scanner,
+                    shown_answer: 0,
+                    shown_thought: 0,
+                },
+            );
+            self.apply_scan(&row_id, !streaming, true);
             if literal {
                 self.scan_rows.remove(&row_id);
             }
@@ -2161,62 +2259,66 @@ impl Projection {
         index
     }
 
-    /// An assistant row's scan after another delta or a merge: everything it
-    /// received scans again, the answer row carries the scan's answer, and
-    /// the thought row — inserted before the answer the first time the scan
-    /// exposes thought — carries the tag's content. The scan's output grows
-    /// only forward, so each row appends; a scan that ends unresolved is the
-    /// one exception, settling as the literal bytes it is. The thought row's
-    /// id derives from the answer row's, so whichever fragment of the block
-    /// drew it — the live fold or either side of a page merge — is the row
-    /// the scan keeps writing, and a merge never draws the thought twice.
-    fn apply_scan(&mut self, row_id: &str) {
-        let Some(index) = self.row_index(row_id) else {
+    /// An assistant row's scan after another delta or a merge: the answer
+    /// row carries the scan's answer, and the thought row — inserted before
+    /// the answer the first time the scan exposes thought — carries the
+    /// tag's content. The scan's output grows only forward, so each row
+    /// appends the bytes it has not shown yet; `rewrite` is the exception,
+    /// for the scan a merge or a settlement replaces, whose ranges no longer
+    /// extend what the rows show. The thought row's id derives from the
+    /// answer row's, so whichever fragment of the block drew it — the live
+    /// fold or either side of a page merge — is the row the scan keeps
+    /// writing, and a merge never draws the thought twice.
+    fn apply_scan(&mut self, row_id: &str, complete: bool, rewrite: bool) {
+        if self.row_index(row_id).is_none() {
+            return;
+        }
+        let Some((split, answer_piece, thought_piece, thought_len)) =
+            self.scan_rows.get_mut(row_id).map(|state| {
+                let split = state.scanner.split(complete);
+                let answer = scan_piece(&state.raw, split.answer, &mut state.shown_answer, rewrite);
+                let thought =
+                    scan_piece(&state.raw, split.thought, &mut state.shown_thought, rewrite);
+                (split, answer, thought, split.thought.1 - split.thought.0)
+            })
+        else {
             return;
         };
-        let Some(scan) = self.scan_rows.get(row_id).map(|state| state.scan.clone()) else {
-            return;
-        };
-        let settled = scan.state != ScanState::Undecided && scan.state != ScanState::Open;
+        let index = self.row_index(row_id).expect("the answer row remains");
+        let settled = split.state != ScanState::Undecided && split.state != ScanState::Open;
         let thought_id = format!("scan-thought-{row_id}");
         let mut thought_index = self.row_index(&thought_id);
-        if scan.thought.is_empty() {
+        if thought_len == 0 {
             if let Some(at) = thought_index {
                 self.remove_row(at);
                 thought_index = None;
             }
         } else if thought_index.is_none() {
-            let mut thought = Self::blank_row(thought_id, RowKind::Thinking, scan.thought.clone());
+            let mut thought = Self::blank_row(thought_id, RowKind::Thinking, String::new());
             thought.streaming = !settled;
             thought_index = Some(self.insert_row(index, thought));
         }
         if let Some(at) = thought_index {
             let row = self.row(at);
-            if !scan.thought.starts_with(&row.text) {
-                row.text = scan.thought.clone();
-            } else if scan.thought.len() > row.text.len() {
-                row.text.push_str(&scan.thought[row.text.len()..]);
-            }
+            write_piece(row, thought_piece);
             row.streaming = !settled;
         }
         let index = self.row_index(row_id).expect("the answer row remains");
         let row = self.row(index);
-        if !scan.answer.starts_with(&row.text) {
-            row.text = scan.answer;
-        } else if scan.answer.len() > row.text.len() {
-            row.text.push_str(&scan.answer[row.text.len()..]);
-        }
+        write_piece(row, answer_piece);
     }
 
     /// The scan a row ends with: the row settles, and a scan that never
     /// closed its tag yields its literal bytes.
     fn settle_scan(&mut self, row_id: &str) {
-        let Some(state) = self.scan_rows.get_mut(row_id) else {
+        let keep = self
+            .scan_rows
+            .get_mut(row_id)
+            .map(|state| state.scanner.split(true).state != ScanState::Literal);
+        let Some(keep) = keep else {
             return;
         };
-        state.scan = scan(&state.raw, true);
-        let keep = state.scan.state != ScanState::Literal;
-        self.apply_scan(row_id);
+        self.apply_scan(row_id, true, true);
         if !keep {
             self.scan_rows.remove(row_id);
         }
@@ -2534,6 +2636,37 @@ fn compaction_view(outcome: &ContextCompactionResult) -> CompactionView {
         state,
         text: text.into(),
         insufficient,
+    }
+}
+
+/// The bytes a scan range asks a row to write: nothing when the row
+/// already shows the whole range, the tail it lacks when the range extends
+/// what the row showed, or the range itself when a rewrite replaces the row.
+enum ScanPiece {
+    Skip,
+    Append(String),
+    Replace(String),
+}
+
+fn scan_piece(raw: &str, range: (usize, usize), shown: &mut usize, rewrite: bool) -> ScanPiece {
+    let len = range.1 - range.0;
+    if rewrite {
+        *shown = len;
+        return ScanPiece::Replace(raw[range.0..range.1].to_string());
+    }
+    let pending = len.saturating_sub(*shown);
+    *shown = len;
+    if pending == 0 {
+        return ScanPiece::Skip;
+    }
+    ScanPiece::Append(raw[range.1 - pending..range.1].to_string())
+}
+
+fn write_piece(row: &mut ViewRow, piece: ScanPiece) {
+    match piece {
+        ScanPiece::Skip => {}
+        ScanPiece::Append(text) => row.text.push_str(&text),
+        ScanPiece::Replace(text) => row.text = text,
     }
 }
 
@@ -3788,6 +3921,181 @@ mod tests {
             ],
             "{rows:?}"
         );
+    }
+
+    /// A native thought between two text blocks cuts them: the block after
+    /// the thought is a block of its own, scans its own beginning, and
+    /// groups the tag it opens with. The block's rows carry the durable ids
+    /// of the events that opened them, and the paged projection of the same
+    /// events — cut right through the thought — lands on the same rows.
+    #[test]
+    fn a_thought_between_text_blocks_starts_a_block_that_scans_anew() {
+        let events = [
+            step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+            thinking_step(3, "th-1", "r1", "a thought"),
+            step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer2"),
+            output_end(5),
+        ];
+        let mut live = Projection::default();
+        apply(&mut live, &events);
+        let rows = live.snapshot().rows;
+        let rows: Vec<(RowKind, String, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    RowKind::Thinking,
+                    "x".to_owned(),
+                    "scan-thought-assistant-text-1".to_owned()
+                ),
+                (
+                    RowKind::AssistantMessage,
+                    "answer1".to_owned(),
+                    "assistant-text-1".to_owned()
+                ),
+                (
+                    RowKind::Thinking,
+                    "a thought".to_owned(),
+                    "thinking-th-1".to_owned()
+                ),
+                (
+                    RowKind::Thinking,
+                    "y".to_owned(),
+                    "scan-thought-assistant-text-2".to_owned()
+                ),
+                (
+                    RowKind::AssistantMessage,
+                    "answer2".to_owned(),
+                    "assistant-text-2".to_owned()
+                ),
+            ],
+            "{rows:?}"
+        );
+        let merged = project_split(&events, &[3]);
+        assert_eq!(shapes(&merged), shapes(&live));
+    }
+
+    /// A block is the durable id of its first event, so prepending an
+    /// earlier page — one that holds the request's first block, still open
+    /// at the boundary — changes nothing about the blocks the newer page
+    /// already drew: their rows keep their keys, and the continuation the
+    /// boundary cut takes the earlier fragment's key, yielding the ordinal
+    /// it streamed under as provisional so display state keyed by either id
+    /// crosses the merge.
+    #[test]
+    fn a_prepend_keeps_each_block_keyed_by_its_first_event() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step(3, "text", "inking>answer1"),
+                tool_use(4, "c1"),
+                step_with_id(5, "text-b", "text", "<thinking>b</thinking>answerB"),
+                tool_use(6, "c2"),
+                step_with_id(7, "text-c", "text", "plainC"),
+                output_end(8),
+            ],
+        );
+        let before: Vec<String> = newer
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| row.row_id.clone())
+            .collect();
+        assert!(
+            before.contains(&"assistant-text-b".to_owned()),
+            "{before:?}"
+        );
+        assert!(
+            before.contains(&"assistant-text-c".to_owned()),
+            "{before:?}"
+        );
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[step_with_id(2, "text-1", "text", "<thinking>one</th")],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        let boundary = rows
+            .iter()
+            .find(|row| row.row_id == "assistant-text-1")
+            .unwrap_or_else(|| panic!("the merged block carries its first event's id: {rows:?}"));
+        assert_eq!(boundary.text, "answer1");
+        assert_eq!(
+            boundary.provisional_id.as_deref(),
+            Some("assistant-r1"),
+            "the ordinal the fragment streamed under crosses as provisional"
+        );
+        let after: Vec<String> = rows.iter().map(|row| row.row_id.clone()).collect();
+        assert!(
+            after.contains(&"assistant-text-b".to_owned()),
+            "the deeper block keeps its key across the prepend: {after:?}"
+        );
+        assert!(
+            after.contains(&"assistant-text-c".to_owned()),
+            "the deeper block keeps its key across the prepend: {after:?}"
+        );
+        let mut live = Projection::default();
+        apply(
+            &mut live,
+            &[
+                step_with_id(2, "text-1", "text", "<thinking>one</th"),
+                step(3, "text", "inking>answer1"),
+                tool_use(4, "c1"),
+                step_with_id(5, "text-b", "text", "<thinking>b</thinking>answerB"),
+                tool_use(6, "c2"),
+                step_with_id(7, "text-c", "text", "plainC"),
+                output_end(8),
+            ],
+        );
+        assert_eq!(shapes(&newer), shapes(&live));
+    }
+
+    /// The scan of a streaming row consumes every byte once. The work a
+    /// delta's scan performs is the bytes the scanner consumes, so the scan
+    /// of a whole reply costs at most the reply's length plus one close tag's
+    /// worth of slack per delta — never the running total again per delta.
+    #[test]
+    fn a_streaming_scan_consumes_each_byte_once() {
+        let mut reply = String::from("<thinking>");
+        for piece in 0..128 {
+            reply.push_str(&format!("reasoning piece {piece} of the reply, "));
+        }
+        reply.push_str("</thinking>and the final answer");
+        let deltas: Vec<&str> = reply
+            .as_bytes()
+            .chunks(7)
+            .map(str::from_utf8)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        super::tags::take_scanned_bytes();
+        let mut projection = Projection::default();
+        for (piece, delta) in deltas.iter().enumerate() {
+            apply(
+                &mut projection,
+                &[step_with_id(2 + piece as u64, "text-1", "text", delta)],
+            );
+        }
+        apply(&mut projection, &[output_end(2 + deltas.len() as u64)]);
+        let scanned = super::tags::take_scanned_bytes();
+        let bound = (reply.len() + deltas.len() * ("</thinking>".len() - 1)) as u64;
+        assert!(
+            scanned <= bound,
+            "scanned {scanned} bytes for {} bytes in {} deltas, bound {bound}",
+            reply.len(),
+            deltas.len()
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("the tag groups");
+        assert!(thought.text.starts_with("reasoning piece 0"));
+        assert!(rows.iter().any(|row| row.text == "and the final answer"));
     }
 
     /// A raw-block input, as a line's notice or a message arrives.
@@ -6007,6 +6315,28 @@ mod tests {
                     output_end(5),
                 ],
             ),
+            (
+                "a tagged block after a native thought",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
+                    thinking_step(3, "th-1", "r1", "w0"),
+                    step_with_id(4, "text-2", "text", "<thinking>y</thin"),
+                    step_with_id(5, "text-2", "text", "king>answer2"),
+                    output_end(6),
+                ],
+            ),
+            (
+                "a first block the boundary cuts ahead of two more",
+                vec![
+                    step_with_id(2, "text-1", "text", "<thinking>one</th"),
+                    step(3, "text", "inking>answer1"),
+                    tool_use(4, "c1"),
+                    step_with_id(5, "text-b", "text", "<thinking>b</thinking>answerB"),
+                    tool_use(6, "c2"),
+                    step_with_id(7, "text-c", "text", "plainC"),
+                    output_end(8),
+                ],
+            ),
         ]
     }
 
@@ -6034,15 +6364,15 @@ mod tests {
     /// each sequence, and a few three-way splits of each, row for row —
     /// kind, text, row id, and whether the row still streams.
     ///
-    /// The one exception is the sequence whose blocks a lone step/thinking
+    /// The one exception is the sequences whose blocks a lone step/thinking
     /// separates. The thinking machinery predates this work, and neither its
     /// close nor its continuation crosses a page boundary: on the base
     /// revision the same sequence already projects its thinking row ahead of
     /// the older page's rows and leaves it streaming when the close lands on
-    /// the newer side. The sweep therefore compares that sequence's rows as
+    /// the newer side. The sweep therefore compares those sequences' rows as
     /// a multiset and reads every row's streaming bit except the
     /// step/thinking row's; the scan rows this work owns still have to match
-    /// exactly.
+    /// exactly, including the tagged text blocks the thought separates.
     #[test]
     fn page_boundaries_never_change_the_projected_rows() {
         for (name, events) in differential_sequences() {
@@ -6054,7 +6384,10 @@ mod tests {
             for cuts in two_page.into_iter().chain(three_page) {
                 let merged = project_split(&events, &cuts);
                 let rows = shapes(&merged);
-                if name == "thinking between the blocks" {
+                if matches!(
+                    name,
+                    "thinking between the blocks" | "a tagged block after a native thought"
+                ) {
                     let shape = |rows: &[(RowKind, String, String, bool)]| {
                         rows.iter()
                             .map(|(kind, text, row_id, streaming)| {
