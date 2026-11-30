@@ -119,14 +119,14 @@ impl PermissionPolicy {
     /// against either spelling of a minted MCP tool govern it, so capping a
     /// policy saved before the readable minting keeps its rules.
     pub fn cap(&self, bound: &PermissionPolicy) -> PermissionPolicy {
-        fn allows(policy: &PermissionPolicy, tool: &String) -> bool {
+        fn allows(policy: &PermissionPolicy, tool: &str) -> bool {
             policy.preset == PermissionPreset::FullAccess
                 || policy
                     .allowed_tools
                     .iter()
                     .any(|item| same_tool(item, tool))
         }
-        let listed = |list: &[String], tool: &String| list.iter().any(|item| same_tool(item, tool));
+        let listed = |list: &[String], tool: &str| list.iter().any(|item| same_tool(item, tool));
         let mut disallowed_tools = Vec::new();
         for tool in self.disallowed_tools.iter().chain(&bound.disallowed_tools) {
             if !listed(&disallowed_tools, tool) {
