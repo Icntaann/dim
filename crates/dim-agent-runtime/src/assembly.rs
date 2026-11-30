@@ -1218,19 +1218,6 @@ impl DynPlugin for SessionScopePlugin {
                     self.extension_groups.clone(),
                 )),
             )?;
-            ctx.provide_at(scope.key::<SessionConfig>(), Arc::new(owner.config.clone()))?;
-            ctx.provide_at(
-                scope.key::<AgentConfig>(),
-                Arc::new(owner.assembly.config.clone()),
-            )?;
-            ctx.provide_at(
-                scope.key::<SessionIdentity>(),
-                Arc::new(SessionIdentity {
-                    session_id: owner.id.clone(),
-                    restored: owner.restored,
-                    unloading: owner.unloading.clone(),
-                }),
-            )?;
             ctx.provide_at(
                 scope.key::<SessionLifecycle>(),
                 Arc::new(owner.lifecycle.clone()),
@@ -1413,17 +1400,10 @@ impl DynPlugin for BranchScopePlugin {
             let dispatcher = Dispatcher::new(scope.instance, owner.sequence, timeline.clone());
             ctx.provide_at(scope.key::<Timeline>(), Arc::new(timeline.clone()))?;
             ctx.provide_at(scope.key::<Dispatcher>(), Arc::new(dispatcher.clone()))?;
-            let lifecycle = BranchLifecycle::new();
+            let lifecycle = BranchLifecycle::new(session.id.clone(), owner.id.clone());
             ctx.provide_at(scope.key::<BranchLifecycle>(), Arc::new(lifecycle.clone()))?;
             let opening = BranchOpening::new(session.assembly.startup_timeout);
             ctx.provide_at(scope.key::<BranchOpening>(), Arc::new(opening.clone()))?;
-            ctx.provide_at(
-                scope.key::<TimelineIdentity>(),
-                Arc::new(TimelineIdentity {
-                    session_id: session.id.clone(),
-                    branch_id: owner.id.clone(),
-                }),
-            )?;
             *owner.loaded.lock().unwrap() = Some(Arc::new(LoadedBranch {
                 scope: Loaded {
                     ctx: ctx.clone(),
@@ -1929,6 +1909,7 @@ pub(crate) async fn build_session(
     }
     let startup_timeout = assembly.startup_timeout;
     let host = &placement.anchor;
+    let unloading = CancellationToken::new();
     let owner = Arc::new(SessionAssembly {
         assembly,
         extension: Mutex::new(extension),
@@ -1937,8 +1918,8 @@ pub(crate) async fn build_session(
         config,
         id,
         restored: matches!(initialization, SessionInitialization::Restore(_)),
-        unloading: CancellationToken::new(),
-        lifecycle: SessionLifecycle::new(closing.clone()),
+        unloading: unloading.clone(),
+        lifecycle: SessionLifecycle::new(closing.clone(), unloading),
         closing,
         loaded: Mutex::new(None),
         mounted: Arc::default(),

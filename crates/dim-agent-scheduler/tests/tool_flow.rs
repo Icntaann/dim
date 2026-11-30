@@ -494,7 +494,7 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
         .unwrap();
     assert_eq!(accepted["state"], "delivering", "{accepted}");
     let run_id = accepted["run_id"].as_str().unwrap().to_owned();
-    let run = wait_for_delivery(&mut client, &job_id, &run_id).await;
+    let run = crate::support::settled(&mut client, &job_id, &run_id).await;
     assert_eq!(run["state"], "delivered", "{run}");
     assert!(run["input_event_id"].is_string(), "{run}");
     assert_eq!(run["branch_id"], "main", "{run}");
@@ -639,30 +639,6 @@ async fn the_schedule_tool_is_refused_in_a_member_session() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-}
-
-/// Waits for the delivery to settle and returns it.
-async fn wait_for_delivery(client: &mut Client, job_id: &str, run_id: &str) -> Value {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let history: Value = client
-                .typed("schedule.history", json!({"job_id": job_id}))
-                .await
-                .unwrap();
-            if let Some(run) = history["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|run| run["run_id"] == run_id)
-                && run["state"] != json!("delivering")
-            {
-                return run.clone();
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the delivery settles")
 }
 
 /// The text one delivered input carries, read from its branch by the event id

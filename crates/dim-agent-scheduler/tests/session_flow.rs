@@ -93,30 +93,6 @@ async fn runtime_context_written(client: &mut dim_client::Client, session_id: &s
     .expect("the branch writes its runtime context");
 }
 
-/// The job's delivery with `run_id`, once it is no longer `delivering`.
-async fn settled(client: &mut dim_client::Client, job_id: &str, run_id: &str) -> Value {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        loop {
-            let history: Value = client
-                .typed("schedule.history", json!({"job_id": job_id, "limit": 50}))
-                .await
-                .unwrap();
-            if let Some(run) = history["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|run| run["run_id"] == run_id)
-                && run["state"] != json!("delivering")
-            {
-                return run.clone();
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the delivery settles")
-}
-
 /// Saves a job whose target is `session_id`'s main branch.
 async fn save_session_job(
     client: &mut dim_client::Client,

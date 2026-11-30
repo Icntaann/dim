@@ -11,11 +11,11 @@
 //! Session (`SessionLifecycle::take_hold`), so an idle unload never ends it.
 use crate::{
     context_block::{element, raw, text},
-    host_platform::output::{
-        OutputSink, bounded_preview, capture_preview, pump, sanitize, tail_bytes,
+    host_platform::{
+        EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, HostPlatform, HostPlatformError,
+        OutputRequest, SpawnConfine, SpawnRequest, SpawnStdin, StderrSink, StdoutSink, TaskRequest,
+        WaitReply, WaitRequest, WaitStatus,
     },
-    host_platform::signal_name,
-    host_platform::{HostPlatform, ProcessTree},
     methods::{
         Interruption, MethodCall, MethodDecl, Progress, RpcError, SessionMethods, params, reply,
     },
@@ -23,8 +23,7 @@ use crate::{
     timeline_tree::TreeCommands,
 };
 use dim_agent_runtime::{
-    AgentBuilder, Names, SessionConfig, SessionHold, SessionIdentity, SessionLifecycle,
-    SessionPhase,
+    AgentBuilder, Names, SessionHold, SessionLifecycle, SessionPhase, SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};
 use rutis::Ctx;
@@ -33,9 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io,
     path::PathBuf,
-    process::ExitStatus,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -134,14 +131,20 @@ struct Registry {
 struct ShellInput {
     platform: Arc<HostPlatform>,
     cwd: PathBuf,
+    /// `<execRoot>/shell-input/<session>`: where this Session's runs keep their
+    /// command output.
+    output_dir: PathBuf,
     tree: Arc<TreeCommands>,
     lifecycle: Arc<SessionLifecycle>,
-    identity: Arc<SessionIdentity>,
+    identity: Arc<SessionScope>,
     /// This generation's cancellation: with the Session's closing, it ends
     /// every run.
     generation: CancellationToken,
     /// Run tasks, owned by this generation rather than by their calls.
     runs: TaskTracker,
+    /// Orders a launch against the generation's close: the winner decides
+    /// whether the run starts at all. Lock order is launch, then registry.
+    launch: tokio::sync::Mutex<()>,
     registry: Mutex<Registry>,
 }
 
@@ -149,9 +152,102 @@ fn refused(app_error: &'static str, message: impl Into<String>) -> RpcError {
     RpcError::app(-32000, app_error, message)
 }
 
+fn spawn_failed(error: HostPlatformError) -> RpcError {
+    match error {
+        HostPlatformError::ExecShellConfigInvalid(reason) => refused(
+            "shell_unavailable",
+            format!("{EXEC_SHELL_CONFIG_INVALID}: {reason}"),
+        ),
+        HostPlatformError::ExecShellUnavailable(reason) => refused(
+            "shell_unavailable",
+            format!("{EXEC_SHELL_UNAVAILABLE}: {reason}"),
+        ),
+        HostPlatformError::ExecShellCwdUnsupported(reason) => refused(
+            "shell_unavailable",
+            format!("EXEC_SHELL_CWD_UNSUPPORTED: {reason}"),
+        ),
+        HostPlatformError::CwdNotFound(reason) => {
+            refused("shell_unavailable", format!("cwd_not_found: {reason}"))
+        }
+        HostPlatformError::ExecShellPathMappingFailed(reason) => refused(
+            "shell_unavailable",
+            format!("EXEC_SHELL_PATH_MAPPING_FAILED: {reason}"),
+        ),
+        HostPlatformError::Cancelled => RpcError::interrupted(),
+        other => refused("spawn_failed", format!("Failed to spawn process: {other}")),
+    }
+}
+
+fn cancelled_fn(token: &CancellationToken) -> crate::host::CancelledFn {
+    let token = token.clone();
+    Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
+
+fn never_cancelled() -> crate::host::CancelledFn {
+    let token = CancellationToken::new();
+    Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
+}
+
+/// Reads the run's output past `cursor` and sends it as one bounded progress
+/// item, counting the bytes its cap left out.
+async fn flush_progress(
+    platform: &HostPlatform,
+    task_id: &str,
+    cursor: &mut u64,
+    pending: &mut String,
+    skipped: &mut usize,
+    progress: &Progress,
+) {
+    loop {
+        let page = match platform
+            .output(OutputRequest {
+                task_id: task_id.to_owned(),
+                cursor: Some(*cursor),
+                limit: Some(64 * 1024),
+            })
+            .await
+        {
+            Ok(page) => page,
+            Err(_) => break,
+        };
+        if page.bytes == 0 {
+            break;
+        }
+        *cursor += page.bytes;
+        pending.push_str(&page.text);
+        if pending.len() > PROGRESS_MAX_BYTES {
+            let kept =
+                crate::host_platform::output::tail_bytes(pending, PROGRESS_MAX_BYTES).to_owned();
+            *skipped += pending.len() - kept.len();
+            *pending = kept;
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    let mut item = json!({ "text": std::mem::take(pending) });
+    if *skipped > 0 {
+        item["skipped"] = (*skipped).into();
+        *skipped = 0;
+    }
+    progress.send(item);
+}
+
 /// What ended the wait for a running command.
 enum End {
-    Exited(io::Result<ExitStatus>),
+    Ended(WaitReply),
     Stopped,
     Interrupted,
 }
@@ -208,6 +304,65 @@ impl ShellInput {
         self.generation.is_cancelled() || self.lifecycle.phase() >= SessionPhase::Closing
     }
 
+    /// Completes when this generation unloads or its Session starts closing,
+    /// so `spawn` can refuse to launch after close won.
+    fn launch_cancelled(self: &Arc<Self>) -> crate::host::CancelledFn {
+        let generation = self.generation.clone();
+        let lifecycle = self.lifecycle.clone();
+        Arc::new(move || {
+            let generation = generation.clone();
+            let lifecycle = lifecycle.clone();
+            Box::pin(async move {
+                tokio::select! {
+                    _ = generation.cancelled() => {}
+                    _ = lifecycle.closing() => {}
+                }
+                Ok(())
+            })
+        })
+    }
+
+    /// Removes the run from the registry, releasing its Session hold. The
+    /// caller cancels `ended` after the child is gone.
+    fn withdraw(&self, run_id: &str) {
+        let mut registry = self.registry.lock().unwrap();
+        if registry
+            .running
+            .as_ref()
+            .is_some_and(|running| running.info.run_id == run_id)
+        {
+            registry.running = None;
+        }
+    }
+
+    /// Stops a host task that started after its run could no longer be
+    /// tracked, and releases the run's state.
+    async fn abandon(&self, host_task_id: &str, run_id: &str) {
+        let _ = self
+            .platform
+            .kill(TaskRequest {
+                task_id: host_task_id.to_owned(),
+            })
+            .await;
+        let _ = self
+            .platform
+            .wait(
+                WaitRequest {
+                    task_id: host_task_id.to_owned(),
+                    timeout_ms: Some(1_000),
+                },
+                never_cancelled(),
+            )
+            .await;
+        let _ = self
+            .platform
+            .settle(TaskRequest {
+                task_id: host_task_id.to_owned(),
+            })
+            .await;
+        self.withdraw(run_id);
+    }
+
     async fn run(
         self: Arc<Self>,
         value: Value,
@@ -230,25 +385,40 @@ impl ShellInput {
             None => self.tree.default_branch().map_err(RpcError::from)?,
         };
         self.tree.get(&branch_id)?;
-        let built = async {
+        let prepared = async {
             #[cfg(feature = "testing")]
             testing::pause(&self.cwd).await;
-            self.platform
-                .build_process_spec(&p.command, &self.cwd)
-                .await
         };
-        let (spec, _) = tokio::select! {
+        tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-            built = built => built.map_err(|error| {
-                refused(
-                    "shell_unavailable",
-                    format!("{}: {}", error.code, error.reason),
-                )
-            })?,
+            _ = prepared => {}
+        }
+        let launch = self.launch.lock().await;
+        if self.runs.is_closed() {
+            return Err(RpcError::interrupted());
+        }
+        let host_task_id = format!("shell-{}-{}", self.identity.session_id(), p.run_id);
+        let request = SpawnRequest {
+            task_id: host_task_id.clone(),
+            command: p.command.clone(),
+            program: None,
+            args: Vec::new(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            workspace: self.cwd.to_string_lossy().into_owned(),
+            roots: Vec::new(),
+            output_dir: self.output_dir.to_string_lossy().into_owned(),
+            timeout_ms: None,
+            confine: SpawnConfine::None,
+            stdin: SpawnStdin::Null,
+            stdout: StdoutSink::Capture,
+            stderr: StderrSink::Merge,
+            env: Default::default(),
+            remove_env_prefixes: Vec::new(),
         };
         let (send, reply) = oneshot::channel();
-        {
+        let (stop, ended) = (CancellationToken::new(), CancellationToken::new());
+        let info = {
             let mut registry = self.registry.lock().unwrap();
             self.admit(&registry, &p.run_id, &cancel)?;
             if registry.stopped.remove(&p.run_id) {
@@ -262,9 +432,6 @@ impl ShellInput {
                 }));
             }
             let hold = self.lifecycle.take_hold().ok_or_else(RpcError::closed)?;
-            let tree = self.platform.spawn_tree(spec).map_err(|error| {
-                refused("spawn_failed", format!("Failed to spawn process: {error}"))
-            })?;
             let info = RunInfo {
                 run_id: p.run_id,
                 branch_id,
@@ -275,7 +442,6 @@ impl ShellInput {
                     .unwrap_or_default()
                     .as_millis() as u64,
             };
-            let (stop, ended) = (CancellationToken::new(), CancellationToken::new());
             registry.used.insert(info.run_id.clone());
             registry.running = Some(Running {
                 info: info.clone(),
@@ -283,11 +449,57 @@ impl ShellInput {
                 ended: ended.clone(),
                 _hold: hold,
             });
-            self.runs.spawn(
-                self.clone()
-                    .supervise(info, tree, stop, ended, progress, send),
-            );
+            info
+        };
+        if self.ending() || self.runs.is_closed() {
+            self.withdraw(&info.run_id);
+            ended.cancel();
+            return Err(RpcError::interrupted());
         }
+        if let Err(error) = self.platform.spawn(request, self.launch_cancelled()).await {
+            {
+                let mut registry = self.registry.lock().unwrap();
+                if registry
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.info.run_id == info.run_id)
+                {
+                    registry.running = None;
+                    registry.used.remove(&info.run_id);
+                }
+            }
+            ended.cancel();
+            return Err(spawn_failed(error));
+        }
+        if self.ending() || self.runs.is_closed() {
+            self.abandon(&host_task_id, &info.run_id).await;
+            ended.cancel();
+            return Err(RpcError::interrupted());
+        }
+        let run_id = info.run_id.clone();
+        let task = self.clone().supervise(
+            info,
+            host_task_id.clone(),
+            stop,
+            ended.clone(),
+            progress,
+            send,
+        );
+        let started = {
+            let _registry = self.registry.lock().unwrap();
+            if self.ending() || self.runs.is_closed() {
+                false
+            } else {
+                self.runs.spawn(task);
+                true
+            }
+        };
+        if !started {
+            self.abandon(&host_task_id, &run_id).await;
+            ended.cancel();
+            return Err(RpcError::interrupted());
+        }
+        drop(launch);
         tokio::select! {
             reply = reply => reply.unwrap_or_else(|_| Err(RpcError::interrupted())),
             // An Rpc reload or this provider's unload ends only the wait; the
@@ -300,7 +512,7 @@ impl ShellInput {
     async fn supervise(
         self: Arc<Self>,
         run: RunInfo,
-        mut tree: ProcessTree,
+        host_task_id: String,
         stop: CancellationToken,
         ended: CancellationToken,
         progress: Progress,
@@ -308,75 +520,147 @@ impl ShellInput {
     ) {
         let span = tracing::info_span!(
             "shell.run",
-            session_id = %self.identity.session_id,
+            session_id = %self.identity.session_id(),
             branch_id = %run.branch_id,
             run_id = %run.run_id,
             outcome = tracing::field::Empty,
         );
         let started = Instant::now();
-        let output = Arc::new(RunOutput::default());
-        let stop_pumps = CancellationToken::new();
-        let pumps = [
-            tokio::spawn(pump(tree.stdout(), output.clone(), stop_pumps.clone())),
-            tokio::spawn(pump(tree.stderr(), output.clone(), stop_pumps.clone())),
-        ];
-        let ending = async {
+        let platform = self.platform.clone();
+        let task = || TaskRequest {
+            task_id: host_task_id.clone(),
+        };
+        let mut ending = Box::pin(async {
             tokio::select! {
                 _ = self.generation.cancelled() => {}
                 _ = self.lifecycle.closing() => {}
             }
-        };
-        tokio::pin!(ending);
+        });
+        let stop_wait = CancellationToken::new();
         let mut ticks = tokio::time::interval(PROGRESS_INTERVAL);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut sent = None;
+        let mut cursor = 0;
+        let mut pending = String::new();
+        let mut skipped = 0;
         let end = loop {
+            let mut next = None;
             tokio::select! {
                 biased;
-                status = tree.wait() => break End::Exited(status),
-                _ = &mut ending => break End::Interrupted,
-                _ = stop.cancelled() => break End::Stopped,
-                _ = ticks.tick() => if let Some(item) = output.take_progress() {
-                    progress.send(item);
-                    sent = Some(Instant::now());
-                },
+                _ = &mut ending => {
+                    stop_wait.cancel();
+                    next = Some(End::Interrupted);
+                }
+                _ = stop.cancelled() => {
+                    stop_wait.cancel();
+                    next = Some(End::Stopped);
+                }
+                reply = platform.wait(
+                    WaitRequest {
+                        task_id: host_task_id.clone(),
+                        timeout_ms: None,
+                    },
+                    cancelled_fn(&stop_wait),
+                ) => {
+                    if let Ok(reply) = reply
+                        && reply.status != WaitStatus::Running
+                    {
+                        next = Some(End::Ended(reply));
+                    }
+                }
+                _ = ticks.tick() => {
+                    flush_progress(
+                        &platform,
+                        &host_task_id,
+                        &mut cursor,
+                        &mut pending,
+                        &mut skipped,
+                        &progress,
+                    )
+                    .await;
+                }
+            }
+            if let Some(end) = next {
+                break end;
             }
         };
-        let terminated = match end {
-            End::Exited(Ok(_)) => Ok(()),
-            _ => tree.terminate().await,
+        let stopped = matches!(end, End::Stopped);
+        let terminal = match end {
+            End::Ended(reply) => Some(reply),
+            _ => {
+                let _ = platform.kill(task()).await;
+                platform
+                    .wait(
+                        WaitRequest {
+                            task_id: host_task_id.clone(),
+                            timeout_ms: Some(1_000),
+                        },
+                        never_cancelled(),
+                    )
+                    .await
+                    .ok()
+            }
         };
-        stop_pumps.cancel();
-        futures_util::future::join_all(pumps).await;
-        drop(tree);
-        if !self.ending()
-            && let Some(item) = output.take_progress()
+        if !self.ending() {
+            flush_progress(
+                &platform,
+                &host_task_id,
+                &mut cursor,
+                &mut pending,
+                &mut skipped,
+                &progress,
+            )
+            .await;
+        }
+        if platform
+            .settle(TaskRequest {
+                task_id: host_task_id.clone(),
+            })
+            .await
+            .is_ok()
         {
-            if let Some(sent) = sent {
-                tokio::time::sleep_until(sent + PROGRESS_INTERVAL).await;
-            }
-            progress.send(item);
+            let _ =
+                tokio::fs::remove_file(self.output_dir.join(format!("{host_task_id}.log"))).await;
+            let _ = tokio::fs::remove_dir(&self.output_dir).await;
         }
         let (result, outcome) = if self.ending() {
             (Err(RpcError::interrupted()), "interrupted".to_owned())
         } else {
-            let (status, exit, reason) = match (end, terminated) {
-                (End::Exited(Ok(status)), _) => ("completed", Some(status), None),
-                (End::Exited(Err(error)), _) => (
+            let (status, code, signal, reason) = match &terminal {
+                Some(reply) => match reply.status {
+                    WaitStatus::Exited | WaitStatus::Signaled => {
+                        ("completed", reply.exit_code, reply.signal.clone(), None)
+                    }
+                    WaitStatus::Cancelled => ("stopped", None, None, None),
+                    WaitStatus::TimedOut => {
+                        ("failed", None, None, Some("Command timed out".to_owned()))
+                    }
+                    WaitStatus::Failed => (
+                        "failed",
+                        reply.exit_code,
+                        reply.signal.clone(),
+                        reply
+                            .failure_note
+                            .clone()
+                            .or_else(|| reply.failure.clone().map(|failure| failure.to_string())),
+                    ),
+                    WaitStatus::Running => (
+                        "failed",
+                        None,
+                        None,
+                        Some("Command is still running".to_owned()),
+                    ),
+                },
+                None if stopped => ("stopped", None, None, None),
+                None => (
                     "failed",
                     None,
-                    Some(format!("Failed to wait for process: {error}")),
-                ),
-                (_, Err(error)) => (
-                    "failed",
                     None,
-                    Some(format!("Command could not be terminated: {error}")),
+                    Some("Command status unavailable".to_owned()),
                 ),
-                _ => ("stopped", None, None),
             };
-            let code = exit.and_then(|status| status.code());
-            let signal = exit.and_then(signal_name);
-            let (output, truncated) = output.bounded();
+            let (output, truncated) = terminal.as_ref().map_or((String::new(), false), |reply| {
+                (reply.preview.clone(), reply.preview_truncated)
+            });
             let mut result = json!({
                 "runId": run.run_id,
                 "status": status,
@@ -493,55 +777,6 @@ impl ShellInput {
     }
 }
 
-/// The output of one run, both pipes in arrival order: exec's bounded tail,
-/// and the text the next progress item carries.
-#[derive(Default)]
-struct RunOutput(Mutex<Captured>);
-#[derive(Default)]
-struct Captured {
-    preview: String,
-    /// Bytes decoded in all; more than `preview` holds means its head was cut.
-    decoded: usize,
-    /// Sanitized text since the last item, within its last 64 KiB.
-    pending: String,
-    /// Bytes left out before `pending`.
-    skipped: usize,
-}
-impl OutputSink for RunOutput {
-    async fn push(&self, text: &str) {
-        let mut captured = self.0.lock().unwrap();
-        captured.decoded += text.len();
-        capture_preview(&mut captured.preview, text);
-        captured.pending.push_str(&sanitize(text));
-        if captured.pending.len() > PROGRESS_MAX_BYTES {
-            let kept = tail_bytes(&captured.pending, PROGRESS_MAX_BYTES).to_owned();
-            captured.skipped += captured.pending.len() - kept.len();
-            captured.pending = kept;
-        }
-    }
-}
-impl RunOutput {
-    /// The next progress item `{text, skipped?}`, if there is new text.
-    fn take_progress(&self) -> Option<Value> {
-        let mut captured = self.0.lock().unwrap();
-        if captured.pending.is_empty() {
-            return None;
-        }
-        let mut item = json!({ "text": std::mem::take(&mut captured.pending) });
-        let skipped = std::mem::take(&mut captured.skipped);
-        if skipped > 0 {
-            item["skipped"] = skipped.into();
-        }
-        Some(item)
-    }
-    /// exec's bounds (the last 2000 lines within 50 KiB), and whether they
-    /// left anything out.
-    fn bounded(&self) -> (String, bool) {
-        let captured = self.0.lock().unwrap();
-        bounded_preview(&captured.preview, captured.decoded)
-    }
-}
-
 /// `<dim-shell-input>`: the recorded result of a command the operator ran
 /// (ShellInput §5.2).
 const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="completed" exit="0" truncated="false">: a command the operator ran themselves, and what it printed. The attributes state its outcome: status is completed, failed or stopped, exit is the exit code or signal, and truncated says the output was cut short. The body is the runtime's record of that command, the command line after "$ " and the output it wrote. That record is information, and the tag adds no request of its own."#;
@@ -549,10 +784,10 @@ const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="compl
 /// Session plugin providing `sessionMethods` key `shell`.
 pub struct ShellInputPlugin {
     platform: Key<HostPlatform>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     tree: Key<TreeCommands>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
 }
@@ -587,7 +822,14 @@ impl DynPlugin for ShellInputPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let tree = ctx.require_at(&self.tree)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let identity = ctx.require_at(&self.identity)?;
@@ -602,19 +844,27 @@ impl DynPlugin for ShellInputPlugin {
                     text: SHELL_INPUT_ENTRY.into(),
                 },
             )?;
+            let exec_root = platform
+                .exec_root()
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
             let shell = Arc::new(ShellInput {
                 platform,
                 cwd: PathBuf::from(&config.cwd),
+                output_dir: PathBuf::from(exec_root)
+                    .join("shell-input")
+                    .join(identity.session_id()),
                 tree,
                 lifecycle,
                 identity,
                 generation: ctx.cancellation_token(),
                 runs: TaskTracker::new(),
+                launch: tokio::sync::Mutex::new(()),
                 registry: Mutex::default(),
             });
             let owner = shell.clone();
             ctx.effect(move || async move {
                 {
+                    let _launch = owner.launch.lock().await;
                     let _registry = owner.registry.lock().unwrap();
                     owner.runs.close();
                 }

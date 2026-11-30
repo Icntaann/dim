@@ -9,10 +9,12 @@
 use dim_agent_capabilities::execution_settings::{
     ExecutionSettings, ExecutionSettingsError, ExecutionSettingsHost,
 };
+use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{
     HostError, ModalityModelsReply, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
     SelectableModelsHost, SelectableModelsReply,
 };
+use dim_agent_capabilities::host_platform::ExecShellSettingsHost;
 use dim_agent_capabilities::prompt_suggestion::{
     PromptSuggestionSettings, PromptSuggestionSettingsError, PromptSuggestionSettingsHost,
 };
@@ -22,7 +24,7 @@ use dim_agent_capabilities::toolchain::{
 use dim_agent_types::{ModalityModelSnapshot, ModelId, ModelSelection};
 use futures_util::FutureExt;
 use rutis::Ctx;
-use rutis::host::CtxHost;
+use rutis::host::{CtxHost, FiberState, Key};
 use rutis_bridge::session::{Error, HostDispatch, Value as RpcValue, host_key};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -49,6 +51,43 @@ async fn wire<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
     let reply = call(&face(root, name), method, json!({}))
         .await
         .unwrap_or_else(|error| panic!("{name}.{method}: {error}"));
+    serde_json::from_value(reply).unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
+}
+
+/// What the face `name` answers `method` to `args`.
+async fn call_args(
+    port: &Arc<dyn HostDispatch>,
+    method: &str,
+    args: Vec<RpcValue>,
+) -> Result<Value, Error> {
+    match port.invoke(method, RpcValue::List(args))? {
+        RpcValue::Reference(reply) if reply.is_future() => Ok(reply.wait_async().await?.json()?),
+        value => Ok(value.json()?),
+    }
+}
+
+/// A cancellation callback that never resolves: the call is not cancelled.
+fn never_callback() -> RpcValue {
+    let pending = RpcValue::future(std::future::pending::<Result<RpcValue, Error>>());
+    RpcValue::callback(move |_| Ok(pending.clone()))
+}
+
+/// What an operation of the face `name` answers to the empty request.
+async fn wire_without_request<T: DeserializeOwned>(root: &Ctx, name: &str, method: &str) -> T {
+    let reply = match face(root, name)
+        .invoke(method, serde_json::json!([{}]).into())
+        .unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
+    {
+        RpcValue::Reference(reply) if reply.is_future() => reply
+            .wait_async()
+            .await
+            .unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
+            .json()
+            .unwrap_or_else(|error| panic!("{name}.{method}: {error}")),
+        value => value
+            .json()
+            .unwrap_or_else(|error| panic!("{name}.{method}: {error}")),
+    };
     serde_json::from_value(reply).unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
 }
 
@@ -100,8 +139,12 @@ async fn the_installed_runtimes_answer_the_same_through_the_binding_and_the_face
     dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(installed))
         .unwrap();
     let binding = root.get::<ToolchainSourceHost>().unwrap();
-    let listed = wire::<ToolchainSourceReply>(&root, "toolchainSourceHost", "list").await;
-    assert_eq!(binding.list().unwrap(), listed);
+    let listed =
+        wire_without_request::<ToolchainSourceReply>(&root, "toolchainSourceHost", "list").await;
+    assert_eq!(
+        binding.list(dim_agent_capabilities::Empty {}).unwrap(),
+        listed
+    );
     assert_eq!(
         listed,
         ToolchainSourceReply {
@@ -137,7 +180,11 @@ async fn a_runtime_whose_path_cannot_cross_is_left_out_and_the_others_still_list
     ];
     dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(installed))
         .unwrap();
-    let listed = root.get::<ToolchainSourceHost>().unwrap().list().unwrap();
+    let listed = root
+        .get::<ToolchainSourceHost>()
+        .unwrap()
+        .list(dim_agent_capabilities::Empty {})
+        .unwrap();
     assert_eq!(
         listed.toolchains,
         [ToolchainView {
@@ -607,4 +654,111 @@ async fn abandoning_each_prompt_override_face_cancels_its_owner_read() {
             .await
             .expect("dropping the wire wait cancels the owner read");
     }
+}
+
+#[tokio::test]
+async fn the_exec_shell_preference_answers_through_the_face() {
+    let dir = std::env::temp_dir().join(format!("dim-exec-shell-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    let plugin = root.plugin(FileStoragePlugin::new(vec![dir.clone()]));
+    let mut status = plugin.watch();
+    while status.borrow().state != FiberState::Active {
+        assert_ne!(
+            status.borrow().state,
+            FiberState::Failed,
+            "{:?}",
+            *status.borrow()
+        );
+        status.changed().await.unwrap();
+    }
+    let storage = root.get::<FileStorage>().unwrap();
+    let host = ExecShellSettingsHost::new(
+        Some((storage, 0, "exec-shell.json".into())),
+        std::env::vars_os().collect(),
+    );
+    let binding = host.clone();
+    root.provide_at(Key::<ExecShellSettingsHost>::of(), Arc::new(host))
+        .unwrap();
+
+    let methods = face(&root, "execShellSettingsHost")
+        .methods()
+        .expect("a data face");
+    assert_eq!(methods["read"], "async");
+    assert_eq!(methods["update"], "async");
+
+    let never = || -> dim_agent_capabilities::host::CancelledFn {
+        let token = CancellationToken::new();
+        Arc::new(move || {
+            let token = token.clone();
+            Box::pin(async move {
+                token.cancelled().await;
+                Ok(())
+            }) as rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
+        })
+    };
+    let read = binding
+        .read(dim_agent_capabilities::Empty {}, never())
+        .await
+        .unwrap();
+    let wire_read = call_args(
+        &face(&root, "execShellSettingsHost"),
+        "read",
+        vec![serde_json::json!({}).into(), never_callback()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        wire_read,
+        serde_json::to_value(&read).unwrap(),
+        "the binding and the wire answer the same"
+    );
+    assert_eq!(read.revision, "absent");
+    assert!(read.config_error.is_none());
+    let shell = read
+        .shells
+        .first()
+        .expect("a detected shell")
+        .executable_path
+        .clone();
+
+    let updated = binding
+        .update(
+            dim_agent_capabilities::host_platform::UpdateExecShellSettings {
+                expected_revision: "absent".into(),
+                executable_path: Some(shell.clone()),
+            },
+            never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.executable_path.as_deref(), Some(shell.as_str()));
+    assert_ne!(updated.revision, "absent");
+
+    let request = json!({"expectedRevision": "absent", "executablePath": shell});
+    let wire_conflict = call_args(
+        &face(&root, "execShellSettingsHost"),
+        "update",
+        vec![RpcValue::Data(request.clone()), never_callback()],
+    )
+    .await
+    .unwrap_err();
+    let text = format!("{wire_conflict:?}");
+    assert!(text.contains("conflict"), "{text}");
+    let conflict = binding
+        .update(
+            dim_agent_capabilities::host_platform::UpdateExecShellSettings {
+                expected_revision: "absent".into(),
+                executable_path: Some(shell),
+            },
+            never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        conflict,
+        dim_agent_capabilities::host_platform::ExecShellSettingsError::Conflict
+    ));
+    std::fs::remove_dir_all(dir).unwrap();
 }

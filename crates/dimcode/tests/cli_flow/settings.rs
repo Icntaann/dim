@@ -671,6 +671,85 @@ fn settings_set_reports_an_unusable_draft_directory_without_reading_stdin() {
     assert!(!piped, "the failure reads no input");
 }
 
+/// The copy into the draft can fail before the draft is complete — here the
+/// input is a directory, whose every read fails at once. A partial draft is
+/// not the text the user piped, so the error names no file and the draft is
+/// removed; only failures after the draft is complete keep it (#2378).
+#[test]
+fn settings_set_drops_the_partial_draft_a_copy_failure_leaves() {
+    let home = Home::new();
+    let directory = home.0.join("not-text");
+    fs::create_dir(&directory).unwrap();
+    let stdin = Stdio::from(fs::File::open(&directory).unwrap());
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        sources(wire, json!([compaction_listing()]));
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            assert!(
+                !line.contains("\"settings.read\"") && !line.contains("\"settings.update\""),
+                "a failed copy reads and writes nothing: {line}"
+            );
+            line.clear();
+        }
+    });
+    let output = command(&home)
+        .args(["settings", "set", "compaction", "-"])
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("Your text is kept in"),
+        "an incomplete draft is not recovery: {stderr}"
+    );
+    assert!(no_drafts(&home), "the partial draft is removed");
+}
+
+/// A preflight refusal ends before any input is read, so the command exits
+/// even while its standard input stays open: the holder never writes, and
+/// its piped standard input has a write end this process holds open until
+/// the writer is dropped after the command settles, so `read end` blocks
+/// and end of file never arrives. `wait` fails the test unless the child
+/// settles (#2378).
+#[test]
+fn settings_set_refuses_a_malformed_source_with_stdin_still_open() {
+    let home = Home::new();
+    let holder = editor(&home, "pipe-holder.sh", "read end");
+    let mut writer = OwnedChild::spawn(
+        Command::new(&holder)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
+    let stdin = Stdio::from(writer.0.as_mut().unwrap().stdout.take().unwrap());
+    let daemon = home.daemon(|wire| {
+        hello(wire);
+        drains_without_settings(wire);
+    });
+    let child = command(&home)
+        .args(["settings", "set", "Upper", "-"])
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = wait(child);
+    daemon.join().unwrap();
+    drop(writer);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("invalid settings source: Upper"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("Your text is kept in"), "{stderr}");
+    assert!(no_drafts(&home), "no draft is created");
+}
+
 /// Input that is not UTF-8 cannot name a settings document, but the user
 /// still typed it: the raw bytes are in the draft the error names, exactly
 /// as piped (#2235).

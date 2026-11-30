@@ -7,7 +7,7 @@ use super::*;
 use dim_agent_capabilities::file_storage::{FileStorage, testing};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
-use dim_agent_runtime::{SessionIdentity, TimelineTreeControl};
+use dim_agent_runtime::{SessionScope, TimelineTreeControl};
 use dim_app_server::mcp::config::McpSettings;
 use dim_app_server::settings::{SettingsScope, SettingsService};
 use rutis::host::CtxHost;
@@ -148,12 +148,13 @@ impl Loads {
 }
 struct LoadsPart(
     Loads,
-    rutis::host::Key<SessionIdentity>,
+    rutis::host::Key<SessionScope>,
     rutis::host::Key<dyn TimelineTreeControl>,
+    rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
 );
 impl LoadsPart {
     fn new(names: &dim_agent_runtime::Names<'_>, a0: Loads) -> rutis::Result<Self> {
-        Ok(Self(a0, names.key()?, names.key()?))
+        Ok(Self(a0, names.key()?, names.key()?, names.key()?))
     }
 }
 impl rutis::host::DynPlugin for LoadsPart {
@@ -161,7 +162,7 @@ impl rutis::host::DynPlugin for LoadsPart {
         "test.loads"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.1.erase(), self.2.erase()]
+        vec![self.1.erase(), self.2.erase(), self.3.erase()]
     }
     fn apply<'a>(
         &'a self,
@@ -170,19 +171,26 @@ impl rutis::host::DynPlugin for LoadsPart {
         Box::pin(async move {
             let identity = ctx.require_at(&self.1)?;
             let tree = ctx.require_at(&self.2)?;
+            let lifecycle = ctx.require_at(&self.3)?;
             let state = self.0.0.clone();
+            // `restored` says the Session came from storage, not that it is
+            // leaving by idle release: the lifecycle answers that.
+            let restored = identity
+                .describe()
+                .map(|description| description.restored)
+                .unwrap_or(false);
             state.loads.lock().unwrap().push((
-                identity.session_id.clone(),
-                identity.restored,
+                identity.session_id(),
+                restored,
                 Arc::downgrade(&tree),
             ));
             ctx.effect(move || async move {
-                let held = identity.unloading.is_cancelled()
+                let held = lifecycle.unloading()
                     && state
                         .held
                         .lock()
                         .unwrap()
-                        .take_if(|id| *id == identity.session_id)
+                        .take_if(|id| *id == identity.session_id())
                         .is_some();
                 if held {
                     state.entered.notify_one();
@@ -452,7 +460,10 @@ async fn calls_during_an_unload_wait_and_read_the_restored_session() {
         )
         .await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!native.is_finished(), "the call waits for the release");
+    assert!(
+        !native.is_finished(),
+        "the call waits for the release: no reply within 100 ms"
+    );
     loads.release();
     unloaded(session).await;
     let native = native.await.unwrap();

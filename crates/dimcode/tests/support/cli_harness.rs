@@ -149,6 +149,40 @@ pub fn recorded_pid(path: &std::path::Path, what: &str, patience: Duration) -> i
     }
 }
 
+/// The next connection before `deadline`, waiting in `poll` instead of
+/// retrying a nonblocking accept on a fixed interval.
+pub fn accepted(
+    listener: &std::net::TcpListener,
+    deadline: Instant,
+) -> Option<std::net::TcpStream> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        let mut poll = libc::pollfd {
+            fd: listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready =
+            unsafe { libc::poll(&mut poll, 1, remaining.as_millis().max(1) as libc::c_int) };
+        assert!(
+            ready >= 0,
+            "poll for a connection: {}",
+            std::io::Error::last_os_error()
+        );
+        if ready == 0 {
+            return None;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => return Some(stream),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(error) => panic!("accept a connection: {error}"),
+        }
+    }
+}
+
 /// The test ended the CLI itself: the flow stops where it would answer a CLI
 /// that is gone. `Home::kill` sets that expectation before the signal; without
 /// it a closed connection fails the flow, so a CLI that exits on its own still
@@ -998,6 +1032,31 @@ impl Terminal {
             None
         });
     }
+    /// Waits for a completed synchronized frame whose screen no longer shows
+    /// `expected`.
+    pub fn until_gone(&mut self, expected: &str) {
+        let mut size = unsafe { std::mem::zeroed::<libc::winsize>() };
+        let fd = self.master.as_ref().unwrap().as_raw_fd();
+        assert_eq!(unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut size) }, 0);
+        let rows = if size.ws_row == 0 { 24 } else { size.ws_row };
+        let cols = if size.ws_col == 0 { 80 } else { size.ws_col };
+        let mut parser = vt100::Parser::new(rows, cols, 0);
+        parser.process(&self.transcript.as_bytes()[..self.consumed]);
+        let mut parsed = 0;
+        self.wait_for(expected, |tail| {
+            for frame in tail[parsed..].split_inclusive("\x1b[?2026l") {
+                if !frame.ends_with("\x1b[?2026l") {
+                    break;
+                }
+                parser.process(frame.as_bytes());
+                parsed += frame.len();
+                if !parser.screen().contents().contains(expected) {
+                    return Some(parsed);
+                }
+            }
+            None
+        });
+    }
     /// Waits until the text the user reads has shown `expected`. A row an
     /// attribute splits into runs, as a highlighted token is, does not hold
     /// its own text contiguously, so a wait on what the row says reads the
@@ -1074,7 +1133,10 @@ impl Terminal {
         );
     }
     /// Leaves the command bar from a child page: returns through the panel
-    /// pages and its root, clears the command filter and closes the bar.
+    /// pages and its root, clears the command filter and closes the bar. A
+    /// panel close and the following write cannot share one event-loop turn:
+    /// input queued behind the escapes is read in the panel's old mode, so the
+    /// fixed pause stays until a generic close frame exists (#2216).
     pub fn leave_command_bar(&mut self) {
         self.write(b"\x1b[27u\x1b[27u\x1b[27u\x1b[27u");
         thread::sleep(Duration::from_millis(200));

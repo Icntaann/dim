@@ -1378,18 +1378,12 @@ fn app_error(reply: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// Waits until a command has written `name` (through a rename, so whole).
-async fn written(work: &Path, name: &str) -> String {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(text) = std::fs::read_to_string(work.join(name)) {
-                return text.trim().to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{name} was not written"))
+/// The whole `name` a command wrote through a rename, so whole.
+fn read(work: &Path, name: &str) -> String {
+    std::fs::read_to_string(work.join(name))
+        .unwrap_or_else(|error| panic!("{name} was not written: {error}"))
+        .trim()
+        .to_owned()
 }
 
 fn alive(pid: &str) -> bool {
@@ -1399,17 +1393,6 @@ fn alive(pid: &str) -> bool {
         .status()
         .unwrap()
         .success()
-}
-
-/// Waits until no process of `pids` is left.
-async fn gone(pids: &[&str]) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while pids.iter().any(|pid| alive(pid)) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("processes {pids:?} are still running"));
 }
 
 /// A command that records its shell and a background child, then runs until
@@ -1583,10 +1566,8 @@ async fn one_run_per_session_until_it_ends_or_is_stopped() {
     let before = shell.through().await;
     assert_eq!(shell.list().await, json!([]));
     let held = shell.send_run("held", HELD, "record").await;
-    let (pid, child) = (
-        written(&shell.work, "pid").await,
-        written(&shell.work, "child").await,
-    );
+    started(&mut shell.client, held).await;
+    let (pid, child) = (read(&shell.work, "pid"), read(&shell.work, "child"));
     let runs = shell.list().await;
     assert_eq!(runs.as_array().unwrap().len(), 1, "{runs}");
     assert_eq!(runs[0]["runId"], "held");
@@ -1617,7 +1598,6 @@ async fn one_run_per_session_until_it_ends_or_is_stopped() {
     assert_eq!(result["status"], "stopped", "{reply}");
     assert_eq!(result["output"], "started\n");
     assert!(result.get("exitCode").is_none() && result.get("signal").is_none());
-    gone(&[&pid, &child]).await;
     let recorded = shell.recorded(before).await;
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0]["sequence"], result["recorded"]["sequence"]);
@@ -1649,15 +1629,16 @@ async fn closing_the_session_terminates_the_run() {
     let mut shell = Shell::launch().await;
     let sid = shell.sid.clone();
     let held = shell.send_run("held", HELD, "record").await;
-    let (pid, child) = (
-        written(&shell.work, "pid").await,
-        written(&shell.work, "child").await,
-    );
+    started(&mut shell.client, held).await;
+    let (pid, child) = (read(&shell.work, "pid"), read(&shell.work, "child"));
     let mut other = Client::new_version(&shell.server, false, 3).await;
     assert_ok(&other.rpc("session.close", json!({"sessionId": sid})).await);
     let reply = shell.client.response(held).await;
     assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
-    gone(&[&pid, &child]).await;
+    assert!(
+        !alive(&pid) && !alive(&child),
+        "close left the run's tree running: {pid}, {child}"
+    );
     drop(other);
     shell.shutdown().await;
 }
@@ -1697,7 +1678,8 @@ async fn an_rpc_reload_ends_the_wait_but_not_the_run() {
     let mut shell = Shell::launch().await;
     let before = shell.through().await;
     let held = shell.send_run("held", WAITING, "record").await;
-    let pid = written(&shell.work, "pid").await;
+    started(&mut shell.client, held).await;
+    let pid = read(&shell.work, "pid");
     tokio::time::timeout(Duration::from_secs(5), shell.server.restart("Rpc"))
         .await
         .expect("the reload does not wait for the command")
@@ -1715,7 +1697,6 @@ async fn an_rpc_reload_ends_the_wait_but_not_the_run() {
     })
     .await
     .expect("the run ends on its own");
-    gone(&[&pid]).await;
     let recorded = shell.recorded(before).await;
     assert_eq!(recorded.len(), 1);
     let text = recorded[0]["data"]["blocks"][0]["text"].as_str().unwrap();
@@ -1798,7 +1779,7 @@ async fn a_run_is_admitted_again_with_its_spawn() {
     let late = shell.send_run("late", "echo ran > ran", "record").await;
     held.arrived().await;
     let other = shell.send_run("other", WAITING, "private").await;
-    let pid = written(&shell.work, "pid").await;
+    started(&mut shell.client, other).await;
     drop(held);
     assert_eq!(app_error(&shell.client.response(late).await), "shell_busy");
     std::fs::write(shell.work.join("go"), "").unwrap();
@@ -1806,7 +1787,6 @@ async fn a_run_is_admitted_again_with_its_spawn() {
         shell.client.response(other).await["result"]["status"],
         "completed"
     );
-    gone(&[&pid]).await;
 
     let mut held = hold_start(&shell.work);
     let twice = shell.send_run("twice", "echo ran > ran", "record").await;
@@ -1895,7 +1875,13 @@ async fn a_run_recorded_during_a_tool_batch_follows_its_result() {
     .await;
     let sid = shell.sid.clone();
     let before = shell.through().await;
-    let tool = json!({"command": "echo > tool.tmp && mv tool.tmp tool; while [ ! -f go ]; do sleep 0.02; done"});
+    assert_ok(
+        &shell
+            .client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let tool = json!({"command": "while [ ! -f go ]; do sleep 0.02; done"});
     assert_ok(
         &shell
             .client
@@ -1905,7 +1891,13 @@ async fn a_run_recorded_during_a_tool_batch_follows_its_result() {
             )
             .await,
     );
-    written(&shell.work, "tool").await;
+    loop {
+        let notice = shell.client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "step" && event["name"] == "tool-call" {
+            break;
+        }
+    }
     let reply = shell.run("during", "echo hi", "record").await;
     let sequence = reply["result"]["recorded"]["sequence"].clone();
     // Applied while the batch runs. Loop decides each request when it
@@ -1982,7 +1974,8 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     let mut params = shell.run_params("held", WAITING, "record");
     params["branchId"] = json!(child);
     let held = shell.client.send("shell.run", params).await;
-    let pid = written(&shell.work, "pid").await;
+    started(&mut shell.client, held).await;
+    let pid = read(&shell.work, "pid");
     shell.tree().get(&child).unwrap().close().await.unwrap();
     assert!(alive(&pid));
     std::fs::write(shell.work.join("go"), "").unwrap();
@@ -2009,11 +2002,12 @@ async fn reloading_shell_input_alone_ends_its_run() {
     let held = shell
         .send_run(
             "held",
-            "trap '' TERM; echo $$ > pid.tmp && mv pid.tmp pid; while true; do sleep 0.02; done",
+            "trap '' TERM; echo $$ > pid.tmp && mv pid.tmp pid; echo started; while true; do sleep 0.02; done",
             "record",
         )
         .await;
-    let pid = written(&shell.work, "pid").await;
+    started(&mut shell.client, held).await;
+    let pid = read(&shell.work, "pid");
     let restart = tokio::spawn(shell.restart_shell_input());
     let reply = shell.client.response(held).await;
     assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
@@ -2042,13 +2036,13 @@ async fn a_run_outlives_its_caller_and_holds_the_session_until_recorded() {
     let before = shell.through().await;
     let mut leaving = Client::new_version(&shell.server, false, 3).await;
     let params = shell.run_params("held", WAITING, "record");
-    leaving.send("shell.run", params).await;
-    let pid = written(&shell.work, "pid").await;
+    let held = leaving.send("shell.run", params).await;
+    started(&mut leaving, held).await;
+    let pid = read(&shell.work, "pid");
     drop(leaving);
     assert!(!shell.unload().await);
     assert!(alive(&pid));
     std::fs::write(shell.work.join("go"), "").unwrap();
-    gone(&[&pid]).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while shell.recorded(before).await.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2061,6 +2055,16 @@ async fn a_run_outlives_its_caller_and_holds_the_session_until_recorded() {
     assert_eq!(shell.list().await, json!([]));
     assert_eq!(shell.recorded(before).await.len(), 1);
     shell.shutdown().await;
+}
+
+/// Reads progress until the first item of request `id`, which every HELD or
+/// WAITING command prints after recording its pid files.
+async fn started(client: &mut Client, id: u64) -> String {
+    let frame = client.notice("management.progress").await;
+    assert_eq!(frame["params"]["id"], id, "{frame}");
+    let text = frame["params"]["data"]["text"].as_str().unwrap().to_owned();
+    assert!(text.contains("started"), "{frame}");
+    text
 }
 
 /// Reads frames until the reply to `id`, returning the progress data of `id`
@@ -2188,8 +2192,9 @@ async fn the_idle_unload_pass_keeps_a_session_while_a_run_works() {
     let before = shell.through().await;
     let mut leaving = Client::new_version(&shell.server, false, 3).await;
     let params = shell.run_params("held", WAITING, "record");
-    leaving.send("shell.run", params).await;
-    let pid = written(&shell.work, "pid").await;
+    let held = leaving.send("shell.run", params).await;
+    started(&mut leaving, held).await;
+    let pid = read(&shell.work, "pid");
     drop(leaving);
     shell.passes().await;
     shell.passes().await;
@@ -2238,7 +2243,6 @@ async fn the_idle_unload_pass_keeps_a_session_while_a_background_exec_works() {
             )
             .await,
     );
-    written(&shell.work, "pid").await;
     let started = shell.events(before).await;
     let task = started
         .iter()
@@ -2414,5 +2418,54 @@ async fn node_object_faces_use_session_and_branch_owners_across_the_bridge() {
         .await;
     assert_ok(&ended);
     assert_eq!(ended["result"], stopped["result"]);
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_missing_working_directory_is_reported_as_cwd_not_found() {
+    let missing = std::env::temp_dir().join(format!("dim-missing-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&missing).unwrap();
+    let mut shell = Shell::launch_with(json!({"cwd": missing})).await;
+    std::fs::remove_dir_all(&missing).unwrap();
+    let reply = shell.run("missing", "true", "private").await;
+    assert_eq!(app_error(&reply), "shell_unavailable", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cwd_not_found: "),
+        "{reply}"
+    );
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_run_settles_its_host_task_and_removes_its_log() {
+    let mut shell = Shell::launch().await;
+    let reply = shell.run("settle", "printf done", "private").await;
+    assert_eq!(reply["result"]["status"], "completed", "{reply}");
+    assert_eq!(shell.list().await, json!([]));
+    let directory = shell
+        .home
+        .join("rust/.dim/exec/shell-input")
+        .join(&shell.sid);
+    assert!(!directory.exists(), "the run's log directory is removed");
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn reloading_shell_input_before_the_spawn_starts_nothing() {
+    let mut shell = Shell::launch().await;
+    let mut held = hold_start(&shell.work);
+    let call = shell
+        .send_run("reload-early", "echo ran > ran", "record")
+        .await;
+    held.arrived().await;
+    shell.restart_shell_input().await.unwrap();
+    let reply = shell.client.response(call).await;
+    assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
+    drop(held);
+    assert_eq!(shell.list().await, json!([]));
+    assert!(!shell.work.join("ran").exists());
     shell.shutdown().await;
 }

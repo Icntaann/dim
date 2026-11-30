@@ -1272,7 +1272,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
         reply,
         json!({
             "execution": server.service::<ExecutionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
-            "toolchains": server.service::<ToolchainSourceHost>().unwrap().list().unwrap(),
+            "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
             "suggestions": server.service::<PromptSuggestionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
             "models": models.selectable_models(cancel.clone()).await.unwrap(),
             "modalities": models.selectable_for_modality(cancel).await.unwrap()

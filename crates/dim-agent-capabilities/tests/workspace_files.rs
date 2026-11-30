@@ -1068,6 +1068,18 @@ fn definitions_match_the_ts_tool_contracts() {
             .all(|definition| FileTools::handles(&definition.name))
     );
     assert!(!FileTools::handles("exec"));
+    for name in ["glob", "grep"] {
+        let definition = definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .unwrap();
+        let limit =
+            serde_json::to_value(&definition.input_schema.properties.as_ref().unwrap()["limit"])
+                .unwrap();
+        assert_eq!(limit["type"], "integer", "{name}: {limit}");
+        assert!(limit.get("minimum").is_none(), "{name}: {limit}");
+        assert!(limit.get("maximum").is_none(), "{name}: {limit}");
+    }
     assert_eq!(
         definitions[0].description,
         "Read a file from the filesystem. Text comes back with line numbers; use offset and limit for large files. A PNG, JPEG, WebP or GIF image comes back with one line giving its path and pixel size, and as an image itself when the model accepts images in that format; otherwise it comes back as an img: reference or an omission placeholder."
@@ -1949,6 +1961,27 @@ async fn glob_matches_the_ripgrep_runner() {
         "Matched at least 2 files. Showing 2 files. More files may remain; narrow path or pattern and retry.\n\n"
     ));
 
+    let at_limit = workspace
+        .call(&reads, "glob", json!({ "pattern": "*.ts", "limit": 3 }))
+        .await;
+    assert_eq!(structured(&at_limit)["truncated"], true);
+    assert!(ok(&at_limit).starts_with(
+        "Matched at least 3 files. Showing 3 files. More files may remain; narrow path or pattern and retry.\n\n"
+    ));
+
+    let clamped = workspace
+        .call(&reads, "glob", json!({ "pattern": "*.ts", "limit": 500 }))
+        .await;
+    assert_eq!(structured(&clamped)["truncated"], false);
+    assert!(ok(&clamped).starts_with(
+        "Requested limit 500 is outside 1 to 100; using 100.\n\nMatched 8 files. Showing 8 files. Not truncated.\n\n"
+    ));
+    let fractional = workspace
+        .call(&reads, "glob", json!({ "pattern": "*.ts", "limit": 1.5 }))
+        .await;
+    assert_eq!(code(&fractional), "invalid_input");
+    assert_eq!(text(&fractional), "limit must be an integer");
+
     let file = workspace
         .call(
             &reads,
@@ -2105,6 +2138,30 @@ async fn grep_matches_the_ripgrep_runner() {
     );
     assert_eq!(structured(&context)["matches"][0]["column"], 5);
 
+    let at_limit = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "target", "path": "ctx", "limit": 2 }),
+        )
+        .await;
+    assert_eq!(structured(&at_limit)["truncated"], true);
+    assert!(ok(&at_limit).starts_with(
+        "Matched at least 2 records in 1 shown files. More matches may remain; narrow path or include and retry.\n\n"
+    ));
+
+    let clamped = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "target", "path": "ctx", "limit": 400 }),
+        )
+        .await;
+    assert_eq!(structured(&clamped)["truncated"], false);
+    assert!(ok(&clamped).starts_with(
+        "Requested limit 400 is outside 1 to 100; using 100.\n\nMatched 2 records in 1 shown files. Not truncated.\n\n"
+    ));
+
     let files_mode = workspace
         .call(
             &reads,
@@ -2155,8 +2212,8 @@ async fn grep_matches_the_ripgrep_runner() {
             "ignoreCase is no longer supported",
         ),
         (
-            json!({ "pattern": "x", "limit": 101 }),
-            "limit must be an integer from 1 to 100",
+            json!({ "pattern": "x", "limit": 1.5 }),
+            "limit must be an integer",
         ),
         (
             json!({ "pattern": "x", "-A": 11 }),
@@ -3680,7 +3737,8 @@ mod toolhost {
         defaults,
         execution_settings::ExecutionSettingsHost,
         host_platform::{
-            ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
+            ShellStatus, testing,
         },
         workspace_tools::{self, FileToolBoundary, WorkspaceToolsConfig},
     };
@@ -3695,15 +3753,16 @@ mod toolhost {
         std::fs::create_dir_all(root.join("home")).unwrap();
         let root = root.canonicalize().unwrap();
         let workspace = root.join("workspace");
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
             executable_path: "/bin/sh".into(),
             edition: ShellEdition::Sh,
             source: ShellSource::Fallback,
             output_encoding: OutputEncoding::Utf8,
         }))
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(Default::default()));
-        platform.home = workspace.clone();
+        .unwrap();
+        facts.home = workspace.clone();
+        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
         defaults::mock_model_hosts(&mut builder);
         defaults::install(&mut builder);

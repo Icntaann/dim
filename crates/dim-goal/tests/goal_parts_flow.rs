@@ -8,6 +8,10 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_types::{BranchSource, EventKind, InputMode, ToolContent, ToolResult};
 use serde_json::json;
 use support::parts::*;
+
+/// The quiet window a negative gate-arrival assertion samples. The producing
+/// task has not been proven to have ended, so a late take-up is a false pass.
+const NEGATIVE: std::time::Duration = std::time::Duration::from_millis(750);
 use support::texts;
 
 fn tool_text(result: &ToolResult) -> String {
@@ -1018,8 +1022,7 @@ async fn a_failed_state_record_takes_no_second_decision() {
     );
 
     // The failed decision is not taken again while no fact moves the fold.
-    let retried =
-        tokio::time::timeout(std::time::Duration::from_millis(750), second.arrived()).await;
+    let retried = tokio::time::timeout(NEGATIVE, second.arrived()).await;
     assert!(
         retried.is_err(),
         "a failed state record takes no second decision: it answered {:?}",
@@ -1124,7 +1127,7 @@ async fn a_failed_state_record_takes_up_no_interrupt_it_deferred() {
         released_at, conclusion,
         "the writer that failed holds its answer after it released the settlement"
     );
-    let taken = tokio::time::timeout(std::time::Duration::from_millis(750), again.arrived()).await;
+    let taken = tokio::time::timeout(NEGATIVE, again.arrived()).await;
     assert!(
         taken.is_err(),
         "a failed record takes up the interrupt it deferred, yet it answered {:?}",
@@ -1225,9 +1228,7 @@ async fn a_failed_change_takes_up_no_interrupt_it_deferred() {
         failure.await.expect("the writer refuses the pause");
         // The bound only keeps the case from waiting forever: reaching the hold
         // is what the writer that failed must not do.
-        tokio::time::timeout(std::time::Duration::from_millis(750), again.arrived())
-            .await
-            .ok()
+        tokio::time::timeout(NEGATIVE, again.arrived()).await.ok()
     });
     assert!(
         pause.is_err(),
@@ -1336,9 +1337,7 @@ async fn a_queued_record_takes_up_no_interrupt_a_failed_change_deferred() {
         // keeps the case from waiting forever: reaching the hold is what it must
         // not do.
         writer.release();
-        tokio::time::timeout(std::time::Duration::from_millis(750), again.arrived())
-            .await
-            .ok()
+        tokio::time::timeout(NEGATIVE, again.arrived()).await.ok()
     });
     assert!(
         pause.is_err(),
@@ -1597,14 +1596,6 @@ async fn an_appended_note_before_the_pause_record_returns_the_turn_end_to_its_co
     );
     writer.release();
 
-    let recorded = tokio::time::timeout(std::time::Duration::from_millis(750), pause.arrived())
-        .await
-        .is_ok();
-    assert!(
-        !recorded,
-        "the Append at {} takes the limit pause back, but the record at {} reached its append",
-        note.sequence, end.sequence
-    );
     let continuation = env
         .wait_for(
             "main",
@@ -1614,6 +1605,12 @@ async fn an_appended_note_before_the_pause_record_returns_the_turn_end_to_its_co
             ),
         )
         .await;
+    assert!(
+        pause.taken().is_none(),
+        "the Append at {} takes the limit pause back, but the record at {} reached its append",
+        note.sequence,
+        end.sequence
+    );
     assert_eq!(
         continuation.text,
         texts::continuation("main", 1, Some(1), 0, end.sequence),
@@ -1692,6 +1689,12 @@ async fn an_appended_note_returns_the_turn_end_to_its_continuation() {
             ),
         )
         .await;
+    assert!(
+        pause.taken().is_none(),
+        "the Append at {} takes the limit pause back, but the record at {} reached its append",
+        note.sequence,
+        end.sequence
+    );
     assert_eq!(
         continuation.text,
         texts::continuation("main", 1, Some(1), 0, end.sequence),

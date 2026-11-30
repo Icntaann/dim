@@ -759,6 +759,7 @@ async fn run_connection(
                                             features.push("session.model.preview");
                                         }
                                         if local && hub.config().product_home.is_some() {
+                                            features.push("account.plan.expiration");
                                             features.push("session.create.modelFromSession");
                                             features
                                                 .push("session.model.update.requireExpiredRoute");

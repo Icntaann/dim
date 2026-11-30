@@ -264,19 +264,57 @@ fn kept(error: crate::Error, draft: &editor::Draft) -> crate::Error {
     format!("{error} Your text is kept in {}.", draft.path().display()).into()
 }
 
+/// The error of a failed staging whose draft is dropped: the staging error
+/// unchanged when the removal clears the draft. When the removal is refused
+/// or the draft outlives it, the error keeps the partial file and says what
+/// it is — not a recovery copy of the input — and carries a refused removal's
+/// own error.
+fn drop_error(
+    error: crate::Error,
+    removal: std::io::Result<()>,
+    draft: &editor::Draft,
+) -> crate::Error {
+    let remains = !matches!(
+        std::fs::symlink_metadata(draft.path()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    );
+    if !remains {
+        return error;
+    }
+    let path = draft.path().display();
+    format!(
+        "{error} A partially written file is still in {path}; it is not a recovery copy.{}",
+        removal
+            .err()
+            .map(|refused| format!(" The removal failed: {refused}"))
+            .unwrap_or_default(),
+    )
+    .into()
+}
+
 /// Standard input, staged before it is consumed. The draft is already open
 /// when the first byte is read, its file keeps the bytes exactly as piped,
 /// and decoding happens only once every byte is safe: any refusal after this
 /// point names the draft, and a refusal before any byte was staged — the
-/// preflight or the draft itself — leaves the input unread.
+/// preflight or the draft itself — leaves the input unread. A draft that
+/// never became the whole input is not the text the user piped, so a failure
+/// opening it or copying into it drops it instead of reporting it as the
+/// copy the error keeps, and a draft the drop cannot remove is reported as
+/// what it is: a partially written file, not a recovery copy.
 fn stdin_text(draft: &editor::Draft) -> Result<String> {
-    (|| -> Result<String> {
+    let staged = (|| -> Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .open(draft.path())
             .map_err(|error| format!("{}: {error}", draft.path().display()))?;
         std::io::copy(&mut std::io::stdin().lock(), &mut file)?;
-        drop(file);
+        Ok(())
+    })();
+    if let Err(error) = staged {
+        let removal = std::fs::remove_file(draft.path());
+        return Err(drop_error(error, removal, draft));
+    }
+    (|| -> Result<String> {
         let bytes = std::fs::read(draft.path())
             .map_err(|error| format!("{}: {error}", draft.path().display()))?;
         String::from_utf8(bytes).map_err(|error| error.to_string().into())
@@ -387,4 +425,75 @@ async fn reset(client: &mut Client, options: &Options, source: &str) -> Result<i
         .await?;
     println!("{source}: reset to defaults");
     Ok(0)
+}
+
+#[cfg(test)]
+mod drop_error_tests {
+    use super::*;
+
+    fn staging_error() -> crate::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "the copy broke").into()
+    }
+
+    fn refusal(error: crate::Error) -> String {
+        format!("{error}")
+    }
+
+    /// A staging failure drops its draft: the error the removal outcome
+    /// leaves is the staging error alone when no draft remains, and a
+    /// refusal otherwise, naming the partial file as what it is — never the
+    /// recovery copy `kept` reports (#2378).
+    #[test]
+    fn drop_error_keeps_the_staging_error_and_reports_a_draft_the_drop_leaves() {
+        let home = tempfile::tempdir().unwrap();
+
+        // The removal clears the draft: the staging error is unchanged.
+        let draft = editor::Draft::open_text(home.path(), "stdin", "json", "").unwrap();
+        let removal = std::fs::remove_file(draft.path());
+        let error = drop_error(staging_error(), removal, &draft);
+        assert_eq!(format!("{error}"), "the copy broke");
+
+        // The removal is refused: the refusal names the partial file, says it
+        // is not a recovery copy, and carries the removal's own error.
+        let draft = editor::Draft::open_text(home.path(), "stdin", "json", "").unwrap();
+        let path = draft.path().to_owned();
+        let refused = Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the filesystem refuses the removal",
+        ));
+        let error = refusal(drop_error(staging_error(), refused, &draft));
+        assert!(error.contains("the copy broke"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "A partially written file is still in {}",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert!(error.contains("it is not a recovery copy"), "{error}");
+        assert!(
+            error.contains("The removal failed: the filesystem refuses the removal"),
+            "{error}"
+        );
+        assert!(!error.contains("Your text is kept in"), "{error}");
+        std::fs::remove_file(&path).unwrap();
+
+        // The removal reports success but the draft is still there: the same
+        // refusal, with no removal error to carry.
+        let draft = editor::Draft::open_text(home.path(), "stdin", "json", "").unwrap();
+        let path = draft.path().to_owned();
+        let error = refusal(drop_error(staging_error(), Ok(()), &draft));
+        assert!(error.contains("the copy broke"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "A partially written file is still in {}",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert!(error.contains("it is not a recovery copy"), "{error}");
+        assert!(!error.contains("The removal failed:"), "{error}");
+        assert!(!error.contains("Your text is kept in"), "{error}");
+        std::fs::remove_file(&path).unwrap();
+    }
 }

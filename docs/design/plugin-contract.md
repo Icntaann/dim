@@ -59,8 +59,8 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | --- | --- | --- | --- |
 | Process (root) | Host start | Host shutdown | — (process parts provide their own) |
 | Agent (`agent`) | Agents creates an Agent | Agent close, host shutdown | Host-internal |
-| Session (`session`) | An Agent creates or restores a Session | Session close, idle unload | `sessionIdentity`, `sessionLifecycle`, `treeCommands` |
-| Branch (`branch`) | TimelineTree creates a branch | The branch ends, or its Session closes | `timeline`, `dispatcher`, `branchLifecycle`, `timelineIdentity` |
+| Session (`session`) | An Agent creates or restores a Session | Session close, idle unload | `sessionScope`, `sessionLifecycle`, `treeCommands` |
+| Branch (`branch`) | TimelineTree creates a branch | The branch ends, or its Session closes | `timeline`, `dispatcher`, `branchLifecycle`, `timelineContext` |
 
 Visibility follows the tree, as in [principles §2](../architecture/rust-agent/principles.md):
 
@@ -111,14 +111,11 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 | `eventHub` | process | EventHub | designed, not implemented | A producer declares a source and publishes an event; EventHub delivers it to the Sessions subscribed, through Agents' `sessions` ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers:<kind>` | process | the member provider | designed, not implemented | [ExternalAgent](plugins/ExternalAgent.md); registers with Collaboration when built (rutis usage R6) |
 | `treeCommands` | `session` | TimelineTree | yes | `input` by branch id, `create`, `list`, `info` |
-| `sessionIdentity` | `session` | SessionScope | yes | `get()`: `{sessionId, restored}` |
-| `sessionLifecycle` | `session` | SessionScope | yes | `activated`, `closing`, `hold`, `release`: a hold is an id the calling row owns, ended by `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
-| `sessionConfig` | `session` | SessionScope | yes | `get()`: the creation-time configuration, the snapshot a tool call carries |
-| `agentConfig` | `session` | SessionScope | yes | `get()`: the Agent's identity and default model |
+| `sessionScope` | `session` | SessionScope | yes | `describe()`: `{sessionId, restored, config, agent}` - the Session's identity, whether it was restored, the configuration it was created with and the Agent that owns it; `lineCall` resolves one of its own lines |
+| `sessionLifecycle` | `session` | SessionScope | yes | `activated`, `closing`, `unloading`, `hold`, `release`: `unloading()` says the Session is leaving by idle release rather than a business close; a hold is an id the calling row owns, ended by `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
 | `timeline` | `branch` | BranchScope | yes, except `before` | `append`, the published sequence and the event query (§5.4); the query reaches other languages with its declaration |
 | `dispatcher` | `branch` | BranchScope | yes, `consume`, `listen` and reads; their Rust forms are the same `consume` and `subscribe`, which is Rust-only | Ordered consumption (§5.2) |
-| `branchLifecycle` | `branch` | BranchScope | yes | `activated`, `closing`. Opening receipts are Rust-only: the branch-private `BranchOpening` key is not a service name. |
-| `timelineIdentity` | `branch` | BranchScope | yes | `{sessionId, branchId}` |
+| `branchLifecycle` | `branch` | BranchScope | yes | `activated`, `closing`; the branch's `session_id`/`branch_id` are Rust-only reads. `timelineContext.identity()` is the cross-language read of the same ids. Opening receipts are Rust-only: the branch-private `BranchOpening` key is not a service name. |
 
 Rust host ports and registries get names and scopes in phase 2. Their public contract follows
 [service faces §2](service-faces.md), including opening receipts and state observations.
@@ -356,11 +353,11 @@ design is merged. R4–R7 concern how Dim uses rutis and are in
   The row learns its Session id from the C4 setup rather than from a service.
 - **Existing mechanisms considered:** C4's per-row setup carries the id but not the phases.
   `branchLifecycle` already exists for branch rows.
-- **Needed:** `sessionLifecycle` (`activated`, `closing`, `hold`) and `sessionIdentity`
-  (`{sessionId, restored}`) as catalog services in `session`, with serde shapes, next to the existing
-  `branchLifecycle` and `timelineIdentity` in `branch`. `hold` returns a handle released by a call or
+- **Needed:** `sessionScope` (`describe`) and `sessionLifecycle` (`activated`, `closing`, `unloading`,
+  `hold`) as catalog services in `session`, with serde shapes, next to the existing
+  `branchLifecycle` and `timelineContext` in `branch`. `hold` returns a handle released by a call or
   by the row's unload; in the serde form the handle is a hold id, which `release(id)` ends, and the
-  hold is a cleanup of the calling row. `sessionConfig` exposes the creation-time configuration the C4
+  hold is a cleanup of the calling row. `sessionScope.describe()` exposes the creation-time configuration the C4
   setup carried, so the setup goes. The process scope gets none: process parts follow the host's
   start and shutdown through the rutis lifecycle.
 - **Effect:** none on the Timeline. It exposes the existing phases.

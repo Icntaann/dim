@@ -86,7 +86,7 @@ pub(super) fn validate_overlap(
 }
 
 impl HostPlatform {
-    pub(crate) async fn prepare_isolated_process(
+    pub(super) async fn prepare_isolated_process(
         &self,
         mut spec: ProcessSpec,
         workspaces: &[PathBuf],

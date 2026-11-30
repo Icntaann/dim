@@ -341,9 +341,19 @@ fn run_terminal(
             app.apply(update);
             dirty = true;
         }
+        let switch_blocked = app.switch_would_strand_drafts();
         if let Some(Prompt::Devices(panel)) = &mut app.prompt {
             dirty |= panel.poll();
             if let Some(view) = panel.take_open() {
+                if switch_blocked {
+                    view.host.shutdown();
+                    panel.refuse(
+                        t("An attachment is still being prepared; wait or cancel it before switching computers.")
+                            .to_owned(),
+                    );
+                    dirty = true;
+                    continue;
+                }
                 let old_target = app.target.as_ref().expect("selected target");
                 let previous = (
                     old_target.id.clone(),
@@ -409,7 +419,12 @@ fn run_terminal(
                 let saved = DeviceDraft {
                     line: old.snapshot.as_ref().map(|s| s.focus.clone()),
                     opening: old.line_draft.take(),
-                    composer: old.composer.take_draft(),
+                    // The palette's command input is not the target's draft:
+                    // when it replaced one, that draft is what returns.
+                    composer: old
+                        .palette_stash
+                        .take()
+                        .or_else(|| old.composer.take_draft()),
                     question: old.question_stash.take(),
                 };
                 if saved.composer.is_some() || saved.opening.is_some() || saved.question.is_some() {
@@ -1329,6 +1344,7 @@ struct App {
     tail_groups: Vec<(usize, ToolGroup)>,
     tail_thoughts: Vec<(std::ops::Range<usize>, String)>,
     notices: Vec<String>,
+    expired_dim_plan_url: Option<String>,
     reports: Vec<Block>,
     report_error: Option<crate::report::Captured>,
     report_sequence: u64,
@@ -1880,6 +1896,7 @@ impl App {
             tail_thoughts: Vec::new(),
             home,
             notices: Vec::new(),
+            expired_dim_plan_url: None,
             reports: Vec::new(),
             report_error: None,
             report_sequence: 0,
@@ -2070,6 +2087,12 @@ impl App {
     /// Opens the command palette on the draft it replaces; the draft comes
     /// back when command entry ends ([`Self::handle`]).
     fn open_palette(&mut self) {
+        if self.palette_stash.is_some() && self.composer.has_draft() {
+            self.set_notice(t(
+                "Two drafts are still here; clear one before opening the command palette.",
+            ));
+            return;
+        }
         self.palette_return = None;
         self.pending_menu_return = None;
         if let Some(draft) = self.composer.take_draft() {
@@ -2108,8 +2131,14 @@ impl App {
         )
     }
 
-    /// Puts the command list back as the closed panel found it.
+    /// Puts the command list back as the closed panel found it, unless the
+    /// composer holds a draft the panel restored; that draft wins over the
+    /// query, and the palette stash remains available.
     fn restore_command_menu(&mut self) {
+        if self.composer.has_draft() {
+            self.palette_return = None;
+            return;
+        }
         if let Some((query, selected)) = self.palette_return.take() {
             self.composer.restore_palette(&query, selected);
         }
@@ -2784,6 +2813,14 @@ impl App {
         if let Some(parts) = self.retained_uploads.remove(&key) {
             self.composer.restore_draft(parts);
         }
+    }
+
+    /// A palette-stashed draft plus a composer draft, or a preparation that
+    /// would restore into it, would collide in the single composer the switch
+    /// restores; keep both by refusing the switch until one is settled.
+    fn switch_would_strand_drafts(&self) -> bool {
+        self.palette_stash.is_some()
+            && (self.composer.has_draft() || self.preparing_draft.is_some())
     }
 
     fn retain_preparing_draft(&mut self) {
@@ -3766,6 +3803,9 @@ impl App {
             }
             Update::Notice(text) => {
                 self.notices.push(t(&text).to_owned());
+            }
+            Update::DimSubscriptionExpired(url) => {
+                self.expired_dim_plan_url = url;
             }
             Update::Upgrade(offer) => {
                 self.upgrade = Some(UpgradeDialog::new(offer));
@@ -7185,6 +7225,23 @@ impl App {
         }
 
         let mut live = tail;
+        if self.session_id.is_empty()
+            && self.prompt.is_none()
+            && let Some(url) = &self.expired_dim_plan_url
+        {
+            live.extend(gutter_text(
+                STATUS_MARK,
+                t("Your Dim plan has expired; Dim-hosted models are unavailable"),
+                width,
+                &self.palette.warning,
+            ));
+            live.extend(gutter_text(
+                STATUS_MARK,
+                &tf("Renew your Dim plan: {url}", &[("url", url)]),
+                width,
+                &self.palette.muted,
+            ));
+        }
         if let Some(running) = self.shell.as_ref().filter(|_| self.prompt.is_none()) {
             let (output, total) = running.tail(SHELL_PREVIEW_LINES);
             let status = if self.failure.is_some() {
@@ -22660,6 +22717,65 @@ mod tests {
             }],
         }));
         assert_eq!(app.composer.text(), "second");
+    }
+
+    #[test]
+    fn a_preparing_draft_and_a_palette_draft_block_a_switch() {
+        let (mut app, _sent, _home) = session_with_queue(false, &[]);
+        app.session_id = "s1".into();
+        app.composer.set_draft("second draft");
+        app.palette_stash = app.composer.take_draft();
+        assert!(!app.switch_would_strand_drafts());
+        app.preparing_draft = Some(PreparingDraft {
+            original: vec![DraftPart::Text("first draft".into())],
+            line: app.target_line(),
+            session: Origin::Session(app.session_id.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        });
+        assert!(app.switch_would_strand_drafts());
+        let session = app.session_id.clone();
+        let line = app.target_line();
+        let parts = vec![DraftPart::Text("first draft".into())];
+        app.preparing_draft.as_mut().unwrap().cancel.cancel();
+        app.apply(Update::RemoteDraftPrepared {
+            session,
+            line,
+            mode: SubmitMode::Queue,
+            parts: parts.clone(),
+            error: None,
+        });
+        assert!(app.preparing_draft.is_none());
+        assert!(
+            app.composer.text().contains("first draft"),
+            "composer after settle: {:?}, retained: {:?}, notices: {:?}",
+            app.composer.text(),
+            app.retained_uploads.len(),
+            app.notices
+        );
+        assert!(app.palette_stash.is_some());
+        assert!(app.switch_would_strand_drafts());
+    }
+
+    #[test]
+    fn dismissing_a_picker_keeps_a_restored_draft() {
+        let (mut app, _sent, _home) = session_with_queue(false, &[]);
+        app.session_id = "s1".into();
+        app.composer.set_draft("second draft");
+        app.palette_stash = app.composer.take_draft();
+        app.composer.set_draft("first draft");
+        app.palette_return = Some(("devices".into(), 0));
+        app.restore_command_menu();
+        assert_eq!(app.composer.text(), "first draft");
+        assert!(app.palette_stash.is_some());
+        assert!(app.palette_return.is_none());
+        app.open_palette();
+        assert_eq!(app.composer.text(), "first draft");
+        assert!(app.palette_stash.is_some());
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("Two drafts"))
+        );
     }
 
     #[test]

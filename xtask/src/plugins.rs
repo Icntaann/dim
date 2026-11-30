@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
         SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
         StoredSessionFile,
     },
-    host_platform::{HostPlatform, ShellStatus},
+    host_platform::{HostFacts, HostPlatform, ShellStatus},
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
     skill_settings::SkillSettingsHost,
@@ -55,15 +55,16 @@ impl DynPlugin for GraphPlatform {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let execution = ctx.require_at(&self.execution)?;
-            let mut platform = HostPlatform::current(ShellStatus::Unavailable {
+            let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
                 code: "GRAPH_ONLY",
                 reason: "Graph generation does not execute commands".into(),
             })
-            .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?
-            .with_execution_settings((*execution).clone());
-            let toolchain = ctx.require_at(&self.toolchain)?;
-            platform = platform.with_toolchain_source((*toolchain).clone());
-            platform.home = self.home.clone();
+            .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
+            facts.execution = Some((*execution).clone());
+            facts.toolchain = Some((*ctx.require_at(&self.toolchain)?).clone());
+            facts.home = self.home.clone();
+            let platform = HostPlatform::from_facts(facts)
+                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
             ctx.provide_as::<HostPlatform>(Arc::new(platform))?;
             Ok(Effect::Done)
         })

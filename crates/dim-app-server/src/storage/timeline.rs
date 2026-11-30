@@ -3854,10 +3854,11 @@ impl SqliteTimelineStore {
     /// `main` through `at` with the content rows its events reference and the
     /// snapshots anchored on them, a directory without events for every branch
     /// `main` created by then, and an owner row for every Session file and
-    /// every output path the source owns (ADR 013 D4). Rows are copied as
-    /// stored, except grants: a fork is a new Session and does not inherit
-    /// them. A source whose delete committed first is `Closed`. The runtime
-    /// validates the copy when it builds the fork.
+    /// every output path the source owns (ADR 013 D4). Opening the fork ends the
+    /// copied lines that were still open at the cut. Rows are copied as stored,
+    /// except grants: a fork is a new Session and does not inherit them. A source
+    /// whose delete committed first is `Closed`. The runtime validates the copy
+    /// when it builds the fork.
     ///
     /// The events at or before `at` never change, so their references and the
     /// content closure are read in bounded holds on read connections first.
@@ -4137,6 +4138,26 @@ fn copy_fork_rows(
         // back, so the copy writes nothing.
         if reject_conflicting_id(tx, root, fork)? {
             return Ok(((), true));
+        }
+        // A source that lost its root row has nothing to fork. Failing here,
+        // before this chunk commits, leaves no fork behind: a retained source is
+        // a storage error, and a deleted one is `Closed`.
+        let (stored, rooted): (bool, bool) = tx
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1), \
+                 EXISTS(SELECT 1 FROM timeline_branches WHERE session_id=?1 AND branch_id=?2)",
+            )
+            .map_err(error)?
+            .query_row(params![source, ROOT_BRANCH_ID], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(error)?;
+        if !rooted {
+            return Err(if stored {
+                error("fork source has no root branch")
+            } else {
+                AgentError::Closed(source.to_owned())
+            });
         }
         branches = tx
             .prepare("SELECT branch_id, info FROM timeline_branches WHERE session_id=?1")

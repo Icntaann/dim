@@ -7,7 +7,7 @@ use crate::{
     skills_management::skills_error,
 };
 use dim_agent_capabilities::{
-    host::{ModelPortError, ModelSelectionRequest},
+    host::{HostError, HostErrorKind, ModelPortError, ModelSelectionRequest},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
     skills::SkillsBranch,
@@ -797,6 +797,7 @@ impl Connection {
                     | Call::WorkspaceSummaries(_)
                     | Call::SessionMethods(_)
                     | Call::ModelPreview(_)
+                    | Call::AccountExpiration(_)
                     | Call::Delete(_)
                     | Call::Fork(_)
                     | Call::BranchEnd(_)
@@ -880,6 +881,13 @@ impl Connection {
                     ));
                 }
                 (None, None)
+            }
+            Call::AccountExpiration(_) if self.entry != Entry::Local => {
+                return Err(RpcError::app(
+                    -32000,
+                    "local_transport_required",
+                    "Account expiration requires a protected local connection",
+                ));
             }
             Call::BranchEnd(p) => {
                 if p.branch_id.is_empty() {
@@ -1203,6 +1211,30 @@ impl Connection {
             }
             Call::Create(params) => self.create(rpc, *params).await,
             Call::ModelPreview(params) => rpc.preview_model(params).await,
+            Call::AccountExpiration(params) => {
+                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let remaining = Duration::from_millis(params.deadline_unix_ms)
+                    .saturating_sub(now)
+                    .min(Duration::from_secs(5));
+                let provider = rpc.ctx.get::<crate::provider::ProviderService>();
+                let expiration = if let Some(provider) = provider
+                    && !remaining.is_zero()
+                {
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    let lookup =
+                        provider.expired_subscription(params.provider_id, deadline, &rpc.unloading);
+                    tokio::select! {
+                        biased;
+                        _ = self.closed.cancelled() => None,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                        result = lookup => result,
+                    }
+                } else {
+                    None
+                };
+                Ok(Reply::AccountExpiration(AccountExpiration { expiration }))
+            }
             Call::CatalogCancel(params) => {
                 if let Some(Some(cancel)) = self
                     .ids
@@ -1670,11 +1702,23 @@ impl Connection {
                 ) {
                     continue;
                 }
+                let updated_at = match rpc.index.catalog_updated_at(session.id()).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = session.id(),
+                            %error,
+                            "Session activity was not read for the active list"
+                        );
+                        None
+                    }
+                };
                 active.push(ActiveSession {
                     session_id: record.session_id,
                     cwd: record.cwd,
                     title: record.title.and_then(|row| row.title),
                     running,
+                    updated_at,
                 });
             }
         }
@@ -2334,6 +2378,23 @@ pub(crate) fn provider_error(error: dim_agent_capabilities::host::HostError) -> 
     RpcError::app(-32000, kind, error.to_string())
 }
 
+fn model_selection_error(error: HostError, default_preview: bool) -> RpcError {
+    let exhausted = default_preview
+        && matches!(
+            error,
+            HostError::Failed {
+                kind: HostErrorKind::NoAvailableModel,
+                ..
+            }
+        );
+    let mut error = provider_error(error);
+    if exhausted && let Some(data) = &mut error.data {
+        data.details
+            .insert("defaultCandidatesExhausted".into(), true.into());
+    }
+    error
+}
+
 /// A model port's failure as the client reads it: only a cancelled call is
 /// told apart from a failed one, as the owner's errors were before the port
 /// became data.
@@ -2816,6 +2877,10 @@ impl RpcService {
                     })
                     .unwrap_or_default()
             });
+            let default_preview = scope.is_none()
+                && target.provider.is_none()
+                && target.model_id.is_none()
+                && startup.connection.is_none();
             let admission = provider
                 .startup_configuration(
                     target,
@@ -2827,7 +2892,7 @@ impl RpcService {
                     &self.unloading,
                 )
                 .await
-                .map_err(provider_error)?;
+                .map_err(|error| model_selection_error(error, default_preview))?;
             config.model = admission.model.clone();
             return Ok(Some(admission));
         }
@@ -2887,6 +2952,7 @@ impl RpcService {
                 .ctx
                 .get::<crate::provider::ProviderService>()
                 .ok_or_else(RpcError::reloading)?;
+            let default_preview = scope.is_none() && explicit.is_none();
             return provider
                 .configuration_with_preference_update(
                     explicit,
@@ -2896,7 +2962,7 @@ impl RpcService {
                     &self.unloading,
                 )
                 .await
-                .map_err(provider_error);
+                .map_err(|error| model_selection_error(error, default_preview));
         }
         if !preferences.is_empty() {
             return Err(provider_error(

@@ -4639,6 +4639,9 @@ async fn an_unreadable_shipped_directory_is_not_re_acquired() {
     );
     let (server, _, _) = start(config).await;
     let mut client = Client::new_version(&server, false, 3).await;
+    // The absence is the assertion: startup's re-acquisition attempt, if it ran,
+    // has no committed signal to fence it, so a 300 ms quiet window precedes the
+    // listing.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let list = call(&mut client, "plugin.list", json!({})).await;
     let listed = item(&list, "ocr-fixture");

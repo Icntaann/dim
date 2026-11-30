@@ -504,6 +504,7 @@ async fn an_injected_managed_provider_serves_accounts_and_recovers_credentials()
             account: Some(AccountView {
                 issuer: "https://accounts.example".into(),
                 subject: "fixture".into(),
+                uid: None,
                 email: Some("fixture@example.com".into()),
                 name: Some("Fixture".into()),
                 granted_scopes: vec!["model".into()],
@@ -1103,6 +1104,7 @@ async fn a_managed_model_made_usable_by_its_edit_is_governed_by_its_effective_li
             account: Some(AccountView {
                 issuer: "https://accounts.example".into(),
                 subject: "fixture".into(),
+                uid: None,
                 email: Some("fixture@example.com".into()),
                 name: Some("Fixture".into()),
                 granted_scopes: vec!["model".into()],
@@ -1593,6 +1595,7 @@ async fn a_limits_only_override_does_not_freeze_refreshed_capabilities() {
             account: Some(AccountView {
                 issuer: "https://accounts.example".into(),
                 subject: "fixture".into(),
+                uid: None,
                 email: Some("fixture@example.com".into()),
                 name: Some("Fixture".into()),
                 granted_scopes: vec!["model".into()],
@@ -1734,6 +1737,7 @@ async fn a_stored_empty_modalities_array_is_resolved_on_the_read() {
             account: Some(AccountView {
                 issuer: "https://accounts.example".into(),
                 subject: "fixture".into(),
+                uid: None,
                 email: Some("fixture@example.com".into()),
                 name: Some("Fixture".into()),
                 granted_scopes: vec!["model".into()],
@@ -1826,6 +1830,7 @@ async fn an_explicit_capability_edit_survives_a_same_account_refresh() {
             account: Some(AccountView {
                 issuer: "https://accounts.example".into(),
                 subject: "fixture".into(),
+                uid: None,
                 email: Some("fixture@example.com".into()),
                 name: Some("Fixture".into()),
                 granted_scopes: vec!["model".into()],
@@ -1926,6 +1931,7 @@ async fn override_fixture() -> (RunningServer, Arc<Fixture>, std::path::PathBuf)
             account: Some(AccountView {
                 issuer: "https://accounts.example".into(),
                 subject: "fixture".into(),
+                uid: None,
                 email: Some("fixture@example.com".into()),
                 name: Some("Fixture".into()),
                 granted_scopes: vec!["model".into()],

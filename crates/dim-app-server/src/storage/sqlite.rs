@@ -989,6 +989,12 @@ struct AssemblyNote {
 /// At most one assembly note per this interval, plus the first one at once.
 const ASSEMBLY_REPORT_INTERVAL: Duration = Duration::from_millis(500);
 
+/// The coalescing interval an assembly note observes. Feature `testing` only.
+#[cfg(feature = "testing")]
+pub fn assembly_report_interval() -> Duration {
+    ASSEMBLY_REPORT_INTERVAL
+}
+
 impl AssemblyProgress {
     pub(crate) fn new(database: &Path, handle: tokio::runtime::Handle) -> Self {
         Self {

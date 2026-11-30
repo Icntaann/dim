@@ -60,7 +60,7 @@ pub(super) fn routes<'a>(
         .collect())
 }
 
-fn protocol(driver: &str, model_id: &str) -> Option<ModelProtocol> {
+pub(super) fn protocol(driver: &str, model_id: &str) -> Option<ModelProtocol> {
     if driver == "aihubmix" && model_id.starts_with("anthropic/") {
         return Some(ModelProtocol::OpenaiResponses);
     }

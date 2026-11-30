@@ -5,7 +5,7 @@
 
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
-    host_platform::{HostPlatform, ISOLATION_SUMMARY},
+    host_platform::{HostInfo, HostPlatform, ISOLATION_SUMMARY},
     shell_session::{CallContext, ShellSession},
     timeline_tree::TreeCommands,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
@@ -18,7 +18,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// The `execute` tool definition.
-fn execute_definition(platform: &HostPlatform) -> dim_agent_types::ToolDefinition {
+fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
     let mut env_line = format!(
         "Environment: {}/{}",
         platform.os.node_platform(),
@@ -128,8 +128,12 @@ impl DynPlugin for ShellToolsPlugin {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             let platform = ctx.require_at(&self.platform)?;
+            let host = platform
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
             let tree = ctx.require_at(&self.tree)?;
-            let mut definition = execute_definition(&platform);
+            let mut definition = execute_definition(&host);
             definition.risk = Some("execute_process".into());
             tools.register(
                 ctx,

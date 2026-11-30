@@ -12,7 +12,8 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus,
     },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
@@ -26,6 +27,17 @@ use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+pub const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits for `fact` and fails the flow with `what` when it never holds.
+pub async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FLOW_GUARD, fact)
+        .await
+        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+}
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -95,21 +107,21 @@ pub fn skill_file(name: &str, description: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 }
 
-pub fn platform(home: &Path) -> HostPlatform {
-    let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+pub fn platform(home: &Path) -> HostFacts {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/zsh".into(),
         edition: ShellEdition::Zsh,
         source: ShellSource::Login,
         output_encoding: OutputEncoding::Utf8,
     }))
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.home = home.to_owned();
-    platform.os = Os::Linux;
-    platform.arch = "x64".into();
-    platform.timezone = Some("Asia/Shanghai".into());
-    platform.env.clear();
-    platform
+    .unwrap();
+    facts.home = home.to_owned();
+    facts.os = Os::Linux;
+    facts.arch = "x64".into();
+    facts.timezone = Some("Asia/Shanghai".into());
+    facts.env.clear();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts
 }
 
 pub enum Step {
@@ -374,7 +386,7 @@ impl LifecycleProbe {
 struct LifecycleProbePlugin {
     probe: Arc<LifecycleProbe>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     tree: Key<TreeCommands>,
 }
 impl LifecycleProbePlugin {
@@ -404,7 +416,7 @@ impl DynPlugin for LifecycleProbePlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let probe = self.probe.clone();
-            let id = identity.session_id.clone();
+            let id = identity.session_id();
             probe
                 .lifecycles
                 .lock()
@@ -508,7 +520,7 @@ impl FaultKind {
 struct StartupFaultPlugin {
     fault: Arc<StartupFault>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl StartupFaultPlugin {
     fn new(names: &Names<'_>, fault: Arc<StartupFault>) -> rutis::Result<Self> {
@@ -529,7 +541,7 @@ impl DynPlugin for StartupFaultPlugin {
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let id = ctx.require_at(&self.identity)?.session_id.clone();
+            let id = ctx.require_at(&self.identity)?.session_id();
             *self.fault.session.lock().unwrap() = Some(id);
             *self.fault.lifecycle.lock().unwrap() = Some(lifecycle.clone());
             if self.fault.after_publication {
@@ -688,11 +700,12 @@ impl DynPlugin for EnvironmentPartsPlugin {
 }
 
 pub async fn env(dirs: &Dirs, options: Options) -> Env {
-    let mut host = platform(&dirs.home);
-    host.timezone = Some(options.timezone.into());
+    let mut facts = platform(&dirs.home);
+    facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        host = host.with_execution_settings((*execution).clone());
+        facts.execution = Some((*execution).clone());
     }
+    let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
     let model = Arc::new(ScriptedModel::default());
     let gate = Arc::new(Gate::default());

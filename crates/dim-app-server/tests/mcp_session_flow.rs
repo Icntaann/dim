@@ -6,9 +6,7 @@ use axum::{
     response::{IntoResponse, Response, Sse, sse::Event},
     routing::post,
 };
-use dim_agent_capabilities::host_platform::HostPlatform;
-#[cfg(unix)]
-use dim_agent_capabilities::host_platform::ShellStatus;
+use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus, testing};
 #[cfg(unix)]
 use dim_agent_capabilities::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use dim_agent_capabilities::{
@@ -552,24 +550,37 @@ impl Env {
     }
     /// A Session whose user entry runs the stdio reconnect fixture.
     async fn with_stdio(configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>)) -> Self {
-        Self::with_config(configure, |_, home| {
-            json!({"mcpServers":{"docs":{
-                "command":"node",
-                "args":[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-reconnect.cjs"), "fail-restart"],
-                "cwd":home,
-                "env":{
-                    "MCP_STATE_FILE":home.join("starts"),
-                    "MCP_PID_FILE":home.join("pids")
-                }
-            }}})
-        })
+        let platform = testing::current(ShellStatus::Unavailable {
+            code: "test",
+            reason: "stdio does not need a shell".into(),
+        });
+        Self::with_config_protected(
+            configure,
+            |_, home| {
+                json!({"mcpServers":{"docs":{
+                    "command":"node",
+                    "args":[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-reconnect.cjs"), "fail-restart"],
+                    "cwd":home,
+                    "env":{
+                        "MCP_STATE_FILE":home.join("starts"),
+                        "MCP_PID_FILE":home.join("pids")
+                    }
+                }}})
+            },
+            BTreeSet::new(),
+            Some(platform),
+        )
         .await
     }
     async fn with_config(
         configure: impl FnOnce(&mut AgentBuilder, &Arc<Remote>),
         configuration: impl FnOnce(&str, &Path) -> Value,
     ) -> Self {
-        Self::with_config_protected(configure, configuration, BTreeSet::new(), None).await
+        let platform = testing::current(ShellStatus::Unavailable {
+            code: "test",
+            reason: "MCP stdio does not need a shell".into(),
+        });
+        Self::with_config_protected(configure, configuration, BTreeSet::new(), Some(platform)).await
     }
 
     /// A Session whose stdio entry names a program only the installed
@@ -579,15 +590,16 @@ impl Env {
     async fn with_stdio_toolchain(bin: PathBuf, root: PathBuf) -> Self {
         let fixture =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-minimal.cjs");
-        let platform = HostPlatform::current(ShellStatus::Unavailable {
+        let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
             code: "test",
             reason: "stdio does not need a shell".into(),
         })
-        .unwrap()
-        .with_toolchain_source(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+        .unwrap();
+        facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
             bin,
             root,
         }]));
+        let platform = testing::platform_with(facts);
         Self::with_config_protected(
             |_, _| {},
             move |_, home| {
@@ -4178,5 +4190,23 @@ async fn mcp_session_face_answers_as_the_typed_service() {
     let wire = face_call(&ctx, instance, "mcpSession", "refresh", Vec::new()).await;
     assert_eq!(wire, Value::Null);
 
+    env.close().await;
+}
+
+#[tokio::test]
+async fn a_stdio_entry_with_a_relative_cwd_starts() {
+    let env = Env::with_config(
+        |_, _| {},
+        |_, _| {
+            json!({"mcpServers":{"docs":{
+                "command":"node",
+                "args":[PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp-reconnect.cjs"), "normal"],
+                "cwd":"."
+            }}})
+        },
+    )
+    .await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
     env.close().await;
 }

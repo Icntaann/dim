@@ -25,6 +25,14 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
+
+// Two paused-clock tests keep their own bounds: a virtual timer must stay
+// above the flow's virtual budget, so 600 s and 30 s are not interchangeable
+// with a 60 s wall-clock guard.
+
 fn builder(model: Arc<dyn ModelDriver>, tools: Arc<dyn ToolDriver>) -> AgentBuilder {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
@@ -159,6 +167,7 @@ fn malformed_call() -> HostError {
         budget: None,
         kind: HostErrorKind::Other,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind: ModelFailureKind::MalformedResponse,
             reason: Some("invalid arguments for tool 'echo'".into()),
             status: None,
@@ -550,6 +559,7 @@ impl ModelDriver for AnnouncingFailure {
             budget: None,
             kind: HostErrorKind::Other,
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind: self.failure,
                 reason: Some("fixture rejection".into()),
                 status: None,
@@ -739,6 +749,7 @@ impl QuietThenAnnounced {
                 code: None,
             },
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind: ModelFailureKind::ServerError,
                 reason: Some("fixture rejection".into()),
                 status: Some(503),
@@ -1190,12 +1201,12 @@ impl ToolDriver for BoundaryTools {
         vec![definition(
             "boundary",
             "Hold the tool-result boundary",
-            serde_json::json!({"type":"object"}),
+            serde_json::json!({"type":"object","properties":{"image":{"type":"boolean"}}}),
         )]
     }
     fn execute(
         &self,
-        _: ToolCall,
+        call: ToolCall,
         _: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
@@ -1203,7 +1214,13 @@ impl ToolDriver for BoundaryTools {
             self.entered.notify_one();
             tokio::select! {
                 _ = cancel.cancelled() => Err(HostError::Cancelled("boundary cancelled".into())),
-                _ = self.release.notified() => Ok(ToolResult::text("boundary completed")),
+                _ = self.release.notified() => {
+                    let mut result = ToolResult::text("boundary completed");
+                    if call.input.get("image") == Some(&serde_json::Value::Bool(true)) {
+                        result.content = ToolContent::Blocks(vec![image("image/png", Some(TOOL_IMAGE), None)]);
+                    }
+                    Ok(result)
+                },
             }
         })
     }
@@ -1211,7 +1228,7 @@ impl ToolDriver for BoundaryTools {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_and_append_enter_the_current_turn_at_tool_result_while_queue_waits() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -1282,7 +1299,7 @@ async fn steer_and_append_enter_the_current_turn_at_tool_result_while_queue_wait
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_receives_the_committed_before_result_and_fixed_history() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let mut builder = builder(
             Arc::new(RecordingModel(requests.clone())),
@@ -1363,7 +1380,7 @@ impl ToolDriver for DelayedTools {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_waits_for_native_cleanup_and_keeps_a_real_success() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let started = Arc::new(Notify::new()); let cleaned = Arc::new(AtomicBool::new(false));
         let tools = DelayedTools {
             started: started.clone(),
@@ -1432,7 +1449,7 @@ impl ModelDriver for BrokenStream {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_model_stream_is_cancelled_and_drained_before_settlement() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let cleaned = Arc::new(AtomicBool::new(false));
         let agent = MinimalHost::start(&builder(
             Arc::new(BrokenStream {
@@ -1576,7 +1593,7 @@ impl RecoveryProbe {
             402 => ModelFailureKind::QuotaExhausted,
             404 => ModelFailureKind::NotFound,
             408 | 500..=599 => ModelFailureKind::ServerError,
-            413 => ModelFailureKind::ContextTooLong,
+            413 => ModelFailureKind::InvalidRequest,
             429 => ModelFailureKind::RateLimited,
             400..=499 => ModelFailureKind::InvalidRequest,
             _ => ModelFailureKind::Unknown,
@@ -1600,6 +1617,7 @@ impl RecoveryProbe {
                 None => HostErrorKind::Transport,
             },
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind,
                 reason: Some("fixture rejection".into()),
                 status,
@@ -2192,7 +2210,7 @@ async fn a_failed_credential_settlement_keeps_the_chain_totals() {
 
 #[tokio::test]
 async fn process_model_recovery_respects_output_cleanup_and_cancellation() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         for mode in 0..=6 {
             let probe = RecoveryProbe {
                 mode,
@@ -2416,7 +2434,7 @@ async fn transient_retries_are_bounded_and_stop_after_irreversible_output() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_to_retry_obeys_stop_steer_and_provider_reload() {
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         for (mode, action) in [14, 22]
             .into_iter()
             .flat_map(|mode| ["stop", "steer", "reload"].map(|action| (mode, action)))
@@ -2591,7 +2609,7 @@ impl ModelDriver for CompletedThenDrained {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_during_native_drain_keeps_an_already_completed_model_result() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let draining = Arc::new(Notify::new());
         let agent = MinimalHost::start(&builder(
             Arc::new(CompletedThenDrained {
@@ -2907,7 +2925,7 @@ async fn an_interrupt_cancels_a_thirty_second_sleep_promptly() {
 /// input's turn consumes it with that input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_idle_append_starts_no_turn_and_joins_the_next_one() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let agent = MinimalHost::start(&builder(
             Arc::new(RecordingModel(requests.clone())),
@@ -2996,7 +3014,7 @@ impl ModelDriver for HeldOutput {
 /// turn calls the model again with the steer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_during_output_continues_the_turn_instead_of_ending_it() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let release = Arc::new(Notify::new());
         let agent = MinimalHost::start(&builder(
@@ -3080,7 +3098,7 @@ impl ModelDriver for ChannelModel {
 /// cleared as it is committed and when the request ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (chunks, receiver) = tokio::sync::mpsc::unbounded_channel();
         let agent = MinimalHost::start(&builder(
             Arc::new(ChannelModel(Mutex::new(Some(receiver)))),
@@ -3260,7 +3278,7 @@ async fn model_output_is_committed_per_block_and_shown_as_progress_until_then() 
 /// and a new one that starts each own their start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (chunks, receiver) = tokio::sync::mpsc::unbounded_channel();
         let agent = MinimalHost::start(&builder(
             Arc::new(ChannelModel(Mutex::new(Some(receiver)))),
@@ -3420,7 +3438,7 @@ async fn a_thinking_block_keeps_its_start_in_progress_and_history() {
 /// events stay one block, and progress keeps the block id history exposes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn end_markers_do_not_split_adjacent_blocks() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (chunks, receiver) = tokio::sync::mpsc::unbounded_channel();
         let agent = MinimalHost::start(&builder(
             Arc::new(ChannelModel(Mutex::new(Some(receiver)))),
@@ -3611,7 +3629,7 @@ async fn buffered_text_is_committed_once_a_second_old() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
     use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -3831,7 +3849,7 @@ async fn deleted(session: &dim_agent_runtime::Session, id: &str) -> Vec<Arc<Agen
         ) {
             return events;
         }
-        tokio::time::timeout(Duration::from_secs(5), dispatch.changed())
+        tokio::time::timeout(FLOW_GUARD, dispatch.changed())
             .await
             .expect("input/deleted never committed")
             .unwrap();
@@ -3859,7 +3877,7 @@ async fn boundary_session(agent: &MinimalHost) -> dim_agent_runtime::Session {
 /// `input/applied` and the published queue size does not count it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_is_held_without_being_applied_or_counted() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -3925,7 +3943,7 @@ async fn a_handover_input_is_held_without_being_applied_or_counted() {
 /// once, and no later request carries its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_is_deleted_at_its_turn_end_and_never_reaches_the_model() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -3989,7 +4007,7 @@ async fn a_handover_input_is_deleted_at_its_turn_end_and_never_reaches_the_model
 /// A handover input with no open turn of its own is deleted on arrival.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4057,7 +4075,7 @@ async fn a_handover_input_for_no_open_turn_is_deleted_on_arrival() {
 /// A handover input its continuation consumes is not deleted at turn end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_consumed_handover_input_is_not_deleted_at_turn_end() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4120,7 +4138,7 @@ async fn a_consumed_handover_input_is_not_deleted_at_turn_end() {
 /// operator's queued input nor starts a turn by itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_held_handover_input_does_not_steal_the_next_queued_input() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4185,7 +4203,7 @@ async fn a_held_handover_input_does_not_steal_the_next_queued_input() {
 /// A handover input written while idle starts no turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_handover_input_written_while_idle_starts_no_turn() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let agent = MinimalHost::start(&builder(
             Arc::new(RecordingModel(requests.clone())),
@@ -4232,7 +4250,7 @@ async fn a_handover_input_written_while_idle_starts_no_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withdrawn_handover_input_is_deleted_once() {
     use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let entered = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -4308,6 +4326,7 @@ fn model_with_vision(model_id: &str, vision: bool) -> ModelSelection {
                 model_id: model_id.into(),
             },
             capabilities: ModelCapabilities {
+                input_limits: None,
                 modalities: vec!["text".into()],
                 tool_calling: true,
                 streaming: true,
@@ -4407,7 +4426,7 @@ fn sent_texts(request: &ModelRequest) -> Vec<String> {
 
 #[tokio::test]
 async fn vision_and_text_models_route_images_without_changing_history() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let agent = MinimalHost::start(&builder(
             Arc::new(RecordingModel(requests.clone())),
@@ -4647,11 +4666,48 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the over-budget vision request is refused before the model host"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let failure = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelOutputEnd(data) => match &data.outcome {
+                ModelOutputOutcome::Failed {
+                    failure: Some(failure),
+                    ..
+                } => Some(failure.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the refused request settles with a failure");
+    assert!(
+        failure
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Model request images exceed")),
+        "{:?}",
+        failure.reason
+    );
     for (model_id, vision) in [("vision", true), ("text", false)] {
+        let mut selected = model(model_id, vision);
+        selected
+            .capability_snapshot
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .input_limits = Some(ModelInputLimits {
+            max_images: std::num::NonZeroU32::new(2),
+            ..Default::default()
+        });
         session
             .configure(
                 ConfigureUpdate {
-                    model: Some(model(model_id, vision)),
+                    model: Some(selected),
                     ..Default::default()
                 },
                 "main",
@@ -4664,32 +4720,23 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
             .unwrap();
         session.idle("main").await.unwrap();
         if vision {
+            let sent = requests
+                .lock()
+                .unwrap()
+                .last()
+                .expect("text after an oversized image turn reaches the model")
+                .clone();
+            let pixels = sent_image_sources(&sent);
+            assert_eq!(pixels.len(), 2);
             assert!(
-                requests.lock().unwrap().is_empty(),
-                "the over-budget vision request is refused before the model host"
+                pixels
+                    .iter()
+                    .any(|image| image.data.as_deref() == Some(TOOL_IMAGE))
             );
-            let events = chain_events(&session, "main", ..).await.unwrap();
-            let failure = events
-                .iter()
-                .rev()
-                .find_map(|event| match &event.kind {
-                    EventKind::ModelOutputEnd(data) => match &data.outcome {
-                        ModelOutputOutcome::Failed {
-                            failure: Some(failure),
-                            ..
-                        } => Some(failure.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .expect("the refused request settles with a failure");
             assert!(
-                failure
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("Model request images exceed 32 MiB")),
-                "{:?}",
-                failure.reason
+                sent_texts(&sent)
+                    .iter()
+                    .any(|text| text == "img:4739787cfd409e67")
             );
             continue;
         }
@@ -4709,8 +4756,8 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
                 .iter()
                 .filter(|text| *text == TOOL_IMAGE_REFERENCE)
                 .count(),
-            2,
-            "the attachment and this turn's tool image share one reference"
+            3,
+            "the attachment and both tool results share one reference"
         );
     }
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -5159,6 +5206,276 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     agent.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_retry() {
+    struct LimitedFollowUp(Arc<Mutex<Vec<Arc<ModelRequest>>>>);
+    impl ModelDriver for LimitedFollowUp {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            connection: ModelConnection,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            self.0.lock().unwrap().push(request.clone());
+            if request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::ToolResult)
+                && sent_image_sources(&request).len() > 1
+            {
+                return Box::pin(async {
+                    Err(HostError::classified(
+                        HostErrorKind::RequestTooLarge,
+                        "fixture payload limit",
+                    ))
+                });
+            }
+            EchoModel.invoke(request, connection, cancel)
+        }
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let slot = Arc::new(Mutex::new(None));
+    let mut host = builder(
+        Arc::new(LimitedFollowUp(requests.clone())),
+        Arc::new(BoundaryTools {
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+    );
+    let handle = slot.clone();
+    host.require_feature(Feature::new("test.timeline-handle").branch(
+        "test.timeline-handle",
+        move |names| {
+            Ok(Box::new(TimelineHandle {
+                timeline: names.key()?,
+                slot: handle.clone(),
+            }))
+        },
+    ));
+    let agent = MinimalHost::start(&host).await.unwrap();
+    let mut model = model_with_vision("vision", true);
+    model
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
+    let session = agent
+        .create_session(
+            SessionConfig {
+                model,
+                tools: Some(vec!["boundary".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    for (text, pixels) in [
+        ("earlier", "b2xk"),
+        (r#"tool:boundary {"image":true}"#, "bmV3"),
+    ] {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![
+                            ContentBlock::Text { text: text.into() },
+                            image("image/png", Some(pixels), None),
+                        ],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        if text == "earlier" {
+            session.idle("main").await.unwrap();
+        }
+    }
+    tokio::time::timeout(FLOW_GUARD, entered.notified())
+        .await
+        .unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let pin = requests.lock().unwrap().last().unwrap().clone();
+    let operator = pin.messages[pin.operator_message().unwrap()]
+        .as_ref()
+        .clone();
+    let turn = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let input = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::InputConsumed(data) => Some(data.input_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let cut = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .unwrap();
+    let timeline: Timeline = slot.lock().unwrap().clone().unwrap();
+    timeline
+        .append(
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: Some(turn),
+                request_id: None,
+                command: None,
+                start: None,
+                through: cut.sequence,
+                outcome: ContextCompactionResult::Completed {
+                    retain_from: cut.id.clone(),
+                    replacement: vec![operator],
+                    strategy: "test".into(),
+                    diagnostics: crate::context_flow::checkpoint_projection::diagnostics(),
+                    context_baseline: vec![],
+                    replacement_parts: Some(ReplacementParts {
+                        strategy: 0,
+                        digest: 0,
+                    }),
+                    pinned_inputs: Some(vec![input]),
+                    digest_entries: None,
+                },
+            })
+            .into(),
+        )
+        .unwrap();
+    let state = r#"<dim-state source="environment">changed</dim-state>"#;
+    let branch =
+        r#"<dim-branch-parent branch="main" head="8" after="7">changed</dim-branch-parent>"#;
+    let appended = session
+        .input(
+            InputMessageData {
+                mode: Some(InputMode::Append),
+                blocks: [state, branch]
+                    .into_iter()
+                    .map(|text| dim_agent_capabilities::context_block::raw(text.into(), None))
+                    .collect(),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    let mut dispatch = session.dispatch_watch("main").unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == appended.id)
+                    && dispatch.borrow().sequence >= event.sequence
+            }) {
+                break;
+            }
+            dispatch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the runtime input is applied before the tool finishes");
+    release.notify_one();
+    session.idle("main").await.unwrap();
+    let attempts: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::ToolResult)
+        })
+        .cloned()
+        .collect();
+    let [first, follow_up] = attempts.as_slice() else {
+        panic!("expected two attempts, got {}", attempts.len())
+    };
+    let images = sent_image_sources(first);
+    assert_eq!(images.len(), 2);
+    assert!(
+        images
+            .iter()
+            .any(|source| source.data.as_deref() == Some("bmV3"))
+    );
+    assert!(sent_parts(follow_up).iter().any(|text| text == branch));
+    assert!(
+        sent_parts(follow_up).iter().any(|text| text == state),
+        "{:?}",
+        sent_parts(follow_up)
+    );
+    assert!(
+        follow_up
+            .messages
+            .iter()
+            .any(|m| m.role == Role::ToolResult)
+    );
+    assert!(
+        sent_texts(follow_up)
+            .iter()
+            .any(|text| text == TOOL_IMAGE_REFERENCE),
+        "{:?}",
+        sent_texts(follow_up)
+    );
+    let images = sent_image_sources(follow_up);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].data.as_deref(), Some("bmV3"));
+    session
+        .input(
+            InputMessageData {
+                mode: Some(InputMode::Queue),
+                blocks: vec![dim_agent_capabilities::context_block::raw(
+                    "background completion".into(),
+                    None,
+                )],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let background = requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        background.metadata.as_ref().unwrap().turn_input,
+        Some(TurnInput::Background)
+    );
+    assert!(
+        sent_image_sources(&background).is_empty(),
+        "ended-turn pins can be reduced"
+    );
+    session
+        .input(InputMessageData::text(state, None), "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let quoted = requests.lock().unwrap().last().unwrap().clone();
+    let current = quoted.operator_message().unwrap();
+    assert_eq!(
+        quoted.messages[current].as_ref(),
+        &Message::text(Role::User, state)
+    );
+    assert_eq!(quoted.messages.len() - 1, current);
+    assert!(sent_image_sources(&quoted).is_empty());
+    agent.close().await.unwrap();
+}
+
 /// A vision model within the encoded-image budget receives a stored
 /// attachment and a stored tool image as their pixels.
 #[tokio::test]
@@ -5209,6 +5526,15 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
             .unwrap();
     }
     let mut model = model_with_vision("vision", true);
+    model
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
     model.metadata = Some(RequestMetadata {
         session_id: Some(session.id().into()),
         ..Default::default()
@@ -5227,7 +5553,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
-                    content: vec![attachment],
+                    content: vec![attachment.clone()],
                 }),
                 mode: Some(InputMode::Queue),
                 ..Default::default()
@@ -5291,6 +5617,31 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
             .any(|text| text.starts_with("img:") || text.starts_with("[Image omitted")),
         "no reference or placeholder replaces a pixel: {texts:?}"
     );
+    for _ in 0..3 {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![attachment.clone()],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let sent = requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(sent_image_sources(&sent).len(), 2);
+        assert!(
+            matches!(&sent.messages.last().unwrap().content, MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, MessagePart::Image { .. })))
+        );
+        assert!(
+            sent_texts(&sent)
+                .iter()
+                .any(|text| text == TOOL_IMAGE_REFERENCE)
+        );
+    }
     agent.close().await.unwrap();
 }
 

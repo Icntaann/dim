@@ -170,7 +170,7 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	}
 	defer tlsConn.Close()
 	if saveToken {
-		if err = remember(dir, address, token, info.Name, cred); err != nil {
+		if err = remember(dir, address, cred.token(), info.Name, cred); err != nil {
 			return err
 		}
 	}

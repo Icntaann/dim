@@ -10,12 +10,13 @@ use tokio_util::sync::CancellationToken;
 
 /// A platform whose Process isolation switch is off.
 fn platform() -> HostPlatform {
-    HostPlatform::current(ShellStatus::Unavailable {
+    let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
         code: "test",
         reason: String::new(),
     })
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()))
+    .unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    testing::platform_with(facts)
 }
 
 fn request(

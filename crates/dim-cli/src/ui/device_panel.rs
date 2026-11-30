@@ -7,13 +7,13 @@ use super::{
     terminal::{KeyCode, KeyEvent},
     theme::Palette,
 };
-use crate::devices::{Device, Devices, Directories, Prepared, Session, Target};
+use crate::devices::{Device, Devices, Directories, Overview, OverviewSession, Prepared, Target};
 use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
 
 enum Page {
     Computers,
-    Sessions(Vec<Session>),
+    Sessions(Vec<OverviewSession>),
     Directories,
 }
 enum Field {
@@ -24,7 +24,7 @@ enum Field {
 enum Reply {
     Known(Vec<Device>),
     Found(Vec<Device>),
-    Sessions(Arc<Target>, Vec<Session>),
+    Overview(Arc<Target>, Overview),
     Dirs(Directories),
     Opened(Box<Prepared>),
 }
@@ -108,6 +108,8 @@ impl DevicePanel {
         self.pairing = None;
         self.field = None;
         self.list.set_title(t("Computers"));
+        self.list.set_notes(Vec::new());
+        self.list.set_hint(t("Enter select · Esc back").into());
         self.found(vec![]);
         let devices = self.devices.clone();
         self.request(async move { Ok(Reply::Known(devices.list(false).await?)) });
@@ -178,17 +180,22 @@ impl DevicePanel {
             {
                 return Ok(Reply::Opened(Box::new(target.open(cwd, id).await?)));
             }
-            let rows = target.sessions().await?;
-            Ok(Reply::Sessions(target, rows))
+            let rows = target.overview().await?;
+            Ok(Reply::Overview(target, rows))
         });
+    }
+    pub fn refuse(&mut self, message: String) {
+        self.pending = None;
+        self.error = message.clone();
+        self.list.set_hint(message);
     }
     pub fn current_sessions(&mut self) {
         let target = self.current.clone();
         self.pairing = None;
         self.list.set_hint(t("Connecting…").into());
         self.request(async move {
-            let rows = target.sessions().await?;
-            Ok(Reply::Sessions(target, rows))
+            let rows = target.overview().await?;
+            Ok(Reply::Overview(target, rows))
         });
     }
     fn directories(&mut self, path: Option<String>) {
@@ -238,7 +245,7 @@ impl DevicePanel {
                 self.request(async move { Ok(Reply::Found(devices.list(true).await?)) });
             }
             Ok(Reply::Found(rows)) => self.found(rows),
-            Ok(Reply::Sessions(target, rows)) => {
+            Ok(Reply::Overview(target, overview)) => {
                 self.pairing = None;
                 self.list.set_title(format!(
                     "{} · {}",
@@ -247,32 +254,54 @@ impl DevicePanel {
                     } else {
                         t("This computer")
                     },
-                    t("Active sessions")
+                    t("Sessions")
                 ));
-                let mut items: Vec<_> = rows
-                    .iter()
-                    .map(|s| {
-                        Item::new(
-                            format!("session:{}", s.session_id),
-                            crate::sanitize::safe_line(s.title.as_deref().unwrap_or(&s.session_id)),
-                            format!(
-                                "{}  {}",
-                                crate::sanitize::safe_line(&s.cwd),
-                                if s.running {
-                                    t("Running")
-                                } else {
-                                    t("Attached")
-                                }
-                            ),
-                        )
-                    })
-                    .collect();
+                let Overview {
+                    sessions,
+                    recent_error,
+                } = overview;
+                let now = crate::ui::sessions_panel::now_ms();
+                let mut items = Vec::with_capacity(sessions.len() + 1);
+                for session in &sessions {
+                    let label = crate::ui::sessions_panel::session_label(
+                        session.title.as_deref(),
+                        session.preview.as_deref(),
+                        &session.session_id,
+                    );
+                    let detail = match session.updated_at {
+                        Some(updated_at) => format!(
+                            "{}  {}",
+                            crate::sanitize::safe_line(&session.cwd),
+                            crate::ui::sessions_panel::relative_time(updated_at, now)
+                        ),
+                        None => crate::sanitize::safe_line(&session.cwd),
+                    };
+                    let mut item = Item::new(
+                        format!("session:{}", session.session_id),
+                        crate::sanitize::safe_line(&label),
+                        detail,
+                    );
+                    item.active = session.active;
+                    items.push(item);
+                }
                 items.push(Item::new("new", t("New session…"), t("Choose a directory")));
-                self.list.set_items(Ok(items), None);
-                self.page = Page::Sessions(rows);
+                let mut notes = Vec::new();
+                if let Some(error) = &recent_error {
+                    notes.push(tf(
+                        "Recent sessions unavailable: {error}",
+                        &[("error", &crate::sanitize::safe_line(error))],
+                    ));
+                } else if sessions.is_empty() {
+                    notes.push(t("No saved sessions yet.").to_owned());
+                }
+                self.list.set_notes(notes);
+                let first = items.first().map(|item| item.id.clone());
+                self.list.set_items(Ok(items), first.as_deref());
+                self.page = Page::Sessions(sessions);
                 self.target = Some(target);
             }
             Ok(Reply::Dirs(dir)) => {
+                self.list.set_notes(Vec::new());
                 self.list.set_title(crate::sanitize::safe_line(
                     dir.path.as_deref().unwrap_or(t("Drives")),
                 ));
@@ -349,8 +378,8 @@ impl DevicePanel {
                 Page::Directories => {
                     let target = self.target.as_ref().unwrap().clone();
                     self.request(async move {
-                        let rows = target.sessions().await?;
-                        Ok(Reply::Sessions(target, rows))
+                        let rows = target.overview().await?;
+                        Ok(Reply::Overview(target, rows))
                     });
                 }
             }

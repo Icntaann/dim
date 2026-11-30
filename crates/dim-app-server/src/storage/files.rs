@@ -511,6 +511,56 @@ impl SessionFiles {
             .collect())
     }
 
+    async fn open_owned(
+        &self,
+        session_id: String,
+        file_id: String,
+        cancel: &CancellationToken,
+    ) -> Result<dim_agent_capabilities::file_storage::FileReader, SessionFileError> {
+        if self.0.stopping.is_cancelled() || cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        if uuid::Uuid::parse_str(&file_id).is_err() {
+            return Err(file_error(SessionFileErrorCode::Invalid, "Invalid file id"));
+        }
+        let owned = self
+            .0
+            .db
+            .owns_file(session_id, file_id.clone())
+            .await
+            .map_err(|error| file_error(SessionFileErrorCode::Storage, error))?;
+        if !owned {
+            return Err(file_error(
+                SessionFileErrorCode::NotFound,
+                "Session file not found",
+            ));
+        }
+        let storage = self
+            .0
+            .ctx
+            .get::<FileStorage>()
+            .ok_or_else(node_unavailable)?;
+        let relative = Path::new(&self.0.directory).join(file_id);
+        let directory = storage
+            .path(self.0.root, &relative)
+            .map_err(storage_failure)?;
+        let entries = storage
+            .list(&directory, cancel)
+            .await
+            .map_err(storage_failure)?;
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.kind == dim_agent_capabilities::file_storage::EntryKind::File)
+            .ok_or_else(|| file_error(SessionFileErrorCode::Storage, "Session file is missing"))?;
+        let path = storage
+            .path(self.0.root, relative.join(entry.name))
+            .map_err(storage_failure)?;
+        storage
+            .open_read(&path, cancel)
+            .await
+            .map_err(storage_failure)
+    }
+
     fn session_files_directory(&self) -> PathBuf {
         self.0.db.path.with_file_name(&self.0.directory)
     }
@@ -566,6 +616,15 @@ impl SessionFilesService for SessionFiles {
                 .unwrap_or_else(|join| Err(file_error(SessionFileErrorCode::Storage, join)))
         })
     }
+    fn size(
+        &self,
+        session_id: String,
+        file_id: String,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, SessionFileError>> + Send + '_>> {
+        Box::pin(async move { Ok(self.open_owned(session_id, file_id, &cancel).await?.len()) })
+    }
+
     fn read(
         &self,
         session_id: String,
@@ -574,48 +633,7 @@ impl SessionFilesService for SessionFiles {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>> {
         Box::pin(async move {
-            if self.0.stopping.is_cancelled() || cancel.is_cancelled() {
-                return Err(cancelled());
-            }
-            if uuid::Uuid::parse_str(&file_id).is_err() {
-                return Err(file_error(SessionFileErrorCode::Invalid, "Invalid file id"));
-            }
-            let id = file_id.clone();
-            let owned = self.0.db.run_read(move |connection| {
-                connection.query_row("SELECT EXISTS(SELECT 1 FROM session_file_owners WHERE session_id = ?1 AND file_id = ?2)", params![session_id, id], |row| row.get::<_, bool>(0)).map_err(error)
-            }).await.map_err(|e| file_error(SessionFileErrorCode::Storage, e))?;
-            if !owned {
-                return Err(file_error(
-                    SessionFileErrorCode::NotFound,
-                    "Session file not found",
-                ));
-            }
-            let storage = self
-                .0
-                .ctx
-                .get::<FileStorage>()
-                .ok_or_else(node_unavailable)?;
-            let relative = Path::new(&self.0.directory).join(file_id);
-            let directory = storage
-                .path(self.0.root, &relative)
-                .map_err(storage_failure)?;
-            let entries = storage
-                .list(&directory, &cancel)
-                .await
-                .map_err(storage_failure)?;
-            let entry = entries
-                .into_iter()
-                .find(|entry| entry.kind == dim_agent_capabilities::file_storage::EntryKind::File)
-                .ok_or_else(|| {
-                    file_error(SessionFileErrorCode::Storage, "Session file is missing")
-                })?;
-            let path = storage
-                .path(self.0.root, relative.join(entry.name))
-                .map_err(storage_failure)?;
-            let reader = storage
-                .open_read(&path, &cancel)
-                .await
-                .map_err(storage_failure)?;
+            let reader = self.open_owned(session_id, file_id, &cancel).await?;
             reader
                 .read_at(offset, 64 * 1024, &cancel)
                 .await

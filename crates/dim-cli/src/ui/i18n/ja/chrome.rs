@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dim プランの有効期限が切れたため、Dim がホストするモデルは利用できません。"
+        }
+        "Renew your Dim plan: {url}" => "Dim プランを更新: {url}",
         "Computers" => "コンピューター",
-        "Active sessions" => "アクティブなセッション",
         "Reconnect {name}" => "{name} に再接続",
         "Resume this view" => "この画面に戻る",
         "Current" => "現在",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "接続中…",
         "New session…" => "新しいセッション…",
         "Choose a directory" => "ディレクトリを選択",
-        "Attached" => "接続中",
         "Drives" => "ドライブ",
         "Parent" => "親ディレクトリ",
         "Start a session here" => "ここでセッションを開始",
@@ -29,6 +31,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Allow connections to this computer" => "このコンピューターへの接続を許可",
         "Computer name" => "コンピューター名",
         "Sharing token" => "共有トークン",
+        "Addresses" => "アドレス",
         "Reset sharing token" => "共有トークンをリセット",
         "Disconnect all shared terminals and issue a new token?" => {
             "すべてのリモート端末を切断し、新しいトークンを発行しますか？"
@@ -489,6 +492,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "セッション",
+        "Recent sessions unavailable: {error}" => "最近のセッションを取得できません: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "添付ファイルを準備中です。コンピューターを切り替える前に待つかキャンセルしてください。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "下書きが 2 つ残っています。コマンドパレットを開く前に 1 つ消してください。"
+        }
         "Sessions · This workspace" => "セッション · このワークスペース",
         "Sessions · This repository" => "セッション · このリポジトリ",
         "Sessions · All workspaces" => "セッション · すべてのワークスペース",

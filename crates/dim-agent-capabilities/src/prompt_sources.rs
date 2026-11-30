@@ -7,7 +7,7 @@ use crate::{
     context_block,
     host::{HostError, HostFuture, LoadPrompt, PromptHost},
     host_platform::{
-        ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
+        ExecShellRuntime, HostInfo, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
     },
     prompt::Prompt,
     prompt_registry::{PromptRegistry, PromptRegistryPlugin, targets},
@@ -16,7 +16,7 @@ use crate::{
 };
 use dim_agent_runtime::{
     AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, Names, PromptSourceTarget,
-    ReplyLanguage, SessionConfig, StateCell,
+    ReplyLanguage, SessionConfig, SessionScope, StateCell,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -251,8 +251,7 @@ fn xml_tag(name: &str, value: &str) -> String {
 /// The runtime environment (TS `renderRuntimeEnvironment`): one tag per
 /// line, values escaped; the date is its own source.
 fn environment(
-    platform: &HostPlatform,
-    shell: &ShellStatus,
+    platform: &HostInfo,
     cwd: &str,
     policy: &PromptSourcesConfig,
     shell_mode: bool,
@@ -262,11 +261,8 @@ fn environment(
         Os::Linux => "linux",
         Os::Windows => "win32",
     };
-    let mut entries = vec![
-        xml_tag("cwd", cwd),
-        xml_tag("home", &platform.home.to_string_lossy()),
-    ];
-    match shell {
+    let mut entries = vec![xml_tag("cwd", cwd), xml_tag("home", &platform.home)];
+    match &platform.exec_shell {
         ShellStatus::Available(ExecShellRuntime {
             executable_path,
             edition,
@@ -510,9 +506,14 @@ impl LoadPrompt for Sources {
                     0,
                 ),
                 PROJECT_INSTRUCTIONS | USER_INSTRUCTIONS => {
+                    let info = self
+                        .platform
+                        .info()
+                        .await
+                        .map_err(|error| HostError::failed(error.to_string()))?;
                     let body = load_instructions(
                         &self.config.cwd,
-                        &self.platform.home,
+                        Path::new(&info.home),
                         target.source == PROJECT_INSTRUCTIONS,
                     )
                     .await?;
@@ -523,17 +524,24 @@ impl LoadPrompt for Sources {
                     };
                     (body, PromptDelivery::Context, order)
                 }
-                ENVIRONMENT => (
-                    Some(environment(
-                        &self.platform,
-                        &self.platform.exec_shell().await,
-                        &self.config.cwd,
-                        &self.policy,
-                        self.tools.effective_tool_mode_now() == dim_agent_types::ToolMode::Shell,
-                    )),
-                    PromptDelivery::State,
-                    200,
-                ),
+                ENVIRONMENT => {
+                    let info = self
+                        .platform
+                        .info()
+                        .await
+                        .map_err(|error| HostError::failed(error.to_string()))?;
+                    (
+                        Some(environment(
+                            &info,
+                            &self.config.cwd,
+                            &self.policy,
+                            self.tools.effective_tool_mode_now()
+                                == dim_agent_types::ToolMode::Shell,
+                        )),
+                        PromptDelivery::State,
+                        200,
+                    )
+                }
                 DATE => (
                     Some(context_block::text(&(self.today)())),
                     PromptDelivery::State,
@@ -569,7 +577,7 @@ impl LoadPrompt for Sources {
 /// Session part: registers each of its sources with the prompt registry.
 pub struct PromptSourcesPlugin {
     platform: Key<HostPlatform>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     registry: Key<PromptRegistry>,
     language: Key<SessionLanguage>,
@@ -618,7 +626,14 @@ impl DynPlugin for PromptSourcesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let tools = ctx.require_at(&self.tools)?;
             let registry = ctx.require_at(&self.registry)?;
             // Apply runs once per Session instance: builder rows cannot

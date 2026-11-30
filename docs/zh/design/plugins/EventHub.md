@@ -395,7 +395,7 @@ publish { source: "im",
 
 ### A.4 events 工具
 
-工具只作用于它自己的 Session。Session id 取自 `sessionIdentity`。分支默认取宿主提供的 `ToolExecutionContext.branch_id`，见 `crates/dim-agent-capabilities/src/host.rs:787-791`；显式的 `branchId` 允许，但必须命名调用方自己 Session 的一条分支，否则调用为 `branch_missing`。
+工具只作用于它自己的 Session。Session id 取自 `sessionScope`。分支默认取宿主提供的 `ToolExecutionContext.branch_id`，见 `crates/dim-agent-capabilities/src/host.rs:787-791`；显式的 `branchId` 允许，但必须命名调用方自己 Session 的一条分支，否则调用为 `branch_missing`。
 
 ```text
 events { action: "sources" | "subscribe" | "unsubscribe" | "list",
@@ -593,5 +593,5 @@ Session 部件为标记 `dim-event` 与 `dim-event-guide` 在 Session 作用域�
 - **声明通知。** Rust 或 Cordis 生产方先监听再读取：`ctx.listen::<dim_event_hub::Ready>()`，即名字为 `eventhub/ready` 的公开 `Event` 类型，然后 `ctx.get_at(&key)`；收到通知时再次读取该 key 并声明，见 2.1。`definePlugin` 行不需要这条通知：它 inject 该名字并在 `apply` 里声明，见 2.1。监听器持有一个类型，而不是一个运行中的 EventHub，所以在 EventHub 之前装载的生产方也能听到第一次提供它的那次 `apply`。通知本身由进程部件的一个依赖行发出，而不是在它的 `apply` 里：一行的服务只在部件活跃时才可被其他行读取，而部件在 `apply` 返回时才变为活跃。每次通知都声明不会增加 effect，因为重复声明是原地替换，见 A.1。
 - **投递。** `timelineContext.input` 就是在 `Key<dyn HostDispatch>` 上的一次 `invoke("call", json!([{sessionId, lineId, service: "timelineContext", method: "input", args}]))`；提交时回复 `InputWrite {event, written}`，随后调 `timelineContext.waitPublished(event.sequence)`，提交后等待失败即为 `publication_unknown`。错误码见 [session access A.6](../contracts/session-access.md#a6-错误)。
 - **存储。** 订阅更新通过调用方持有的 pluginFiles scope 调用 `scope.withLock`。已经受理的发布持有该 scope 直到结算完成，即使期间发生行重启。
-- **Session 部件** 注入 `guideEntries`、`toolRegistry`、`sessionIdentity` 与 `eventSubscriptions`，并在 `apply` 中登记条目与 `events` 工具，与 Scheduler 的部件相同，见 `crates/dim-agent-scheduler/src/session.rs:147-201`。
+- **Session 部件** 注入 `guideEntries`、`toolRegistry`、`sessionScope` 与 `eventSubscriptions`，并在 `apply` 中登记条目与 `events` 工具，与 Scheduler 的部件相同，见 `crates/dim-agent-scheduler/src/session.rs:147-201`。
 - **TypeScript。** `npm/plugin.d.ts` 在 `sessions` 旁边声明这个服务：`EventHub`(`declare` 与 `publish`)、A.1 与 A.2 的请求和回复类型，以及列出附录 C 全部码的 `EventHubErrorThrown`。用 `definePlugin` 写成的行 inject `eventHub`，并用 `ctx.use<EventHub>('eventHub')` 读取它，在 `apply` 里声明；原始 Cordis 行则用 `ctx.get('eventHub')` 读取，见 [rutis 用法 §3.5](../rutis-usage.md#35-各运行时如何解析名字)。

@@ -398,6 +398,7 @@ impl RuntimePanel {
             detail,
             key: None,
             unavailable: false,
+            active: false,
         }
     }
 }

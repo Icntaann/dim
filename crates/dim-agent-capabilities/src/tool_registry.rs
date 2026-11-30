@@ -6,8 +6,7 @@
 //! unloads ([rutis usage R6](../../../docs/design/rutis-usage.md#r6-contributions-register-with-their-owner)).
 use crate::host::*;
 use dim_agent_runtime::{
-    AgentError, Names, Registration, Registrations, SessionConfig, SessionIdentity,
-    SessionLifecycle,
+    AgentError, Names, Registration, Registrations, SessionConfig, SessionLifecycle, SessionScope,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -1027,8 +1026,8 @@ pub struct ToolRegistryPlugin {
     registry: Key<ToolRegistry>,
     view: Key<ToolSourcesView>,
     host: Key<ToolHost>,
-    config: Key<SessionConfig>,
-    identity: Key<SessionIdentity>,
+    config: Key<SessionScope>,
+    identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
 }
 impl ToolRegistryPlugin {
@@ -1059,7 +1058,14 @@ impl DynPlugin for ToolRegistryPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let host_tools = host
@@ -1092,7 +1098,7 @@ impl DynPlugin for ToolRegistryPlugin {
                 missing: Mutex::default(),
                 mode: Mutex::new(config.tool_mode),
                 mode_update: tokio::sync::Mutex::new(()),
-                session_id: identity.session_id.clone(),
+                session_id: identity.session_id().clone(),
                 config: config.clone(),
                 refreshing: Mutex::default(),
                 sources: Mutex::default(),

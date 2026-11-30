@@ -32,9 +32,8 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::{
     AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, Names, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, Session,
-    SessionConfig, SessionHold, SessionIdentity, SessionLifecycle, Timeline, TimelineIdentity,
-    TimelineQuery, TimelineQueryScope,
+    QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, Session, SessionHold,
+    SessionLifecycle, SessionScope, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::{
@@ -179,6 +178,10 @@ pub(crate) struct CollaborationDirectory {
     ///
     /// [#2227]: https://github.com/arcships/dim/pull/2227
     member_stops: Mutex<BTreeMap<String, MemberStop>>,
+    /// Leader terminal inputs still to write, by approval id. An approval's
+    /// terminal input written while Agents reloads is refused, so it is
+    /// recorded here and the next generation writes it on load.
+    leader_writes: Mutex<BTreeMap<String, LeaderWrite>>,
     /// Member stops a generation carried out from a record an earlier one
     /// left. Feature `testing` only.
     #[cfg(feature = "testing")]
@@ -198,6 +201,13 @@ struct MemberStop {
     line: String,
     input: String,
     reason: String,
+}
+
+#[derive(Clone)]
+struct LeaderWrite {
+    session_id: String,
+    line: String,
+    input: dim_agent_types::InputMessageData,
 }
 
 /// How a member stop ended.
@@ -277,6 +287,9 @@ pub struct Collaboration {
     /// The subagent model policy's source; local execution only.
     settings: Option<Arc<SettingsService>>,
     tasks: TaskTracker,
+    #[cfg(feature = "testing")]
+    approval_forward_hold:
+        Mutex<Option<tokio::sync::oneshot::Sender<approvals::HeldApprovalForward>>>,
     stop: CancellationToken,
 }
 struct Peer {
@@ -471,6 +484,39 @@ impl Collaboration {
                 tracing::warn!(member = %member, %error, "a member stop could not be carried out");
             }
         });
+    }
+
+    /// Writes one recorded leader input. The record ends unless Agents
+    /// reloads under the write.
+    async fn carry_out_leader_write(&self, key: &str) {
+        let Some(write) = self
+            .directory
+            .leader_writes
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+        else {
+            return;
+        };
+        let result = match self.index.session(&write.session_id) {
+            Some((_, session)) => {
+                line_input(self.sessions.as_ref(), &session, &write.line, write.input).await
+            }
+            None => Err(AgentError::Closed(write.session_id.clone())),
+        };
+        match result {
+            Err(AgentError::Reloading(_)) => {}
+            outcome => {
+                self.directory.leader_writes.lock().unwrap().remove(key);
+                // A leader that closed has no line to write on.
+                if let Err(error) = outcome
+                    && !matches!(error, AgentError::Closed(_))
+                {
+                    tracing::warn!(session = %write.session_id, %error, "a leader input could not be written");
+                }
+            }
+        }
     }
 }
 
@@ -1003,6 +1049,8 @@ impl DynPlugin for CollaborationPlugin {
                 directory,
                 settings,
                 tasks: TaskTracker::new(),
+                #[cfg(feature = "testing")]
+                approval_forward_hold: Mutex::default(),
                 stop: CancellationToken::new(),
             });
             let owner = service.clone();
@@ -1063,6 +1111,22 @@ impl DynPlugin for CollaborationPlugin {
                         ),
                     }
                 });
+            }
+            // A leader input the previous generation could not write is
+            // written by this one.
+            let writes: Vec<String> = service
+                .directory
+                .leader_writes
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            for key in writes {
+                let owner = service.clone();
+                service
+                    .tasks
+                    .spawn(async move { owner.carry_out_leader_write(&key).await });
             }
             ctx.provide_as::<Collaboration>(service)?;
             use dim_agent_runtime::PartScope;
@@ -2138,6 +2202,7 @@ impl CollaborationSession {
             capability_snapshot: adopted.capability_snapshot,
             config: adopted.config,
             metadata: adopted.metadata.map(|metadata| RequestMetadata {
+                turn_input: None,
                 session_id: None,
                 run_id: None,
                 trace_id: None,
@@ -2208,7 +2273,9 @@ impl CollaborationSession {
                     .delivered_branch(&data.session_id)
                     .or_else(|| peer.session.default_branch().ok())
                 {
-                    let _ = line_call(
+                    // A stop refused because Agents reloads did not run: the
+                    // delivery is refused rather than reported done.
+                    if let Err(AgentError::Reloading(_)) = line_call(
                         self.collaboration.sessions.as_ref(),
                         &peer.session,
                         &line,
@@ -2216,7 +2283,10 @@ impl CollaborationSession {
                         "stop",
                         vec![serde_json::json!(CANCELLED)],
                     )
-                    .await;
+                    .await
+                    {
+                        return Err(Refusal::Closed.into());
+                    }
                 }
                 Ok(delivered(&peer, None, Some(cancel)))
             }
@@ -2230,7 +2300,9 @@ impl CollaborationSession {
                     .delivered_branch(&data.session_id)
                     .or_else(|| peer.session.default_branch().ok())
                 {
-                    let _ = line_call(
+                    // A stop refused because Agents reloads did not run: the
+                    // delivery is refused rather than reported done.
+                    if let Err(AgentError::Reloading(_)) = line_call(
                         self.collaboration.sessions.as_ref(),
                         &peer.session,
                         &line,
@@ -2238,7 +2310,10 @@ impl CollaborationSession {
                         "stop",
                         vec![serde_json::json!(CANCELLED)],
                     )
-                    .await;
+                    .await
+                    {
+                        return Err(Refusal::Closed.into());
+                    }
                 }
                 if let Some(mut done) = working {
                     let abort = self.with_abort(branch_id);
@@ -3524,9 +3599,10 @@ const LEADER_DESCRIPTION_HEAD: &str = "Work with other agents as a team you lead
   give a task to one of your members (agentId + sessionId).
   An agentId is copied exactly from list's agents[].agentId; an Agent's name, such as
   \"default\", is not an agentId.
-  A profile creates a temporary Agent; usually omit its tools. A person's name that fits
-  the user's language and region works well as its name. Give it a systemPrompt only
-  when the role truly needs standing guidance. Returns immediately; the
+  A profile creates a temporary Agent. Always give the new member a person's name in
+  the user's language and region, never a role word. Omit its tools unless the task
+  needs a narrower set. Omit its systemPrompt unless the role needs standing guidance.
+  Returns immediately; the
   member's final result arrives later as an input. One task per member at a time; to
   replace a running task, cancel it and request again. Members cannot delegate. The
   user's subagent model policy may override the model a new member's profile requests.
@@ -3690,8 +3766,8 @@ const AGENT_MESSAGE_ENTRY: &str = r#"<dim-agent-message agent="leader-3" session
 struct CollaborationSessionPlugin {
     instance: InstanceId,
     collaboration: Key<Collaboration>,
-    identity: Key<SessionIdentity>,
-    config: Key<SessionConfig>,
+    identity: Key<SessionScope>,
+    config: Key<SessionScope>,
     tree: Key<TreeCommands>,
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
@@ -3732,13 +3808,13 @@ impl DynPlugin for CollaborationSessionPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         let mut keys = vec![
             self.collaboration.erase(),
-            self.identity.erase(),
             self.config.erase(),
             self.tree.erase(),
             self.lifecycle.erase(),
             self.tools.erase(),
             self.guide.erase(),
             self.methods.erase(),
+            self.identity.erase(),
         ];
         keys.extend(self.factory.iter().map(Key::erase));
         keys
@@ -3747,7 +3823,14 @@ impl DynPlugin for CollaborationSessionPlugin {
         Box::pin(async move {
             let collaboration = ctx.require_at(&self.collaboration)?;
             let identity = ctx.require_at(&self.identity)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let tree = ctx.require_at(&self.tree)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
@@ -3772,7 +3855,7 @@ impl DynPlugin for CollaborationSessionPlugin {
             }
             let service = Arc::new(CollaborationSession {
                 collaboration,
-                session_id: identity.session_id.clone(),
+                session_id: identity.session_id().clone(),
                 role: config.collaboration_role,
                 tree,
                 lifecycle,
@@ -3821,7 +3904,6 @@ struct CollaborationTimelinePlugin {
     service: Key<CollaborationSession>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
     phase: Key<BranchLifecycle>,
 }
 impl CollaborationTimelinePlugin {
@@ -3830,7 +3912,6 @@ impl CollaborationTimelinePlugin {
             service: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
-            identity: names.key()?,
             phase: names.key()?,
         })
     }
@@ -3844,7 +3925,6 @@ impl DynPlugin for CollaborationTimelinePlugin {
             self.service.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.identity.erase(),
             self.phase.erase(),
         ]
     }
@@ -3853,9 +3933,8 @@ impl DynPlugin for CollaborationTimelinePlugin {
             let service = ctx.require_at(&self.service)?;
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let identity = ctx.require_at(&self.identity)?;
             let phase = ctx.require_at(&self.phase)?;
-            let branch_id = identity.branch_id.clone();
+            let branch_id = phase.branch_id();
             let owner = service.clone();
             let unloading = branch_id.clone();
             ctx.effect(move || async move {

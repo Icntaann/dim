@@ -36,7 +36,7 @@ use tokio_util::task::TaskTracker;
 
 /// How many events one page of a line reads.
 const LINE_PAGE: usize = 10_000;
-use support::{Broadcast, Committed};
+use support::{Broadcast, Committed, held_writers};
 
 async fn soon<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), future)
@@ -48,6 +48,13 @@ async fn patient<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("branch flow completed")
+}
+
+/// [`patient`] for a wait whose timeout must name what it waited for.
+async fn patient_for<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("branch flow did not complete: {what}"))
 }
 
 struct FlowModel;
@@ -196,7 +203,7 @@ struct ProbePlugin {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
     commands: Key<TreeCommands>,
     registry: Key<ToolRegistry>,
 }
@@ -235,7 +242,7 @@ impl DynPlugin for ProbePlugin {
             let probe = self.probe.clone();
             *probe.commands.lock().unwrap() = Some(commands);
             *probe.tool_registry.lock().unwrap() = Some(registry);
-            if identity.branch_id == "main" {
+            if identity.branch_id() == "main" {
                 *probe.main_timeline.lock().unwrap() = Some(timeline.clone());
                 if probe.read_while_opening.load(Ordering::SeqCst) {
                     timeline_events(
@@ -277,7 +284,7 @@ impl DynPlugin for ProbePlugin {
                     )));
                 }
                 let observer = probe.clone();
-                let branch = identity.branch_id.clone();
+                let branch = identity.branch_id();
                 timeline.before(
                     ctx,
                     "observe publication",
@@ -342,7 +349,7 @@ impl DynPlugin for ProbePlugin {
 struct CleanupWriter {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl CleanupWriter {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
@@ -364,7 +371,7 @@ impl DynPlugin for CleanupWriter {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
+            if identity.branch_id() == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
                 return Ok(Effect::Done);
             }
             let probe = self.probe.clone();
@@ -1795,7 +1802,7 @@ struct SettleOnActivation {
     ends: Arc<Mutex<Vec<String>>>,
     tree: Key<TreeCommands>,
     session: Key<SessionLifecycle>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl SettleOnActivation {
     fn new(
@@ -1831,7 +1838,7 @@ impl DynPlugin for SettleOnActivation {
             let session = ctx.require_at(&self.session)?;
             let identity = ctx.require_at(&self.identity)?;
             let child = self.child.clone();
-            if identity.branch_id != "main" {
+            if identity.branch_id() != "main" {
                 return Ok(Effect::Done);
             }
             let source = self.source.clone();
@@ -2933,7 +2940,10 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
     .await;
     let create = wait_create(&session, high).await;
     drop(waiting);
-    let released = tokio::time::timeout(Duration::from_secs(1), released.cancelled()).await;
+    assert!(
+        released.is_cancelled(),
+        "dropping the waiting creation cancels its cancellation token"
+    );
     probe.release.notify_one();
     let child = soon(async {
         loop {
@@ -2952,7 +2962,7 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
     assert_eq!(child.create_anchor, Some(create.sequence));
     soon(agent.close()).await.unwrap();
     assert!(
-        released.is_ok(),
+        released.is_cancelled(),
         "the caller left its cancellation wait running"
     );
 }
@@ -6695,12 +6705,11 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
     );
     store.arm(&outer);
     let at = session.sequence(&outer).unwrap();
-    let created = tokio::time::timeout(
-        Duration::from_secs(30),
+    let created = patient_for(
+        "the failed read must not leave the outer create waiting",
         session.branch(outer.clone(), at, options("inner line")),
     )
-    .await
-    .expect("a hang guard: the failed read must not leave the create waiting");
+    .await;
     assert!(
         created.is_err(),
         "the create reports the failed read: {created:?}"
@@ -8716,7 +8725,7 @@ struct CaptureTreeDispatch {
     ports: Arc<Mutex<Option<TreeDispatch>>>,
     tree: Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl CaptureTreeDispatch {
     fn new(names: &Names<'_>, ports: Arc<Mutex<Option<TreeDispatch>>>) -> rutis::Result<Self> {
@@ -8744,7 +8753,7 @@ impl DynPlugin for CaptureTreeDispatch {
             let tree = ctx.require_at(&self.tree)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id == "main" {
+            if identity.branch_id() == "main" {
                 *self.ports.lock().unwrap() = Some((tree, dispatcher, ctx.clone()));
             }
             Ok(Effect::Done)
@@ -8874,7 +8883,7 @@ struct Gate {
 struct GatePlugin {
     gate: Arc<Gate>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl DynPlugin for GatePlugin {
     fn name(&self) -> &str {
@@ -8888,7 +8897,7 @@ impl DynPlugin for GatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
             let gate = self.gate.clone();
-            let branch = identity.branch_id.clone();
+            let branch = identity.branch_id();
             dispatcher.subscribe(ctx, "gate", &["branch/end"], move |_event| {
                 let gate = gate.clone();
                 let branch = branch.clone();
@@ -8982,11 +8991,13 @@ async fn an_ancestors_end_closes_a_pending_end_whose_delivery_was_held() {
     // the child runs on a task spawned from that commit's delivery.
     tokio::time::sleep(Duration::from_millis(300)).await;
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(8), ender)
-        .await
-        .expect("the ancestor's end waited for the line's own turn")
-        .unwrap()
-        .unwrap();
+    patient_for(
+        "the ancestor's end must wait for the line's own turn",
+        ender,
+    )
+    .await
+    .expect("the ancestor's end waited for the line's own turn")
+    .unwrap();
     assert!(
         session.ended_head(&child).is_some(),
         "the line is recorded as ended"
@@ -12202,18 +12213,7 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
         .await
         .unwrap();
     assert_eq!(session.default_branch().unwrap(), b, "the fact stands");
-    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if held.arrived().await == b {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(
-        stopped.is_ok(),
-        "line {b}'s writer never stopped at the test seam"
-    );
+    held_writers(&mut held, &[&b]).await;
     soon(session.submit("next request".into(), InputMode::Queue, &b))
         .await
         .unwrap();
@@ -12527,17 +12527,7 @@ async fn a_move_that_stopped_between_its_fact_and_its_notes_is_completed_at_load
         .await
         .unwrap();
     assert_eq!(session.default_branch().unwrap(), c, "the fact stands");
-    let mut arrived = std::collections::BTreeSet::new();
-    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-        while !(arrived.contains(&b) && arrived.contains(&c)) {
-            arrived.insert(held.arrived().await);
-        }
-    })
-    .await;
-    assert!(
-        stopped.is_ok(),
-        "the writers of {b} and {c} never stopped at the test seam"
-    );
+    held_writers(&mut held, &[&b, &c]).await;
     for (line, role, other) in [
         (
             b.clone(),
@@ -12667,18 +12657,7 @@ async fn a_restore_writes_the_owed_note_before_the_line_answers() {
         .await
         .unwrap();
     assert_eq!(session.default_branch().unwrap(), b, "the fact stands");
-    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if held.arrived().await == b {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(
-        stopped.is_ok(),
-        "line {b}'s writer never stopped at the test seam"
-    );
+    held_writers(&mut held, &[&b]).await;
     soon(session.submit("next request".into(), InputMode::Queue, &b))
         .await
         .unwrap();

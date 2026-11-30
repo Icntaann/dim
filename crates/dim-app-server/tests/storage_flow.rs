@@ -5967,7 +5967,7 @@ async fn readers_open_on_demand_and_only_one_stays_idle() {
         std::fs::rename(&moved, &database.0).unwrap();
         assert!(store.session_config("missing").await.unwrap().is_none());
         store.close().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), db.close())
+        tokio::time::timeout(SETTLED, db.close())
             .await
             .expect("a failed reader open must not prevent shutdown")
             .unwrap();
@@ -6011,7 +6011,8 @@ async fn concurrent_and_cancelled_close_waits_for_the_same_durable_round() {
     assert!(
         tokio::time::timeout(Duration::from_millis(10), close.as_mut())
             .await
-            .is_err()
+            .is_err(),
+        "close answered while the durable round was held"
     );
     store.release_session("session").await.unwrap();
     transaction.commit().unwrap();
@@ -7882,7 +7883,8 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
             .iter()
             .map(|branch| (branch.info.id.as_str(), branch.sequence))
             .collect::<Vec<_>>(),
-        [("child", 0), ("main", 5)]
+        [("child", 0), ("main", 5)],
+        "every copied line keeps its directory"
     );
     assert_eq!(
         store

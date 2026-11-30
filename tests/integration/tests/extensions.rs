@@ -105,7 +105,7 @@ async fn external_cross_crate_capabilities_are_isolated_and_installed_in_every_b
 /// Tags each input with the branch whose `before` chain it passed.
 struct TagOwnBranch {
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl TagOwnBranch {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -126,7 +126,7 @@ impl DynPlugin for TagOwnBranch {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            let tag = format!("{}/{}", identity.session_id, identity.branch_id);
+            let tag = format!("{}/{}", identity.session_id(), identity.branch_id());
             timeline.before(ctx, "TagOwnBranch", &["input/message"], move |mut draft| {
                 draft.tags.get_or_insert_with(Vec::new).push(tag.clone());
                 Ok(draft)

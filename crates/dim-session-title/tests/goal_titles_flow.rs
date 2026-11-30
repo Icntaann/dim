@@ -8,7 +8,7 @@ use dim_agent_capabilities::{adapters::MockTools, defaults, timeline_tree::TreeC
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
 use dim_agent_types::{InputBlock, InputMessageData, InputMode};
 use dim_app_server::{RunningServer, ServerConfig, serve};
-use dim_client::{Client, Message};
+use dim_client::Client;
 use rutis::host::CtxHost;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -269,26 +269,12 @@ impl Flow {
     }
 
     async fn titled(&mut self, text: &str, source: &str) {
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let current = self.entry().await;
-                if current["title"] == text
-                    && current["titleSource"] == source
-                    && self.client.notices.iter().any(|notice| {
-                        matches!(notice,
-                        Message::Notice { method, params }
-                        if method == "session.notice" && params["sessionId"] == self.id.clone()
-                            && params["kind"] == "title"
-                            && params["data"]["titleRevision"] == current["titleRevision"])
-                    })
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+        let client = &mut self.client;
+        let id = self.id.clone();
+        titled_by_notice(client, &id, |current| {
+            current["title"] == text && current["titleSource"] == source
         })
-        .await
-        .expect("the committed title and notice arrive");
+        .await;
     }
 
     async fn goal(&mut self, objective: &str) {

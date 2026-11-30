@@ -44,6 +44,11 @@ impl Store {
         self.0
             .catalog(request, agent, version, hosts, closed, cancel)
     }
+    /// The Session's last activity from the catalog projection, for the
+    /// active picker's sort time.
+    pub fn catalog_updated_at(&self, session: &str) -> impl Future<Output = Result<Option<u64>>> {
+        self.0.catalog_updated_at(session)
+    }
     pub fn workspace_summaries(
         &self,
         request: crate::protocol::WorkspaceSummaries,

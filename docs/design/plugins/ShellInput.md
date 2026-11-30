@@ -11,7 +11,7 @@ flowchart LR
   CLI["CLI / client"]
   subgraph P["Process"]
     RPC["Rpc (dispatches sessionMethods, per-call progress)"]
-    HP["HostPlatform (command builder, spawn)"]
+    HP["HostPlatform (process owner)"]
   end
   subgraph S["Session scope"]
     SI["ShellInputPlugin (run registry, sessionMethods shell)"]:::new
@@ -23,7 +23,7 @@ flowchart LR
   end
   CLI -- "shell.run / stop / list" --> RPC
   RPC -- "resolves the Session, calls sessionMethods shell" --> SI
-  SI -- "build and spawn in the Session cwd" --> HP
+  SI -- "start a host task in the Session cwd" --> HP
   SI -- "Branch::input (Append)" --> TC
   TC --> IQ
   SI -- "cwd, closing(), hold(), run spans" --> SS
@@ -39,7 +39,7 @@ Contracts depended on:
 - `sessionMethods` dispatch, errors and call ownership (C1, [session-boundary A.1](../contracts/session-boundary.md#a1-method-contributions)). The merged contract change [#120](https://github.com/arcships/dim/pull/120) settled where the shared method types live (a `methods` module of dim-agent-capabilities) and that Rpc answers a name no namespace of the Session holds with `unknown_method`. ShellInput depends on neither: its binding takes the shared types from where A.1 places them, and it does not depend on the order in which Rpc reports dispatch errors.
 - Per-call progress ([session-boundary A.2](../contracts/session-boundary.md#a2-call-channel)): implemented by C1 in [#83](https://github.com/arcships/dim/pull/83) (open) as the handler's `Progress` argument, best-effort as that PR's review requires ([A.5](#a5-changes-to-other-plugins)).
 - `Branch::input` with boundary validation, and InputQueue's Append mode: an Append input is applied at once, consumed with the next model request and never starts a turn.
-- HostPlatform: `spawn(ProcessSpec)` returning a process tree with stdout, stderr, wait and terminate (implemented); the command builder and `exec`'s output rules (S7, [A.5](#a5-changes-to-other-plugins)).
+- HostPlatform: `spawn` answering a task id and `wait`/`kill`/`output`/`tail`/`read` operating on it; the command construction and `exec`'s output rules stay its own (S7, [A.5](#a5-changes-to-other-plugins)).
 - `SessionLifecycle::closing()`, the plugin generation's cancellation and its `ctx.effect` disposer ([lifecycle](../../architecture/rust-agent/lifecycle.md)).
 - `SessionLifecycle::take_hold()`, the runtime activity hold ([idle Session unload §5.1](../appserver/idle-unload.md#51-activity-hold), R1): `Session::unload_if_idle()` refuses while a hold exists, and `take_hold()` is `None` once the Session is closing or an idle release has been decided.
 - The context-block element format for the marker ([session-access A.2](../contracts/session-access.md#a2-source-input-conventions)).
@@ -125,7 +125,7 @@ InputQueue applies X at once; Loop consumes it at the next model request of a ru
      the sequence or the write error
 ```
 
-- A run is admitted twice: before its command is built, and again with its spawn (A.4 Admission). Until that second admission nothing has started: a call interrupted before it starts nothing and leaves its `runId` unused, and a `shell.stop` that reached the `runId` first makes the run start nothing and reply `stopped`.
+- A run is admitted twice: before its command is prepared, and again with its registration (A.4 Admission). Until that second admission nothing has started: a call interrupted before it starts nothing and leaves its `runId` unused, and a `shell.stop` that reached the `runId` first makes the run start nothing and reply `stopped`.
 - A turn `stop/interrupt` does not reach the run: the CLI's first `Ctrl+C` sends `shell.stop`, a second one falls through to the turn stop.
 - A client detach or disconnect does not stop the run. Its progress is dropped and its reply discarded; a recorded run is still written (A10).
 - If the Rpc load that admitted the call unloads (a structural reload), the call's cancellation token fires: the call replies `operation_interrupted` as the contract requires for `report` calls, and the handler returns at once instead of waiting for the command, so the reload is not held by it. The run continues in ShellInput's generation as after a disconnect (A10; A.4 Two cancellations).
@@ -280,7 +280,7 @@ reply and recorded input: the last 2000 lines within 50 KiB, from all output
 | Item | Rule |
 | --- | --- |
 | Host | `P:HostPlatform`, the one WorkspaceTools uses |
-| Command | The S7 builder's `ProcessSpec` for `command` in the Session's `cwd`: shell, flags, forced environment and runtime `PATH` prefix exactly as `exec` builds them (A2) |
+| Command | `HostPlatform::spawn` with the shell command and the Session's `cwd`; the host builds shell, flags, forced environment and runtime `PATH` prefix exactly as `exec` does (A2) |
 | Process | A fresh process per run (A3); stdin is null, so interactive programs see EOF |
 | Environment | The service's, with `exec`'s forced variables; never the client's |
 | Timeout | None; the run ends on its own, on `shell.stop`, or with the Session part |
@@ -310,7 +310,7 @@ setsid  o--------------------------------------> own session (POSIX): not reache
 ```
 
 - The run ends when the shell exits. The reply and the recorded input hold what was read up to the exit and during the grace; later output is not captured.
-- HostPlatform keeps the descendants of a root that exited on its own and was reaped, as for `exec` (`ProcessTree`). ShellInput holds nothing afterwards: the processes do not make the Session busy, `shell.list` does not show them, `shell.stop` cannot reach them, and Session close, ShellInput or Session reload, unload and App Server shutdown do not end them. The user stops them with another command, such as `!kill <pid>`.
+- HostPlatform keeps the descendants of a root that exited on its own and was reaped, as for `exec`. ShellInput holds nothing afterwards: the processes do not make the Session busy, `shell.list` does not show them, `shell.stop` cannot reach them, and Session close, ShellInput or Session reload, unload and App Server shutdown do not end them. The user stops them with another command, such as `!kill <pid>`.
 - Their stdout and stderr are the run's pipes, which are closed once reading stops. A later write fails, and on POSIX the default `SIGPIPE` ends the process. A long-lived command needs its output redirected: `!npm run dev > dev.log 2>&1 &`.
 - While the shell still runs, `shell.stop` and the end of the Session part terminate the whole tree, background children included: on POSIX the process group gets `SIGTERM`, then `SIGKILL`; on Windows the job is terminated. `nohup` only ignores `SIGHUP` and stays in the group. On POSIX, a process that starts its own session or process group (`setsid`, a daemon that detaches) leaves the group and is not reached; on Windows the job allows no breakaway.
 
@@ -329,15 +329,15 @@ One input written with `Branch::input` on `branchId`:
 
 | Step | Mechanics |
 | --- | --- |
-| Start | Parse the params (`invalid_params`); admit (below); resolve the branch through `S:TreeCommands`; build the `ProcessSpec` (S7; `shell_unavailable`) until the call's token fires; then, under the registry lock in one step, admit again, take the Session hold, `spawn` (`spawn_failed`), register the run with its hold and start its task in the generation's task tracker, not in the call. A `runId` counts as used once its process has spawned or a stop that came first ended it, so a refused start leaves it free |
+| Start | Parse the params (`invalid_params`); admit (below); resolve the branch through `S:TreeCommands`; wait out the preparation hook until the call's token fires; then, under the registry lock in one step, admit again, take the Session hold and register the run with its hold, and start its task in the generation's task tracker, not in the call. The task starts the host process (`spawn`; `spawn_failed`) after the lock is released; a failed start withdraws the entry. A `runId` counts as used once its process has spawned or a stop that came first ended it, so a refused start leaves it free |
 | Admission | Refuses, in this order: an interrupted call (`operation_interrupted`), an unloading generation (`service_reloading`), a closing Session (`session_closed`), a registered run (`shell_busy`), a used `runId` (`duplicate_run`). The second admission then consumes a stop remembered for the `runId`: nothing starts and the reply is `{runId, status: "stopped", output: "", truncated: false, durationMs: 0}`, with nothing recorded and no span. Otherwise it takes the Session hold: `None` once the Session is closing or an idle release has been decided, which refuses the run `session_closed` and leaves its `runId` unused |
 | Hold | One `SessionLifecycle::take_hold()` per run, kept in its registry entry. The task drops it as it removes the run from the registry, after the run's last fact (Write below, the exit for `private`, or termination) and before `shell.stop` or the reply sees the end. While it is held, `Session::unload_if_idle()` refuses; a Session close ignores it (idle unload §5.1) |
-| Run | The task owns the process tree. It reads both pipes, sends capped progress (A.1), keeps the bounded tail, and waits for the exit, `shell.stop`, `SessionLifecycle::closing()` or the generation's cancellation |
+| Run | The task owns a host task id. It reads the paged output from a cursor, sends capped progress (A.1), and waits for the host task to end, `shell.stop`, `SessionLifecycle::closing()` or the generation's cancellation; it then settles the host task |
 | Call | The `shell.run` handler waits for the run's result or the call's cancellation token, whichever comes first. On the token it returns at once and the run is left untouched (Two cancellations below) |
-| Stop | `terminate` the tree, then status `stopped` with the output read so far. A stop that finds neither a running run nor a used run with its `runId` is remembered for this generation, for that run's second admission |
+| Stop | `kill` the host task, wait for its terminal, then status `stopped` with the bounded preview. A stop that finds neither a running run nor a used run with its `runId` is remembered for this generation, for that run's second admission |
 | Write (`record`) | Once, after the process has ended and its output has been read, unless the Session part is ending: `Branch::input` validates at the boundary and appends. The committed sequence is `recorded.sequence`; a rejection is `recorded.error`. Never retried; the command never runs again. The ending check is the decision, and no await follows it before the write: a run the Session part ended never writes, while a Session that starts closing right after the check gets the input like any input sent just before its close, which the branch refuses once its own close has started (`recorded.error`) |
 | Consumption | InputQueue `input/applied {mode: append}`; Loop `input/consumed` with the next model request |
-| Session part ends | Terminate the tree, write nothing, reply `operation_interrupted`; the `ctx.effect` disposer waits for the run task |
+| Session part ends | Kill and settle the host task, write nothing, reply `operation_interrupted`; the `ctx.effect` disposer waits for the run task |
 
 **Two cancellations.** They differ in what they end:
 
@@ -363,10 +363,10 @@ The handler must not wait for the command once the token fires. C1 replies `oper
                                  the generation's disposer waits for the run task
 ```
 
-**Admission.** The command builder may wait, for HostPlatform's shell lock and the shell's resolution, so the handler builds the `ProcessSpec` only until the call's token fires. What counts is the second admission, which reads the call's token, the generation's cancellation, the Session phase, the registry and the remembered stops under the registry lock, in one step with the Session hold, the spawn and the registration:
+**Admission.** The preparation may wait for a test hold, so the handler races it against the call's token. What counts is the second admission, which reads the call's token, the generation's cancellation, the Session phase, the registry and the remembered stops under the registry lock, in one step with the Session hold and the registration:
 
 ```text
-shell.run    admit --- build the ProcessSpec (may wait) --- [registry lock: admit, hold, spawn, register] --- run task
+shell.run    admit --- prepare (may wait) --- [registry lock: admit, hold, register] --- spawn --- run task
                           ^                                     ^
 call token   fires here: the build is abandoned, the    fires after the lock: the run stays with the
              call returns; nothing starts, the runId     generation and is recorded when it ends (A10)
@@ -375,21 +375,21 @@ shell.stop   reaches the runId before the lock: remembered; the second admission
              starts and the run replies stopped
 ```
 
-The spawn holds the registry's std mutex, so `shell.list` never shows a run that has not spawned and `shell.stop` never misses one that has; the disposer closes the task tracker under the same lock, so no run starts once it has closed. No await holds the lock: a concurrent `shell.list` or `shell.stop` waits at most for one fork and exec. A Session that starts closing while a command is built is refused at the second admission (`session_closed`) rather than spawning a command that `closing()` would terminate at once.
+The registry entry is written under its std mutex before the host starts the process, so `shell.list` shows a run from the moment it is admitted and `shell.stop` never misses one that has started; a failed start withdraws the entry. `shell.run` holds an async launch gate from its second admission through `spawn` returning and the supervisor being registered; the disposer takes the same gate before closing the task tracker. A close that wins the gate closes the tracker first, so the run sees `runs.is_closed()` and starts nothing. A launch that wins makes close wait until the supervisor is registered; the generation cancellation then stops that run through kill/wait/settle. Lock order is launch gate, then registry. `spawn(request, cancelled)` also checks the generation and Session closing after command construction and isolation preparation, before writing the record and starting the process; a cancelled wait returns `operation_interrupted`. No await holds the registry lock. A Session that starts closing while a command is prepared is refused at the second admission (`session_closed`) rather than starting a command that `closing()` would terminate at once.
 
 ### A.5 Changes to other plugins
 
 **Rpc: per-call progress for Session methods** ([overview B.2](../overview.md#b2-app-server-process-plugins) Rpc row, `callChannel`). `shell.run` streams output while the command runs (A7). Session-boundary A.2 defines how: a method declares `progress`, its provider sends progress data on the call it serves, and Rpc sends it to the calling connection as `management.progress {id, method, data}`, before the reply and dropped after a disconnect. As decided in [#125](https://github.com/arcships/dim/pull/125), C1 ([#47](https://github.com/arcships/dim/issues/47)) includes it, and [#83](https://github.com/arcships/dim/pull/83) implements it as the handler's `Progress` argument, with ShellInput as its first consumer. The review of #83 requires progress to be best-effort: under backpressure Rpc drops progress instead of closing the connection, and the reply still arrives. One item must still fit Rpc's 16 MiB frame, which ShellInput's 64 KiB cap ensures (A.1). Only `progress` is needed, not `notify`, `closed` or `takeFinalReply`. Rejected: a Session broadcast notice (C6 carries committed changes of process-level state to every client of the Session, and command output is reply data of one call); a polling method such as `shell.output` (a second path beside the contract, plus latency); output only at exit.
 
-**HostPlatform: command builder and output rules** (S7, [#52](https://github.com/arcships/dim/issues/52); [overview B.1](../overview.md#b1-session-and-branch-capabilities) HostPlatform row). ShellInput builds no argv and copies none of `exec`'s rules. It needs from S7:
+**HostPlatform: command construction and output rules** (S7, [#52](https://github.com/arcships/dim/issues/52); [overview B.1](../overview.md#b1-session-and-branch-capabilities) HostPlatform row). ShellInput builds no argv and copies none of `exec`'s rules. `spawn` supplies them:
 
 | # | Needed | Why |
 | --- | --- | --- |
-| H1 | One public builder, used by `exec` and ShellInput, that turns a command text and a working directory into the `ProcessSpec` `exec` spawns today: the exec shell's executable, the per-shell flags, the forced environment, the runtime `PATH` prefix for POSIX shells (with the Git Bash path mapping), and the refusal of a working directory the shell cannot use (Command Prompt on a network share). Policies of the `exec` tool stay in `exec`: the background `&` refusal, the heavy-search refusal, timeouts and the `cwd` argument | `!` runs a command exactly as `exec` would |
-| H2 | Refusals returned as data with their code and reason: `EXEC_SHELL_UNAVAILABLE`, `EXEC_SHELL_CONFIG_INVALID` and the builder's other refusals | ShellInput reports `shell_unavailable` with that reason |
-| H3 | `exec`'s output rules public beside the builder: the incremental decoder of one pipe (an incomplete character at the end of a read waits for the next read; `<0xNN>` for invalid bytes), control-character removal, the last 2000 lines within 50 KiB, and the read grace after the root exits | The client and the model see the text `exec` would produce |
+| H1 | `spawn` builds the command exactly as `exec` does: the exec shell's executable, per-shell flags, forced environment, runtime `PATH` prefix for POSIX shells (with Git Bash path mapping), and refusal of a working directory the shell cannot use (Command Prompt on a network share). Policies of the `exec` tool stay in `exec`: the background `&` refusal, the heavy-search refusal, timeouts and the `cwd` argument | `!` runs a command exactly as `exec` would |
+| H2 | Refusals as `HostPlatformError` kinds with their reason: `ExecShellUnavailable`, `ExecShellConfigInvalid`, `CwdNotFound` and the builders' other refusals | ShellInput reports `shell_unavailable` or `spawn_failed` with that reason |
+| H3 | The host owns output: `wait` answers the bounded preview and terminal, `output` the paged text past a cursor, `tail` the bounded tail, all using `exec`'s incremental decoder, control-character removal and the last 2000 lines within 50 KiB | The client and the model see the text `exec` would produce |
 
-H1 to H3 block ShellInput. The other half of S7, reading the exec shell configuration at each spawn (ADR 002 "Existing plugins"), does not: ShellInput calls the builder for every run, so it uses whatever shell the builder returns. S7 exported the decoder, `sanitize`, `truncate_preview` and the read grace. ShellInput's implementation made the rest public in `workspace_tools::exec`, without changing their behaviour or copying them: `tail_bytes` and `signal_name` as they were, `capture_preview` as a function over the preview buffer, and `pump` over an `OutputSink`, which `exec`'s output (with its file offload) also implements.
+H1 to H3 block ShellInput. The exec shell preference is read by `spawn` at each run (ADR 002 "Existing plugins"), so ShellInput uses whatever shell the owner resolves. ShellInput no longer holds a process tree, a pipe pump or a decoder; it starts a host task, reads progress through `output`, and takes the result from `wait`.
 
 **Rpc and Session facade: C1** ([#47](https://github.com/arcships/dim/issues/47), [#83](https://github.com/arcships/dim/pull/83)). No requirement beyond the merged contract and #83's best-effort progress: namespace `shell` in `sessionMethods`, dispatch through the Session (restoring an unloaded one), `unknown_method` when no part of the Session registered `shell`, `service_reloading` while `shell` is withdrawn and ShellInput starts or reloads, and call ownership with `report` interruption (session-boundary A.1). As #83 implements it, the call's cancellation token fires when the Rpc load that admitted it unloads, and the Rpc unload waits until the call settles; ShellInput's handler returns on that token (A.4 Two cancellations).
 
@@ -515,19 +515,27 @@ ShellInput is implemented in Rust as the `shell_input` module of dim-agent-capab
 | Namespace `shell` | `methods.register(ctx, "shell", declarations, handler)` on the `Keyed<SessionMethods>` dependency (`dim_agent_capabilities::methods`), called in `apply` after ShellInput's own effects, so its unload effect runs first. `declarations` holds `MethodDecl { progress: true, ..MethodDecl::new("shell.run", true, Interruption::Report) }`, `MethodDecl::new("shell.stop", true, Interruption::Report)` and `MethodDecl::new("shell.list", false, Interruption::Report)` |
 | Handler | A `Handler`, called with the method name, the params, the call's `CancellationToken` (A.4 Two cancellations) and its `Progress`, returning a future of `Result<Value, RpcError>`. Own errors are `RpcError::app(-32000, "shell_busy", ..)` and the like, and `RpcError::invalid` for `invalid_params`; runtime facade errors convert with `?` (`From<AgentError> for RpcError`) |
 | Progress | The handler's `Progress` argument: `progress.send(json!({"text": text}))`, with `"skipped"` added when bytes were left out. The run task holds a clone; a send after the reply is dropped |
-| Command construction | `HostPlatform::build_process_spec(command, cwd).await` returns `(ProcessSpec, ExecShellRuntime)` or `ProcessSpecError { code, reason }`; it reads the current shell itself. The handler `select!`s it against the call's token |
-| Process | `HostPlatform::spawn(ProcessSpec)` returns a `ProcessTree` with `stdout`, `stderr`, `wait` and `terminate` |
-| Run tasks | ShellInput's own `TaskTracker`, separate from the calls `SessionMethods` tracks; each task owns its `ProcessTree` and watches `ctx.cancelled()` and `SessionLifecycle::closing()`; `ctx.effect` registers the disposer that waits for the tracker. The call's token, the generation token and the Session phase are read under the registry lock right before `spawn`, and the disposer closes the tracker under that lock. The `SessionHold` from `SessionLifecycle::take_hold()` is taken there too and kept in the run's registry entry, which the task clears after the run's last fact |
+| Command construction | `HostPlatform::spawn(SpawnRequest, cancelled)` builds the command from `command` and `cwd`, reads the current shell itself, and answers `SpawnReply { taskId, outputPath }` or a `HostPlatformError` (`shell_unavailable`, `spawn_failed`). Preparation is raced against the call's token; the host checks `cancelled` after preparation and before launch |
+| Process | The host owns the task: `wait` answers its terminal preview and status, `output` the paged text past a cursor, `tail` the bounded tail, and `kill` the stop |
+| Run tasks | ShellInput's own `TaskTracker`, separate from the calls `SessionMethods` tracks; each task owns a host task id and watches `ctx.cancelled()` and `SessionLifecycle::closing()`; `ctx.effect` registers the disposer that waits for the tracker. The call's token, the generation token and the Session phase are read under the registry lock at the second admission, and the disposer closes the tracker under that lock. The `SessionHold` from `SessionLifecycle::take_hold()` is taken there too and kept in the run's registry entry, which the task clears after the run's last fact |
 | Recorded input (A.3) | `TreeCommands::get(branch_id)?.input(..)` |
 | Process log | A `tracing` span `shell.run` with `session_id`, `branch_id` and `run_id`, with `outcome` recorded when the run ends |
 
 ```rust
-// shell.run before the spawn: the build ends when the call's token fires.
-let (spec, _) = tokio::select! {
+// shell.run before the spawn: preparation ends when the call's token fires.
+tokio::select! {
     biased;
     _ = token.cancelled() => return Err(RpcError::interrupted()),
-    built = platform.build_process_spec(&command, &cwd) => built.map_err(unavailable)?,
-};
+    _ = prepare => {}
+}
+// After the registry entry is written: the host starts the task.
+let reply = platform.spawn(SpawnRequest {
+    task_id, command, cwd, workspace: cwd.clone(), roots: Vec::new(),
+    output_dir, timeout_ms: None, confine: SpawnConfine::None, stdin: SpawnStdin::Null,
+    stdout: StdoutSink::Capture, stderr: StderrSink::Merge, env: Default::default(),
+    remove_env_prefixes: Vec::new(),
+    program: None, args: Vec::new(),
+}, cancelled).await.map_err(spawn_failed)?;
 // Once the run task has started in ShellInput's tracker: the call waits for
 // the run's reply and stops waiting when its token fires.
 tokio::select! {

@@ -100,6 +100,7 @@ pub enum Call {
     Shutdown(Shutdown),
     Create(Box<Create>),
     ModelPreview(ModelPreview),
+    AccountExpiration(AccountExpirationRequest),
     Summaries(Summaries),
     ActiveSessions,
     AttentionWatch,
@@ -969,7 +970,7 @@ pub struct BranchCreate {
 /// Methods still decoded by the built-in protocol cannot be shadowed by
 /// runtime contributions. Session-looking names not listed here remain valid
 /// contributed names (for example `session.shell`).
-const BUILTIN_METHODS: [&str; 46] = [
+const BUILTIN_METHODS: [&str; 47] = [
     "hello",
     "daemon.ping",
     "daemon.shutdown",
@@ -985,6 +986,7 @@ const BUILTIN_METHODS: [&str; 46] = [
     "ui.replace",
     "session.create",
     "session.model.preview",
+    "account.plan.expiration",
     "session.model.get",
     "session.summaries",
     "session.active",
@@ -1070,6 +1072,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
             "daemon.shutdown" => Call::Shutdown(params(raw_params)?),
             "session.create" => Call::Create(Box::new(params(raw_params)?)),
             "session.model.preview" => Call::ModelPreview(params(raw_params)?),
+            "account.plan.expiration" => Call::AccountExpiration(params(raw_params)?),
             "session.model.get" => Call::ModelGet(params(raw_params)?),
             "session.summaries" => Call::Summaries(params(raw_params)?),
             "session.attention.list" => Call::AttentionList(params(raw_params)?),
@@ -1354,6 +1357,18 @@ pub struct ModelPreviewResult {
 }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountExpiration {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiration: Option<crate::managed_provider::SubscriptionExpiration>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AccountExpirationRequest {
+    pub provider_id: String,
+    pub deadline_unix_ms: u64,
+}
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateResult {
     pub session_id: String,
     pub model: ModelId,
@@ -1569,6 +1584,12 @@ pub struct ActiveSession {
     pub cwd: String,
     pub title: Option<String>,
     pub running: bool,
+    /// The Session's last activity from the catalog projection, when this
+    /// daemon has a native store and the Session has a projection row. The
+    /// picker sorts it with the recent Sessions; `running` above describes
+    /// the active state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1608,6 +1629,7 @@ pub enum Reply {
     Ping(PingResult),
     Create(CreateResult),
     ModelPreview(ModelPreviewResult),
+    AccountExpiration(AccountExpiration),
     Fork(ForkResult),
     /// The `session.delete` reply: whether this call removed the Session.
     Deleted(DeleteResult),

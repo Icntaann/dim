@@ -16,8 +16,8 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::SessionLines;
 pub use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{
-    Agent, AgentBuilder, AgentConfig, AgentError, BoxFuture, Feature, Names, Session, Timeline,
-    TimelineIdentity, testing::chain_events,
+    Agent, AgentBuilder, AgentConfig, AgentError, BoxFuture, BranchLifecycle, Feature, Names,
+    Session, Timeline, testing::chain_events,
 };
 use dim_agent_types::{BranchCreateData, EventKind, ModelRequest, SystemPrompt, SystemPromptPart};
 use dim_app_server::{RunningServer, ServerConfig, serve};
@@ -34,9 +34,17 @@ use std::{
 
 /// The branch Timelines the Goal parts run against, by branch id: a flow
 /// writes the facts it would otherwise have to wait for a model to produce.
-#[derive(Default)]
 pub struct Probe {
     timelines: Mutex<HashMap<String, Arc<Timeline>>>,
+    mounted: tokio::sync::watch::Sender<u64>,
+}
+impl Default for Probe {
+    fn default() -> Self {
+        Self {
+            timelines: Mutex::new(HashMap::new()),
+            mounted: tokio::sync::watch::channel(0).0,
+        }
+    }
 }
 
 impl Probe {
@@ -51,6 +59,15 @@ impl Probe {
     pub fn has(&self, branch: &str) -> bool {
         self.timelines.lock().unwrap().contains_key(branch)
     }
+    /// Waits until `branch` is mounted, waking on the probe's next insert.
+    pub async fn mounted(&self, branch: &str) {
+        let mut mounted = self.mounted.subscribe();
+        while !self.has(branch) {
+            if mounted.changed().await.is_err() {
+                return;
+            }
+        }
+    }
     /// Commits one fact on `branch`, as the runtime would.
     pub fn emit(&self, branch: &str, kind: EventKind) -> Arc<dim_agent_types::AgentEvent> {
         self.timeline(branch)
@@ -62,7 +79,7 @@ impl Probe {
 struct ProbePart {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 
 impl ProbePart {
@@ -90,7 +107,8 @@ impl DynPlugin for ProbePart {
                 .timelines
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id.clone(), timeline);
+                .insert(identity.branch_id().clone(), timeline);
+            self.probe.mounted.send_modify(|mounted| *mounted += 1);
             Ok(Effect::Done)
         })
     }
@@ -219,13 +237,9 @@ impl Fixture {
             id = created["sessionId"].as_str().unwrap().to_owned();
             if goal {
                 wait_goal_ready(&mut client, &id).await;
-                tokio::time::timeout(Duration::from_secs(15), async {
-                    while !probe.has("main") {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .expect("main is mounted");
+                tokio::time::timeout(Duration::from_secs(15), probe.mounted("main"))
+                    .await
+                    .expect("main is mounted");
             }
             let agent = server.agent().unwrap();
             session = agent.get_session(&id);
@@ -487,7 +501,7 @@ pub fn unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn block_of(event: &dim_agent_types::AgentEvent) -> Option<Block> {
+pub fn block_of(event: &dim_agent_types::AgentEvent) -> Option<Block> {
     let EventKind::InputMessage(data) = &event.kind else {
         return None;
     };
@@ -534,23 +548,76 @@ pub async fn goal_writes(session: &Session, branch: &str) -> Vec<Block> {
         .collect()
 }
 
-/// Waits until a Goal write on `branch` contains `needle`; returns it.
-pub async fn wait_goal(session: &Session, branch: &str, needle: &str) -> Block {
-    tokio::time::timeout(Duration::from_secs(15), async {
+/// Waits until `ready` holds over the facts `branch` published, waking on the
+/// branch's next publication instead of polling. The subscription is taken
+/// before each read; a branch that is not published yet (still being built)
+/// has no watch, so that path keeps a 20 ms retry under the same bound.
+pub async fn wait_facts(
+    session: &Session,
+    branch: &str,
+    ready: impl Fn(&[Arc<dim_agent_types::AgentEvent>]) -> bool,
+) -> Vec<Arc<dim_agent_types::AgentEvent>> {
+    wait_facts_within(session, branch, Duration::from_secs(15), ready).await
+}
+
+/// [`wait_facts`] under a caller's own bound, for a step whose waits already
+/// allowed longer than the fixture default.
+pub async fn wait_facts_within(
+    session: &Session,
+    branch: &str,
+    within: Duration,
+    ready: impl Fn(&[Arc<dim_agent_types::AgentEvent>]) -> bool,
+) -> Vec<Arc<dim_agent_types::AgentEvent>> {
+    let mut last = String::from("no facts read yet");
+    let waited = tokio::time::timeout(within, async {
         loop {
-            if let Ok(events) = branch_facts(session, branch).await
-                && let Some(block) = events
-                    .iter()
-                    .filter_map(|event| block_of(event))
-                    .find(|block| block.text.contains(needle))
-            {
-                return block;
+            let mut published = session.publication(branch).ok().map(|p| p.watch());
+            match branch_facts(session, branch).await {
+                Ok(events) => {
+                    if ready(&events) {
+                        return events;
+                    }
+                    last = format!(
+                        "head {}, kinds {:?}",
+                        events.last().map(|event| event.sequence).unwrap_or(0),
+                        events
+                            .iter()
+                            .map(|event| event.kind.key())
+                            .collect::<Vec<_>>()
+                    );
+                }
+                Err(error) => last = error.to_string(),
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            match published.as_mut() {
+                Some(receiver) => {
+                    if receiver.changed().await.is_err() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+                None => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("no Goal write with {needle} on {branch}"))
+    .await;
+    waited.unwrap_or_else(|_| {
+        panic!("the facts of {branch} never satisfied the wait within {within:?}: {last}")
+    })
+}
+
+/// Waits until a Goal write on `branch` contains `needle`; returns it.
+pub async fn wait_goal(session: &Session, branch: &str, needle: &str) -> Block {
+    let events = wait_facts(session, branch, |events| {
+        events
+            .iter()
+            .filter_map(|event| block_of(event))
+            .any(|block| block.text.contains(needle))
+    })
+    .await;
+    events
+        .iter()
+        .filter_map(|event| block_of(event))
+        .find(|block| block.text.contains(needle))
+        .unwrap_or_else(|| panic!("no Goal write with {needle} on {branch}"))
 }
 
 /// The full text of the last Goal block on `branch` whose marker contains
@@ -608,27 +675,12 @@ pub async fn turn_ends(session: &Session, branch: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Waits until a local event on `branch` matches. A branch that is still
-/// loading has no published events yet.
+/// Waits until a local event on `branch` matches.
 pub async fn wait_event(session: &Session, branch: &str, matches: impl Fn(&EventKind) -> bool) {
-    for _ in 0..750 {
-        let Ok(events) = branch_events(session, branch, ..).await else {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            continue;
-        };
-        if events.iter().any(|event| matches(&event.kind)) {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let events = branch_events(session, branch, ..).await.unwrap_or_default();
-    panic!(
-        "event did not arrive: {:#?}",
-        events
-            .iter()
-            .map(|event| serde_json::to_string(&event.kind).unwrap())
-            .collect::<Vec<_>>()
-    );
+    wait_facts(session, branch, |events| {
+        events.iter().any(|event| matches(&event.kind))
+    })
+    .await;
 }
 
 /// The `branch/create` events on `branch` in order, with their sequences.
@@ -644,48 +696,27 @@ pub async fn branch_creates(session: &Session, branch: &str) -> Vec<(u64, Branch
         .collect()
 }
 
-/// The user text of the first input on `branch`. A branch that is still being
-/// built has no published events yet.
+/// The user text of the first input on `branch`.
 pub async fn first_user_text(session: &Session, branch: &str) -> String {
-    let tree = session
-        .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()
-        .unwrap();
-    let mut last = String::new();
-    for _ in 0..750 {
-        let through = match session.sequence(branch) {
-            Ok(through) => through,
-            Err(error) => {
-                last = error.to_string();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            }
+    fn user_text(event: &dim_agent_types::AgentEvent) -> Option<&str> {
+        let EventKind::InputMessage(data) = &event.kind else {
+            return None;
         };
-        let events = match tree.page(branch.into(), 0, 4096, through).await {
-            Ok(events) => events,
-            Err(error) => {
-                last = error.to_string();
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                continue;
-            }
-        };
-        last = format!(
-            "head {through}, kinds {:?}",
-            events
-                .iter()
-                .map(|event| event.kind.key())
-                .collect::<Vec<_>>()
-        );
-        for event in events {
-            if let EventKind::InputMessage(data) = &event.kind
-                && let Some(user) = &data.user
-                && let Some(dim_agent_types::ContentBlock::Text { text }) = user.content.first()
-            {
-                return text.clone();
-            }
+        let user = data.user.as_ref()?;
+        match user.content.first()? {
+            dim_agent_types::ContentBlock::Text { text } => Some(text),
+            _ => None,
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("no user input on {branch}: {last}")
+    let events = wait_facts(session, branch, |events| {
+        events.iter().any(|event| user_text(event).is_some())
+    })
+    .await;
+    events
+        .iter()
+        .find_map(|event| user_text(event))
+        .unwrap_or_else(|| panic!("no user input on {branch}"))
+        .to_owned()
 }
 
 /// Every tool result text on `branch`, with whether it was an error.
@@ -713,20 +744,22 @@ pub async fn tool_texts(session: &Session, branch: &str) -> Vec<(String, bool)> 
 
 /// Waits until a tool result with exactly `text` is on `branch`.
 pub async fn wait_tool_text(session: &Session, branch: &str, text: &str) {
-    tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            if tool_texts(session, branch)
-                .await
-                .iter()
-                .any(|(got, _)| got == text)
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    fn result_text(result: &dim_agent_types::ToolResult) -> String {
+        match &result.content {
+            dim_agent_types::ToolContent::Text(text) => text.clone(),
+            dim_agent_types::ToolContent::Blocks(blocks) => serde_json::to_string(blocks).unwrap(),
         }
+    }
+    wait_facts(session, branch, |events| {
+        events.iter().any(|event| match &event.kind {
+            EventKind::ToolResult(data) => data
+                .results
+                .iter()
+                .any(|result| result_text(&result.result) == text),
+            _ => false,
+        })
     })
-    .await
-    .unwrap_or_else(|_| panic!("no tool result {text:?} on {branch}"));
+    .await;
 }
 
 /// The last model request on `branch`, as the model received it.

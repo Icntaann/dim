@@ -36,7 +36,7 @@ ordered consumption.
 | Event writes, including extension events | Branch `Timeline` |
 | Branch directory and creation | Session `TreeCommands` / `TimelineTree` |
 | Activation and closing | `BranchLifecycle` |
-| Branch identity | `TimelineIdentity` |
+| Branch identity | `timelineContext.identity()` |
 
 ## Exported services
 
@@ -50,7 +50,7 @@ every instance of that group; a row gets the nearest enclosing instance. Its met
 | `dispatcher` | `branch` | `Dispatcher` | `consume(name, keys, rebuild, handler)`, `listen(name, keys, handler)`, `committed()`, `notify()`, `sequence()`, `changed()` |
 | `branchLifecycle` | `branch` | `BranchLifecycle` | `activated()`, `closing()` |
 | `timeline` | `branch` | `Timeline` | `append({type, name, data, tags?})` → the committed event; `query(query)` (the one bounded read, `include_publishing` for the branch's not-yet-published facts), `ancestors()`, `sequence()`, `committed()`, `hasPending()` |
-| `timelineIdentity` | `branch` | `TimelineIdentity` | `get()` → `{sessionId, branchId}` |
+| `timelineContext` | `branch` | `TimelineContext` | `identity()` → `{sessionId, branchId}` |
 
 The data methods were added for this purpose; the existing ones that return handles or take Rust
 closures stay as they are for Rust callers:
@@ -70,7 +70,7 @@ closures stay as they are for Rust callers:
 - `Dispatcher::committed`, `local` and `history` are the Timeline's committed reads for the
   subscription's rebuild (§Subscription).
 - `Dispatcher::notify`, `sequence` and `changed` expose native dispatch progress/wakeup helpers; they do not replace ordered `listen` delivery.
-- `TimelineIdentity::get` returns the identity as data.
+- `timelineContext.identity()` returns the branch's Session and branch ids as data.
 - `Timeline` is exported as the branch Timeline native capabilities use. The generator exports every
   public `&self` method that crosses languages: `append`, `ancestors`, `sequence`, `committed` and
   `hasPending`; `before`, snapshots and the generic reads do not cross. `close` is crate-private:
@@ -201,7 +201,7 @@ Existing C4 tools, methods, observation and Settings flows keep their own `node_
 
 ## Source references
 
-- [Dispatcher](../../crates/dim-agent-runtime/src/core/dispatcher.rs), [Timeline](../../crates/dim-agent-runtime/src/core/timeline.rs), [TimelineIdentity and BranchLifecycle](../../crates/dim-agent-runtime/src/config.rs)
+- [Dispatcher](../../crates/dim-agent-runtime/src/core/dispatcher.rs), [Timeline](../../crates/dim-agent-runtime/src/core/timeline.rs), [TimelineContext and BranchLifecycle](../../crates/dim-agent-runtime/src/config.rs)
 - [TimelineTree / TreeCommands](../../crates/dim-agent-capabilities/src/timeline_tree.rs)
 - [InputQueue rebuild](../../crates/dim-agent-capabilities/src/input_queue.rs)
 - [Declaration generator](../../xtask/check/src/types.rs) and [row placement](../../crates/dim-app-server/src/session_typescript.rs)

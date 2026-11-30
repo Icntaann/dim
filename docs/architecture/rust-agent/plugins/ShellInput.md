@@ -11,12 +11,12 @@ working directory, through the Session methods `shell.run`, `shell.stop` and
 
 | Service | Purpose |
 | --- | --- |
-| `P:HostPlatform` | Build each command as `exec` does (`build_process_spec`) and spawn its process tree. |
-| `S:SessionConfig` | The Session working directory. |
+| `P:HostPlatform` | Start each command as a host task, then read its output, terminal and stop from that owner. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:GuideEntries` | Register the shell-input marker's guide entry at Session scope, until this plugin unloads. |
 | `S:TreeCommands` | Check `branchId` at start; write a recorded run's input on that branch. |
 | `S:SessionLifecycle` | `closing()` ends a run without writing; `hold()` keeps the Session from an idle unload while a run is registered. |
-| `S:SessionIdentity` | Session id of the `shell.run` span, one per started run. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionMethods` | Register the `shell` namespace from `apply`, until this generation unloads. |
 
 ## Methods
@@ -67,34 +67,32 @@ unload) or Session closing()   the pipe readers and writes nothing; the
                                generation's disposer waits for the task.
 ```
 
-A run is admitted before its command is built and again, under the registry
-lock, in one step with its Session hold, spawn and registration. The hold is
-kept in the run's registry entry, so it drops when the run task removes the run
-after its last fact, before `shell.stop` or the reply sees the end; while it is
-held `Session::unload_if_idle()` refuses, so an idle unload never ends a run
-(idle unload R3). The build is raced against the call's token, and the second
-admission reads that token, the generation token, the Session phase and the
-remembered stops, so a call interrupted before the spawn starts nothing and
-leaves its `runId` unused. The disposer closes the tracker under the same lock,
-so no run starts after the tracker closed. The spawn holds that std mutex, which
-no await holds, so `shell.list` and `shell.stop` wait at most for one fork and
-exec. The write's ending check is followed by no await: a run the Session part
-ended never writes, and the branch refuses a write once its own close has
-started. `sessionMethods.register` is called after the disposer is registered,
-so the registration's unload, which settles the calls, runs first.
+A run is prepared, admitted and registered before its process starts. The
+preparation is raced against the call's token; the second admission reads that
+token, the generation token, the Session phase and the remembered stops, so a
+call interrupted before the spawn starts nothing and leaves its `runId` unused.
+The hold is kept in the run's registry entry, so it drops when the run task
+removes the run after its last fact, before `shell.stop` or the reply sees the
+end; while it is held `Session::unload_if_idle()` refuses, so an idle unload
+never ends a run (idle unload R3). The host starts the process after the
+registry lock is released; a failed start withdraws the entry and leaves its
+`runId` unused. The disposer closes the tracker under the same lock, so no run
+starts after the tracker closed. The write's ending check is followed by no
+await: a run the Session part ended never writes, and the branch refuses a
+write once its own close has started. `sessionMethods.register` is called after
+the disposer is registered, so the registration's unload, which settles the
+calls, runs first.
 
-Output follows `exec`'s rules through the helpers `workspace_tools::exec`
-exports: one `pump` and decoder per pipe with the 100 ms read grace after the
-root exits, `capture_preview` and `truncate_preview` for the last 2000 lines
-within 50 KiB, `sanitize` for progress text, `signal_name` for the reply.
-Progress keeps the last 64 KiB of sanitized text since the previous item
-(`tail_bytes`), counts the bytes it left out as `skipped`, and is sent at most
-once per 100 ms, the rest after the pipes drain. It is best effort: C1 drops it
-after the reply or under backpressure.
+Output stays with HostPlatform: `spawn` captures it, `wait` answers the task's
+terminal and bounded preview (the reply's `output` and `truncated`), and `kill`
+is the run's stop. Progress reads the paged `output` from its cursor, keeps the
+last 64 KiB of sanitized text since the previous item (`tail_bytes`), counts the
+bytes it left out as `skipped`, and is sent at most once per 100 ms, the rest
+after the task ends. It is best effort: C1 drops it after the reply or under
+backpressure.
 
-A root that exits on its own releases its tree: background processes it left
-(`!cmd &`) keep running outside ShellInput, and their pipes close after the
-grace. The run's `shell.run` span in the process log carries the Session and
+HostPlatform's tree supervision releases a root that exited on its own;
+background processes it left (`!cmd &`) keep running outside ShellInput. The run's `shell.run` span in the process log carries the Session and
 branch ids, the `runId` and the outcome (`completed:<exit>`, `stopped`,
 `failed`, `interrupted`), never the command or its output.
 
@@ -111,7 +109,7 @@ branch ids, the `runId` and the outcome (`completed:<exit>`, `stopped`,
   recorded result enters the Timeline, while progress is reply data of one call.
 - §4 rules 6 and 7: the output reaches the model only through the consumed
   input; ShellInput uses only public services (`Branch::input` through
-  `TreeCommands`, `SessionConfig`, `SessionLifecycle`, `SessionIdentity`,
+  `TreeCommands`, `SessionScope`, `SessionLifecycle`,
   HostPlatform and `sessionMethods`).
 - ADR 002 D4–D5: no configuration of its own; the exec shell is HostPlatform's.
   The commands are the user's, not an agent's tool calls, so no Approval or

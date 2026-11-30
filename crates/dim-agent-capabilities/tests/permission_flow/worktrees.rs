@@ -77,23 +77,23 @@ impl Probes {
         std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     fn platform(&self) -> HostPlatform {
-        let mut platform = HostPlatform::current(ShellStatus::Unavailable {
+        let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
             code: "WORKTREE_TEST",
             reason: "No model shell is used".into(),
         })
         .unwrap();
-        platform.env.retain(|(key, _)| key != "PATH");
-        platform
+        facts.env.retain(|(key, _)| key != "PATH");
+        facts
             .env
             .push(("PATH".into(), self.root.join("bin").into_os_string()));
-        platform
+        facts
             .env
             .push(("GIT_DIR".into(), self.root.join("spoof").into_os_string()));
-        platform.env.push((
+        facts.env.push((
             "GIT_WORK_TREE".into(),
             self.root.join("spoof").into_os_string(),
         ));
-        platform
+        testing::platform_with(facts)
     }
     fn count(&self) -> usize {
         std::fs::read_to_string(self.root.join("calls"))

@@ -105,8 +105,7 @@ enter.
 | --- | --- |
 | `P:HostPlatform` | Home, shell, environment and process supervision. |
 | `S:TreeCommands` | Resolve the calling branch per call. |
-| `S:SessionConfig` | cwd and collaboration role. |
-| `S:SessionIdentity` | Session-specific output directory. |
+| `S:SessionScope` | `describe()`: the working directory and collaboration role the tools are configured from, and the Session's identity for its own calls. |
 | `S:SessionMethods` | Register the `session.exec.output` namespace, until this part unloads. |
 | `P:MentionIndex` | The owner's walked index, shared with `workspace.files.search`. |
 
@@ -141,11 +140,11 @@ re-reading before retry.
 
 ### Shared command construction and output
 
-Exec uses [`HostPlatform::build_process_spec(command, cwd).await`](HostPlatform.md#command-construction).
+Exec starts commands with [`HostPlatform::spawn`](HostPlatform.md#command-construction).
 HostPlatform owns the shell read, argv, environment and runtime PATH construction;
-exec uses the returned shell for its own policies. Refusals carry named `code`
-and `reason` fields. `cwd` is the resolved working directory, and missing-directory
-errors retain the builder's resolved path without rewriting its message.
+exec reads the shell with `execShell` for its own policies. Refusals carry named
+`code` and `reason` fields. `cwd` is the resolved working directory, and
+missing-directory errors retain the resolved path without rewriting its message.
 
 On macOS/Linux the exec declaration adds HostPlatform's static boundary line
 after its environment line, so it stays stable for the Session. Exec keeps the
@@ -161,8 +160,9 @@ App Server calls the branch's `BackgroundExec` in every profile; the operation m
 keeps its result. Only `cancelled` confirms cancellation; `failed` remains an error,
 including when the process tree could not be released. When the owner has not
 confirmed the release, the operation answers `running` — an explicit pending stop:
-the task stays running, keeps its cleanup and Session hold, and its terminal
-follows. An unknown task fails without stopping any command. Detached exec results name this operation and
+the task stays running, keeps its cleanup and Session hold. Its result does not
+arrive on its own: a later `exec_stop` reads it once the task ended, and a shell
+sweep that ends the task sends a failure notice. An unknown task fails without stopping any command. Detached exec results name this operation and
 distinguish their Task ID from Collaboration's Agent and Session identities.
 
 ```text
@@ -716,7 +716,7 @@ releases no lock across a read: the page opens the registered file itself.
 | --- | --- |
 | `B:Dispatcher` | Replay commands, then consume command ends and interrupts in dispatch order. |
 | `B:Timeline` | Commit ends/notices, recovered ones included. |
-| `B:TimelineIdentity` | The branch whose entry this part registers. |
+| `B:BranchLifecycle` | This branch's phase, and its `session_id`/`branch_id` for Rust-only reads. |
 | `P:HostPlatform` | Read retained task output and stop a running task. |
 | `S:GuideEntries` | Register the exec notification's entry for this branch, until this part unloads. |
 | `S:SessionLifecycle` | `hold()`: each running task holds the Session, so an idle unload waits for it. |

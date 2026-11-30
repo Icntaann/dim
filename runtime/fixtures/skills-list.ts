@@ -5,10 +5,10 @@ import type { Services, SessionMethods, SkillsBranch } from '../../npm/plugin.js
 export const part = definePlugin({
   name: 'SkillsListFixture',
   provides: {},
-  inject: ['skillsBranch', 'sessionMethods', 'timelineIdentity'],
+  inject: ['skillsBranch', 'sessionMethods', 'timelineContext'],
   async apply(ctx) {
     const skills = ctx.use<SkillsBranch>('skillsBranch')
-    const { branchId } = await ctx.use<Services['timelineIdentity']>('timelineIdentity').get()
+    const { branchId } = await ctx.use<Services['timelineContext']>('timelineContext').identity()
     const namespace = `session.skillface.${branchId}`
     await ctx.use<SessionMethods>('sessionMethods').register(
       namespace,

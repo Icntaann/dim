@@ -35,12 +35,16 @@ boundary. `session.summaries` keeps its contract and reads the same projection, 
   from (`sourceCwd`, §3.1), so a client groups worktrees with their project without stripping `.git` or running Git.
 - **Clients.** The picker pages, searches on the server and drops a pending read (§6).
 
-For a computer's active-session picker, `session.active {}` returns an array of
-`{sessionId, cwd, title, running}` across its workspaces. The title can be null.
-A visible open Session appears once while any branch is running or any client
-is attached. The server reads loaded Sessions and their current state. An idle
-Session with its last client detached disappears on the next read. The
-`running` field in the existing catalog continues to describe the default branch.
+For a computer's Session picker, `session.active {}` returns an array of
+`{sessionId, cwd, title, running, updatedAt?}` across its workspaces. The title
+can be null. A visible open Session appears once while any branch is running or
+any client is attached. The server reads loaded Sessions and their current
+state. An idle Session with its last client detached disappears on the next
+read. `updatedAt` is the Session's last activity from the catalog projection;
+it is omitted when the daemon has no native store or the Session has no
+projection row. The `running` field in the existing catalog continues to
+describe the default branch. The picker merges this reply with one bounded
+catalog page for its recent rows (§6); the active rule itself is unchanged.
 
 ## 2. Scope and non-goals
 
@@ -406,6 +410,14 @@ own design owns its interaction.
   owner does not know. A daemon without the method is served by paging `session.catalog` for the requested workspaces,
   as such a client does today.
 - **Fallback.** A daemon that does not advertise the method is listed through `session.summaries`.
+- **Computer picker.** The native `/devices` picker reads one `session.active {}` and one `session.catalog
+  {limit: 20 + active count, withPreview: true}` page per open, with no `cwd` and no visibility members. It merges
+  the two by `sessionId`, keeps every active Session, drops active ids from the catalog rows, keeps at most 20
+  recent rows, and sorts timed rows by `updatedAt` descending (Session id ascending); active rows without
+  `updatedAt` follow the timed rows. The picker requires `session.catalog` and has no `session.summaries` fallback;
+  a catalog read failure keeps the active rows and reports the error as a note. Listing attaches nothing; selecting
+  a row uses the ordinary attach path. `session.active.running` stays in the reply for the active contract, but
+  this picker does not render it.
 
 ```text
 /resume -> [saved Sessions | search...]

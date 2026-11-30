@@ -250,8 +250,8 @@ export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
 /** The services Dim's Rust types serve to other languages, by name:
  * `ctx.use<Services['name']>('name')`. */
 export type {
-  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionFault, SessionIdentity, SessionLifecycle,
-  TimelineIdentity, TreeCommands, PermissionState, SessionPermissions, SessionsErrorThrown,
+  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionDescription, SessionFault, SessionLifecycle,
+  TreeCommands, PermissionState, SessionPermissions, SessionsErrorThrown,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
   SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,
@@ -625,6 +625,7 @@ export interface SessionFiles {
   put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
+  size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
   register(request: { sessionId: string; path: string }): Promise<Record<string, never>>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
   owned_paths(request: { sessionId: string }): Promise<{ paths: string[] }>;

@@ -36,15 +36,19 @@ export async function readByCalls(
     args: [],
   })
   const committed: number | bigint = sequence
-  const config = await scope.call({ service: 'sessionConfig', method: 'get', args: [] })
-  const cwd: string = config.cwd
+  const instance = await scope.call({
+    service: 'sessionLoader',
+    method: 'create',
+    args: [{ group: 'g', definitionId: 'd', instanceData: {} }],
+  })
+  const loaderInstance: number | bigint = instance.instanceId
   // A method that replies nothing reaches a routed caller as `null`.
   const removed: null = await scope.call({
     service: 'sessionLoader',
     method: 'remove',
     args: [{ instanceId: 0 }],
   })
-  void [status, committed, cwd, removed]
+  void [status, committed, loaderInstance, removed]
 
   // @ts-expect-error a service the route does not resolve is refused.
   void scope.lineCall({ lineId: 'main', service: 'inputQueueX', method: 'withdraw', args: [] })
@@ -63,13 +67,13 @@ export async function readByCalls(
   // @ts-expect-error an operation that needs a caller-side cancellation is not routed.
   void scope.lineCall({ lineId: 'main', service: 'wait', method: 'wait', args: [] })
   // @ts-expect-error a Session service takes no lineId.
-  void sessions.call({ sessionId, lineId: 'main', service: 'sessionConfig', method: 'get', args: [] })
+  void sessions.call({ sessionId, lineId: 'main', service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
   // @ts-expect-error a line call takes no Session id.
   void sessions.call({ lineId: 'main', service: 'timeline', method: 'sequence', args: [] })
   // @ts-expect-error `lineCall` takes no `sessionId`: it reaches its own Session only.
   void scope.lineCall({ sessionId, lineId: 'main', service: 'timeline', method: 'sequence', args: [] })
   // @ts-expect-error `SessionScope.call` takes neither `lineId` nor `sessionId`.
-  void scope.call({ sessionId, lineId: 'main', service: 'sessionConfig', method: 'get', args: [] })
+  void scope.call({ sessionId, lineId: 'main', service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
 
   await sessions.call({
     sessionId,
@@ -78,5 +82,5 @@ export async function readByCalls(
     method: 'withdraw',
     args: [{ input_id: inputId }],
   })
-  await sessions.call({ sessionId, service: 'sessionConfig', method: 'get', args: [] })
+  await sessions.call({ sessionId, service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
 }

@@ -39,7 +39,7 @@ flowchart LR
 - `sessionMethods` 的分发、错误与调用归属（C1，[session-boundary A.1](../contracts/session-boundary.md#a1-方法贡献)）。已合入的契约修改 [#120](https://github.com/arcships/dim/pull/120) 确定了共享方法类型的位置（dim-agent-capabilities 的 `methods` 模块），并规定 Rpc 对该 Session 没有任何命名空间拥有的名称回复 `unknown_method`。ShellInput 不依赖其中任何一项：它的绑定从 A.1 放置共享类型的位置取用它们，也不依赖 Rpc 报告分发错误的顺序。
 - 逐次调用的进度（[session-boundary A.2](../contracts/session-boundary.md#a2-调用通道)）：C1 已在 [#83](https://github.com/arcships/dim/pull/83)（未合入）中实现为处理函数的 `Progress` 参数，并按该 PR 评审的要求改为尽力送达（[A.5](#a5-对其他插件的改动)）。
 - 带边界校验的 `Branch::input`，以及 InputQueue 的 Append 模式：Append 输入立即应用，随下一次模型请求被消费，从不开启轮次。
-- HostPlatform：`spawn(ProcessSpec)` 返回带 stdout、stderr、wait 和 terminate 的进程树（已实现）；命令构造器与 `exec` 的输出规则（S7，[A.5](#a5-对其他插件的改动)）。
+- HostPlatform：`spawn` 返回任务 id，`wait`/`kill`/`output`/`tail`/`read` 按它操作；命令构造与 `exec` 的输出规则留在它内部（S7，[A.5](#a5-对其他插件的改动)）。
 - `SessionLifecycle::closing()`、插件代的取消及其 `ctx.effect` 卸载清理函数（[生命周期](../../../architecture/rust-agent/lifecycle.md)）。
 - `SessionLifecycle::take_hold()`，运行时活动持有（[空闲 Session 卸载 §5.1](../appserver/idle-unload.md#51-活动持有)，R1）：只要有持有，`Session::unload_if_idle()` 就拒绝；Session 正在关闭或已决定空闲释放时，`hold()` 为 `None`。
 - 标记使用的上下文块元素格式（[session-access A.2](../contracts/session-access.md#a2-来源输入约定)）。
@@ -280,7 +280,7 @@ reply and recorded input: the last 2000 lines within 50 KiB, from all output
 | 项 | 规则 |
 | --- | --- |
 | 宿主 | `P:HostPlatform`，即 WorkspaceTools 所用的那一个 |
-| 命令 | S7 构造器为 Session `cwd` 中的 `command` 返回的 `ProcessSpec`：shell、参数、强制环境变量和运行时 `PATH` 前缀与 `exec` 的构造完全相同（A2） |
+| 命令 | `HostPlatform::spawn`，带 shell 命令和 Session 的 `cwd`；host 构造的 shell、参数、强制环境变量和运行时 `PATH` 前缀与 `exec` 完全相同（A2） |
 | 进程 | 每次运行一个新进程（A3）；stdin 为 null，交互式程序看到 EOF |
 | 环境 | 服务的环境，加上 `exec` 的强制变量；从不使用客户端的环境 |
 | 超时 | 无；运行自行结束、收到 `shell.stop`，或随 Session 部分结束 |
@@ -310,7 +310,7 @@ setsid  o--------------------------------------> own session (POSIX): not reache
 ```
 
 - shell 退出时运行结束。回复和记录的输入只包含退出前及宽限期内读到的输出；之后的输出不会被捕获。
-- 根进程自行退出并被回收时，HostPlatform 保留它的后代进程，与 `exec` 相同（`ProcessTree`）。之后 ShellInput 不再持有任何东西：这些进程不会让 Session 处于忙碌状态，`shell.list` 不显示它们，`shell.stop` 够不到它们，Session 关闭、ShellInput 或 Session 重载、卸载以及 App Server 关闭都不会结束它们。用户用另一条命令停止它们，例如 `!kill <pid>`。
+- 根进程自行退出并被回收时，HostPlatform 保留它的后代进程，与 `exec` 相同。之后 ShellInput 不再持有任何东西：这些进程不会让 Session 处于忙碌状态，`shell.list` 不显示它们，`shell.stop` 够不到它们，Session 关闭、ShellInput 或 Session 重载、卸载以及 App Server 关闭都不会结束它们。用户用另一条命令停止它们，例如 `!kill <pid>`。
 - 它们的 stdout 和 stderr 是这次运行的管道，停止读取后即被关闭。之后的写入会失败；在 POSIX 上，默认的 `SIGPIPE` 会结束该进程。长期运行的命令需要重定向输出：`!npm run dev > dev.log 2>&1 &`。
 - shell 仍在运行时，`shell.stop` 和 Session 部分结束会终止整棵进程树，后台子进程也在内：POSIX 上向进程组先发 `SIGTERM` 再发 `SIGKILL`；Windows 上终止 job。`nohup` 只忽略 `SIGHUP`，仍在进程组内。在 POSIX 上，自己开启新会话或进程组的进程（`setsid`、自行脱离的守护进程）会离开进程组，不会被终止；Windows 上 job 不允许脱离。
 
@@ -329,15 +329,15 @@ setsid  o--------------------------------------> own session (POSIX): not reache
 
 | 步骤 | 机制 |
 | --- | --- |
-| 启动 | 解析参数（`invalid_params`）；准入（见下）；通过 `S:TreeCommands` 解析分支；构造 `ProcessSpec`（S7；`shell_unavailable`），直到调用的取消令牌触发为止；然后在登记表的锁内一步完成：再次准入、取得 Session 持有、`spawn`（`spawn_failed`）、连同持有登记运行，并在本代的任务跟踪器中启动它的任务，而不是在调用中运行。`runId` 在其进程启动后、或被先到的 stop 结束后才算用过，被拒绝的启动不占用它 |
+| 启动 | 解析参数（`invalid_params`）；准入（见下）；通过 `S:TreeCommands` 解析分支；准备阶段与调用的取消令牌竞争；然后在登记表的锁内一步完成：再次准入、取得 Session 持有并连同持有登记运行，并在本代的任务跟踪器中启动它的任务，而不是在调用中运行。任务在锁释放后启动 host 进程（`spawn`；`spawn_failed`）；启动失败会撤回登记项。`runId` 在其进程启动后、或被先到的 stop 结束后才算用过，被拒绝的启动不占用它 |
 | 准入 | 依次拒绝：调用已被中断（`operation_interrupted`）、本代正在卸载（`service_reloading`）、Session 正在关闭（`session_closed`）、已有登记的运行（`shell_busy`）、`runId` 已用过（`duplicate_run`）。第二次准入随后取走为该 `runId` 记住的 stop：什么都不启动，回复 `{runId, status: "stopped", output: "", truncated: false, durationMs: 0}`，不记录，也没有 span。否则它取得 Session 持有：Session 正在关闭或已决定空闲释放时为 `None`，此时以 `session_closed` 拒绝运行，`runId` 保持未使用 |
 | 持有 | 每次运行一个 `SessionLifecycle::take_hold()`，保存在它的登记项中。任务把运行移出登记表时释放它：在运行的最后一个事实之后（下文的写入、`private` 的退出或终止），并在 `shell.stop` 或回复看到运行结束之前。持有期间 `Session::unload_if_idle()` 拒绝；Session 关闭不理会它（空闲卸载 §5.1） |
-| 运行 | 任务持有进程树。它读取两个管道，发送有上限的进度（A.1），保留有界尾部，并等待退出、`shell.stop`、`SessionLifecycle::closing()` 或本代的取消 |
+| 运行 | 任务持有 host task id。它按游标读取分页输出，发送有上限的进度（A.1），并等待 host 任务结束、`shell.stop`、`SessionLifecycle::closing()` 或本代的取消；随后结算 host 任务 |
 | 调用 | `shell.run` 的处理函数等待运行的结果或调用的取消令牌，先到者为准。令牌触发时它立即返回，运行不受影响（见下文两种取消） |
-| 停止 | `terminate` 进程树，然后状态 `stopped`，带已读到的输出。既找不到该 `runId` 的运行中运行、它也没被用过时，stop 在本代被记住，留给那次运行的第二次准入 |
+| 停止 | `kill` host 任务，等它到达终态，然后状态 `stopped`，带有界预览。既找不到该 `runId` 的运行中运行、它也没被用过时，stop 在本代被记住，留给那次运行的第二次准入 |
 | 写入（`record`） | 进程结束且输出读完后写入一次，除非 Session 部分正在结束：`Branch::input` 在边界校验并追加。已提交的序号即 `recorded.sequence`；被拒绝时为 `recorded.error`。从不重试；命令从不重新运行。是否写入在“正在结束”的检查处决定，检查之后到写入之前没有 await：被 Session 部分结束的运行从不写入；检查之后才开始关闭的 Session 会像收到关闭前发来的任何输入一样收到它，分支自己的关闭开始后则拒绝它（`recorded.error`） |
 | 消费 | InputQueue `input/applied {mode: append}`；Loop 随下一次模型请求写 `input/consumed` |
-| Session 部分结束 | 终止进程树，不写任何内容，回复 `operation_interrupted`；`ctx.effect` 卸载清理函数等待运行任务 |
+| Session 部分结束 | kill 并结算 host 任务，不写任何内容，回复 `operation_interrupted`；`ctx.effect` 卸载清理函数等待运行任务 |
 
 **两种取消。** 它们结束的东西不同：
 
@@ -363,10 +363,10 @@ setsid  o--------------------------------------> own session (POSIX): not reache
                                  the generation's disposer waits for the run task
 ```
 
-**准入。** 命令构造器可能要等待（HostPlatform 的 shell 锁和 shell 解析），所以处理函数构造 `ProcessSpec` 只到调用的取消令牌触发为止。算数的是第二次准入：它在登记表的锁内读取调用的取消令牌、本代的取消、Session 阶段、登记表和记住的 stop，并与 Session 持有、`spawn` 和登记在同一步完成：
+**准入。** 准备阶段可能要等待，所以处理函数让它与调用的取消令牌竞争。算数的是第二次准入：它在登记表的锁内读取调用的取消令牌、本代的取消、Session 阶段、登记表和记住的 stop，并与 Session 持有和登记在同一步完成：
 
 ```text
-shell.run    admit --- build the ProcessSpec (may wait) --- [registry lock: admit, hold, spawn, register] --- run task
+shell.run    admit --- prepare (may wait) --- [registry lock: admit, hold, register] --- spawn --- run task
                           ^                                     ^
 call token   fires here: the build is abandoned, the    fires after the lock: the run stays with the
              call returns; nothing starts, the runId     generation and is recorded when it ends (A10)
@@ -375,21 +375,21 @@ shell.stop   reaches the runId before the lock: remembered; the second admission
              starts and the run replies stopped
 ```
 
-`spawn` 持有登记表的 std 互斥锁，因此 `shell.list` 从不显示尚未启动的运行，`shell.stop` 也不会错过已启动的运行；卸载清理函数在同一把锁内关闭任务跟踪器，因此跟踪器关闭后不会再有运行启动。持锁期间没有 await：并发的 `shell.list` 或 `shell.stop` 最多等一次 fork 和 exec。构造命令期间开始关闭的 Session 在第二次准入时被拒绝（`session_closed`），不会启动一个马上就会被 `closing()` 终止的命令。
+登记项在 host 启动进程之前写入它的 std 互斥锁，因此 `shell.list` 从准入时就能看到运行，`shell.stop` 也不会错过已启动的运行；启动失败会撤回登记项。`shell.run` 从第二次准入到 `spawn` 返回、supervisor 注册完成之间持有一把异步 launch gate；卸载清理函数在关闭任务跟踪器之前拿同一把 gate。先拿到 gate 的关闭会先关闭跟踪器，于是运行看到 `runs.is_closed()`，什么都不启动。先拿到 gate 的 launch 会让关闭等 supervisor 注册，然后由本代取消经 kill/wait/settle 结束运行。锁顺序是 launch gate，然后 registry。`spawn(request, cancelled)` 另在命令构造和隔离准备之后、写记录和启动进程之前检查本代与 Session 关闭；被取消的等待返回 `operation_interrupted`。持 registry 锁期间没有 await。构造命令期间开始关闭的 Session 在第二次准入时被拒绝（`session_closed`），不会启动一个马上就会被 `closing()` 终止的命令。
 
 ### A.5 对其他插件的改动
 
 **Rpc：Session 方法的逐次调用进度**（[overview B.2](../overview.md#b2-app-server-进程插件) Rpc 行，`callChannel`）。`shell.run` 在命令运行期间流式发送输出（A7）。session-boundary A.2 已定义做法：方法声明 `progress`，提供方在所服务的调用上发送进度数据，Rpc 以 `management.progress {id, method, data}` 发给调用方连接，排在回复之前，断开后丢弃。按 [#125](https://github.com/arcships/dim/pull/125) 的决定，C1（[#47](https://github.com/arcships/dim/issues/47)）包含它，[#83](https://github.com/arcships/dim/pull/83) 把它实现为处理函数的 `Progress` 参数，ShellInput 是第一个使用者。#83 的评审要求进度尽力送达：背压时 Rpc 丢弃进度而不关闭连接，回复仍会送达。单条进度仍须放得进 Rpc 的 16 MiB 单帧，ShellInput 的 64 KiB 上限保证这一点（A.1）。只需要 `progress`，不需要 `notify`、`closed` 或 `takeFinalReply`。已否决：Session 广播通知（C6 把进程级状态的已提交变更发给 Session 的每个客户端，而命令输出是一次调用的回复数据）；`shell.output` 之类的轮询方法（在契约之外多一条路径，并增加延迟）；只在退出时输出。
 
-**HostPlatform：命令构造器与输出规则**（S7，[#52](https://github.com/arcships/dim/issues/52)；[overview B.1](../overview.md#b1-session-与分支-capability) HostPlatform 行）。ShellInput 不自己构造 argv，也不复制 `exec` 的任何规则。它需要 S7 提供：
+**HostPlatform：命令构造与输出规则**（S7，[#52](https://github.com/arcships/dim/issues/52)；[overview B.1](../overview.md#b1-session-与分支-capability) HostPlatform 行）。ShellInput 不自己构造 argv，也不复制 `exec` 的任何规则。`spawn` 提供它们：
 
 | # | 需要 | 原因 |
 | --- | --- | --- |
-| H1 | 一个由 `exec` 和 ShellInput 共用的公开构造器，把命令文本和工作目录变成 `exec` 现在 spawn 的 `ProcessSpec`：exec shell 的可执行文件、各 shell 的参数、强制环境变量、POSIX shell 的运行时 `PATH` 前缀（含 Git Bash 路径映射），以及拒绝 shell 无法使用的工作目录（网络共享上的 Command Prompt）。`exec` 工具自己的策略留在 `exec`：拒绝后台 `&`、拒绝重度搜索、超时和 `cwd` 参数 | `!` 按 `exec` 的方式运行命令 |
-| H2 | 拒绝以数据返回，带代码和原因：`EXEC_SHELL_UNAVAILABLE`、`EXEC_SHELL_CONFIG_INVALID` 以及构造器的其他拒绝 | ShellInput 以该原因报告 `shell_unavailable` |
-| H3 | `exec` 的输出规则与构造器一起公开：单个管道的增量解码器（一次读取末尾不完整的字符等下一次读取；无效字节解码为 `<0xNN>`）、去除控制字符、50 KiB 以内的最后 2000 行，以及根进程退出后的读取宽限期 | 客户端和模型看到的文本与 `exec` 产出的相同 |
+| H1 | `spawn` 完全按 `exec` 的方式构造命令：exec shell 的可执行文件、各 shell 的参数、强制环境变量、POSIX shell 的运行时 `PATH` 前缀（含 Git Bash 路径映射），以及拒绝 shell 无法使用的工作目录（网络共享上的 Command Prompt）。`exec` 工具自己的策略留在 `exec`：拒绝后台 `&`、拒绝重度搜索、超时和 `cwd` 参数 | `!` 按 `exec` 的方式运行命令 |
+| H2 | 拒绝以带代码和原因的 `HostPlatformError` 返回：`ExecShellUnavailable`、`ExecShellConfigInvalid`、`CwdNotFound` 以及构造器的其他拒绝 | ShellInput 以该原因报告 `shell_unavailable` 或 `spawn_failed` |
+| H3 | host 持有输出：`wait` 给出有界预览和终态，`output` 给出游标之后的分页文本，`tail` 给出有界尾部，全部使用 `exec` 的增量解码器、控制字符去除和 50 KiB 以内的最后 2000 行 | 客户端和模型看到的文本与 `exec` 产出的相同 |
 
-H1 到 H3 阻塞 ShellInput。S7 的另一半，即每次 spawn 时读取 exec shell 配置（ADR 002"现有插件"），不阻塞它：ShellInput 每次运行都调用构造器，因此总是使用构造器返回的 shell。S7 导出了解码器、`sanitize`、`truncate_preview` 和读取宽限。其余辅助函数由 ShellInput 的实现在 `workspace_tools::exec` 中公开，不改行为，也不复制：`tail_bytes` 和 `signal_name` 原样公开，`capture_preview` 改为作用于预览缓冲区的函数，`pump` 改为写入 `OutputSink`，`exec` 的输出（含文件转存）也实现它。
+H1 到 H3 阻塞 ShellInput。exec shell 配置由 `spawn` 在每次运行时读取（ADR 002"现有插件"），因此 ShellInput 使用 owner 解析出的 shell。ShellInput 不再持有进程树、管道泵或解码器；它启动 host 任务，通过 `output` 读取进度，并从 `wait` 取得结果。
 
 **Rpc 与 Session 门面：C1**（[#47](https://github.com/arcships/dim/issues/47)、[#83](https://github.com/arcships/dim/pull/83)）。除已合入的契约和 #83 的尽力送达进度外没有需求：`sessionMethods` 中的命名空间 `shell`、经 Session 分发（恢复已卸载的 Session）、该 Session 没有部分注册 `shell` 时 `unknown_method`、`shell` 已撤回且 ShellInput 正在启动或重载时 `service_reloading`，以及带 `report` 中断的调用归属（session-boundary A.1）。按 #83 的实现，接纳调用的 Rpc 装载卸载时调用的取消令牌触发，Rpc 卸载会等到调用了结；ShellInput 的处理函数在该令牌触发时返回（A.4 两种取消）。
 
@@ -515,19 +515,27 @@ ShellInput 用 Rust 实现，为 dim-agent-capabilities 的 `shell_input` 模块
 | 命名空间 `shell` | 在 `Keyed<SessionMethods>` 依赖（`dim_agent_capabilities::methods`）上调用 `methods.register(ctx, "shell", declarations, handler)`，在 `apply` 中于 ShellInput 自己的 effect 之后调用，因此它的卸载 effect 先运行。`declarations` 为 `MethodDecl { progress: true, ..MethodDecl::new("shell.run", true, Interruption::Report) }`、`MethodDecl::new("shell.stop", true, Interruption::Report)` 和 `MethodDecl::new("shell.list", false, Interruption::Report)` |
 | 处理函数 | 一个 `Handler`，以方法名、参数、调用的 `CancellationToken`（A.4 两种取消）和它的 `Progress` 调用，返回 `Result<Value, RpcError>` 的 future。自己的错误用 `RpcError::app(-32000, "shell_busy", ..)` 等，`invalid_params` 用 `RpcError::invalid`；运行时门面的错误用 `?` 转换（`From<AgentError> for RpcError`） |
 | 进度 | 处理函数的 `Progress` 参数：`progress.send(json!({"text": text}))`，有略去的字节时加上 `"skipped"`。运行任务持有它的克隆；回复之后的发送被丢弃 |
-| 命令构造 | `HostPlatform::build_process_spec(command, cwd).await` 返回 `(ProcessSpec, ExecShellRuntime)` 或 `ProcessSpecError { code, reason }`；内部读取当前 shell。处理函数用 `select!` 让它与调用的取消令牌竞争 |
-| 进程 | `HostPlatform::spawn(ProcessSpec)` 返回带 `stdout`、`stderr`、`wait` 和 `terminate` 的 `ProcessTree` |
-| 运行任务 | ShellInput 自己的 `TaskTracker`，与 `SessionMethods` 跟踪的调用分开；每个任务持有自己的 `ProcessTree`，观察 `ctx.cancelled()` 和 `SessionLifecycle::closing()`；`ctx.effect` 登记等待该跟踪器的卸载清理函数。`spawn` 之前在登记表的锁内读取调用的取消令牌、本代的取消令牌和 Session 阶段，卸载清理函数在同一把锁内关闭跟踪器。`SessionLifecycle::take_hold()` 返回的 `SessionHold` 也在那里取得，保存在运行的登记项中，任务在运行的最后一个事实之后清除该登记项 |
+| 命令构造 | `HostPlatform::spawn(SpawnRequest, cancelled)` 从 `command` 与 `cwd` 构造命令、自行读取当前 shell，返回 `SpawnReply { taskId, outputPath }` 或 `HostPlatformError`（`shell_unavailable`、`spawn_failed`）。准备完成后、写记录和 fork 前检查 `cancelled`；close 与 launch 由 ShellInput 的 launch gate 定序 |
+| 进程 | host 持有任务：`wait` 给出终态与有界预览，`output` 给出游标之后的分页文本，`tail` 给出有界尾部，`kill` 停止任务 |
+| 运行任务 | ShellInput 自己的 `TaskTracker`，与 `SessionMethods` 跟踪的调用分开；每个任务持有 host task id，观察 `ctx.cancelled()` 和 `SessionLifecycle::closing()`；`ctx.effect` 登记等待该跟踪器的卸载清理函数。调用的取消令牌、本代的取消令牌和 Session 阶段在第二次准入时于登记表锁内读取，卸载清理函数在同一把锁内关闭跟踪器。`SessionLifecycle::take_hold()` 返回的 `SessionHold` 也在那里取得，保存在运行的登记项中，任务在运行的最后一个事实之后清除该登记项 |
 | 记录的输入（A.3） | `TreeCommands::get(branch_id)?.input(..)` |
 | 进程日志 | `tracing` span `shell.run`，带 `session_id`、`branch_id` 与 `run_id`，运行结束时记录 `outcome` |
 
 ```rust
-// shell.run before the spawn: the build ends when the call's token fires.
-let (spec, _) = tokio::select! {
+// shell.run 在 spawn 之前：准备在调用的令牌触发时结束。
+tokio::select! {
     biased;
     _ = token.cancelled() => return Err(RpcError::interrupted()),
-    built = platform.build_process_spec(&command, &cwd) => built.map_err(unavailable)?,
-};
+    _ = prepare => {}
+}
+// 注册表条目写入之后：由 host 启动任务。
+let reply = platform.spawn(SpawnRequest {
+    task_id, command, cwd, workspace: cwd.clone(), roots: Vec::new(),
+    output_dir, timeout_ms: None, confine: SpawnConfine::None,
+    stdin: SpawnStdin::Null, stdout: StdoutSink::Capture, stderr: StderrSink::Merge,
+    env: Default::default(), remove_env_prefixes: Vec::new(),
+    program: None, args: Vec::new(),
+}, cancelled).await.map_err(spawn_failed)?;
 // Once the run task has started in ShellInput's tracker: the call waits for
 // the run's reply and stops waiting when its token fires.
 tokio::select! {

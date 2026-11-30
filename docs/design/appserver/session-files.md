@@ -416,6 +416,7 @@ like `session_file_owners`, so output stays readable after the source is deleted
 | --- | --- | --- | --- |
 | `put` | async | `{sessionId: string, name: string, content: string}`, where `content` is the bytes in base64 | `{fileId: string, path: string, bytes: u64}` |
 | `import` | async | `{sessionId: string, name: string, source: string}`; authorized absolute local source path | `{fileId: string, path: string, bytes: u64}` |
+| `size` | async | `{sessionId: string, fileId: string}` | Stored byte length (u64), with the same ownership and cancellation checks as `read` |
 | `read` | async | `{sessionId: string, fileId: string, offset: u64}` | `{data: string, eof: bool}`; base64 of at most 64 KiB, `eof` exactly when empty |
 | `register` | async | `{sessionId: string, path: string}` (ADR 013) | `{}`; a missing Session is `not_found` |
 | `owns` | async | `{sessionId: string, path: string}` | `{owned: bool}` |
@@ -753,6 +754,8 @@ pub struct SessionFileError { pub code: SessionFileErrorCode, pub message: Strin
 pub trait SessionFilesService: Send + Sync + 'static {
     fn import(&self, session_id: String, name: String, source: String, cancel: CancellationToken)
         -> Pin<Box<dyn Future<Output = Result<StoredSessionFile, SessionFileError>> + Send + '_>>;
+    fn size(&self, session_id: String, file_id: String, cancel: CancellationToken)
+        -> Pin<Box<dyn Future<Output = Result<u64, SessionFileError>> + Send + '_>>;
     fn read(&self, session_id: String, file_id: String, offset: u64, cancel: CancellationToken)
         -> Pin<Box<dyn Future<Output = Result<Vec<u8>, SessionFileError>> + Send + '_>>;
     fn put(&self, session_id: String, name: String, content: Vec<u8>, cancel: CancellationToken)

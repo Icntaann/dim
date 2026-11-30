@@ -1182,7 +1182,7 @@ fn tui_workflow_panel_starts_a_run_with_parameters() {
         terminal.until("Run: wf-1");
         // Back to the list, then out of the panel.
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("Run: wf-1");
         terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
@@ -1824,15 +1824,6 @@ fn workflow_commands_write_and_enable_against_the_real_owner() {
         .spawn()
         .unwrap();
     let _daemon = OwnedDaemon(socket.clone());
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !socket.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the daemon did not listen:\n{}",
-            fs::read_to_string(home.0.join("daemon.log")).unwrap_or_default()
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
     let advertised = || -> Option<bool> {
         let stream = UnixStream::connect(&socket).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -1863,6 +1854,8 @@ fn workflow_commands_write_and_enable_against_the_real_owner() {
             "Workflow's methods were not advertised:\n{}",
             fs::read_to_string(home.0.join("daemon.log")).unwrap_or_default()
         );
+        // A hello that answered before the plugin advertised is the only
+        // reason to retry; a refused connect retries at the same cadence (#2216).
         thread::sleep(Duration::from_millis(100));
     }
     let run = |args: &[&str], stdin: Option<&str>| {

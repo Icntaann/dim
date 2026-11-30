@@ -43,7 +43,7 @@ pub use sqlite::{
 };
 pub(crate) use sqlite::{ImportUser, ReplaceUser, UserDecision, UserDocument, UserWriteError};
 #[cfg(feature = "testing")]
-pub use sqlite::{set_upgrade_report_delay, take_upgrade_steps};
+pub use sqlite::{assembly_report_interval, set_upgrade_report_delay, take_upgrade_steps};
 pub use text::initialize_session_text_index;
 #[cfg(feature = "testing")]
 pub use timeline::testing as timeline_testing;

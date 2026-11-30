@@ -444,6 +444,30 @@ impl Line {
 
 #[rutis::service]
 impl SessionScope {
+    /// This Session's id.
+    pub fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+    /// This Session as its own scope describes it: identity, whether it was
+    /// restored, the configuration it was created with, and the Agent that owns
+    /// it. The values are the ones the Session was assembled from, so a part
+    /// reads them without a second lookup.
+    pub fn describe(&self) -> Routed<crate::config::SessionDescription> {
+        // The description stays readable while the Session closes: its values
+        // are the ones the assembly was built from, and teardown code (mounted
+        // cleanup, idle release) asks for them after the close starts.
+        let session = self
+            .session
+            .upgrade()
+            .ok_or_else(|| RouteError::SessionClosing(self.session_id.clone()))?;
+        Ok(crate::config::SessionDescription {
+            session_id: session.id.clone(),
+            restored: session.restored,
+            config: session.config.clone(),
+            agent: session.assembly.config.clone(),
+        })
+    }
+
     /// Calls one of this Session's own data faces.
     pub async fn call(&self, call: SessionCall) -> Routed<Option<serde_json::Value>> {
         let session = self.live()?;

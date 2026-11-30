@@ -1098,6 +1098,8 @@ pub struct Account {
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
+    pub plan_expired: Option<bool>,
+    pub subscription_url: Option<String>,
     pub plan: Option<UsagePlan>,
     pub credits: Option<UsageCredits>,
     #[serde(default)]
@@ -1508,6 +1510,7 @@ pub enum Update {
     },
     /// A command failed without ending the session.
     Notice(String),
+    DimSubscriptionExpired(Option<String>),
     /// A submission could not be sent because no Session could be started
     /// for it; the message says why. The interface restores the invocation's
     /// first message, or reports it when a newer draft holds the composer.

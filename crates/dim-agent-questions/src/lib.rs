@@ -24,7 +24,7 @@ use dim_agent_capabilities::{
         ToolRegistry, definition,
     },
 };
-use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig};
+use dim_agent_runtime::{AgentBuilder, CAPABILITY_RELOADING, Names, SessionConfig, SessionScope};
 use dim_agent_types::{PendingRequestSummary, ToolCall, ToolDefinition, ToolResult, ToolSource};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -608,9 +608,9 @@ fn ask_user_definition() -> ToolDefinition {
 /// The Questions Session part: `ask_user` registered with `toolRegistry` and
 /// `session.question` with `sessionMethods`.
 pub struct QuestionsPlugin {
-    identity: Key<dim_agent_runtime::SessionIdentity>,
+    identity: Key<dim_agent_runtime::SessionScope>,
     questions: Key<Questions>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     tree: Key<TreeCommands>,
@@ -642,12 +642,20 @@ impl DynPlugin for QuestionsPlugin {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
+            let scope = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                scope
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let tools = ctx.require_at(&self.tools)?;
             let methods = ctx.require_at(&self.methods)?;
             let tree = ctx.require_at(&self.tree)?;
             let questions = Arc::new(Questions {
-                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id),
+                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
                 config,
                 waiters: Arc::new(Mutex::default()),
             });

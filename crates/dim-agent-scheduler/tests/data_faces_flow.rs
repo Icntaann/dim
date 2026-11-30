@@ -810,7 +810,7 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
         .call(
             "sessions",
             "call",
-            json!({"sessionId": id, "service": "sessionConfig", "method": "get"}),
+            json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
         )
         .await;
     assert_eq!(
@@ -838,7 +838,7 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
         .call(
             "sessions",
             "call",
-            json!({"sessionId": "absent", "service": "sessionConfig", "method": "get"}),
+            json!({"sessionId": "absent", "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
         )
         .await;
     assert_eq!(unknown["error"]["code"], "no_session", "{unknown}");
@@ -857,7 +857,7 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
         .call(
             "sessions",
             "call",
-            json!({"sessionId": id, "service": "sessionConfig", "method": "get"}),
+            json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
         )
         .await;
     assert_eq!(closed["error"]["code"], "session_unavailable", "{closed}");
@@ -869,7 +869,7 @@ async fn a_process_call_by_id_reaches_a_live_session_and_names_the_reason_it_can
         .call(
             "sessions",
             "call",
-            json!({"sessionId": id, "service": "sessionConfig", "method": "get"}),
+            json!({"sessionId": id, "service": "sessionLoader", "method": "remove", "args": [{"instanceId": 0}]}),
         )
         .await;
     assert_eq!(gone["error"]["code"], "no_session", "{gone}");

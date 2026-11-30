@@ -44,16 +44,19 @@ The adapter selects replacements before copying content. An unchanged request
 keeps its Arc without cloning text, thinking, tool arguments or result blocks.
 When images change, only those messages are copied; other messages stay shared.
 
-Each image the request sends as pixels joins its 32 MiB encoded-image aggregate
-as it is added, so an over-budget request fails during adaptation before the
-remaining files are read. An image that becomes a reference after its file is
-resolved adds no bytes. The final Aimux boundary reads immutable accepted bytes
-without decoding or rescaling them again and checks the aggregate again. A
-request permits at most 32 MiB of encoded image data, including user and
-tool-result images, and 64 MiB of final HTTP body. Exceeding these limits fails
-before sending the request. Each Aimux generation admits four concurrent
-request preparations and sends; waiting is cancellable and owner shutdown
-releases the waiters. Provider-specific limits still apply.
+ModelProvider reserves space for the active turn's newest operator message across runtime
+updates. History projection carries the operator message position or the absence of operator input into the request.
+ModelProvider then fills remaining space from newer history and tool results. Excess historical pixels become
+content references in place. When the operator message's sendable images alone
+exceed the limit, preparation fails and names the limit. A later text input
+makes those images eligible for replacement. The per-request image budget is
+32 MiB encoded, subject to any smaller declared request size and image count.
+
+Aimux checks the entire serialized HTTP body against the smallest of 64 MiB,
+the connection limit and the selected model's declared request size. A payload
+rejection can lead to one smaller request under the [failure policy](../../../design/model-failures.md).
+Each Aimux generation admits four concurrent preparations and sends.
+Waiting is cancellable and owner shutdown releases the waiters.
 
 ## Dependencies
 
@@ -64,7 +67,7 @@ releases the waiters. Provider-specific limits still apply.
 | `P:sessionFiles` (optional) | Resolve durable images through the [SessionStore data face](../../../design/appserver/session-files.md#9-interface) before request adaptation. Read at load without a gate; standalone hosts need no file service for text or inline-image requests. |
 | `B:Dispatcher` | Replay unsettled calls, receive calls/steers/interrupts and report faults. |
 | `B:Timeline` | Commit output. |
-| `B:TimelineIdentity` | Session and branch ids of the `model.invoke` span. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 
 ## Events and lifetime
 
@@ -190,12 +193,7 @@ The optional dependency is named through `Names` and read with `get_at` at
 load. It does not gate or create a reload relation. A missing file service,
 Session identity or stored image fails a request that needs file bytes, rather
 than inventing a reference or silently omitting it. Cancellation propagates to
-bounded reads with the existing per-file storage limit. The aggregate image-data
-budget applies during adaptation, as each image the request sends as pixels
-joins the request: a reference route carries no image data, so retained images
-totaling more than 32 MiB do not block text calls, while a vision request that
-carries them as pixels fails during adaptation before the remaining files are
-read. Aimux's image-consuming boundary checks the materialized request again.
+bounded reads with the existing per-file storage limit. The same budget covers materialized images from both user and tool blocks.
 
 SessionStore provides `sessionFiles` in the process, under both its shared
 dispatch name and the native binding. The native-storage profile also gates

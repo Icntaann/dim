@@ -2423,3 +2423,70 @@ async fn root_resolution_happens_outside_the_write_lock() {
     store.close().await.unwrap();
     db.close().await.unwrap();
 }
+
+/// A retained source that lost its root row has nothing to fork: the refusal
+/// happens in the first chunk, before anything commits, so no fork row is
+/// left behind; a deleted source keeps its `Closed` answer (#1978 review).
+#[tokio::test]
+async fn a_source_without_its_root_refuses_the_fork_before_anything_commits() {
+    let database = Database::new();
+    let directory = database.0.parent().unwrap().canonicalize().unwrap();
+    let root = rutis::Ctx::root().unwrap();
+    (&root.plugin(FileStoragePlugin::new(vec![directory.clone()])))
+        .await
+        .unwrap();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sessions = dim_app_server::storage::SessionStore::new(db.clone(), root.clone(), 0);
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("source", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&store, key("source", "main"), vec![text(1, "source")])
+        .await
+        .unwrap();
+    let config = sessions
+        .session_config_text("source")
+        .await
+        .unwrap()
+        .unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    // A damaged store, written around the rows that reference the directory.
+    connection.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+    connection
+        .execute(
+            "DELETE FROM timeline_branches WHERE session_id='source' AND branch_id='main'",
+            [],
+        )
+        .unwrap();
+
+    let refused = sessions.fork_session("source", "fork", 1, &config).await;
+    assert!(
+        matches!(refused, Err(AgentError::Storage(_))),
+        "a retained source without its root is a storage error, got {refused:?}"
+    );
+    assert_eq!(
+        stored_rows(&connection, "fork"),
+        0,
+        "the refusal commits no fork row and copies no event"
+    );
+
+    connection
+        .execute("DELETE FROM agent_sessions WHERE session_id='source'", [])
+        .unwrap();
+    let closed = sessions.fork_session("source", "orphan", 1, &config).await;
+    assert!(
+        matches!(closed, Err(AgentError::Closed(_))),
+        "a deleted source keeps its Closed answer, got {closed:?}"
+    );
+    assert_eq!(
+        stored_rows(&connection, "orphan"),
+        0,
+        "nothing of a deleted source is committed either"
+    );
+
+    drop(connection);
+    drop(sessions);
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+}

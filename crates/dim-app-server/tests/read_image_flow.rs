@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    host_platform::{HostPlatform, ShellStatus},
+    host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::testing::chain_events;
@@ -175,12 +175,14 @@ async fn accumulated_user_and_read_images_follow_model_routing() {
 
     let home = tempfile::tempdir().unwrap();
     let work = home.path().canonicalize().unwrap();
-    let mut platform = HostPlatform::current(ShellStatus::Unavailable {
-        code: "READ_IMAGE_FLOW",
-        reason: "Reading the fixture runs no command".into(),
-    })
-    .unwrap();
-    platform.home = work.clone();
+    let platform = testing::platform_with(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "READ_IMAGE_FLOW",
+            reason: "Reading the fixture runs no command".into(),
+        })
+        .unwrap()
+        .with_home(work.clone()),
+    );
     let images = (*b"abcd").map(history_image);
     let encoded = images
         .each_ref()
@@ -503,12 +505,14 @@ async fn an_offloaded_read_result_registers_its_output_path() {
     )
     .unwrap();
 
-    let mut platform = HostPlatform::current(ShellStatus::Unavailable {
-        code: "OFFLOAD_FLOW",
-        reason: "Reading a fixture runs no command".into(),
-    })
-    .unwrap();
-    platform.home = home.clone();
+    let platform = testing::platform_with(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "OFFLOAD_FLOW",
+            reason: "Reading a fixture runs no command".into(),
+        })
+        .unwrap()
+        .with_home(home.clone()),
+    );
     let registered = Arc::new(Mutex::new(Vec::new()));
     let owner = Arc::new(SessionFiles(Arc::new(RecordedOutputs(registered.clone()))));
     let mut builder = AgentBuilder::new(AgentConfig::default());

@@ -512,7 +512,7 @@ impl SummaryStrategy {
         let (text, complete) = invoke_with_recovery(
             &host,
             &request,
-            None,
+            crate::model_provider::RecoveryContext::Standalone,
             resolved,
             cancel,
             stats,

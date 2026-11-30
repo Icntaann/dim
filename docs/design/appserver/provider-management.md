@@ -789,6 +789,12 @@ non-UUID identities remain editable through their accepted partial-write paths.
 
 ### 3.5 Declared model limits
 
+A provider model descriptor may declare `capabilities.inputLimits` with optional
+positive integer fields `maxImages` and `maxRequestBytes`. The latter measures
+the full serialized HTTP body. A model edit can pin `inputLimits` on that
+route. The adopted capability snapshot carries the limits through restore and
+fork. An omitted field leaves that provider limit unknown.
+
 A model's context window and maximum output are facts a source declares. Provider
 never assumes either. Per limit, the declaring source is the one the catalog
 already records:

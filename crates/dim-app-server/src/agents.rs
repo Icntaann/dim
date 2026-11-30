@@ -1181,6 +1181,17 @@ impl AgentIndex {
     pub(crate) fn has_session_store(&self) -> bool {
         self.session_store.is_some()
     }
+    /// The Session's last activity from the catalog projection, when this
+    /// index has a native store. The active picker reads it without a lease.
+    pub(crate) async fn catalog_updated_at(
+        &self,
+        session: &str,
+    ) -> dim_agent_runtime::Result<Option<u64>> {
+        match &self.session_store {
+            Some(store) => store.catalog_updated_at(session).await,
+            None => Ok(None),
+        }
+    }
     fn slot(&self, id: &str) -> Arc<SessionSlot> {
         self.directory
             .inner

@@ -74,6 +74,7 @@ fn account(generation: u64) -> AccountSnapshot {
         account: Some(AccountView {
             issuer: "https://accounts.example".into(),
             subject: "subject".into(),
+            uid: None,
             email: None,
             name: None,
             granted_scopes: vec![],

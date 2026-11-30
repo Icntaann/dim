@@ -186,6 +186,11 @@ test('a remembered shared link carries independent native streams, large frames 
   const notice = first.receive(message => message.method === 'session.event' && message.params.sessionId === session.sessionId);
   assert.ok((await direct.call('session.submit', { sessionId: session.sessionId, text: 'Hello' })).result);
   await notice;
+  const catalog = await second.call('session.catalog', { limit: 20, withPreview: true });
+  assert.ok(
+    catalog.result.sessions.some(row => row.sessionId === session.sessionId),
+    'the shared entry serves the catalog the computer picker reads',
+  );
   first.stream.destroy();
   const large = { key: 'x'.repeat(1024 * 1024) };
   const expected = await direct.call('sharing.absent', large);

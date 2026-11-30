@@ -15,7 +15,7 @@ use crate::{
     },
     host::{HostError, HostFuture},
     host_platform::{
-        HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
+        HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
     input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
@@ -26,8 +26,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CollaborationRole, Dispatcher, Names, QueryComparison,
     QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
-    QueryValue, SessionConfig, SessionIdentity, Timeline, TimelineIdentity, TimelineQuery,
-    TimelineQueryScope,
+    QueryValue, SessionConfig, SessionScope, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalDecision, ApprovalRequestData, BranchSource, ContentBlock, EventKind,
@@ -107,8 +106,9 @@ type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 pub struct HooksRuntime {
     sources: Arc<HookSourcesHost>,
     platform: Arc<HostPlatform>,
+    host: HostInfo,
     config: Arc<SessionConfig>,
-    identity: Arc<SessionIdentity>,
+    session_id: String,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -139,7 +139,7 @@ impl HooksRuntime {
         };
         json!({
             "hook_event_name": event.name(),
-            "session_id": self.identity.session_id,
+            "session_id": self.session_id,
             "cwd": self.config.cwd,
             "permission_mode": preset,
             "branch_id": branch,
@@ -383,7 +383,7 @@ impl HooksRuntime {
         cancel: &CancellationToken,
         gate: Option<&CancellationToken>,
     ) -> HookResult {
-        let command = handler.command(self.platform.os == Os::Windows);
+        let command = handler.command(self.host.os == Os::Windows);
         let started = Instant::now();
         if gate.is_some_and(|gate| gate.is_cancelled()) {
             return unloaded_run(handler).result;
@@ -398,8 +398,11 @@ impl HooksRuntime {
         };
         let request = SpawnWithStdinRequest {
             command: command.into(),
+            program: None,
+            args: Vec::new(),
             cwd: self.config.cwd.clone(),
             env,
+            remove_env_prefixes: Vec::new(),
             stdin: Some(STANDARD.encode(stdin)),
             timeout_ms: handler.timeout.as_millis() as u64,
             limits: OutputLimits {
@@ -506,7 +509,7 @@ impl HooksRuntime {
         for (key, value) in [
             ("DIM_PROJECT_DIR", Some(self.config.cwd.clone())),
             ("DIM_HOOK_EVENT", Some(handler.event.name().to_owned())),
-            ("DIM_SESSION_ID", Some(self.identity.session_id.clone())),
+            ("DIM_SESSION_ID", Some(self.session_id.clone())),
             ("DIMCODE_HOME", home),
             ("DIM_PLUGIN_ROOT", plugin_root),
         ] {
@@ -988,8 +991,8 @@ impl CheckSubmission for PromptSubmitCheck {
 pub struct HooksSessionPlugin {
     sources: Key<HookSourcesHost>,
     platform: Key<HostPlatform>,
-    config: Key<SessionConfig>,
-    identity: Key<SessionIdentity>,
+    config: Key<SessionScope>,
+    lifecycle: Key<SessionScope>,
     checks: Key<SubmitChecks>,
     runtime: Key<HooksRuntime>,
 }
@@ -999,7 +1002,7 @@ impl HooksSessionPlugin {
             sources: names.key()?,
             platform: names.key()?,
             config: names.key()?,
-            identity: names.key()?,
+            lifecycle: names.key()?,
             checks: names.key()?,
             runtime: names.key()?,
         })
@@ -1014,7 +1017,7 @@ impl DynPlugin for HooksSessionPlugin {
             self.sources.erase(),
             self.platform.erase(),
             self.config.erase(),
-            self.identity.erase(),
+            self.lifecycle.erase(),
             self.checks.erase(),
         ]
     }
@@ -1022,14 +1025,26 @@ impl DynPlugin for HooksSessionPlugin {
         Box::pin(async move {
             let sources = ctx.require_at(&self.sources)?;
             let platform = ctx.require_at(&self.platform)?;
-            let config = ctx.require_at(&self.config)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let host = platform
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
             let checks = ctx.require_at(&self.checks)?;
             let runtime = Arc::new(HooksRuntime {
                 sources,
                 platform,
+                host,
                 config,
-                identity,
+                session_id: lifecycle.session_id(),
                 cancel: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
             });
@@ -2236,7 +2251,6 @@ pub struct HooksBranchPlugin {
     dispatcher: Key<Dispatcher>,
     approval: Key<Approval>,
     permission: Key<Permission>,
-    identity: Key<TimelineIdentity>,
     lifecycle: Key<BranchLifecycle>,
     registry: Key<ToolRegistry>,
 }
@@ -2248,7 +2262,6 @@ impl HooksBranchPlugin {
             dispatcher: names.key()?,
             approval: names.key()?,
             permission: names.key()?,
-            identity: names.key()?,
             lifecycle: names.key()?,
             registry: names.key()?,
         })
@@ -2265,7 +2278,6 @@ impl DynPlugin for HooksBranchPlugin {
             self.dispatcher.erase(),
             self.approval.erase(),
             self.permission.erase(),
-            self.identity.erase(),
             self.lifecycle.erase(),
             self.registry.erase(),
         ]
@@ -2277,7 +2289,7 @@ impl DynPlugin for HooksBranchPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let approval = ctx.require_at(&self.approval)?;
             let permission = ctx.require_at(&self.permission)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let registry = ctx.require_at(&self.registry)?;
             let (sender, receiver) = mpsc::unbounded_channel();
@@ -2289,7 +2301,7 @@ impl DynPlugin for HooksBranchPlugin {
                 registry,
                 dispatcher: dispatcher.clone(),
                 lifecycle: lifecycle.clone(),
-                branch_id: identity.branch_id.clone(),
+                branch_id: lifecycle.branch_id().clone(),
                 view: Mutex::new(View::default()),
                 jobs: sender,
                 pending: Pending::default(),
@@ -2419,7 +2431,8 @@ mod tests {
                 Arc::new(DocumentSources {
                     document: exit_two_document(event.name()),
                 }),
-            );
+            )
+            .await;
             let snapshot = runtime.snapshot().await.expect("the sources");
             let matching = handlers(&snapshot, event, None, None);
             assert_eq!(matching.len(), 1, "{} matched no handler", event.name());
@@ -2462,7 +2475,8 @@ mod tests {
             Arc::new(DocumentSources {
                 document: prompt_document(&marker),
             }),
-        );
+        )
+        .await;
         let snapshot = runtime.snapshot().await.expect("the sources");
         let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
         assert_eq!(matching.len(), 1, "the prompt handler did not match");
@@ -2821,31 +2835,32 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn test_runtime(dir: &Path, sources: Arc<dyn ReadHookSources>) -> Arc<HooksRuntime> {
+    async fn test_runtime(dir: &Path, sources: Arc<dyn ReadHookSources>) -> Arc<HooksRuntime> {
         use crate::host_platform::{
-            ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            ExecShellRuntime, HostFacts, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            testing,
         };
         std::fs::create_dir_all(dir.join("home")).unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
-            executable_path: "/bin/sh".into(),
-            edition: ShellEdition::Sh,
-            source: ShellSource::Fallback,
-            output_encoding: OutputEncoding::Utf8,
-        }))
-        .unwrap();
-        platform.home = dir.join("home");
+        let platform = testing::platform_with(
+            HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+                executable_path: "/bin/sh".into(),
+                edition: ShellEdition::Sh,
+                source: ShellSource::Fallback,
+                output_encoding: OutputEncoding::Utf8,
+            }))
+            .unwrap()
+            .with_home(dir.join("home")),
+        );
+        let host = platform.info().await.unwrap();
         Arc::new(HooksRuntime {
             sources: Arc::new(HookSourcesHost(sources)),
             platform: Arc::new(platform),
+            host,
             config: Arc::new(SessionConfig {
                 cwd: dir.to_string_lossy().into_owned(),
                 ..SessionConfig::default()
             }),
-            identity: Arc::new(SessionIdentity {
-                unloading: CancellationToken::new(),
-                session_id: "session".into(),
-                restored: false,
-            }),
+            session_id: "session".into(),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
         })
@@ -2865,7 +2880,8 @@ mod tests {
             Arc::new(DocumentSources {
                 document: permission_document(&marker),
             }),
-        );
+        )
+        .await;
         let cancel = runtime.cancel.child_token();
         cancel.cancel();
         assert!(
@@ -2902,7 +2918,8 @@ mod tests {
                 entered: Mutex::new(Some(entered)),
                 gate: gate.clone(),
             }),
-        );
+        )
+        .await;
         let cancel = runtime.cancel.child_token();
         let task = {
             let runtime = runtime.clone();

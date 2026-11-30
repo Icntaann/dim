@@ -1,5 +1,7 @@
 use super::*;
 use crate::tree_protocol as wire;
+use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
+use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
     CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
 };
@@ -11,6 +13,14 @@ use dim_agent_runtime::{
     TimelineQuery,
 };
 use dim_agent_types::{BranchSource, InputBlock, InputMode, TimelinePosition};
+
+fn publication_unknown() -> RpcError {
+    RpcError::app(
+        -32000,
+        "submission_unknown",
+        "Input was queued but publication could not be confirmed",
+    )
+}
 
 impl Connection {
     /// Runs the Session's submit checks before writing operator input (Hooks
@@ -46,14 +56,25 @@ impl Connection {
         let publication = self
             .line_ended_aware(&session, &branch)
             .map(|line| line.publication())?;
+        let adopted = session
+            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+            .and_then(|state| state.configuration);
+        let selected = &session.config().model;
+        let (provider_id, model_id, metadata, snapshot) = match &adopted {
+            Some(model) => (
+                &model.provider_id,
+                &model.model_id,
+                model.metadata.as_ref(),
+                model.capability_snapshot.as_ref(),
+            ),
+            None => (
+                &selected.provider_id,
+                &selected.model_id,
+                selected.metadata.as_ref(),
+                selected.capability_snapshot.as_ref(),
+            ),
+        };
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            let adopted = session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
-                .and_then(|state| state.configuration);
-            let metadata = match &adopted {
-                Some(model) => model.metadata.as_ref(),
-                None => session.config().model.metadata.as_ref(),
-            };
             provider.scoped_connection_owner(&self.id, metadata, false)?;
         }
         let user = params.user.or_else(|| {
@@ -82,6 +103,22 @@ impl Connection {
             if count > 20 {
                 return Err(RpcError::invalid("At most 20 images may be submitted"));
             }
+            let mut destination = rpc
+                .config
+                .model_catalog
+                .as_ref()
+                .and_then(|models| models.image_destination(provider_id, model_id))
+                .unwrap_or_else(|| crate::provider::image_destination(provider_id, metadata));
+            let vision = snapshot.is_none_or(|snapshot| snapshot.capabilities.vision);
+            let limits = snapshot.and_then(|snapshot| snapshot.capabilities.input_limits);
+            let interrupted = || {
+                if data.submission_id.is_some() {
+                    publication_unknown()
+                } else {
+                    RpcError::reloading()
+                }
+            };
+            let mut images = Vec::with_capacity(count);
             for block in &user.content {
                 if let ContentBlock::Image { source } = block {
                     if source.source_type != dim_agent_types::ImageSourceType::File {
@@ -100,18 +137,67 @@ impl Connection {
                     }
                     let files = rpc
                         .ctx
-                        .get::<dim_agent_capabilities::host::SessionFiles>()
+                        .get::<SessionFiles>()
                         .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
-                    files
+                    let bytes = files
                         .0
-                        .read(
+                        .size(
                             params.session_id.clone(),
                             file_id,
-                            0,
                             rpc.unloading.child_token(),
                         )
                         .await
-                        .map_err(|e| RpcError::invalid(e.to_string()))?;
+                        .map_err(|error| match error.code {
+                            SessionFileErrorCode::Cancelled => interrupted(),
+                            SessionFileErrorCode::Storage
+                            | SessionFileErrorCode::NodeUnavailable => {
+                                RpcError::from(AgentError::Storage(error.to_string()))
+                            }
+                            _ => RpcError::invalid(error.to_string()),
+                        })?;
+                    if vision {
+                        images.push((source.media_type.as_str(), bytes));
+                    }
+                }
+            }
+            let check_budget = |destination| {
+                RequestImageBudget::new(limits).check_submission(&images, destination)
+            };
+            if let Err(overflow) = check_budget(destination) {
+                let admission = async {
+                    if let Some(id) = &data.submission_id
+                        && let Some(event) = self
+                            .line_ended_aware(&session, &branch)?
+                            .context()
+                            .lookup(id.clone())
+                            .await?
+                    {
+                        return Ok(Some(event));
+                    }
+                    if destination.protocol.is_none()
+                        && let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>()
+                    {
+                        destination.protocol = provider
+                            .stored_protocol(provider_id, model_id, &rpc.unloading)
+                            .await
+                            .map_err(provider_error)?;
+                        check_budget(destination)
+                            .map_err(|error| RpcError::invalid(error.to_string()))?;
+                        return Ok(None);
+                    }
+                    Err(RpcError::invalid(overflow.to_string()))
+                };
+                let event = tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => return Err(interrupted()),
+                    _ = rpc.unloading.cancelled() => return Err(interrupted()),
+                    result = admission => result?,
+                };
+                if let Some(event) = event {
+                    return Ok(Reply::Submit(SubmitResult {
+                        event,
+                        warnings: Vec::new(),
+                    }));
                 }
             }
         }
@@ -180,11 +266,7 @@ impl Connection {
                 if let Some(error) = failure {
                     return Err(RpcError::from(error));
                 }
-                return Err(RpcError::app(
-                    -32000,
-                    "submission_unknown",
-                    "Input was queued but publication could not be confirmed",
-                ));
+                return Err(publication_unknown());
             }
         }
         Ok(Reply::Submit(SubmitResult { event, warnings }))

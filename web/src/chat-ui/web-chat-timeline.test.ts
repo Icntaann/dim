@@ -420,6 +420,19 @@ describe("WebChatTimeline history and following", () => {
     throw new Error("the timeline kept scrolling")
   }
 
+  /** `idle`, then repeated until `read` has not changed across a whole quiet window. */
+  async function stable(read: () => number): Promise<number> {
+    await idle()
+    let value = read()
+    for (let round = 0; round < 50; round++) {
+      await idle()
+      const next = read()
+      if (Object.is(next, value)) return next
+      value = next
+    }
+    throw new Error("the timeline kept moving")
+  }
+
   function intersect(target: Element): void {
     for (const observer of observers) {
       if (observer.targets.includes(target)) observer.callback([{ isIntersecting: true, target } as IntersectionObserverEntry], observer as unknown as IntersectionObserver)
@@ -556,15 +569,16 @@ describe("WebChatTimeline history and following", () => {
     const { root } = mountWith([], { props: state })
     await idle()
     await scrollTo(root, 0)
+    const first = projection.rows[0]!.key
     const before = visibleRow(root)
-    expect(before.top, "the first row starts below the head").toBe(HEAD_PX)
+    expect(before.key, "the reader sits at the first row of the loaded history").toBe(first)
 
     projection.prepend(project(turns(20, 1)), "before-101")
     state.rows = [...projection.rows]
-    await idle()
+    const retained = (): number => root.querySelector<HTMLElement>(`[data-timeline-row-key="${before.key}"]`)?.getBoundingClientRect().top ?? Number.NaN
+    const top = await stable(retained)
 
-    const row = root.querySelector<HTMLElement>(`[data-timeline-row-key="${before.key}"]`)
-    expect(row?.getBoundingClientRect().top).toBe(before.top)
+    expect(top, "the first row stays rendered where it was").toBe(before.top)
   })
 
   it("stops observing once the last earlier page is loaded", async () => {

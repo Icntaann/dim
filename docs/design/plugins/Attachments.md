@@ -160,13 +160,22 @@ message, and a failed result's text starts with
 `[Error: this tool result reports a failed tool call.]` because that wire form
 carries no field which reports the outcome.
 
-Only images the request sends as pixels join its encoded-image budget as they
-are added: at most 32 MiB across user and tool-result images. An image that
-becomes a reference after its file is resolved adds no bytes. A request over
-the budget fails during adaptation, before the remaining images are read.
+The active turn's newest operator message has first claim on the model's image count
+and encoded-byte budget, including across later state, rule and branch updates. History projection identifies
+the operator from the adopted input, even when their text quotes a runtime update.
+A compacted input keeps that priority through retries within its turn. Once
+the turn ends, its images use the history budget, including in background turns. Earlier messages and tool results use the remaining space,
+newest message first. Each sendable image that fits travels as pixels. Excess
+history travels as its content reference in the same position. The Timeline
+retains the original blocks, including images from a failed turn.
 
-Only the request changes: history, the Timeline and adopted input retain their
-original image blocks. There is no persisted reference or cross-request cache.
+On submission, the App Server checks the owned file lengths before adopting
+a batch whose images alone would exceed a known limit. This counts base64
+padding and repeated occurrences of formats the selected destination sends as
+pixels. Submission reads the protocol and compatible preset from the selected route's
+configuration. For older selections missing that protocol, the stored provider
+catalog supplies it. Credential acquisition belongs to the later model call. The final HTTP encoder measures the entire
+body, including framing, text and tools. See [ModelProvider](../../architecture/rust-agent/plugins/ModelProvider.md).
 
 ### File import and read
 

@@ -5,7 +5,7 @@
 //! dispatch of every `exec/ended` that is not `cancelled`. Each running task
 //! holds its Session (`SessionLifecycle::take_hold`) until its `exec/ended` is
 //! appended, so an idle unload never ends it (idle unload §5, R2).
-use super::exec::{background_result, recovered_result, sanitize};
+use super::exec::{background_result, recovered_result};
 use crate::{
     context_block,
     host_platform::{
@@ -15,9 +15,9 @@ use crate::{
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
 };
 use dim_agent_runtime::{
-    AgentError, Dispatcher, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionLifecycle, Timeline,
-    TimelineIdentity, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, Dispatcher, Names, QueryComparison, QueryFilter, QueryOperand,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionLifecycle,
+    Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -63,32 +63,12 @@ pub enum TaskError {
     #[error("BackgroundExec is closed")]
     Closed,
     /// The stop is pending: the owner has not confirmed the task's release, so
-    /// the task is still running and its terminal will follow.
+    /// the task is still running; a later stop reads its result.
     #[error("the task is still running; the stop is pending")]
     Running,
 }
 
-/// Why one paged read of a task's registered output file answered nothing.
-#[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum OutputPageError {
-    /// Required task facts could not be read.
-    #[error("{0}")]
-    Read(#[serde(skip)] AgentError),
-    /// No matching task on this branch.
-    #[error("no such task is known on this branch")]
-    Unknown,
-    /// The registered output file is gone or unreadable: it was cleaned, or
-    /// the task's Session was deleted.
-    #[error("the task's output file is no longer available")]
-    Unavailable,
-    /// This instance was unloaded.
-    #[error("BackgroundExec is closed")]
-    Closed,
-    /// The page budget was zero.
-    #[error("limit must be at least 1")]
-    InvalidLimit,
-}
+use crate::host_platform::{OutputPage, OutputPageError};
 
 /// Why waiting for a task's end answered nothing.
 #[derive(Debug, Clone, thiserror::Error, serde::Serialize)]
@@ -113,93 +93,10 @@ pub enum WaitError {
 pub const OUTPUT_PAGE_BYTES: u64 = 1024 * 1024;
 pub const OUTPUT_PAGE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 
-/// One page of a task's registered output file, as
-/// `session.exec.output.page` answers it.
-#[derive(serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OutputPage {
-    /// The page's text, sanitized like the tail preview.
-    pub text: String,
-    /// The file bytes this page consumed; a client's next cursor is always
-    /// `cursor + bytes`. `text` can be shorter because sanitization drops
-    /// control characters.
-    pub bytes: u64,
-    /// The total bytes in the source capture or file.
-    pub total_bytes: u64,
-    /// Present when the read found at least `limit` bytes, so the client may
-    /// continue immediately; always `cursor + bytes`. Absent on a shorter or
-    /// empty page, which does not mean the file ended: the client advances by
-    /// `bytes` and asks again.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_cursor: Option<u64>,
-    /// Whether the output file reached `OUTPUT_FILE_BYTE_LIMIT`.
-    pub truncated: bool,
-}
-
-pub(crate) fn decode_page(
-    buffer: &[u8],
-    cursor: u64,
-    limit: usize,
-    truncated: bool,
-) -> Result<OutputPage, OutputPageError> {
-    // The file holds the pipe decoder's output, so its bytes are valid
-    // UTF-8; every completed write ends on a character boundary, though a
-    // reader can catch a write while it is in progress and see the file
-    // end inside a character. The page ends at the last character
-    // boundary at or before `limit`, so a character the limit splits is
-    // served whole: at the start of the next page when the cut falls
-    // after other characters, and whole in this page when the budget cuts
-    // the very first character. A page therefore consumes at least one
-    // character while the file holds one, and can carry up to `limit`
-    // plus three bytes. Complete characters before a trailing partial one
-    // are served normally; only a cursor opening inside a character, or a
-    // file ending inside the first character at the cursor, leaves the
-    // page with nothing whole to serve, and it stays empty for that call.
-    let read = buffer.len();
-    let budget = read.min(limit);
-    let mut end = std::str::from_utf8(&buffer[..budget]).map_or_else(|e| e.valid_up_to(), str::len);
-    if end == 0 && read > 0 {
-        let whole = match buffer[0] {
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => 0,
-        };
-        // Only a character the read completed is served whole; one the
-        // read cut short stays for the next call, which sees the write
-        // finish.
-        if whole <= read {
-            end = whole;
-        }
-    }
-    // The writer appends only valid UTF-8, and the loop above ends the slice on a boundary.
-    let text =
-        sanitize(std::str::from_utf8(&buffer[..end]).map_err(|_| OutputPageError::Unavailable)?);
-    // A read that reached the page budget found at least `limit` bytes,
-    // so `nextCursor` lets the client continue immediately; a shorter
-    // read ended at the file's current length, which a running task may
-    // extend later, so the client advances by `bytes` and asks again.
-    // The read length decides it: the file's size races with the
-    // appender. An empty page (caught up, ended, or a client cursor
-    // inside a character) carries no `nextCursor`.
-    let next_cursor = (read >= limit && end > 0).then_some(cursor + end as u64);
-    Ok(OutputPage {
-        text,
-        bytes: end as u64,
-        total_bytes: 0,
-        next_cursor,
-        truncated,
-    })
-}
-
 /// How long `stop` waits for a terminal before it answers the pending stop: the
 /// owner confirms the release first, and a terminal that cannot be confirmed
 /// stays pending instead of blocking the caller.
 const STOP_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// How far a page may exceed its budget to hold a whole character: a UTF-8
-/// character is at most four bytes, so at most three lie past the limit.
-pub(crate) const PAGE_CHAR_TRAILING_BYTES: usize = 3;
 
 struct Task {
     description: String,
@@ -244,7 +141,7 @@ fn missing_reply(output_path: &str) -> WaitReply {
         exit_code: None,
         signal: None,
         duration_ms: 0,
-        output_path: output_path.to_owned(),
+        output_path: Some(output_path.to_owned()),
         output_bytes: 0,
         output_truncated: false,
         preview: String::new(),
@@ -634,8 +531,7 @@ impl BackgroundExec {
                 }
             }
         }
-        self.platform
-            .retained_output_page(std::path::Path::new(&output_path), cursor, limit)
+        crate::host_platform::output::page_file(std::path::Path::new(&output_path), cursor, limit)
             .await
     }
 
@@ -1180,7 +1076,7 @@ pub struct BackgroundExecPlugin {
     dispatcher: Key<Dispatcher>,
     session: Key<SessionLifecycle>,
     guide: Key<GuideEntries>,
-    identity: Key<TimelineIdentity>,
+    lifecycle: Key<BranchLifecycle>,
 }
 impl BackgroundExecPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -1191,7 +1087,7 @@ impl BackgroundExecPlugin {
             dispatcher: names.key()?,
             session: names.key()?,
             guide: names.key()?,
-            identity: names.key()?,
+            lifecycle: names.key()?,
         })
     }
 }
@@ -1206,7 +1102,7 @@ impl DynPlugin for BackgroundExecPlugin {
             self.dispatcher.erase(),
             self.session.erase(),
             self.guide.erase(),
-            self.identity.erase(),
+            self.lifecycle.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -1215,10 +1111,10 @@ impl DynPlugin for BackgroundExecPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let session = ctx.require_at(&self.session)?;
             let guide = ctx.require_at(&self.guide)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
             guide.register(
                 ctx,
-                GuideScope::Branch(identity.branch_id.clone()),
+                GuideScope::Branch(lifecycle.branch_id().clone()),
                 GuideEntry {
                     markers: vec!["dim-notification".into()],
                     order: 10,

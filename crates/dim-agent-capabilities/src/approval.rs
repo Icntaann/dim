@@ -593,7 +593,7 @@ fn take(inner: &mut Inner, approval_id: &str) -> Option<Pending> {
 }
 
 pub struct ApprovalPlugin {
-    identity: Key<dim_agent_runtime::TimelineIdentity>,
+    identity: Key<dim_agent_runtime::BranchLifecycle>,
     approval: Key<Approval>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
@@ -632,7 +632,7 @@ impl DynPlugin for ApprovalPlugin {
             let permission = ctx.require_at(&self.permission)?;
             let policy = ctx.require_at(&self.policy)?;
             let service = Arc::new(Approval {
-                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id),
+                attention: AttentionSource::new(ctx, &ctx.require_at(&self.identity)?.session_id()),
                 timeline,
                 dispatcher: dispatcher.clone(),
                 permission,

@@ -287,10 +287,10 @@ const wireFailure: MethodReply = { code: -32602, appError: 'invalid_params', mes
 // @ts-expect-error an event record names its branch.
 const unscopedRecord: SessionBroadcast = { kind: 'event', event: record.event };
 declare const branch: Services;
-const session = await branch.sessionIdentity.get();
+const session = await branch.sessionScope.describe();
 const sessionId: string = session.sessionId;
 const restored: boolean = session.restored;
-const config: SessionConfig = await branch.sessionConfig.get();
+const config: SessionConfig = session.config;
 const published: boolean = await branch.sessionLifecycle.activated();
 const held = await branch.sessionLifecycle.hold();
 const released: boolean = held === null ? false : await branch.sessionLifecycle.release(held);
@@ -328,7 +328,7 @@ const info = await branch.treeCommands.info('main');
 const parentCut: number | bigint | null | undefined = info.branch_point;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
-const identity: { sessionId: string; branchId: string } = await branch.timelineIdentity.get();
+const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();
 declare const failed: AgentErrorThrown;
 const code: string = failed.code;
 void own; void parentCut; void active; void closing; void identity; void code;

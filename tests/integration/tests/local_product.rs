@@ -11,7 +11,8 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus, testing,
     },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules, Permission},
@@ -32,15 +33,16 @@ struct Product {
 }
 
 async fn product(dirs: &Dirs) -> Product {
-    let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/sh".into(),
         edition: ShellEdition::Sh,
         source: ShellSource::Fallback,
         output_encoding: OutputEncoding::Utf8,
     }))
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.home = dirs.home.clone();
+    .unwrap();
+    facts.home = dirs.home.clone();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    let platform = testing::platform_with(facts);
     let model = Arc::new(ScriptedModel::default());
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder

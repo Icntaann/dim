@@ -2,11 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"net"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -191,4 +193,99 @@ func TestSupervisorRevokesALiveLinkAndWithdrawsTheListener(t *testing.T) {
 	if s.Enabled {
 		t.Fatal("disabled state must survive a restart")
 	}
+}
+
+func TestParseCredentialAcceptsTheGroupedTokenTheSettingsPageShows(t *testing.T) {
+	created, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact := created.token()
+	grouped := groupToken(compact)
+	expected, err := parseCredential(compact)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actual, err := parseCredential(grouped)
+	if err != nil {
+		t.Fatalf("grouped token: %v", err)
+	}
+	if !bytes.Equal(expected.pin, actual.pin) || !bytes.Equal(expected.secret, actual.secret) {
+		t.Fatal("the grouped form must name the same credential")
+	}
+	if _, err := parseCredential(grouped + "A"); err == nil {
+		t.Fatal("a token of the wrong length must be rejected")
+	}
+}
+
+// TestRememberedTokensStayInTheCompactFormat keeps a remembered computer
+// readable by versions that only split the token on hyphens: what the panel
+// shows may be grouped, what is stored may not.
+func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
+	created, err := newIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact := created.token()
+	grouped := groupToken(compact)
+	if compact == grouped {
+		t.Fatal("the grouped form must differ from the compact one")
+	}
+	for _, entered := range []string{compact, grouped} {
+		dir := t.TempDir()
+		cred, err := parseCredential(entered)
+		if err != nil {
+			t.Fatalf("%q: %v", entered, err)
+		}
+		if err = remember(dir, "192.0.2.10:7443", cred.token(), "office-pc", cred); err != nil {
+			t.Fatal(err)
+		}
+		known, err := readKnown(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := known.Tokens[encoding.EncodeToString(cred.pin)].Token
+		if saved != compact {
+			t.Fatalf("entered %q, saved %q, want %q", entered, saved, compact)
+		}
+		previous, err := parseCompactCredential(saved)
+		if err != nil {
+			t.Fatalf("a previous version cannot reopen %q: %v", saved, err)
+		}
+		if !bytes.Equal(previous.pin, cred.pin) || !bytes.Equal(previous.secret, cred.secret) {
+			t.Fatal("the saved token must name the same credential")
+		}
+	}
+}
+
+// groupToken is the grouped form the settings page draws.
+func groupToken(compact string) string {
+	var grouped strings.Builder
+	for index, part := range strings.Split(compact, "-") {
+		if index > 0 {
+			grouped.WriteByte('-')
+		}
+		for start := 0; start < len(part); start += 4 {
+			if start > 0 {
+				grouped.WriteByte('-')
+			}
+			grouped.WriteString(part[start:min(start+4, len(part))])
+		}
+	}
+	return grouped.String()
+}
+
+// parseCompactCredential is the format a previous version reads: exactly three
+// hyphen-separated parts.
+func parseCompactCredential(text string) (credential, error) {
+	parts := strings.Split(text, "-")
+	if len(parts) != 3 || parts[0] != "DIM1" {
+		return credential{}, errCredential
+	}
+	pin, e1 := encoding.DecodeString(parts[1])
+	secret, e2 := encoding.DecodeString(parts[2])
+	if e1 != nil || e2 != nil || len(pin) != pinSize || len(secret) != secretSize {
+		return credential{}, errCredential
+	}
+	return credential{pin, secret}, nil
 }

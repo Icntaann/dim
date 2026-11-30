@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/arcships/rutis-network/discovery/mdns v0.1.0
 	github.com/arcships/rutis-network/link/tcp v0.1.0
-	github.com/arcships/rutis/go/rutis v0.23.0
+	github.com/arcships/rutis/go/rutis v0.25.0
 	github.com/fsnotify/fsnotify v1.9.0
 	github.com/gofrs/flock v0.12.1
 	golang.org/x/sys v0.50.0

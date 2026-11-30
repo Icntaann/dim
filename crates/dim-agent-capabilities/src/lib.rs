@@ -29,6 +29,7 @@ mod os_string;
 mod output;
 pub mod permission;
 mod port_faces;
+pub use port_faces::Empty;
 pub mod prompt;
 pub mod prompt_guide;
 pub mod prompt_registry;

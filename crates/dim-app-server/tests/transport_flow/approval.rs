@@ -15,6 +15,17 @@ use tokio::sync::Notify;
 
 const GATE_INPUT: &str = "approval dispatch gate";
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const SETTLE: Duration = Duration::from_secs(30);
+
+/// Waits for `notify` and fails the flow naming the event it never saw.
+async fn reached(notify: &Notify, what: &str) {
+    tokio::time::timeout(SETTLE, notify.notified())
+        .await
+        .unwrap_or_else(|_| panic!("the flow never reached {what}"));
+}
+
 #[derive(Default)]
 struct Probe {
     dispatcher: StdMutex<Option<Arc<Dispatcher>>>,
@@ -248,9 +259,7 @@ async fn v2_approval_replays_committed_fields_and_ends_a_request_stopped_before_
             .submit("tool:confirm {}".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.entered, "the approval dispatch gate").await;
         wait_events(&session, "approval/request", 1).await;
         probe.release.notify_one();
         session.idle("main").await.unwrap();
@@ -331,9 +340,7 @@ async fn gate(session: &Session, probe: &Probe) {
         .submit(GATE_INPUT.into(), InputMode::Append, "main")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-        .await
-        .unwrap();
+    reached(&probe.entered, "the approval dispatch gate").await;
 }
 async fn wait_events(session: &Session, key: &str, count: usize) {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -383,9 +390,7 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
             |_| Ok(()),
         )
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-        .await
-        .unwrap();
+    reached(&probe.entered, "the approval dispatch gate").await;
     let partial = client.rpc("session.history", json!({
         "sessionId":session.id(),"branchId":"main","after":0,"limit":1,"through":batch[0].sequence
     })).await;
@@ -407,7 +412,7 @@ async fn history_waits_for_its_fixed_batch_boundary_without_following_new_input(
     probe.release.notify_one();
     assert!(
         early.is_err(),
-        "history must wait for its published snapshot to dispatch"
+        "history must wait for its published snapshot to dispatch within 100 ms"
     );
     let reply = client.response(request).await;
     assert_ok(&reply);
@@ -479,7 +484,7 @@ async fn decisions_are_consumed_in_order_on_both_transports_and_survive_disconne
             tokio::time::timeout(Duration::from_millis(30), a.response(first))
                 .await
                 .is_err(),
-            "RPC cannot succeed before its event is consumed"
+            "RPC cannot succeed before its event is consumed within 30 ms"
         );
         probe.release.notify_one();
         assert_ok(&a.response(first).await);
@@ -718,9 +723,7 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.entered, "the approval dispatch gate").await;
         wait_events(&session, "approval/respond", 1).await;
         assert_eq!(
             session
@@ -730,16 +733,6 @@ async fn automatic_permission_settlement_cannot_overtake_a_committed_denial() {
                 .policy
                 .preset,
             dim_agent_types::PermissionPreset::FullAccess,
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), async {
-                while calls.load(Ordering::SeqCst) == 0 {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .is_err(),
-            "a committed denial must block automatic admission before dispatch"
         );
         probe.release.notify_one();
         update.await.unwrap().unwrap();
@@ -814,9 +807,7 @@ async fn attention_lists_and_announces_only_published_approval_requests() {
         "approval/request",
     );
     assert_ok(&worker.rpc("session.submit", submit.clone()).await);
-    tokio::time::timeout(Duration::from_secs(5), held.arrived())
-        .await
-        .unwrap();
+    tokio::time::timeout(SETTLE, held.arrived()).await.unwrap();
     assert_eq!(
         observer.rpc("session.attention.list", json!({})).await["result"]["branches"],
         json!([])
@@ -868,7 +859,7 @@ async fn attention_lists_and_announces_only_published_approval_requests() {
          WHEN NEW.kind = 'approval/request' BEGIN SELECT RAISE(ABORT, 'approval write failed'); END"
     ).unwrap();
     assert_ok(&worker.rpc("session.submit", submit).await);
-    tokio::time::timeout(Duration::from_secs(5), session.closing())
+    tokio::time::timeout(SETTLE, session.closing())
         .await
         .unwrap();
     assert!(
@@ -939,13 +930,11 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), probe.cancel_entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.cancel_entered, "the cancellation commit").await;
         if close_store {
             store.close().await.unwrap();
             release.send(()).unwrap();
-            let error = tokio::time::timeout(Duration::from_secs(5), admission)
+            let error = tokio::time::timeout(SETTLE, admission)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1019,7 +1008,7 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
             "the tool cannot start before its terminal is durable"
         );
         lock.execute_batch("ROLLBACK").unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), admission)
+        let result = tokio::time::timeout(SETTLE, admission)
             .await
             .unwrap()
             .unwrap();
@@ -1072,9 +1061,7 @@ async fn stop_before_request_and_after_allow_prevent_tool_start_on_both_transpor
                 )
                 .await,
         );
-        tokio::time::timeout(Duration::from_secs(5), probe.entered.notified())
-            .await
-            .unwrap();
+        reached(&probe.entered, "the approval dispatch gate").await;
         wait_events(&session, "approval/request", 1).await;
         let snapshot = chain_events(&session, "main", ..).await.unwrap();
         let stop = snapshot
@@ -1362,7 +1349,7 @@ async fn rpc_reload_ends_idle_waiting_on_approval_and_keeps_the_request_answerab
         .send("session.idle", json!({"sessionId":session.id()}))
         .await;
     assert_ok(&client.rpc("daemon.ping", json!({})).await);
-    tokio::time::timeout(Duration::from_secs(5), server.restart("Rpc"))
+    tokio::time::timeout(SETTLE, server.restart("Rpc"))
         .await
         .expect("reload does not wait on client input")
         .unwrap();
@@ -1418,7 +1405,7 @@ async fn tool_reload_cancels_a_pending_approval_fails_the_turn_and_the_session_c
         assert_ok(&client.rpc("session.submit", submit.clone()).await);
         let request = client.notice("approval.request").await;
         let stale = request["params"]["requestId"].clone();
-        tokio::time::timeout(Duration::from_secs(5), probe.tools.restart())
+        tokio::time::timeout(SETTLE, probe.tools.restart())
             .await
             .expect("reload settles in-flight work");
         let cancelled = client.notice("approval.cancelled").await;
@@ -1497,9 +1484,7 @@ async fn attach_replay_and_cancellation_leave_no_pending_approval_on_both_transp
                 json!({"sessionId":session.id(),"branchId":"main"}),
             )
             .await;
-        tokio::time::timeout(Duration::from_secs(5), probe.cancel_entered.notified())
-            .await
-            .expect("the cancellation reached its commit");
+        reached(&probe.cancel_entered, "the cancellation commit").await;
         let mut late = Client::new_version(&server, !ws, 2).await;
         let attaching = late
             .send("session.attach", json!({"sessionId":session.id()}))

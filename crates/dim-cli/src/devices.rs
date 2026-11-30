@@ -11,7 +11,12 @@ use crate::{
 };
 use dim_client::Client;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+
+/// How many non-active stored Sessions the picker adds under the active ones.
+const RECENT_LIMIT: usize = 20;
+/// The catalog's own maximum page size.
+const CATALOG_LIMIT: usize = 200;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
@@ -74,7 +79,42 @@ pub(crate) struct Session {
     pub session_id: String,
     pub title: Option<String>,
     pub cwd: String,
-    pub running: bool,
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecentSession {
+    pub session_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub preview: Option<String>,
+    pub cwd: String,
+    pub updated_at: u64,
+}
+
+#[derive(Deserialize)]
+struct CatalogPage {
+    sessions: Vec<RecentSession>,
+}
+
+/// One row of the computer picker, after the active and recent lists were
+/// merged: the Session, its last activity when known, and whether it is open.
+pub(crate) struct OverviewSession {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub cwd: String,
+    pub updated_at: Option<u64>,
+    pub active: bool,
+}
+
+pub(crate) struct Overview {
+    pub sessions: Vec<OverviewSession>,
+    /// The Recent read failed; the active rows above are still usable.
+    pub recent_error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -223,14 +263,26 @@ impl Target {
         self.options.launch_dir()
     }
 
-    pub async fn sessions(&self) -> Result<Vec<Session>> {
-        Client::connect(&self.config)
-            .await?
+    pub async fn overview(&self) -> Result<Overview> {
+        let mut client = Client::connect(&self.config).await?;
+        let active: Vec<Session> = client
             .typed(
                 "session.active",
                 serde_json::Value::Object(Default::default()),
             )
+            .await?;
+        let limit = (RECENT_LIMIT + active.len()).min(CATALOG_LIMIT);
+        let (recent, recent_error) = match client
+            .typed::<CatalogPage>(
+                "session.catalog",
+                serde_json::json!({"limit": limit, "withPreview": true}),
+            )
             .await
+        {
+            Ok(page) => (page.sessions, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        Ok(merge_overview(active, recent, recent_error))
     }
 
     pub async fn directories(&self, path: Option<String>) -> Result<Directories> {
@@ -255,6 +307,64 @@ impl Target {
             view.wait_for_history(None).await?;
         }
         Ok(view)
+    }
+}
+
+fn merge_overview(
+    active: Vec<Session>,
+    recent: Vec<RecentSession>,
+    recent_error: Option<String>,
+) -> Overview {
+    let mut catalog: HashMap<String, RecentSession> = recent
+        .into_iter()
+        .map(|row| (row.session_id.clone(), row))
+        .collect();
+    let mut sessions = Vec::with_capacity(active.len() + catalog.len());
+    for session in active {
+        let fallback = catalog.remove(&session.session_id);
+        sessions.push(OverviewSession {
+            session_id: session.session_id,
+            title: session
+                .title
+                .or_else(|| fallback.as_ref().and_then(|row| row.title.clone())),
+            preview: fallback.and_then(|row| row.preview),
+            cwd: session.cwd,
+            updated_at: session.updated_at,
+            active: true,
+        });
+    }
+    let mut recent: Vec<RecentSession> = catalog.into_values().collect();
+    recent.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    sessions.extend(
+        recent
+            .into_iter()
+            .take(RECENT_LIMIT)
+            .map(|row| OverviewSession {
+                session_id: row.session_id,
+                title: row.title,
+                preview: row.preview,
+                cwd: row.cwd,
+                updated_at: Some(row.updated_at),
+                active: false,
+            }),
+    );
+    sessions.sort_by(|left, right| match (left.updated_at, right.updated_at) {
+        (Some(left_time), Some(right_time)) => right_time
+            .cmp(&left_time)
+            .then_with(|| left.session_id.cmp(&right.session_id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        // The active reply already orders these by workspace and Session id;
+        // a stable sort keeps that order after the timed rows.
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    Overview {
+        sessions,
+        recent_error,
     }
 }
 
@@ -330,5 +440,68 @@ impl Directories {
                 serde_json::to_value(Request { path })?,
             )
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(session_id: &str, cwd: &str, updated_at: Option<u64>) -> Session {
+        Session {
+            session_id: session_id.into(),
+            title: None,
+            cwd: cwd.into(),
+            updated_at,
+        }
+    }
+
+    fn recent(session_id: &str, cwd: &str, updated_at: u64) -> RecentSession {
+        RecentSession {
+            session_id: session_id.into(),
+            title: None,
+            preview: None,
+            cwd: cwd.into(),
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn untimed_active_rows_keep_the_active_reply_order() {
+        let overview = merge_overview(
+            vec![open("z", "/a", None), open("a", "/b", None)],
+            Vec::new(),
+            None,
+        );
+        assert_eq!(
+            overview
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        assert!(overview.sessions.iter().all(|session| session.active));
+    }
+
+    #[test]
+    fn timed_rows_precede_untimed_active_rows_in_active_order() {
+        let overview = merge_overview(
+            vec![
+                open("b", "/a", None),
+                open("a", "/b", Some(20)),
+                open("c", "/c", None),
+            ],
+            vec![recent("d", "/d", 30)],
+            None,
+        );
+        assert_eq!(
+            overview
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["d", "a", "b", "c"]
+        );
     }
 }

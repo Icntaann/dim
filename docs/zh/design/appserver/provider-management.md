@@ -437,6 +437,8 @@ Rpc 沿用 service_reloading/service_unavailable 和准入；调用由 owner 追
 
 ### 3.5 声明的模型上限
 
+提供方模型可在 `capabilities.inputLimits` 中声明两个可选正整数，`maxImages` 限制图片张数，`maxRequestBytes` 限制完整 HTTP 请求体的字节数。模型编辑可以为当前路由指定 `inputLimits`。采纳后的能力快照在恢复与分叉时保留这些值。省略字段表示该项上限未知。
+
 模型的上下文窗口与最大输出是来源声明的事实，Provider 从不假定。每项上限的声明来源由目录
 已有机制记录：
 

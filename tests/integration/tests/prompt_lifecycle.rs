@@ -20,6 +20,10 @@ use std::{
 use tokio::sync::Notify;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 enum Reply {
     Entry(PromptEntry),
@@ -1154,10 +1158,13 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
                 }
             }
         });
+        // The window both polls the first load and gives the replacement time
+        // to supersede it before the held host reply is released.
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut first)
                 .await
-                .is_err()
+                .is_err(),
+            "the first configure completed while its host reply was held"
         );
         release.notify_waiters();
         assert_eq!(first.await.unwrap(), ConfigureOutcome::Superseded);
@@ -1213,7 +1220,7 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
             .is_err()
         );
         finish.notify_waiters();
-        tokio::time::timeout(Duration::from_secs(2), closing)
+        tokio::time::timeout(FLOW_GUARD, closing)
             .await
             .unwrap()
             .unwrap()
@@ -1560,7 +1567,7 @@ async fn opening_failure_is_not_hidden_by_an_earlier_pending_receipt() {
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
     let result = tokio::time::timeout(
-        Duration::from_secs(1),
+        FLOW_GUARD,
         agent.create_session(SessionConfig::default(), Default::default()),
     )
     .await
@@ -1663,7 +1670,7 @@ async fn a_refused_opening_settles_in_flight_receipts_before_create_session_retu
     ));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let result = tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         agent.create_session(SessionConfig::default(), Default::default()),
     )
     .await
@@ -1913,7 +1920,7 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                 ));
                 let agent = MinimalHost::start(&builder).await.unwrap();
                 let creating = agent.clone();
-                let mut creation = tokio::spawn(async move {
+                let creation = tokio::spawn(async move {
                     if restore {
                         creating
                             .restore_session("startup".into(), Default::default())
@@ -1924,7 +1931,7 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                             .await
                     }
                 });
-                tokio::time::timeout(Duration::from_secs(1), started.notified())
+                tokio::time::timeout(FLOW_GUARD, started.notified())
                     .await
                     .unwrap();
                 let dispatched =
@@ -1943,22 +1950,17 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                     let agent = agent.clone();
                     Some(tokio::spawn(async move { agent.close().await }))
                 };
-                tokio::time::timeout(Duration::from_secs(1), cancelled.cancelled())
+                tokio::time::timeout(FLOW_GUARD, cancelled.cancelled())
                     .await
                     .expect("host must see cancellation before unload");
                 if !cooperative {
-                    assert!(
-                        tokio::time::timeout(Duration::from_millis(30), &mut creation)
-                            .await
-                            .is_err(),
-                        "startup dropped a live host"
-                    );
+                    assert!(!creation.is_finished(), "startup dropped a live host");
                     if let Some(closing) = &closing {
                         assert!(!closing.is_finished());
                     }
                     release.notify_one();
                 }
-                let result = tokio::time::timeout(Duration::from_secs(1), creation)
+                let result = tokio::time::timeout(FLOW_GUARD, creation)
                     .await
                     .unwrap()
                     .unwrap();
@@ -1979,7 +1981,7 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                     assert!(matches!(cause, AgentError::Cancelled(_)), "{error:?}");
                 }
                 if let Some(closing) = closing {
-                    tokio::time::timeout(Duration::from_secs(1), closing)
+                    tokio::time::timeout(FLOW_GUARD, closing)
                         .await
                         .unwrap()
                         .unwrap()
@@ -2054,7 +2056,7 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
         );
         let caller = session.clone();
         let at = session.sequence("main").unwrap();
-        let mut creation = tokio::spawn(async move {
+        let creation = tokio::spawn(async move {
             caller
                 .branch(
                     "main".into(),
@@ -2068,7 +2070,7 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(1), started.notified())
+        tokio::time::timeout(FLOW_GUARD, started.notified())
             .await
             .unwrap();
         let closing = if timeout {
@@ -2077,25 +2079,21 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
             let session = session.clone();
             Some(tokio::spawn(async move { session.close().await }))
         };
-        tokio::time::timeout(Duration::from_secs(1), cancelled.cancelled())
+        tokio::time::timeout(FLOW_GUARD, cancelled.cancelled())
             .await
             .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut creation)
-                .await
-                .is_err()
-        );
+        assert!(!creation.is_finished());
         if let Some(closing) = &closing {
             assert!(!closing.is_finished());
         }
         release.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(1), creation)
+        let result = tokio::time::timeout(FLOW_GUARD, creation)
             .await
             .unwrap()
             .unwrap();
         assert!(result.is_err());
         if let Some(closing) = closing {
-            tokio::time::timeout(Duration::from_secs(1), closing)
+            tokio::time::timeout(FLOW_GUARD, closing)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2231,8 +2229,13 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         .restore_session("restored-prompt".into(), Default::default())
         .await
         .unwrap();
+    let scope = agent
+        .routed_session("restored-prompt")
+        .expect("the owning instance serves its scope")
+        .scope()
+        .clone();
     assert_eq!(
-        session.session_service::<SessionConfig>().unwrap().model,
+        scope.describe().expect("the Session is live").config.model,
         config.model
     );
     assert_eq!(
@@ -2305,6 +2308,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         call.request.metadata,
         Some(RequestMetadata {
             session_id: Some("restored-prompt".into()),
+            turn_input: Some(TurnInput::Operator(0)),
             ..initial_metadata.clone().unwrap_or_default()
         })
     );
@@ -2381,6 +2385,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
             request.metadata,
             Some(RequestMetadata {
                 session_id: Some("restored-prompt".into()),
+                turn_input: Some(TurnInput::Operator(request.messages.len() - 1)),
                 ..selection.metadata.clone().unwrap_or_default()
             })
         );

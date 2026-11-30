@@ -271,6 +271,7 @@ impl Store {
                 Some(AccountView {
                     issuer: issuer.origin().ascii_serialization(),
                     subject: p.subject.clone(),
+                    uid: None,
                     email: p.email.clone(),
                     name: p.name.clone(),
                     granted_scopes: token.scopes.clone(),

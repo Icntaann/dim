@@ -1263,7 +1263,7 @@ fn tui_scheduled_panel_lists_and_manages_jobs() {
     terminal.until("Recent runs of nightly");
     terminal.until("2026-11-01T09:00:12.000Z  delivered");
     terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.until_gone("Recent runs of nightly");
     terminal.raw(b"\x18");
     // The hint's parts are painted separately: assert one contiguous run.
     terminal.until("nightly? Enter confirm");
@@ -1383,7 +1383,7 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
         terminal.raw(b"\t");
         terminal.until("Recent runs of nightly");
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("Recent runs of nightly");
         terminal.raw(b"\x18");
         // The hint's parts are painted separately: assert one contiguous run.
         terminal.until("nightly? Enter confirm");
@@ -1531,7 +1531,7 @@ fn tui_scheduled_panel_reports_a_conflict_on_remove() {
     terminal.raw(b"\x18");
     terminal.until("nightly? Enter confirm");
     terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.until_gone("nightly? Enter confirm");
     terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -1616,11 +1616,10 @@ fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
         terminal.until("a job whose name is rather long? Enter confirm");
         // Esc cancels the confirmation.
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("a job whose name is rather long? Enter confirm");
         // A sixty-cell name wraps the confirmation across rows; the keys and
         // their actions are drawn whole, never cut.
         terminal.raw(b"\x1b[B");
-        thread::sleep(Duration::from_millis(200));
         terminal.until("Disabled: session_closed at 2026-11-01T08:00:00.000Z.");
         terminal.raw(b"\x18");
         // The confirmation names the selected job, then its keys.
@@ -1631,7 +1630,7 @@ fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
         terminal.until(" cancel");
         // A second Esc closes the panel.
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("sixty cells wide to wrap it well?");
         terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
@@ -1900,7 +1899,7 @@ fn scheduled_draws_a_job_name_on_one_line() {
         "the owner's escape sequence never reaches the screen"
     );
     terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.until_gone("evil x y? Enter confirm");
     terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
@@ -2119,7 +2118,7 @@ fn a_held_scheduled_input_is_left_by_send_now_and_by_escape_then_enter() {
         terminal.until("typed");
         if escape_first {
             terminal.write(b"\x1b");
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            terminal.until("Stopping");
             terminal.write(b"\r");
         } else {
             terminal.write(b"\x1b[13;5u");

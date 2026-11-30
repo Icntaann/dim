@@ -354,6 +354,7 @@ fn row(item: &PluginItem) -> Row {
         detail,
         key: None,
         unavailable: false,
+        active: false,
     }
 }
 

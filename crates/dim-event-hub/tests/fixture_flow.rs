@@ -489,7 +489,8 @@ async fn a_concurrent_unsubscribe_does_not_retire_a_guide_being_written() {
         tokio::spawn(async move { fixture.unsubscribe(&other).await })
     };
     // Without the lock the removal runs through and retires the key; with it
-    // the removal waits for the creation to store.
+    // the removal waits for the creation to store. The 500 ms window is the
+    // assertion: a removal waiting on the lock has no signal of its own.
     let finished = tokio::select! {
         result = &mut unsubscribing => Some(result),
         _ = tokio::time::sleep(Duration::from_millis(500)) => None,

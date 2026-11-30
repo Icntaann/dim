@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
     http::HeaderMap,
     response::sse::{Event, Sse},
@@ -6543,6 +6543,8 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 json!({"supportedEndpointTypes":["future-kind"]}),
                 None,
             ),
+            ("combined-endpoint", json!({"supportedEndpointTypes":["openai","openai-response"]}), Some("/v1/responses")),
+            ("combined-alias", json!({"endpointType":"openai"}), Some("/v1/chat/completions")),
             ("video", json!({"endpointType":"video-generation"}), None),
             (
                 "compact",
@@ -6564,7 +6566,18 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 );
                 input.connection.driver_kind = "new-api-router".into();
                 input.models = vec![entry];
-                provider.create(input, &cancel).await.unwrap();
+                let saved = provider.create(input, &cancel).await.unwrap();
+                let edit = match model_id {
+                    "combined-endpoint" => Some(json!({"endpoint":{"action":"set","value":"openai-response"},"inputLimits":{"maxImages":3}})),
+                    "combined-alias" => Some(json!({"alias":{"action":"set","value":"openai/gpt-5-nano"},"inputLimits":{"maxImages":3}})),
+                    _ => None,
+                };
+                if let Some(edit) = edit {
+                    provider.update_model_config(
+                        id.clone(), saved.info.version.unwrap(), model_id.into(),
+                        Some(serde_json::from_value(edit).unwrap()), &cancel,
+                    ).await.unwrap();
+                }
             }
             let target = ModelId {
                 provider_id: id.clone(),
@@ -6588,6 +6601,20 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
             };
             assert!(catalog.models[0].unavailable_reason.is_none(), "{model_id}");
             let selection = selection.unwrap();
+            if model_id.starts_with("combined-") {
+                let capabilities = &selection.capability_snapshot.as_ref().unwrap().capabilities;
+                let limits = capabilities.input_limits.unwrap();
+                assert_eq!(limits.max_images.unwrap().get(), 3);
+                assert_eq!(catalog.models[0].capabilities.input_limits, Some(limits));
+                if model_id == "combined-alias" {
+                    let mut management = provider.management(id.clone(), None, &cancel)
+                        .await.unwrap();
+                    let row = management.providers.remove(0);
+                    assert_eq!(
+                        row.models.as_ref().unwrap()[0].alias.as_deref(), Some("openai/gpt-5-nano")
+                    );
+                }
+            }
             let stored = stored.unwrap();
             assert_eq!(
                 Some(&stored.snapshot),
@@ -8685,8 +8712,14 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Never answers, so a call stays in flight until it is cancelled.
-async fn hang() -> &'static str {
+/// Never answers, so a call stays in flight until it is cancelled. Each
+/// request it receives is announced on the router's extension channel, so a
+/// test waits for the request to enter instead of for a fixed sleep.
+async fn hang(
+    Extension(entered): Extension<tokio::sync::mpsc::UnboundedSender<Value>>,
+    Json(body): Json<Value>,
+) -> &'static str {
+    let _ = entered.send(body);
     std::future::pending().await
 }
 
@@ -9346,12 +9379,26 @@ fn legacy_credentials_keep_their_native_shapes() {
 #[tokio::test]
 async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() {
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let (hang_entered, mut hang_requests) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/hang/{*path}", post(hang))
-        .route("/{*path}", post(completion))
-        .with_state(seen.clone());
+        .route(
+            "/{*path}",
+            post(|state, uri, headers, Json(body): Json<Value>| async move {
+                use axum::response::IntoResponse;
+                let limited = body["messages"][0]["content"] == "reject this batch";
+                let response = completion(state, uri, headers, Json(body)).await;
+                if limited {
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
+                } else {
+                    response.into_response()
+                }
+            }),
+        )
+        .with_state(seen.clone())
+        .layer(Extension(hang_entered));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base = format!("http://{address}");
     let home = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -9375,20 +9422,20 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let provider = root.get::<ProviderService>().unwrap();
     let auxiliary = root.get::<AuxiliaryModel>().unwrap();
     let cancel = CancellationToken::new();
-    let saved = provider
-        .create(
-            input(
-                AUX,
-                &base,
-                StaticAuth::Bearer,
-                Some("aux-secret"),
-                AUX,
-                4096,
-            ),
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let mut spec = input(
+        AUX,
+        &base,
+        StaticAuth::Bearer,
+        Some("aux-secret"),
+        AUX,
+        4096,
+    );
+    spec.models[0].capabilities.vision = true;
+    spec.models[0].capabilities.input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
+    let saved = provider.create(spec, &cancel).await.unwrap();
     provider
         .create(
             input(
@@ -9403,11 +9450,27 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         )
         .await
         .unwrap();
-    let request = |max_output_tokens| AuxiliaryRequest {
+    // Every call names its own user text, so the request that reached the
+    // hanging route is identified by content, not by arrival order.
+    let request = |text: &str, max_output_tokens| AuxiliaryRequest {
         system: Some("Title this conversation".into()),
-        messages: vec![Message::text(Role::User, "hello")],
+        messages: vec![Message::text(Role::User, text)],
         max_output_tokens,
     };
+    /// Waits until the request whose body carries `text` reached the hanging
+    /// route, skipping the ones another step sent.
+    async fn entered(requests: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, text: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let body = requests.recv().await.expect("the fixture records requests");
+                if body.to_string().contains(text) {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the request {text:?} reaches the provider"));
+    }
     let max_tokens = |body: &Value| {
         body.get("max_tokens")
             .or_else(|| body.get("max_completion_tokens"))
@@ -9416,7 +9479,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
 
     let reply = auxiliary
         .0
-        .complete(target(AUX), request(Some(32)), cancel.clone())
+        .complete(target(AUX), request("hello", Some(32)), cancel.clone())
         .await
         .unwrap();
     assert_eq!(reply.text, "ok");
@@ -9456,7 +9519,11 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     assert_eq!(seen.lock().unwrap().pop().unwrap().body, sent.body);
     auxiliary
         .0
-        .complete(target(AUX), request(Some(1_000_000)), cancel.clone())
+        .complete(
+            target(AUX),
+            request("hello", Some(1_000_000)),
+            cancel.clone(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -9464,9 +9531,46 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         Some(4096)
     );
 
-    let mut empty = request(None);
+    let mut explicit = request("images", None);
+    let image_message: Message = serde_json::from_value(json!({"role":"user","content":[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"aW1hZ2U="}}]})).unwrap();
+    explicit.messages = vec![image_message.clone(), image_message.clone()];
+    auxiliary
+        .0
+        .complete(target(AUX), explicit.clone(), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body
+            .to_string()
+            .matches("aW1hZ2U=")
+            .count(),
+        2
+    );
+    let mut limited = explicit.clone();
+    limited.system = Some("reject this batch".into());
+    auxiliary
+        .0
+        .complete(target(AUX), limited, cancel.clone())
+        .await
+        .unwrap_err();
+    let refused = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body.to_string().matches("aW1hZ2U=").count(), 2);
+    explicit.messages.push(image_message);
+    let refused = auxiliary
+        .0
+        .complete(target(AUX), explicit, cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, AuxiliaryErrorCode::InvalidRequest);
+    assert!(refused.message.contains("at most 2"));
+    let mut empty = request("hello", None);
     empty.messages.clear();
-    for invalid in [empty, request(Some(0))] {
+    for invalid in [empty, request("hello", Some(0))] {
         let error = auxiliary
             .0
             .complete(target(AUX), invalid, cancel.clone())
@@ -9479,11 +9583,11 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let call_cancel = CancellationToken::new();
     let call = auxiliary
         .0
-        .complete(target(HANG), request(None), call_cancel.clone());
+        .complete(target(HANG), request("first", None), call_cancel.clone());
     tokio::pin!(call);
     tokio::select! {
         result = &mut call => panic!("unexpected {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        _ = entered(&mut hang_requests, "first") => {}
     }
     call_cancel.cancel();
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), call)
@@ -9492,12 +9596,14 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::Cancelled);
     assert!(!error.message.contains("secret"));
+    // No reply within 100 ms is the assertion: a hanging provider has no
+    // completion to await, and this window is its own bound.
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
             auxiliary
                 .0
-                .complete(target(HANG), request(None), cancel.clone()),
+                .complete(target(HANG), request("second", None), cancel.clone()),
         )
         .await
         .is_err()
@@ -9509,7 +9615,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap();
     let error = auxiliary
         .0
-        .complete(target(AUX), request(None), cancel.clone())
+        .complete(target(AUX), request("hello", None), cancel.clone())
         .await
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
@@ -9520,7 +9626,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap();
     let error = auxiliary
         .0
-        .complete(target(AUX), request(None), cancel.clone())
+        .complete(target(AUX), request("hello", None), cancel.clone())
         .await
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
@@ -9531,11 +9637,15 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         async move {
             auxiliary
                 .0
-                .complete(target(HANG), request(None), CancellationToken::new())
+                .complete(
+                    target(HANG),
+                    request("third", None),
+                    CancellationToken::new(),
+                )
                 .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    entered(&mut hang_requests, "third").await;
     view.dispose().await.unwrap();
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
         .await

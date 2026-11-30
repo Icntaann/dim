@@ -260,7 +260,7 @@ Since rutis 0.15.1 there is one flat bus per root.
 How Dim's parts consume bus events and which public bus events Dim defines are in the
 [plugin contract §5.3](plugin-contract.md#53-bus-events).
 
-*Today:* Dim is on rutis 0.23.0, and this section holds. The bus spans every rutis session: each end
+*Today:* Dim is on rutis 0.25.0, and this section holds. The bus spans every rutis session: each end
 announces its listener names, an event reaches the listeners of its name at either end, and every
 emit of a language runtime goes through the host.
 
@@ -374,7 +374,7 @@ P3 deleted the old forms ([#375](https://github.com/arcships/dim/issues/375)); t
 | Old form | Replacement |
 | --- | --- |
 | `impl Capability for P { fn keys(&self) }` | No Dim trait. A part is a rutis `Plugin`, or a `host::DynPlugin` when it depends on names |
-| `SessionScope`, `BranchScope` passed to factories | `Names::instance(group)` when a factory needs an instance; identity from `sessionIdentity` or `timelineIdentity` |
+| `SessionScope`, `BranchScope` passed to factories | `Names::instance(group)` when a factory needs an instance; identity from `sessionScope` or `timelineContext` |
 | `InSession<T>`, `InBranch<T>` | The key `names.key::<T>()` kept by the part, listed in `injects` and read with `require_at`: a dependency on `T`'s name, keyed by the instance of the name's group in this copy's chain (§3.5) |
 | `SessionGate<T>`, `BranchGate<T>` | The name's key listed in `injects` and not read |
 | `scope.key::<T>()` when providing | `names.key::<T>()`, the same key a consumer of the name gets |
@@ -592,10 +592,10 @@ from rutis import define_plugin
 
 async def apply_branch(ctx, config):
     dispatcher = ctx.use("dispatcher")
-    identity = await ctx.use("timelineIdentity").get()
+    identity = await ctx.use("timelineContext").identity()
     ...
 
-branch = define_plugin(apply_branch, inject=["dispatcher", "timelineIdentity", "treeCommands"])
+branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "treeCommands"])
 
 inject = ["partRegistry"]
 provides = {}

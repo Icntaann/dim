@@ -380,6 +380,7 @@ impl ProviderService {
             edit.display_name.is_some()
                 || edit.context_window.is_some()
                 || edit.max_output_tokens.is_some()
+                || edit.input_limits.is_some()
                 || edit.tool_calling.is_some()
                 || edit.vision.is_some()
                 || edit.reasoning.is_some()

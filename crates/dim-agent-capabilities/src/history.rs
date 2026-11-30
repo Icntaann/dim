@@ -250,6 +250,8 @@ fn runs<'a>(
 /// An ephemeral view of a fixed timeline prefix, never a second history store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryEntry {
+    /// This entry carries the operator content of an adopted input.
+    pub operator: bool,
     pub id: String,
     pub message: Arc<Message>,
     pub tool_context: bool,
@@ -775,11 +777,76 @@ pub struct StreamedContext {
     pub compaction_cut: Option<dim_agent_types::TimelinePosition>,
 }
 
+impl StreamedContext {
+    /// Locates an operator image carried across a cut when the retained suffix contains no operator input.
+    pub(crate) async fn pinned_operator(
+        &self,
+        timeline: &Timeline,
+        through: u64,
+        turn_id: &str,
+    ) -> dim_agent_runtime::Result<Option<usize>> {
+        let Some(EventKind::ContextCompaction(data)) =
+            self.compaction.as_deref().map(|event| &event.kind)
+        else {
+            return Ok(None);
+        };
+        if data.turn_id.as_deref() != Some(turn_id) {
+            return Ok(None);
+        }
+        let ContextCompactionResult::Completed {
+            replacement,
+            pinned_inputs: Some(ids),
+            ..
+        } = &data.outcome
+        else {
+            return Ok(None);
+        };
+        let Some(offset) = replacement.len().checked_sub(ids.len()) else {
+            return Ok(None);
+        };
+        let has_image = replacement[offset..]
+            .iter()
+            .any(|message| match &message.content {
+                MessageContent::Parts(parts) => parts
+                    .iter()
+                    .any(|part| matches!(part, MessagePart::Image { .. })),
+                MessageContent::Text(_) => false,
+            });
+        if !has_image {
+            return Ok(None);
+        }
+        let mut end = replacement.len();
+        for group in ids.chunk_by(|a, b| a == b).rev() {
+            let mut query = chain_by_id(&group[0], through, QuerySelect::Exists);
+            query.page = None;
+            query.query.filter = Some(QueryFilter::And {
+                conditions: vec![
+                    query.query.filter.take().unwrap(),
+                    QueryFilter::Present {
+                        value: QueryOperand::Field {
+                            path: "data.user".into(),
+                        },
+                    },
+                ],
+            });
+            if matches!(
+                timeline.query(query).await?.result,
+                QueryOutput::Exists { exists: true }
+            ) {
+                return Ok(Some(end - 1));
+            }
+            end -= group.len();
+        }
+        Ok(None)
+    }
+}
+
 impl HistoryRenderer {}
 
 /// One message an input or the projection places, with the in-effect
 /// state it changes: `Some((key, None))` ends a key.
 pub(crate) struct ProjectionEntry {
+    operator: bool,
     pub(crate) id: String,
     pub(crate) message: Arc<Message>,
     state: Option<(String, Option<ContextBaselineEntry>)>,
@@ -798,6 +865,7 @@ pub(crate) fn render_input<'a>(
             let InputBlock::Raw { text, key, retire } = block;
             let message = Arc::new(Message::text(Role::User, text));
             ProjectionEntry {
+                operator: false,
                 id: format!("{consumed_id}:block:{index}"),
                 state: key.as_ref().map(|key| {
                     (
@@ -813,6 +881,7 @@ pub(crate) fn render_input<'a>(
             }
         })
         .chain(input.user.as_ref().map(move |user| ProjectionEntry {
+            operator: true,
             id: consumed_id.to_owned(),
             message: Arc::new(user_message(user)),
             state: None,
@@ -1695,6 +1764,7 @@ fn entry(
     baseline: Arc<[ContextBaselineEntry]>,
 ) -> HistoryEntry {
     HistoryEntry {
+        operator: false,
         id,
         message,
         tool_context,
@@ -1722,12 +1792,14 @@ fn apply(
             (None, value) => delivered_state.extend(value),
         }
     }
-    history.push(entry(
+    let mut entry = entry(
         projection.id,
         projection.message,
         false,
         baseline(delivered_state),
-    ));
+    );
+    entry.operator = projection.operator;
+    history.push(entry);
 }
 
 fn baseline(state: &[ContextBaselineEntry]) -> Arc<[ContextBaselineEntry]> {
