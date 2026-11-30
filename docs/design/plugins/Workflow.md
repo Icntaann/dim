@@ -4,7 +4,7 @@
 `sessions.call({ sessionId, lineId, service: "timelineContext", method, args })`
 ([ADR 027](../../adr/027-cross-scope-access-by-id.md)).
 
-Status: Optional package implemented. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: TypeScript first ([overview Appendix C](../overview.md#appendix-c-implementation-language)).
+Status: Optional package implemented. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: TypeScript first ([overview Appendix C](../overview.md#appendix-c-implementation-language)). Native v2 (Rust + `rquickjs`) is a P3 proposal in [§10](#10-native-workflow-v2-proposal); it is not delivered and does not replace the package.
 
 **Delivery boundary.** The optional [Workflow package](../../../runtime/plugins/workflow/README.md) implements definition sources, the run engine, Session tool and management methods through the existing public bindings. Its SDK and actual Node/App Server flows map to [Appendix D](../../../runtime/plugins/workflow/README.md#acceptance-coverage), including live admission authority, source trust, stop, retention and background report recovery. Native retention covers deletion/read/replace failures, protected references and minute retries without active runs. Installation is explicit under §1.3; Agents idle unloading (#126) remains required before shipping repeated stage creation. No core or rutis change is needed.
 
@@ -198,7 +198,7 @@ classDiagram
   Run ..> StarterTimeline : report written once
 ```
 
-Definitions are read from their sources per call (A1); runs live in process storage and are persisted on every transition before the effect they guard. Stage progress is derived from existing facts in each stage Session; only a bounded result text is copied. Nothing is rebuilt from Timeline; Workflow owns no `StateCell` and the Session part holds no state. A stage's wait for its run state reads the change token (A.4), not the store.
+Definitions are read from their sources per call (A1); runs live in process storage and are persisted on every transition before the effect they guard. Stage progress is derived from existing facts in each stage Session; only a bounded result text is copied. Nothing is rebuilt from Timeline; Workflow owns no `StateCell` and the Session part holds no state. A stage's wait for its run state reads the change token (A.4), not the store. The diagram and inner-v2 store describe the current contract; §10.5 proposes inner v3 with v2 readable.
 
 ## 3. Flows
 
@@ -390,6 +390,7 @@ It follows the collaboration report's entry (`<dim-agent-report>`, order 20, [Co
 | CLI entry | [Management surfaces](../cli-commands.md#the-workflow-area) | The client lists, enables, saves and starts definitions over A.3; it adds no method |
 | `sessions` | Depended on | Stage Sessions: launch, input, history, lookup, stop, withdraw, delete |
 | `dim.workflow/v1` | Defined here | Definition format (Appendix A) |
+| `dim.workflow/v2` | Defined here, proposed (§10) | Steps or script definitions; cross-server target is #2382 |
 
 ## 7. Security
 
@@ -419,7 +420,156 @@ Rules: [principles §1 and §4](../../architecture/rust-agent/principles.md), [A
 
 ## 9. Requirements raised to mechanism owners
 
-None. Use the delivered C3/C4, S2, Settings and pluginFiles contracts. Appendix F distinguishes verified bindings from package acceptance. A report-once requirement implies no idempotency extension, generation token or new registry. P3 resource-node behavior remains outside this implementation scope.
+None. Use the delivered C3/C4, S2, Settings and pluginFiles contracts. Appendix F distinguishes verified bindings from package acceptance. A report-once requirement implies no idempotency extension, generation token or new registry. P3 resource-node behavior remains outside this implementation scope. The v2 proposal raises no local requirement (§10.11); its member target is #2382.
+
+## 10. Native Workflow v2 (proposal)
+
+Status: **Proposed; not implemented.** This section does not replace §1–§9 or Appendices A–D until §10.10 passes and the product selects one owner (§10.1). The optional TypeScript package remains the only implementation. Tracked in [#1588](https://github.com/arcships/dim/issues/1588). The proposal's scope is **local stage execution**; cross-App-Server delegation is a declared dependency on [#2382](https://github.com/arcships/dim/issues/2382), not delivered here.
+
+### 10.1 What changes
+
+| Surface | Current contract (§1–§9) | v2 proposal |
+| --- | --- | --- |
+| Runtime | TypeScript package on Node | Native Rust process owner; no Node, tsx or V8 |
+| Definitions | `dim.workflow/v1` steps | `dim.workflow/v2` with `execution.kind` = `steps` or `script`; v1 remains readable |
+| Stage creation | Fixed steps, all known at start | A script creates stages from intermediate results |
+| Script runtime | None | One `rquickjs` runtime/context per run; `workflow.stage` is the only host operation |
+| Stage target | Local launched Session only | `target` is data; absent means local; a member target belongs to #2382 |
+| Run store | Inner version 2 | Inner version 3; inner v2 remains readable |
+| Node dependency | Required by the package | None |
+
+Unchanged: ownership (process run engine, Session tool), definition sources and their trust rules, the `sessions` stage path, report-once, retention, the policy cap (A17), the markers and their guide entry.
+
+The product selects exactly one owner. The TypeScript package and the native owner are never installed together, and selecting the native owner withdraws the package's management namespace, Settings source and tool before the native one registers ([#1356](https://github.com/arcships/dim/issues/1356), [#1091](https://github.com/arcships/dim/issues/1091)).
+
+### 10.2 Definition `dim.workflow/v2`
+
+`execution` is a tagged object:
+
+- `kind: steps` — the A.1 step model, unchanged, with an optional `target` on a stage.
+- `kind: script` — `{language: "javascript", source: "<program>"}`. The source is the program; the script's return value is the run result.
+
+A v1 document is decoded at A.1's boundary and mapped to `kind: steps`; no v2 field changes v1 semantics. A v2 definition is one tagged object with two representations: the user Settings source stores it as a JSON object, and project or package files store YAML that decodes to the same object; `workflow.save` accepts either for the matching source, and the boundary selects by source, never by sniffing the text.
+
+Both representations are decoded once at the definition boundary, before defaults or normalization. The parser rejects a document with more than 64 levels of nesting, more than 100,000 nodes after alias expansion, or an alias whose expansion would exceed that node budget; the size bounds below are not the only admission bound. Unknown fields, duplicate keys, invalid references and exceeded bounds are `invalid_definition` at the same boundary as A.1. Body bounds are A.6's 32 KiB rendered prompt and A.18's 1 MiB compact JSON and 8 MiB file/payload; a script source is additionally bounded at 256 KiB UTF-8.
+
+V2 parameters are bounded JSON values — string, number, boolean, null, array or object — not the v1 strings: each value is at most 32 KiB, the run's parameters total at most 256 KiB, and nesting is at most 32 levels. A `steps` template accepts only a string parameter; referencing a non-string value in a template is `invalid_parameters` at start. A parameter `default` is an explicit JSON value, not a schema default. V1 definitions keep their string-only parameters unchanged. No expression language is added: conditions, loops and fan-out belong to script mode.
+
+`target` is data. Absent means the current local launched Session. A member target's fields, address semantics, provider, admission, approval, cancellation and reconnect are #2382's contract; this proposal only requires the schema to carry the tagged value and reject it clearly when no provider is installed (§10.9).
+
+### 10.3 Script execution
+
+The process owner and the Session tool stay as in §1. Each run gets a fresh `rquickjs` runtime and context, owned by the process owner and dropped when the run ends. CodeMode's QuickJS bridge supplies the mechanism: the memory bound and wall-clock interrupt are its §2.1 bounds enforced in §2.2, the context drop is §9 R2, and cancellation semantics are §3.5. Workflow sets its own values in §10.6 and does not reuse CodeMode's 1024 MiB program bound.
+
+The host surface is:
+
+```javascript
+const draft = await workflow.stage({ id: "draft", prompt: input.task });
+```
+
+`workflow.stage({id, prompt, target?})` returns `Promise<{id, target?, result}>`. `input` is the validated parameter object. The script gets no filesystem, environment, process, network or credential object, and no `tools`; its only host operation is `workflow.stage`.
+
+`id` is required, `[a-z0-9-]{1,32}`, unique within the run. A repeated id rejects with `stage_id_duplicate`; a prior result is never reused. A loop must compute distinct ids.
+
+`workflow.stage` validates `target` at the host boundary. A member target with no provider installed rejects `member_target_unavailable`; a target outside the run's admitted set rejects `target_not_admitted`. The script cannot widen the run's admitted targets.
+
+A stage call persists its intent in the run record before launching. The launch, input, history and completion path is §3.1/A.6, unchanged: a local stage runs in its own non-interactive Session, and its result is that turn's last response text, bounded by A.6. A failed stage rejects the promise with a stable code. The script's return value is the run result: it is serialized once at the script boundary to JSON text and checked against §10.6's result bound. A value over the bound is not stored; the run settles as `failed` with `limit_exceeded` and a bounded reason in the terminal transaction. A thrown value fails the run with its code and a bounded message; a non-JSON value is a script error, not a coercion.
+
+For a script run the report body carries the script's result where a steps run carries the last step's results; the marker, guide entry and trust class are §5's.
+
+### 10.4 Structured concurrency and stop
+
+- A stage outcome is `completed`, `failed` or `stopped`. A failure rejects the stage promise and is catchable; the run continues when the script handles it.
+- An unhandled script error, the run deadline or an explicit stop closes stage admission, cancels owned stage work and settles the run. JS `catch`/`finally` cannot reopen admission or restart a stage.
+- Returning while host calls are outstanding is not allowed to escape the run: the owner rejects the return with `unsettled_calls`, cancels those calls and fails the run; it never marks the run `completed` with work still running.
+- The run's stage budget bounds `Promise.all` creation; exceeding it rejects `limit_exceeded`. Actual concurrency is the process/run budget, and admitted stages beyond it queue.
+- Stop follows §3.2: withdraw own unconsumed inputs, preserve observed outcomes, and use a turn-scoped stop only after observed consumption. The script interrupt is the same decision: no stage is admitted after stop.
+
+### 10.5 Persistence and restart
+
+The run record is A.4 plus the admitted `execution` snapshot, a script run's source snapshot and terminal `result_text`, and its dynamic `Stage` entries. A stage's `id` is the script's id or the declarative step id. A script run has one step: every script-created stage records `step: 0`, while declarative stages keep the 1-based step index. The store becomes **inner version 3**.
+
+The terminal transaction (§3.4 step 1) stores `result_text`, the script result serialized once as JSON text, together with the terminal state and the pending report. The report renders its A.16 preview from that stored text; after a restart between settlement and report, status returns the same result and the pending report retries with the same submission id and body, without rerunning the script. A result over §10.6's bound is not stored; the same transaction settles the run as `failed` with `limit_exceeded` and a bounded reason, without the result text, so a restart keeps that terminal state and a configured destination receives the same failure body under the same submission id. A failed store write follows A.4's storage-failure boundary instead.
+
+Inner v2 remains readable: a v2 record decodes as `execution.kind: steps` with no script, and the first committed write after load persists v3. A failed migration preserves the original bytes and surfaces `invalid_data`; a read never rewrites. The definition and script snapshot is fixed at start, so source edits affect later runs only.
+
+No QuickJS heap, closure or `Promise` is persisted. Restart records running/stopping runs as `interrupted`, keeps the stage list and settled results, and relaunches nothing. Reports are §3.4 unchanged: one submission id, and a resubmission is answered with the first input. Retention keeps A.4's rules; a script run's stored source counts against the run's payload budget (§10.6).
+
+### 10.6 Resources and limits
+
+Host bounds, fixed and not script-configurable:
+
+| Bound | Value | Enforcement |
+| --- | --- | --- |
+| `max_memory_bytes` | 128 MiB per run | `Runtime::set_memory_limit` |
+| `max_total_memory_bytes` | 1 GiB across runs | run admission; a run waits until its share fits |
+| `max_stack_bytes` | 1 MiB per run | `Runtime::set_max_stack_size` |
+| Script source | 256 KiB UTF-8 | §10.2's definition boundary |
+| Script result | 64 KiB of committed JSON, depth 32 | terminal transition; over the bound is not stored and the run settles `failed` with `limit_exceeded` |
+| `max_script_ms` | 600 s of cumulative script execution, excluding time waiting on a stage | interrupt handler armed with the remaining budget at each script resumption |
+| `max_stages_per_run` | 64 | stage admission; exceeding it rejects |
+| `max_concurrent_stages_per_run` | 8 | stage admission; the effective bound is the smaller of A.11's captured `max_concurrent_stages` and this row; excess admitted stages queue |
+| `max_outstanding_host_calls` | 16 | stage admission; excess calls queue |
+
+`max_concurrent_runs` caps the process; `max_concurrent_stages` is the per-run bound captured at the run's start (A.11), and a script stage counts like a declarative stage. `max_total_memory_bytes` bounds the process's QuickJS memory: a `max_concurrent_runs` larger than the memory budget admits only the runs that fit, and the rest wait at admission.
+
+Two business limits live in the `workflow` source, capped by the host: `max_run_ms` defaults to 24 h and is capped at 7 days; `max_stage_ms` defaults to 2 h and is capped at 24 h. The source contract gains both fields with the implementation. Exceeding a bound is `limit_exceeded`, with the bound named in the message. QuickJS limits are not an OS sandbox (§7).
+
+### 10.7 Security
+
+The trust rules are §7's: project definitions start disabled and only user local configuration enables them; enabled definitions run as configuration, not as a model action; a model-started run remains governed by Approval/Permission; stage Sessions keep their own policy cap under A17. The script gets no host object (§10.3) and cannot select a cwd, credential or server outside the admitted run. A member target's authority belongs to #2382's provider; a server id is an address, never an authorization.
+
+### 10.8 Service faces
+
+Unchanged from §1 and §8: the process owner consumes `sessions`, `settings`, `pluginFiles`, `workflowFiles`, `managementMethods`, `partRegistry` and `toolRegistry`, and provides `workflowRuns`. `rquickjs` is a library, not a service; a run's QuickJS context is internal state and never crosses a face. `workflowRuns.call` keeps its actions, and `start` accepts a v2 definition. Run records and errors are data; no QuickJS object, `Promise` or handle crosses.
+
+### 10.9 Cross-App-Server target (declared dependency)
+
+The capability is tracked in [#2382](https://github.com/arcships/dim/issues/2382). This proposal does not define a link, a server registry, remote admission or a cross-server approval route. It requires only:
+
+- the definition schema carries `target` as a tagged data value, and a stage without one runs locally;
+- a start whose definition uses a member target, with no provider installed, fails before any stage with `member_target_unavailable`;
+- a script-created member target goes through the same host check: `member_target_unavailable` without a provider, and `target_not_admitted` outside the run's admitted set;
+- a local run behaves identically whether or not the schema reserved the field.
+
+### 10.10 Acceptance
+
+1. With Node and tsx absent, the native owner completes list/save/start/status/stop, stage launch, report and retention, and the run store keeps its inner v3 and change token.
+2. The same `kind: steps` definition as a user-source JSON object and as a project YAML file produces the same definition and execution; v1 definitions and inner-v2 runs remain readable and an unchanged v1 file is not rewritten. Both formats reject a document outside the parse bounds before normalization; v2 accepts bounded JSON parameters, refuses a non-string parameter used in a steps template, and v1 remains string-only.
+3. A script really uses `await`, a loop, a branch and `Promise.all`; a test proves an intermediate result changes the number or choice of later stages, rather than a plan fixed before launch.
+4. Both entries share stage admission, policy cap, errors, stop and status; every dynamic stage is traceable by run and id.
+5. Errors: an ordinary exception, a caught failure, an unawaited call at return, an infinite loop without `await` that hits `max_script_ms`, a recursive script that hits `max_stack_bytes`, memory/output/concurrency limits, and cancellation while queued and while running.
+6. Stop races a stage's `turn/end`; reload and restart settle `interrupted`; a persistence failure stops new effects; reports deduplicate by submission id and nothing is replayed. After a restart between terminal settlement and report, status returns the same script result and the pending report keeps its body and submission id without rerunning the script. A result over the bound is not stored; after restart status keeps `failed`/`limit_exceeded` and the pending report retries the same failure body and submission id.
+7. Project definitions stay disabled until the user enables them; a model-started run obeys Permission/Approval; a member target without a provider is rejected before any stage.
+8. Rust binding and wire agree; `xtask check`/`graph`/`types` and the affected public flows are run; generated artifacts are not hand-edited.
+9. If TypeScript input is delivered, its transpilation range, source positions and no-Node rule are verified; otherwise the contract states JavaScript only.
+10. Ablation review: the smallest structure that satisfies these flows.
+
+### 10.11 Requirements raised to mechanism owners
+
+None for local execution. The design uses the delivered `sessions`, Settings, `pluginFiles`, `workflowFiles` and `managementMethods` bindings, and `rquickjs` 0.14, which CodeMode already uses. `tools.call` is not provided; a later release that wants it must raise the requirement with ToolExecutor's owner and must not reuse CodeMode's branch gate. The member target is #2382 and is tracked there.
+
+### 10.12 Rule check
+
+Rules not repeated here are unchanged from §8; each row below is the v2 answer.
+
+| Rule | How this proposal complies |
+| --- | --- |
+| §1 Capability | The process owner and Session tool are ordinary parts; the QuickJS runtime is the owner's internal state, not a Capability, service or wiring plugin. |
+| §4.1 Command events for others' state | Stages still change only through `sessions`; the owner writes their results. |
+| §4.2 No take-back after hand-off | Stop uses §3.2's observed facts; a script interrupt does not retract an applied input. |
+| §4.3 Intervene only through before callbacks | No `before` callback; script execution and stage I/O stay outside the commit lock and run in the owner's tasks. |
+| §4.4 Core mechanisms carry no business meaning | No runtime, Timeline, Dispatcher or assembly special case; `workflow.stage` is Workflow's own host operation. |
+| §4.5 Read the whole batch before deciding | Stage completion keeps §3.2's fixed published cutoff; a script result is decided only from settled stage outcomes. |
+| §4.6 Model context holds only handed-over events | Stage prompts and reports enter context only as consumed inputs; script values and logs do not. |
+| §4.7 Only public events and services | Uses the declared data faces; no private Permission, AgentIndex or ToolExecutor internals. |
+| §4.8 Requirements to mechanism owners | None locally (§10.11); the member target is #2382 and is not a requirement on this design. |
+| §4.9 Only facts later decisions use enter the Timeline | Runs stay in process storage; Workflow writes no Timeline event, and only stage tasks and reports enter Timelines as inputs. |
+| ADR 002 D1 | Runs span Sessions and belong to the process; the tool belongs to the Session. |
+| ADR 002 D2 | No wiring plugin, extra registry or second execution owner; one Rust owner replaces the package when selected. |
+| ADR 002 D3 | Dependencies point from the optional feature to existing services; core does not depend on Workflow. |
+| ADR 002 D4 | Definitions, scripts and run quotas are business data read at use; only enablement and owner selection are structural. |
+| ADR 002 D5 | Contracts remain named operations and data; the Rust and JavaScript forms are bindings. |
 
 ## Appendix A. Interface details
 
@@ -496,7 +646,7 @@ Tool `status` and `stop` require the calling Session to match the run's tool `st
 
 Tool `status` and `stop` omit the definition snapshot and complete stage text from model content. Their result preview is bounded to 4 KiB; only the last ten logs are included, each message bounded to 512 UTF-8 bytes. Complete records remain in `structuredContent` and management `workflow.status`. Service and management error messages are bounded to 4 KiB.
 
-`start` records `report_to = {session_id,branch_id}` and the caller's cwd; first-stage admission captures the actual policy under confirmed §3.3/A17, without pretending that a separate live-policy query exists. `resource_node` is absent until P3. Errors: `definition_not_found` (also for a disabled project definition), `invalid_definition`, `invalid_parameters`, `run_not_found`, `limit_exceeded` (A11).
+`start` records `report_to = {session_id,branch_id}` and the caller's cwd; first-stage admission captures the actual policy under confirmed §3.3/A17, without pretending that a separate live-policy query exists. `resource_node` is absent until P3. Errors: `definition_not_found` (also for a disabled project definition), `invalid_definition`, `invalid_parameters`, `run_not_found`, `limit_exceeded` (A11), plus `member_target_unavailable` and `target_not_admitted` (v2, §10.9).
 
 ### A.3 Management methods
 
@@ -512,7 +662,7 @@ Namespace `workflow`, registered with `managementMethods`: its declarations list
 
 The CAS unit of a `user` save is the user `workflow` document, the only revision the owner holds: a save also answers `conflict` when another definition or a project definition's enablement changed since the caller read the document. Nothing is written; the caller reads again and writes the revision it then has. A `project` save takes no revision, because it replaces the file; a request that carries one is `invalid_params`.
 
-Use the delivered binding and existing method admission: list/status are `report`; save/start/stop are `drain`, so accepted mutations settle before unload. Rpc returns `service_reloading` for Pending/reloading owners, `service_unavailable` for Failed/Unresolved owners and `unknown_method` for disabled/absent owners. The TypeScript management projection is delivered; Workflow implements the methods in its process row.
+Use the delivered binding and existing method admission: list/status are `report`; save/start/stop are `drain`, so accepted mutations settle before unload. Rpc returns `service_reloading` for Pending/reloading owners, `service_unavailable` for Failed/Unresolved owners and `unknown_method` for disabled/absent owners. The TypeScript management projection is delivered; Workflow implements the methods in its process row. A v2 start that names a member target with no provider fails with `member_target_unavailable`; a target outside the run's admitted set fails with `target_not_admitted` (§10.9).
 
 ### A.4 Run record
 
@@ -662,13 +812,14 @@ The optional package and Appendix D acceptance flows are present. Product instal
 | Package binding | The concrete process row and its Session definition, source ownership, package installation options and management admission are specified in §1.3; the optional package and its business acceptance flows are present. |
 | Definition sources | File authority is delivered by #265. The source contract includes definitions, protected enablement and both A11 concurrency fields. SDK and native package flows cover parsing, source identity/precedence, protected enablement, source defaults, definition saves preserving limits and later starts observing edited limits. |
 | Report once / cleanup | The [native settlement contract](../p6-p7-bindings.md#4-native-report-settlement), #267 and §3.4's persisted-marker/failed-store/host-restart probes prove the selected binding. Actual package flows cover its background-task join, failed record replacement, resubmission and row/runtime/host restart recovery; no host epoch or restart inference is introduced. |
+| Native v2 (§10) | Proposed; not implemented. The current package remains the only owner until §10.10 passes and the product selects one implementation. |
 | Native idle lifetime | Existing #126 must land before repeated stage creation ships; Workflow does not implement host unloading. |
 
 Known recovery limit: a stage launch can complete after its caller disappears before its Session id is persisted. That stage becomes lost without relaunch, but the unidentified Session cannot be tracked or deleted by run retention. Record this for later unified recovery design; no registry, idempotency extension or infrastructure gate is added for it.
 
 ## Appendix G. Rust binding
 
-Public bindings are available. The optional TypeScript package owns feature services, the stage engine and inner-v2 record validation; there is no Rust Workflow capability.
+Public bindings are available. The optional TypeScript package owns feature services, the stage engine and inner-v2 record validation; there is no Rust Workflow capability today. §10 proposes a native Rust owner; until it ships, this table remains the current binding.
 
 | Neutral | Current binding |
 | --- | --- |

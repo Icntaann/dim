@@ -17,7 +17,7 @@ Product assembly preflight remains incomplete; proposals are recorded in
 descriptive contracts that assembly does not check.
 External protocols include v1/v2/v3; see [dim-app-server](../../../crates/dim-app-server/README.md).
 
-本文统一按 rutis 0.23.0 设计，定义服务、事件与装配合同；产品 caps、依赖环预检与跨进程授权由项目实现。本文描述当前 Rust 实现；目标插件契约（插件即一行、实例挂载为它登记的部件、按名字的服务目录）见 [ADR 006](../../adr/006-plugin-contract.md) 与[插件契约](../../design/plugin-contract.md)，迁移完成前以本文为准。
+本文统一按 rutis 0.25.0 设计，定义服务、事件与装配合同；产品 caps、依赖环预检与跨进程授权由项目实现。本文描述当前 Rust 实现；目标插件契约（插件即一行、实例挂载为它登记的部件、按名字的服务目录）见 [ADR 006](../../adr/006-plugin-contract.md) 与[插件契约](../../design/plugin-contract.md)，迁移完成前以本文为准。
 
 ## 结构
 
@@ -320,7 +320,7 @@ Dispatcher 与 before 的精确名称、`*`、`领域/*` 只过滤同一分支�
 
 ## rutis
 
-设计基准为 crates.io [rutis 0.23.0](https://github.com/arcships/rutis/releases/tag/v0.23.0)。核心服务与生命周期接口沿用 0.10.0 的合同，事件接口为 0.13 起的统一事件；接口依据见 [0.23.0 源码](https://github.com/arcships/rutis/tree/v0.23.0/crates/rutis/src)。
+设计基准为 crates.io [rutis 0.25.0](https://github.com/arcships/rutis/releases/tag/v0.25.0)。核心服务与生命周期接口沿用 0.10.0 的合同，事件接口为 0.13 起的统一事件；接口依据见 [0.25.0 源码](https://github.com/arcships/rutis/tree/v0.25.0/crates/rutis/src)。
 
 0.5.0 → 0.9.1 的内核变化不改变本文合同：错误、诊断记录与 `EventOptions` 标为 `#[non_exhaustive]`；`RuntimeDiagnostics::event_backlogs` 报告同键 `emit` 积压；根关闭先取消子树再排空实例事件，根 `dispose()` 与 `shutdown()` 并发时共享关闭结果；新增 `TypedPlugin`、`Ctx::dispose_self`、`Ctx::view`、`ServiceChanged`。`apply` 显式返回 `InjectUnsatisfied` 且本代有失败的严格读取时回到 Pending；项目代码不返回该错误，`require` 失败仍是 `ServiceRead`。
 

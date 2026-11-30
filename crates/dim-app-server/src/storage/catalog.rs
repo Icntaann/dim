@@ -310,6 +310,27 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
 }
 
 impl SessionStore {
+    /// The Session's last activity from the catalog projection, when its row
+    /// exists. One indexed read; the active picker uses it as the Session's
+    /// sort time beside the catalog's Recent rows.
+    pub(crate) async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
+        let session = session.to_owned();
+        self.timeline
+            .db
+            .run_read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT updated_at_ms FROM session_catalog WHERE session_id=?1",
+                        [session],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .map_err(error)
+                    .map(|value| value.map(|value| value as u64))
+            })
+            .await
+    }
+
     pub(crate) async fn catalog(
         &self,
         request: Catalog,

@@ -528,6 +528,7 @@ async fn launch_holding_tool_line_with(
 async fn an_empty_tool_line_is_dated_by_its_opening_in_both_listings() {
     let store = deletion::Store::new();
     for config in [ServerConfig::default(), store.config()] {
+        let stored = config.database_path.is_some();
         let (server, agent) = launch_holding_tool_line(config).await;
         let mut client = Client::new_version(&server, false, 3).await;
         let created = client
@@ -571,6 +572,22 @@ async fn an_empty_tool_line_is_dated_by_its_opening_in_both_listings() {
         assert_ok(&active);
         assert_eq!(active["result"][0]["sessionId"], id);
         assert_eq!(active["result"][0]["running"], true);
+        if stored {
+            let catalog = client.rpc("session.catalog", json!({})).await;
+            assert_ok(&catalog);
+            let row = catalog["result"]["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["sessionId"].as_str() == Some(id.as_str()))
+                .expect("the active Session is in the catalog");
+            assert_eq!(active["result"][0]["updatedAt"], row["updatedAt"]);
+        } else {
+            assert!(
+                active["result"][0].get("updatedAt").is_none(),
+                "a daemon without a store omits the activity time"
+            );
+        }
         assert_ok(
             &client
                 .rpc(

@@ -1500,6 +1500,7 @@ dependencies = [
  "dim-client",
  "dim-session-title",
  "getrandom 0.3.4",
+ "httpdate",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
@@ -1509,6 +1510,7 @@ dependencies = [
  "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
+ "time",
  "tokio",
  "tokio-util",
  "url",
@@ -4210,9 +4212,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rutis"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9108ed4d1074c48a674b17e44b4f02ed4a650f4f152370f588f50bee6bd655ee"
+checksum = "9e0ad003428b08826dec70e577483703c2af5b9fc971146123f89336404608fc"
 dependencies = [
  "erased-serde",
  "rutis-macros",
@@ -4226,9 +4228,9 @@ dependencies = [
 
 [[package]]
 name = "rutis-bridge"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc5b5671633d5054a4b4a1ba34d1560b98fd9e2b871383db314386824c811f0d"
+checksum = "54f7783e04ffdf3e1209fc98d561cc54d78be6849b6e7a3b4ffac18e6f0d0cae"
 dependencies = [
  "futures-util",
  "getrandom 0.2.17",
@@ -4251,9 +4253,9 @@ dependencies = [
 
 [[package]]
 name = "rutis-host"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "574e0ab16bbe8504a6d8a9638695e58a8cbdb901f07d09b91dc05dfae003502d"
+checksum = "19ec99265db920d39999d077a4a9c48d158dfda999ea6e9dd826b8f7b853b637"
 dependencies = [
  "libc",
  "rustls-pki-types",
@@ -4270,9 +4272,9 @@ dependencies = [
 
 [[package]]
 name = "rutis-loader"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56d4db8006f9de93c7a86bf6c3346f2208dd827c64085638c0bc1e635c2bffb7"
+checksum = "455bceac4a0df42de62e421bed80d4f25457c479211f7c880ed4d8a132454d89"
 dependencies = [
  "libc",
  "rutis",
@@ -4287,9 +4289,9 @@ dependencies = [
 
 [[package]]
 name = "rutis-macros"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c291572eeef520ce82a5c99982618fab42053296a7e61f8edb05702473346f8e"
+checksum = "eb6410a4b51681c6fc65b855b194ec5f9e1b006cba83e121fb9b99c061ff6555"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4298,9 +4300,9 @@ dependencies = [
 
 [[package]]
 name = "rutis-types"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "101ff463b2d6d808df7a3f404bf8e8e1dfb9403ea841e054942543c7ab9defa4"
+checksum = "72982e82d2246ed56eef466c9d06c2b395da44683b2da220df1081ef4f6d49ec"
 dependencies = [
  "proc-macro2",
  "quote",

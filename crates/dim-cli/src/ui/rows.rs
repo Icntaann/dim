@@ -12,6 +12,7 @@ use crate::ui::theme::ansi::{Paint, fg, paint};
 
 const ROW_INDENT: usize = 2;
 const DETAIL_GAP: usize = 2;
+const STATUS_WIDTH: usize = 2;
 const ESC_CLOSE: &str = "esc close";
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,8 @@ pub struct Row {
     /// Shown unbolded and faint with `(unavailable)` beside the label; still
     /// runs, and the app says why it cannot.
     pub unavailable: bool,
+    /// An open Session: the device picker draws a status dot for it.
+    pub active: bool,
 }
 
 impl Row {
@@ -86,6 +89,8 @@ pub fn title_room(inner: usize) -> usize {
 pub struct Columns {
     /// Where details start, counted from the label.
     label: usize,
+    /// Whether rows reserve the two-cell active-status column.
+    status: bool,
 }
 
 impl Columns {
@@ -118,12 +123,13 @@ impl Columns {
         let room = inner.saturating_sub(ROW_INDENT);
         Self {
             label: (label + DETAIL_GAP).min((room / 2).max(command).min(room).max(1)),
+            status: rows.iter().any(|row| row.active),
         }
     }
 
     /// Where a row's detail starts, counted from the panel's first column.
     pub fn detail(&self) -> usize {
-        ROW_INDENT + self.label
+        ROW_INDENT + if self.status { STATUS_WIDTH } else { 0 } + self.label
     }
 }
 
@@ -181,16 +187,27 @@ pub fn panel_row_caret(
     }
     let marker = if row.unavailable { t(UNAVAILABLE) } else { "" };
     let marker_width = display_width(marker);
+    let status = if columns.status {
+        if row.active { "● " } else { "  " }
+    } else {
+        ""
+    };
+    let status_width = display_width(status);
     let key = row
         .key
         .as_deref()
         .map(|key| format!("{}{key}", " ".repeat(DETAIL_GAP)))
         .filter(|key| {
-            ROW_INDENT + display_width(&row.label) + marker_width + display_width(key) <= inner
+            ROW_INDENT
+                + status_width
+                + display_width(&row.label)
+                + marker_width
+                + display_width(key)
+                <= inner
         })
         .unwrap_or_default();
     let room = inner
-        .saturating_sub(ROW_INDENT + display_width(&key))
+        .saturating_sub(ROW_INDENT + status_width + display_width(&key))
         .max(1);
     let limit = if row.detail.is_empty() && edit.is_none() || columns.label >= room {
         room
@@ -225,7 +242,7 @@ pub fn panel_row_caret(
             let (shown, column) = window(&edit.draft, edit.cursor, available - gap);
             (
                 format!("{}{}", " ".repeat(gap), shown),
-                Some(ROW_INDENT + display_width(&label) + gap + column),
+                Some(ROW_INDENT + status_width + display_width(&label) + gap + column),
             )
         }
         _ => (
@@ -237,21 +254,30 @@ pub fn panel_row_caret(
             None,
         ),
     };
-    let painted = finish_row(row, selected, inner, key, label, detail, p);
+    let painted = finish_row(row, selected, inner, key, status, label, detail, p);
     (painted, caret)
 }
 
 /// The paint half of a row, shared by the plain and the edited path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each painted part keeps its own style; the caller assembles them"
+)]
 fn finish_row(
     row: &Row,
     selected: bool,
     inner: usize,
     key: String,
+    status: &str,
     label: String,
     detail: String,
     p: &Palette,
 ) -> String {
-    let used = ROW_INDENT + display_width(&label) + display_width(&detail) + display_width(&key);
+    let used = ROW_INDENT
+        + display_width(status)
+        + display_width(&label)
+        + display_width(&detail)
+        + display_width(&key);
     let fill = " ".repeat(inner.saturating_sub(used));
     let part = |text: &str, fg: &str, bold: bool| {
         paint(
@@ -281,8 +307,17 @@ fn finish_row(
         (&p.text, &p.muted, &p.keybind)
     };
     format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         part(IDLE_MARKER, text, false),
+        part(
+            status,
+            if row.active && !selected {
+                &p.success
+            } else {
+                text
+            },
+            false
+        ),
         part(&label, text, true),
         part(&format!("{detail}{fill}"), faint, false),
         part(&key, keyed, true),

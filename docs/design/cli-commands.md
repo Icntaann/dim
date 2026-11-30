@@ -205,8 +205,10 @@ order, not alphabetically or by recent use. The menu draws no category column:
 ```
 
 `/devices` opens the computer picker from Home or a conversation in either
-layout. Selecting a remote computer opens its active Sessions. The new Session
-entry browses that computer's filesystem. The command palette also opens while
+layout. Selecting a remote computer opens its Sessions: one list ordered by last
+activity, with a green dot on Sessions that are running or have an attached
+client, followed by `New session…`. The new Session entry browses that
+computer's filesystem. The command palette also opens while
 a permission request awaits a decision. Leaving the computer keeps that request
 pending. Returning to a Session restores the draft on its original line. A
 draft opened from the Timeline retains its parent line and cut point.

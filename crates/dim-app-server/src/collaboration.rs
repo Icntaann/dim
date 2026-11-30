@@ -3599,9 +3599,10 @@ const LEADER_DESCRIPTION_HEAD: &str = "Work with other agents as a team you lead
   give a task to one of your members (agentId + sessionId).
   An agentId is copied exactly from list's agents[].agentId; an Agent's name, such as
   \"default\", is not an agentId.
-  A profile creates a temporary Agent; usually omit its tools. A person's name that fits
-  the user's language and region works well as its name. Give it a systemPrompt only
-  when the role truly needs standing guidance. Returns immediately; the
+  A profile creates a temporary Agent. Always give the new member a person's name in
+  the user's language and region, never a role word. Omit its tools unless the task
+  needs a narrower set. Omit its systemPrompt unless the role needs standing guidance.
+  Returns immediately; the
   member's final result arrives later as an input. One task per member at a time; to
   replace a running task, cancel it and request again. Members cannot delegate. The
   user's subagent model policy may override the model a new member's profile requests.

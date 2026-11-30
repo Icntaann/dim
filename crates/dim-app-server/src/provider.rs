@@ -44,7 +44,8 @@ use crate::{
     grok_oauth::GrokOAuthService,
     managed_oauth,
     managed_provider::{
-        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, reason_excludes_modality,
+        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, SubscriptionExpiration,
+        reason_excludes_modality,
     },
     model_catalog::{
         BundledCatalog, CatalogCapabilities, CatalogProvider, ModelEdit, ModelEntry, ModelMetadata,
@@ -2418,6 +2419,47 @@ impl ProviderService {
         })
         .await
     }
+
+    pub(crate) async fn expired_subscription(
+        self: &Arc<Self>,
+        provider_id: String,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> Option<SubscriptionExpiration> {
+        let account = self.oauth.status(&provider_id, cancel).await.ok()?;
+        account.account.as_ref()?;
+        let db = self.db.clone();
+        let catalog_account = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        Ok(
+                            match persistence::read(
+                                connection,
+                                &provider_id,
+                                persistence::Models::Header,
+                            )? {
+                                Some(PersistedProviderRecord::Managed(catalog)) => {
+                                    Some(catalog.account)
+                                }
+                                _ => None,
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(failure)
+                })
+            })
+            .await
+            .ok()??;
+        if !same_account(&catalog_account, &account) {
+            return None;
+        }
+        self.oauth
+            .expired_subscription(account, deadline, cancel)
+            .await
+    }
+
     pub async fn refresh(
         self: &Arc<Self>,
         provider_id: String,
@@ -2758,6 +2800,7 @@ impl ProviderService {
         let explicit_target = explicit.is_some();
         let mut candidates = std::collections::VecDeque::new();
         let mut providers = std::collections::VecDeque::new();
+        let mut selection_failed = false;
         let mut after = None;
         if let Some(id) = explicit {
             candidates.push_back(id);
@@ -2782,7 +2825,14 @@ impl ProviderService {
                         Err(HostError::Cancelled(message)) => {
                             return Err(HostError::Cancelled(message));
                         }
-                        Err(_) => self.check(cancel)?,
+                        Err(HostError::Failed {
+                            kind: HostErrorKind::NoAvailableModel,
+                            ..
+                        }) => {}
+                        Err(_) => {
+                            self.check(cancel)?;
+                            selection_failed = true;
+                        }
                     }
                 }
             }
@@ -2841,7 +2891,11 @@ impl ProviderService {
             let mut catalog = match read {
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
-                Err(_) if !explicit_target => continue,
+                Err(HostError::Cancelled(message)) => return Err(HostError::Cancelled(message)),
+                Err(_) if !explicit_target => {
+                    selection_failed = true;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             catalog.apply_startup_limits(limits.0, limits.1);
@@ -2898,11 +2952,18 @@ impl ProviderService {
                 }),
             });
         }
-        Err(failure(if explicit_target {
-            "Explicit model is unavailable"
-        } else {
-            "No available model"
-        }))
+        Err(HostError::classified(
+            if selection_failed {
+                HostErrorKind::Other
+            } else {
+                HostErrorKind::NoAvailableModel
+            },
+            if explicit_target {
+                "Explicit model is unavailable"
+            } else {
+                "No available model"
+            },
+        ))
     }
 
     /// Applies a preference patch to the adopted model without reselecting

@@ -23,6 +23,8 @@ pub struct Item {
     pub heading: bool,
     /// Stays in the list whatever the filter says.
     pub sticky: bool,
+    /// An open Session: drawn with a status dot in the picker's list.
+    pub active: bool,
 }
 
 impl Item {
@@ -34,6 +36,7 @@ impl Item {
             search: String::new(),
             heading: false,
             sticky: false,
+            active: false,
         }
     }
 
@@ -45,6 +48,7 @@ impl Item {
             search: String::new(),
             heading: true,
             sticky: false,
+            active: false,
         }
     }
 }
@@ -484,6 +488,7 @@ impl ListPanel {
                 },
                 key: None,
                 unavailable: false,
+                active: item.active,
             })
             .collect();
         let columns = Columns::of(&list, inner);

@@ -1,7 +1,6 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
         "Computers" => "电脑",
-        "Active sessions" => "活跃会话",
         "Reconnect {name}" => "重新连接 {name}",
         "Resume this view" => "恢复当前会话界面",
         "Current" => "当前",
@@ -12,7 +11,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "正在连接…",
         "New session…" => "新建会话…",
         "Choose a directory" => "选择目录",
-        "Attached" => "已连接",
         "Drives" => "驱动器",
         "Parent" => "上一级",
         "Start a session here" => "在此目录新建会话",
@@ -475,6 +473,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         "Default for new sessions in {folder}: {model}" => "新会话在 {folder} 的默认模型：{model}",
         "Default for new sessions: {model}" => "新会话的默认模型：{model}",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "套餐已到期，Dim 托管模型暂不可用"
+        }
+        "Renew your Dim plan: {url}" => "续订 Dim 套餐：{url}",
         "Enter select · Esc clear/close" => "Enter 选择 · Esc 清除/关闭",
         "esc close" => "Esc 关闭",
         "Suggestions" => "建议",
@@ -524,6 +526,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not save the theme: {error}" => "无法保存主题：{error}",
 
         "Sessions" => "会话",
+        "Recent sessions unavailable: {error}" => "无法读取最近会话：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在准备中；请等待或取消后再切换电脑。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有两份草稿；请先清空一份再打开命令面板。"
+        }
         "Sessions · This workspace" => "会话 · 当前工作区",
         "Sessions · This repository" => "会话 · 当前仓库",
         "Sessions · All workspaces" => "会话 · 所有工作区",

@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "你的 Dim 方案已到期，無法使用 Dim 託管的模型。"
+        }
+        "Renew your Dim plan: {url}" => "續訂 Dim 方案：{url}",
         "Computers" => "電腦",
-        "Active sessions" => "活躍工作階段",
         "Reconnect {name}" => "重新連線至 {name}",
         "Resume this view" => "恢復目前畫面",
         "Current" => "目前",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "連線中…",
         "New session…" => "新增工作階段…",
         "Choose a directory" => "選擇目錄",
-        "Attached" => "已連線",
         "Drives" => "磁碟機",
         "Parent" => "上一層",
         "Start a session here" => "在此目錄新增工作階段",
@@ -464,6 +466,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "工作階段",
+        "Recent sessions unavailable: {error}" => "無法讀取最近工作階段：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在準備中；請等待或取消後再切換電腦。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有兩份草稿；請先清空一份再開啟命令面板。"
+        }
         "Sessions · This workspace" => "工作階段 · 目前工作區",
         "Sessions · This repository" => "工作階段 · 目前儲存庫",
         "Sessions · All workspaces" => "工作階段 · 所有工作區",

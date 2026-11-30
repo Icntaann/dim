@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Seu plano Dim expirou. Os modelos hospedados pela Dim estão indisponíveis."
+        }
+        "Renew your Dim plan: {url}" => "Renove seu plano Dim: {url}",
         "Computers" => "Computadores",
-        "Active sessions" => "Sessões ativas",
         "Reconnect {name}" => "Reconectar a {name}",
         "Resume this view" => "Retomar esta tela",
         "Current" => "Atual",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "Conectando…",
         "New session…" => "Nova sessão…",
         "Choose a directory" => "Escolher um diretório",
-        "Attached" => "Conectada",
         "Drives" => "Unidades",
         "Parent" => "Diretório superior",
         "Start a session here" => "Iniciar uma sessão aqui",
@@ -520,6 +522,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sessões",
+        "Recent sessions unavailable: {error}" => "Sessões recentes indisponíveis: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Um anexo ainda está sendo preparado; aguarde ou cancele antes de trocar de computador."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Ainda há dois rascunhos; apague um antes de abrir a paleta de comandos."
+        }
         "Sessions · This workspace" => "Sessões · Este espaço de trabalho",
         "Sessions · This repository" => "Sessões · Este repositório",
         "Sessions · All workspaces" => "Sessões · Todos os espaços de trabalho",

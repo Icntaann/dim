@@ -88,6 +88,7 @@ pub enum HostErrorKind {
     InvalidRequest,
     RequestTooLarge,
     Unsupported,
+    NoAvailableModel,
     Transport,
     OwnerClosed,
 }

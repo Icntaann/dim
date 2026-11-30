@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Paket Dim Anda telah kedaluwarsa. Model yang dihosting Dim tidak tersedia."
+        }
+        "Renew your Dim plan: {url}" => "Perpanjang paket Dim Anda: {url}",
         "Computers" => "Komputer",
-        "Active sessions" => "Sesi aktif",
         "Reconnect {name}" => "Sambungkan kembali ke {name}",
         "Resume this view" => "Lanjutkan tampilan ini",
         "Current" => "Saat ini",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "Menyambungkan…",
         "New session…" => "Sesi baru…",
         "Choose a directory" => "Pilih direktori",
-        "Attached" => "Terhubung",
         "Drives" => "Drive",
         "Parent" => "Direktori induk",
         "Start a session here" => "Mulai sesi di sini",
@@ -510,6 +512,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesi",
+        "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Lampiran masih disiapkan; tunggu atau batalkan sebelum berganti komputer."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Masih ada dua draf; hapus salah satunya sebelum membuka palet perintah."
+        }
         "Sessions · This workspace" => "Sesi · Workspace ini",
         "Sessions · This repository" => "Sesi · Repositori ini",
         "Sessions · All workspaces" => "Sesi · Semua workspace",

@@ -213,12 +213,13 @@ impl Composer {
         self.context = context;
     }
 
+    /// Whether [`take_draft`] would return a draft.
+    pub(super) fn has_draft(&self) -> bool {
+        !self.is_empty() || self.shell.is_some() || self.skill_draft || self.history_index.is_some()
+    }
+
     pub(super) fn take_draft(&mut self) -> Option<SavedDraft> {
-        if self.is_empty()
-            && self.shell.is_none()
-            && !self.skill_draft
-            && self.history_index.is_none()
-        {
+        if !self.has_draft() {
             return None;
         }
         Some(SavedDraft {

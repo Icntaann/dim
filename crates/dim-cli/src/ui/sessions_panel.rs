@@ -396,18 +396,23 @@ fn tag(origin: Option<&str>) -> Option<&'static str> {
 /// The stored title unless it is the placeholder, else the first words, else
 /// the id.
 pub fn label(item: &SessionItem) -> String {
-    if let Some(title) = stored_title(item.title.as_deref()) {
+    session_label(item.title.as_deref(), item.preview.as_deref(), &item.id)
+}
+
+/// The same rule for a row that is not a [`SessionItem`]: the stored title,
+/// else the first words, else the id.
+pub(crate) fn session_label(title: Option<&str>, preview: Option<&str>, id: &str) -> String {
+    if let Some(title) = stored_title(title) {
         return title.to_owned();
     }
-    let preview = item.preview.as_deref().map(str::trim).unwrap_or("");
+    let preview = preview.map(str::trim).unwrap_or("");
     if !preview.is_empty() {
         return preview.replace('\n', " ");
     }
-    item.title
-        .as_deref()
+    title
         .map(str::trim)
         .filter(|name| !name.is_empty())
-        .map_or_else(|| item.id.clone(), str::to_owned)
+        .map_or_else(|| id.to_owned(), str::to_owned)
 }
 
 pub fn relative_time(updated_at: u64, now: u64) -> String {
@@ -429,7 +434,7 @@ pub fn relative_time(updated_at: u64, now: u64) -> String {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)

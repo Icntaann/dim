@@ -1,7 +1,10 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dim 요금제가 만료되어 Dim에서 호스팅하는 모델을 사용할 수 없습니다."
+        }
+        "Renew your Dim plan: {url}" => "Dim 요금제 갱신: {url}",
         "Computers" => "컴퓨터",
-        "Active sessions" => "활성 세션",
         "Reconnect {name}" => "{name}에 다시 연결",
         "Resume this view" => "이 화면 복원",
         "Current" => "현재",
@@ -12,7 +15,6 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Connecting…" => "연결 중…",
         "New session…" => "새 세션…",
         "Choose a directory" => "디렉터리 선택",
-        "Attached" => "연결됨",
         "Drives" => "드라이브",
         "Parent" => "상위 디렉터리",
         "Start a session here" => "여기서 세션 시작",
@@ -468,6 +470,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "세션",
+        "Recent sessions unavailable: {error}" => "최근 세션을 불러올 수 없습니다: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "첨부 파일을 준비하는 중입니다. 컴퓨터를 전환하기 전에 기다리거나 취소하세요."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "아직 초안이 두 개 있습니다. 명령 팔레트를 열기 전에 하나를 지우세요."
+        }
         "Sessions · This workspace" => "세션 · 이 워크스페이스",
         "Sessions · This repository" => "세션 · 이 저장소",
         "Sessions · All workspaces" => "세션 · 모든 워크스페이스",

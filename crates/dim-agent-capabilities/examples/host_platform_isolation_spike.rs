@@ -70,7 +70,7 @@ mod macos {
     }
 
     async fn run(platform: &HostPlatform, spec: ProcessSpec) -> Result<Output> {
-        let mut tree = testing::spawn_tree(&platform, spec)?;
+        let mut tree = testing::spawn_tree(platform, spec)?;
         let (mut stdout, mut stderr) = (tree.stdout(), tree.stderr());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (status, _, _) = tokio::time::timeout(LIMIT, async {

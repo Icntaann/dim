@@ -655,12 +655,15 @@ The owner removes a completed flight and retains no directory-result cache.
 type AccountSnapshot = {
   credentialEpoch: string
   generation: number
-  account?: { issuer: string; subject: string; email?: string; name?: string; grantedScopes: string[] }
+  // `uid` is the issuer's canonical account identifier when it reports one;
+  // account identity checks keep comparing `issuer` and `subject`.
+  account?: { issuer: string; subject: string; uid?: string; email?: string; name?: string; grantedScopes: string[] }
 }
 // The plan and consumption of the signed-in account, as the provider projects
 // its account service's usage report. Parts the service does not report are
 // absent; an unlimited bucket reports its totals as 0 with `unlimited: true`.
 type Usage = {
+  planExpired?: boolean // true only when the provider confirms expiration
   subscriptionUrl?: string
   pricingUrl?: string
   subscriptionId?: number

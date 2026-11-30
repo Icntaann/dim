@@ -23,8 +23,8 @@ use dim_agent_types::{
 use dim_app_server::{
     RunningServer, ServerConfig,
     managed_provider::{
-        AccountSnapshot, ManagedModel, ManagedProvider, ManagedProviderBinding, ManagedProviders,
-        ManagedProvidersPlugin,
+        AccountSnapshot, ManagedError, ManagedModel, ManagedProvider, ManagedProviderBinding,
+        ManagedProviders, ManagedProvidersPlugin,
         management::{
             BrowserLoginBegin, LoginBegin, LoginState, ManagedBrowserLoginComplete,
             ManagedLoginAttempt,
@@ -422,6 +422,11 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     );
     let view = account.account.as_ref().unwrap();
     assert_eq!(view.subject, "fixture-subject");
+    assert_eq!(view.uid.as_deref(), Some("u_fixture"));
+    assert_eq!(
+        auth(&home)["dimAccountState"]["identity"]["uid"],
+        "u_fixture"
+    );
     assert_eq!(view.email.as_deref(), Some("fixture@example.com"));
     assert_eq!(view.name.as_deref(), Some("Fixture"));
     assert_eq!(view.granted_scopes.len(), 4);
@@ -541,9 +546,22 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(searched.results[1].snippet, "Fallback description");
     assert_eq!(fixture.service.calls("POST /v1/web-search dim query:5"), 1);
 
-    let out = providers.logout(PROVIDER, &cancel()).await.unwrap();
+    fixture.service.revoke_wait.store(true, Ordering::SeqCst);
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        providers.logout(PROVIDER, &cancel()),
+    )
+    .await
+    .expect("local sign-out must not wait for remote revocation")
+    .unwrap();
     assert!(out.account.is_none());
     assert_eq!(out.generation, account.generation + 1);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.service.revoke_started.notified(),
+    )
+    .await
+    .expect("best-effort revocation still starts");
     assert_eq!(fixture.service.calls("POST /oauth/revoke refresh-0"), 1);
     let required = providers
         .credential(PROVIDER, "fixture-model", &cancel())
@@ -551,6 +569,7 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
         .err()
         .unwrap();
     assert_eq!(required.code, "account_required");
+    fixture.service.revoke_release.notify_one();
     drop(lease);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -937,6 +956,254 @@ async fn client_for(server: &RunningServer) -> Client {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
+    let fixture = oauth::start().await;
+    let home = home();
+    *fixture.service.models.lock().unwrap() = Some(json!({"data": []}));
+    *fixture.service.usage_response.lock().unwrap() = Some((
+        reqwest::StatusCode::OK,
+        json!({"data":{"subscription":{"subscription":{"status":"canceled"},"last_term":{"status":"ended"}}}}),
+    ));
+    let capture = Arc::new(OnceLock::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_hosts(&mut builder);
+    let owner = capture.clone();
+    builder.plugin(move |_| Ok(Box::new(Capture(owner.clone())) as Box<dyn DynPlugin>));
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            database_path: Some(home.join("dimcode.sqlite")),
+            unix_path: Some(home.join("preview.sock")),
+            managed_provider: Some(dim_oauth::row(ClientIds {
+                global: "global-client".into(),
+                cn: "cn-client".into(),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut first = client_for(&server).await;
+    let mut second = client_for(&server).await;
+    let count = || fixture.service.calls("GET /api/me/usage");
+    let preview = json!({"cwd":home});
+    let startup_preview = json!({"cwd":home,"startup":{"autoCompactWindow":"auto"}});
+    let account_request = json!({"providerId":PROVIDER});
+    let expiring_request = || {
+        let deadline = std::time::SystemTime::now() + Duration::from_secs(5);
+        let millis = deadline
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        json!({"providerId":PROVIDER, "deadlineUnixMs":millis})
+    };
+    assert!(first.offers("account.plan.expiration"));
+    let signed_out = first
+        .rpc("session.model.preview", preview.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&signed_out), Some("provider_failed"));
+    assert_eq!(
+        first
+            .rpc("account.plan.expiration", expiring_request())
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(count(), 0);
+    let provider = capture.get().unwrap();
+    login(provider, &fixture.base).await;
+    assert_eq!(
+        first
+            .rpc("account.plan.expiration", expiring_request())
+            .await
+            .unwrap(),
+        json!({}),
+        "sign-in without a directory snapshot does not establish exhaustion"
+    );
+    assert_eq!(count(), 0);
+    first
+        .rpc("provider.refresh", account_request.clone())
+        .await
+        .unwrap();
+    for (params, exhausted) in [
+        (preview, true),
+        (startup_preview.clone(), true),
+        (
+            json!({"cwd":home,"model":{"provider":PROVIDER,"modelId":"missing"},
+                "startup":{"autoCompactWindow":"auto"}}),
+            false,
+        ),
+        (
+            json!({"cwd":home,"startup":{"autoCompactWindow":"auto","connection":{
+                "apiFormat":"openai-compatible","baseUrl":fixture.base}}}),
+            false,
+        ),
+    ] {
+        let error = first
+            .rpc("session.model.preview", params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("provider_failed"),
+            "{params}"
+        );
+        let marker = error
+            .downcast_ref::<dim_client::RpcError>()
+            .unwrap()
+            .data
+            .as_ref()
+            .and_then(|data| data.get("defaultCandidatesExhausted"));
+        assert_eq!(marker, exhausted.then_some(&Value::Bool(true)), "{params}");
+    }
+    assert_eq!(count(), 0, "preview must not wait for or request usage");
+    assert_eq!(
+        first
+            .rpc(
+                "account.plan.expiration",
+                json!({"providerId":PROVIDER,"deadlineUnixMs":1})
+            )
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(count(), 0, "an elapsed deadline cannot start a usage read");
+    fixture
+        .service
+        .rejected
+        .lock()
+        .unwrap()
+        .push("access-0".into());
+    let (left, right) = tokio::join!(
+        first.rpc("account.plan.expiration", expiring_request()),
+        second.rpc("account.plan.expiration", expiring_request()),
+    );
+    let confirmed = left.unwrap();
+    assert_eq!(right.unwrap(), confirmed);
+    assert_eq!(
+        confirmed["expiration"]["subscriptionUrl"],
+        format!("{}/console/subscription", fixture.base)
+    );
+    let account = first
+        .rpc("account.status", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    for field in ["credentialEpoch", "generation"] {
+        assert_eq!(confirmed["expiration"][field], account[field]);
+    }
+    assert_eq!(count(), 2, "one shared usage read and one 401 replay");
+    assert_eq!(fixture.service.calls("POST /oauth/token refresh_token"), 1);
+    let expired = first
+        .rpc("account.usage", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    assert_eq!(expired["planExpired"], true);
+    assert_eq!(expired["plan"]["status"], "canceled");
+
+    for current_term in [json!({}), json!({"end_at":"2099-01-01T00:00:00Z"})] {
+        *fixture.service.usage_response.lock().unwrap() = Some((
+            reqwest::StatusCode::OK,
+            json!({"data":{"subscription":{"current_term": current_term,"last_term":{"status":"ended"}}}}),
+        ));
+        let usage = first
+            .rpc("account.usage", json!({"providerId":PROVIDER}))
+            .await
+            .unwrap();
+        assert_eq!(usage["planExpired"], false);
+        assert_eq!(
+            second
+                .rpc("account.plan.expiration", expiring_request())
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
+    assert_eq!(
+        count(),
+        5,
+        "explicit refreshes replaced the earlier confirmed expiry"
+    );
+
+    provider.logout(PROVIDER, &cancel()).await.unwrap();
+    login(provider, &fixture.base).await;
+    assert_eq!(
+        second
+            .rpc("account.plan.expiration", expiring_request())
+            .await
+            .unwrap(),
+        json!({}),
+        "an old login's catalog cannot establish exhaustion for the new login"
+    );
+    assert_eq!(count(), 5);
+    second
+        .rpc("provider.refresh", account_request.clone())
+        .await
+        .unwrap();
+    *fixture.service.usage_response.lock().unwrap() =
+        Some((reqwest::StatusCode::TOO_MANY_REQUESTS, json!({})));
+    for _ in 0..2 {
+        assert_eq!(
+            second
+                .rpc("account.plan.expiration", expiring_request())
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
+    assert_eq!(
+        count(),
+        6,
+        "new login has its own budget and throttling is not retried"
+    );
+    select_model(&mut first).await;
+    let ready = first
+        .rpc("session.model.preview", startup_preview)
+        .await
+        .unwrap();
+    assert_eq!(ready["model"]["modelId"], "fixture");
+    assert_eq!(count(), 6, "a successful startup preview never reads usage");
+    drop((first, second));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiration_diagnostic_does_not_send_usage_after_credential_resolution_crosses_deadline() {
+    let fixture = oauth::start().await;
+    let home = home();
+    let Process { root, providers } = process(&home).await;
+    *fixture.service.expires_in.lock().unwrap() = Some(json!(0));
+    fixture.service.refresh_wait.store(true, Ordering::SeqCst);
+    let account = login(&providers, &fixture.base).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.service.refresh_started.notified(),
+    )
+    .await
+    .expect("renewal must hold the credential lease before diagnosis starts");
+
+    let owner = root.get::<dyn ManagedProvider>().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let lookup = owner.expired_subscription(account, deadline, cancel());
+    let (answer, ()) = tokio::join!(lookup, async {
+        tokio::time::sleep_until(deadline).await;
+        assert_eq!(fixture.service.calls("GET /api/me/usage"), 0);
+        fixture.service.refresh_wait.store(false, Ordering::SeqCst);
+        fixture.service.refresh_release.notify_one();
+    });
+    assert!(matches!(answer, Err(ManagedError::Cancelled)));
+    assert_eq!(fixture.service.calls("GET /api/me/usage"), 0);
+    owner.usage(PROVIDER).await.unwrap();
+    assert_eq!(fixture.service.calls("GET /api/me/usage"), 1);
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 async fn select_model(client: &mut Client) {
@@ -1634,9 +1901,11 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
         "0b6f9a52-7e4b-4a59-9d0c-9a0c1c2f7e11"
     );
     assert_eq!(account.generation, 3);
+    let legacy = account.account.unwrap();
+    assert_eq!(legacy.email.as_deref(), Some("legacy@example.com"));
     assert_eq!(
-        account.account.unwrap().email.as_deref(),
-        Some("legacy@example.com")
+        legacy.uid, None,
+        "an identity stored without uid stays valid"
     );
     // Another owner's field beside the Dim record is kept on the next write.
     let mut doc = auth(&home);
@@ -1667,7 +1936,9 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
         .unwrap();
     assert_eq!(recovered.generation, 1);
     assert_ne!(recovered.credential_epoch, account.credential_epoch);
-    assert_eq!(recovered.account.unwrap().subject, "fixture-subject");
+    let recovered_view = recovered.account.unwrap();
+    assert_eq!(recovered_view.subject, "fixture-subject");
+    assert_eq!(recovered_view.uid.as_deref(), Some("u_fixture"));
     assert_eq!(fixture.service.calls("GET /oauth/userinfo"), 1);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

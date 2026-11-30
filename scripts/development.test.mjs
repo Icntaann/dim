@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -407,7 +407,15 @@ test('a missing npm or a failed update runs without the default plugins', { skip
   const withoutNpm = path.join(checkout.temporary, 'without npm');
   mkdirSync(withoutNpm);
   for (const name of ['cargo', 'node']) cpSync(path.join(checkout.bin, name), path.join(withoutNpm, name));
-  const missing = checkout.run({ PATH: `${withoutNpm}:/usr/bin:/bin` });
+  const available = (name) => {
+    const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' });
+    assert.equal(found.status, 0, `${name} is available`);
+    return found.stdout.trim();
+  };
+  for (const name of ['bash', 'dirname', 'git', 'mkdir']) {
+    symlinkSync(available(name), path.join(withoutNpm, name));
+  }
+  const missing = checkout.run({ PATH: withoutNpm });
   assert.equal(missing.status, 0, missing.stderr);
   assert.equal(JSON.parse(missing.stdout).defaultPlugins, null);
   assert.equal((missing.stderr.match(/Node or npm is missing; running without the default plugins\./g) ?? []).length, 1);
