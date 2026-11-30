@@ -84,6 +84,16 @@ struct Turn {
 /// turn may recover from; the next such batch fails the turn instead.
 const MAX_UNOFFERED_CALLS_PER_TURN: u32 = 3;
 
+/// The terminal a reload writes for a request it cut off, in either shape
+/// (`capability reloading`); live terminals never carry this reason.
+fn reload_settlement(outcome: &ModelOutputOutcome) -> bool {
+    match outcome {
+        ModelOutputOutcome::Failed { error, .. } => error == CAPABILITY_RELOADING,
+        ModelOutputOutcome::Cancelled { reason } => reason == CAPABILITY_RELOADING,
+        ModelOutputOutcome::Completed { .. } => false,
+    }
+}
+
 /// An applied input waiting for this Loop to consume it.
 struct Applied {
     id: String,
@@ -1581,6 +1591,16 @@ impl AgentLoop {
             // Results closing calls that were never dispatched settle no batch
             // (ADR agent-029); Loop writes some of them with its turn end.
             EventKind::ToolResult(data) if data.call_event_id.is_none() => return Ok(()),
+            // A request cut off by a reload settles with this terminal even
+            // when its turn never opened — a restored history may carry model
+            // calls outside any turn, and their recovery terminals reach this
+            // generation live. They commit no batch and open no turn.
+            EventKind::ModelOutputEnd(data)
+                if reload_settlement(&data.outcome)
+                    && slot.as_ref().is_none_or(|turn| turn.id != data.turn_id) =>
+            {
+                return Ok(());
+            }
             _ => {}
         }
         let turn = slot
