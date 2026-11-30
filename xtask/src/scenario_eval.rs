@@ -962,13 +962,13 @@ async fn rejudge(
     let outcome = rejudge_with(options, &source, &server, &scenarios, &plan, &cancel).await;
     server.shutdown();
     server.join().await?;
-    let (records, ambiguous, model, judge, limits) = outcome?;
+    let (rejudged, model, judge, limits) = outcome?;
     let sources = Sources {
-        directories: vec![(source.clone(), records.len())],
+        directories: vec![(source.clone(), rejudged.records.len())],
         given: false,
     };
     write_report(
-        options, &scenarios, &records, &ambiguous, model, judge, limits, sources,
+        options, &scenarios, &rejudged, model, judge, limits, sources,
     )
 }
 
@@ -1002,19 +1002,16 @@ async fn pooled(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
     server.shutdown();
     server.join().await?;
     let (model, judge, limits) = resolved?;
+    let rejudged = RejudgedRuns {
+        records,
+        ambiguous: Vec::new(),
+    };
     let sources = Sources {
         directories,
         given: true,
     };
     write_report(
-        options,
-        &scenarios,
-        &records,
-        &[],
-        model,
-        judge,
-        limits,
-        sources,
+        options, &scenarios, &rejudged, model, judge, limits, sources,
     )
 }
 
@@ -1043,13 +1040,14 @@ async fn served(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
 fn write_report(
     options: &Options,
     scenarios: &[Scenario],
-    records: &[RunRecord],
-    ambiguous: &[FoldAmbiguity],
+    rejudged: &RejudgedRuns,
     model: ModelSelection,
     judge: ModelSelection,
     limits: JudgeWindow,
     sources: Sources,
 ) -> Result<String> {
+    let records = &rejudged.records;
+    let ambiguous = &rejudged.ambiguous;
     let mut jsonl = String::new();
     for record in records {
         jsonl += &serde_json::to_string(record)?;
@@ -1340,13 +1338,7 @@ async fn rejudge_with(
     scenarios: &[Scenario],
     plan: &[(&SavedRun, usize)],
     cancel: &CancellationToken,
-) -> Result<(
-    Vec<RunRecord>,
-    Vec<FoldAmbiguity>,
-    ModelSelection,
-    ModelSelection,
-    JudgeWindow,
-)> {
+) -> Result<(RejudgedRuns, ModelSelection, ModelSelection, JudgeWindow)> {
     let (Some(host), Some(resolver)) = (
         server.service::<ModelHost>(),
         server.service::<ProviderConnectionResolver>(),
@@ -1381,7 +1373,20 @@ async fn rejudge_with(
         ambiguous.extend(findings);
         records.push(record);
     }
-    Ok((records, ambiguous, model, judge.clone(), limits))
+    Ok((
+        RejudgedRuns { records, ambiguous },
+        model,
+        judge.clone(),
+        limits,
+    ))
+}
+
+/// One re-judged source's runs and the ambiguous legacy fold reads the
+/// conversion met in their views: the report writes the runs and names the
+/// reads.
+struct RejudgedRuns {
+    records: Vec<RunRecord>,
+    ambiguous: Vec<FoldAmbiguity>,
 }
 
 /// What one rendered request line tells the conversion about the raw
