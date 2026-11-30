@@ -115,8 +115,10 @@ uses it yet.
 receive. Where another part of the plugin (a process part or a branch part) can write the marker
 into a Session that does not mount the tool part, the plugin keeps the guide entry, and any
 method that manages what it wrote, in an unconditional part. Goal, Scheduler and EventHub each
-have such a part (§3.1 to §3.3). Only a marker written solely by the tool part's own calls moves
-with the tool part, as `dim-agent-approval` does (§3.5).
+have such a part (§3.1 to §3.3). A marker moves with the tool part only when every writer of
+the marker can reach only Sessions that mount the tool part. `dim-agent-approval` is such a
+marker: Collaboration's forwarding writes it, not a tool call, but only into a leader branch that
+offers the approval actions (§3.5).
 
 **A `sessionMethods` namespace has one registrar.** `SessionMethods` fails a second registration
 of a namespace ([methods.rs](../../crates/dim-agent-capabilities/src/methods.rs) `register`), so a
@@ -329,8 +331,10 @@ Questions therefore mounts only in interactive leaders.
 - `session.question.*` becomes `unknown_method` in a member or non-interactive Session. The
   attention read ([attention.rs](../../crates/dim-app-server/src/agents/attention.rs)) already
   treats a missing Questions service as zero pending questions.
-- `dimcode exec` creates an interactive Session ([CLI commands](cli-commands.md#execution-and-jsonl-output))
-  and keeps `ask_user`.
+- `dimcode exec` creates an interactive Session and keeps `ask_user`: the CLI sends no
+  `interactive` field, the default is `true`, and exec answers a question itself by stopping the
+  turn and exiting 3 ([CLI commands](cli-commands.md#execution-and-jsonl-output),
+  [Questions](plugins/Questions.md)). Overview constraint 15 says otherwise, and R1 corrects it.
 - A question pending in a member when it is upgraded and restored: Questions' waiters live in the
   Session part's own table and end when the part unloads ([Questions](plugins/Questions.md)), so a
   restore already drops them and nothing changes.
@@ -457,9 +461,13 @@ client that has it sends an optional parameter.
   has at least one attachment and every attachment declared `memberApproval`. Otherwise it takes
   the "leader cannot decide" path: it denies the member's ask and messages the member with the
   cause.
-- An attachment without `memberApproval` made while an `agent approve` request is pending cancels
-  that request through Approval's existing cancellation, and the member's ask is denied with the
-  same message.
+- An attachment without `memberApproval` made while an `agent approve` request is pending ends
+  that request. Collaboration answers it with a deny through the leader branch's own Approval
+  `respond`, which is the operation an approval route already uses on a branch it owns. It then
+  denies the member's ask and messages the member, as above. Collaboration does not need Approval's
+  cancellation: that runs only from the admission caller's token, a reload or a close. The leader's
+  `agent approve` call returns the deny as its tool result, so the leader turn continues and
+  unrelated leader work is not interrupted.
 - With no attachment, the request is not created. **This is a change.** Today a pending leader
   request with no attached client waits, and a client that attaches later can answer it
   ([subagent tool approval §6](subagent-tool-approval.md#6-cancellation-races-and-recovery),
@@ -472,8 +480,20 @@ Nothing else changes for older clients: they keep their protocol version, their 
 uploads and every method they use today. The only difference they see is that a member's ask is
 denied with an explanation instead of reaching them.
 
-This needs the App Server to record the attachment parameter, to expose per Session whether every
-attachment declared it, and to send a Session notice when an attachment changes that answer (R6).
+This needs the App Server to record the attachment parameter per attachment, to expose a
+Session's attachment state as one of three values, and to send a Session notice on every attach
+and detach (R6). The three values are:
+
+| State | Meaning | Collaboration on a new ask | Collaboration on a pending request |
+| --- | --- | --- | --- |
+| `none` | no attachment | deny the ask | keep it pending |
+| `capable` | at least one attachment, and every attachment declared `memberApproval` | create the request | keep it pending |
+| `incapable` | at least one attachment did not declare it | deny the ask | deny it (above) |
+
+Two flags are not enough: `none` and `incapable` both mean "do not create", but only `incapable`
+ends a pending request. For example, the last capable client detaches (`none`, the request
+waits), then a client without the capability attaches (`incapable`). Collaboration must see that
+second transition, so the notice is sent on every attach and detach, whatever the previous state.
 
 **Mount lists.** A stored `tools` list that names `member_approval_allow` and
 `member_approval_reject` mounts the approval route today. After the change `agent` decides it; the
@@ -516,7 +536,7 @@ re-measures it.
 | Plugin toggle | Disabling and re-enabling Scheduler while a leader is open removes and restores its tools, as today |
 | Approval actions | Member-approval flow tests rewritten for `agent approve`/`reject`: risk per preset (§4.2), `not_pending`, the detail query binding, and the `dim-agent-approval` entry's new last sentence (§3.5) |
 | Policy transition | One case per row of the §4.2 policy table, including a stored policy that allows `agent` and must still be asked for `approve` |
-| Mixed clients | A leader attached by one client with `memberApproval` and one without: a forwarded ask is denied with the message. A client without it attaching while a request is pending cancels the request. With no attachment, an ask is denied; a request created while attached keeps waiting after the client detaches |
+| Mixed clients | A leader attached by one client with `memberApproval` and one without: a forwarded ask is denied with the message. A client without it attaching while a request is pending: the request is answered with a deny, the leader's call returns the deny and the leader turn continues. With no attachment, an ask is denied; a request created while attached keeps waiting after the client detaches. The last capable client detaches while a request is pending, then a client without the capability attaches: the request is answered with a deny |
 | Older clients outside approval | A protocol-4 Web client and a protocol-4 CLI keep their handshake, a native file upload and `session.attach` without `memberApproval`, in a Session that never forwards an ask |
 | Clients | CLI, Web and ACP approval tests for the new call shape |
 | Size | Re-run the §1.1 capture and record the per-kind table in the PR |
@@ -561,7 +581,7 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | --- | --- |
 | Blocked by | [Session access §9.4](contracts/session-access.md#94-optional-parts-per-enabled-plugin): no generator chooses its part by `SessionConfig` fields such as `interactive` (#30). Session access A.3 and Appendix C item 2, [overview](overview.md) constraint 15 and the Questions catalog row: `ask_user` stays declared in non-interactive Sessions |
 | Existing mechanisms considered | Mount list (`tools`): removes declarations only, leaving methods, and would need a central per-kind list (ADR 002 D2). Handler refusal: today's state, costs the declaration. `excluded_tools`: same as the mount list |
-| Generic capability | None new: permission for a generator to read `collaborationRole` and `interactive`, both fixed at creation and copied by a fork. §9.4's sentence becomes "a generator may read the creation-time fields `collaborationRole` and `interactive`; it reads no field a Session can change after creation". A.3, Appendix C item 2, constraint 15 and the Questions row state that a non-interactive Session declares no `ask_user` |
+| Generic capability | None new: permission for a generator to read `collaborationRole` and `interactive`, both fixed at creation and copied by a fork. §9.4's sentence becomes "a generator may read the creation-time fields `collaborationRole` and `interactive`; it reads no field a Session can change after creation". A.3, Appendix C item 2, constraint 15 and the Questions row state that a non-interactive Session declares no `ask_user`. Constraint 15's "Exec and automation create non-interactive Sessions" is corrected at the same time: only `session.create {interactive: false}` and `sessions.launch` create non-interactive Sessions, and `dimcode exec` attaches to an interactive Session as its interaction client, as [Questions](plugins/Questions.md) and the [CLI](cli-commands.md#execution-and-jsonl-output) already say. Without that correction the amended constraint would remove `ask_user` from exec, against §3.4 |
 | Effect on sequence, batch, interrupt, reload | None: mounting is decided when the Session opens and on plugin enable or disable, as today. A Session created before the change restores with fewer tools once (§2) |
 | Owner and issue | Session access and overview owners; #2389 |
 
@@ -581,7 +601,7 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | --- | --- |
 | Blocked by | Collaboration: an omitted `profile.tools` declares the full set. Subagent tool approval §3.1: `approvalTools` means both decision tools are mounted; §4: the guide tells the leader to choose one of the decision tools, and "`interactive` never selects assembly or the prompt prefix"; §5: the two decision tools, and "role controls declarations; `interactive` does not alter assembly"; §6: the causes of "leader cannot decide", and a pending request with no attached client waits. The `dim-agent-approval` entry text names the two tools |
 | Existing mechanisms considered | None; these are Collaboration's own contracts |
-| Generic capability | None. The full set reads "the full set a member Session offers". §3.1's `approvalTools` reads "`agent` is mounted and offers the approval actions". §4 and the entry text name the `agent` actions, and §4 and §5 state that the actions and the entry are offered only to interactive leaders. §5 replaces the two tools with the `agent` actions of §4. §6 adds the attachment-capability cause of §4.3 and the denial of an ask that arrives with no attachment |
+| Generic capability | None. The full set reads "the full set a member Session offers". §3.1's `approvalTools` reads "`agent` is mounted and offers the approval actions". §4 and the entry text name the `agent` actions, and §4 and §5 state that the actions and the entry are offered only to interactive leaders. §5 replaces the two tools with the `agent` actions of §4. §6 adds the attachment-capability cause of §4.3, the denial of an ask that arrives with no attachment, and the deny answer Collaboration gives a pending leader request when the state becomes `incapable` |
 | Effect on sequence, batch, interrupt, reload | None |
 | Owner and issue | Collaboration; #2389 |
 
@@ -611,8 +631,8 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | --- | --- |
 | Blocked by | The daemon learns no client feature: `hello` has `protocolVersion`, `clientKind` and `clientName` ([protocol.rs](../../crates/dim-app-server/src/protocol.rs)), `features` flows from daemon to client, and the per-Session presence read exposes only channel and label |
 | Existing mechanisms considered | Raising `PROTOCOL_VERSION`: the Web handshake, native upload and Web asset check admit only the exact current version ([transport.rs](../../crates/dim-app-server/src/transport.rs), [web_entry.rs](../../crates/dim-app-server/src/web_entry.rs)), so v4 Web clients and uploads would be refused in every Session. A client feature list in `hello`: a handshake change for every client, when only attachments to a leader matter |
-| Generic capability | `session.attach` accepts an optional `memberApproval: true`, advertised as `session.attach.memberApproval` in `hello.features` (the `session.attach.expectedConfig` pattern). The App Server records it per attachment, exposes per Session whether there is at least one attachment and every attachment declared it, and sends a Session notice when an attach or detach changes that answer. The protocol version is unchanged |
-| Effect on sequence, batch, interrupt, reload | None: connection state outside the Timeline. Collaboration reads the answer when it forwards an ask and on each notice |
+| Generic capability | `session.attach` accepts an optional `memberApproval: true`, advertised as `session.attach.memberApproval` in `hello.features` (the `session.attach.expectedConfig` pattern). The App Server records it per attachment, exposes a Session's attachment state as `none`, `capable` or `incapable` (§4.3), and sends a Session notice carrying the state on every attach and detach, whether or not the state changed. The protocol version is unchanged |
+| Effect on sequence, batch, interrupt, reload | None: connection state outside the Timeline. Collaboration reads the state when it forwards an ask and on each notice; ending a pending request uses the leader branch's existing Approval `respond` |
 | Owner and issue | App Server (Rpc, connections); #2389 |
 
 ## Appendix A. Rust binding
