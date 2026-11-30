@@ -4594,3 +4594,160 @@ async fn a_legacy_permission_rule_still_denies_the_same_tool() {
     );
     env.close().await;
 }
+
+/// An allow rule written against the former minted name still grants the
+/// same tool: the call reaches the server and answers its result.
+#[tokio::test]
+async fn a_legacy_allowed_rule_still_grants_the_same_tool() {
+    let env = Env::new().await;
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: env.home.join("other").to_string_lossy().into(),
+                tools: Some(vec![]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::ReadOnly,
+                    allowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+                        "docs",
+                        "lookup/item",
+                    )],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    ready(&session).await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let minted = declared(request.tools.as_deref().unwrap(), "lookup/item").name;
+    let before = env.remote.calls.lock().unwrap().len();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(minted),
+        },
+    )
+    .await;
+    assert_eq!(
+        env.remote.calls.lock().unwrap().len(),
+        before + 1,
+        "the allowed call reaches the server"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ToolResult(batch)
+                if batch.results.iter().any(|entry| entry.result.is_error != Some(true))
+        )),
+        "the call settles as its own result: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::TurnEnd(data) if matches!(data.outcome, TurnOutcome::Completed { .. })
+        )),
+        "the turn completes: {events:?}"
+    );
+    env.close().await;
+}
+
+/// Long server keys that sanitize to one truncation keep distinct hashes,
+/// and a short original leaves the server segment exactly its prescribed
+/// share of the budget.
+#[tokio::test]
+async fn colliding_truncations_stay_distinct_and_the_server_keeps_its_share() {
+    let prefix = "s".repeat(79);
+    let (config_one, config_two) = (format!("{prefix}-a"), format!("{prefix}-b"));
+    let env = Env::with_config(
+        |_, _| {},
+        move |url, _| {
+            json!({"mcpServers":{
+                config_one:configuration(url, "one"),
+                config_two:configuration(url, "one")
+            }})
+        },
+    )
+    .await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready_server(&session, &format!("{prefix}-a")).await;
+    ready_server(&session, &format!("{prefix}-b")).await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let tools = request.tools.as_deref().unwrap();
+    let mut servers = tools
+        .iter()
+        .filter(|tool| {
+            tool.metadata
+                .as_ref()
+                .and_then(|metadata| metadata.mcp_original_tool_name.as_deref())
+                == Some("lookup/item")
+        })
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    servers.sort();
+    servers.dedup();
+    assert_eq!(
+        servers.len(),
+        2,
+        "both servers publish their lookup tool under distinct names: {}",
+        tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for name in &servers {
+        assert!(name.len() <= 64, "{name}");
+        // `mcp_` is 4 and the original keeps its whole 11: the server
+        // segment is truncated to what the 45-character share leaves it.
+        let server_end = 4 + 34;
+        assert_eq!(
+            &name[server_end..server_end + 1],
+            "_",
+            "the server segment ends at its prescribed share: {name}"
+        );
+        assert!(
+            name[server_end + 1..].starts_with("lookup_item_h"),
+            "a short original is whole: {name}"
+        );
+    }
+    assert_ne!(
+        servers[0], servers[1],
+        "the shared truncation separates through the hash"
+    );
+    env.close().await;
+}
+
+/// A view mounted by its minted name also answers to the former opaque
+/// spelling: both resolve to the same published tool.
+#[tokio::test]
+async fn a_widget_resolves_through_its_former_name() {
+    let env = Env::new().await;
+    env.remote.widgets.store(1, Ordering::SeqCst);
+    let session = env.session(false, PermissionPreset::ReadOnly).await;
+    ready(&session).await;
+    let tools = offered(&env, &session).await;
+    let chart = declared(&tools, "chart").name.clone();
+    let former = dim_agent_capabilities::mcp_names::legacy("docs", "chart");
+    assert_ne!(
+        former, chart,
+        "the former spelling is no longer the published name"
+    );
+    let mcp = session.session_service::<McpSession>().unwrap();
+    let widget = mcp.widget(chart).await.unwrap();
+    let resolved = mcp.widget(former).await.unwrap();
+    assert_eq!(
+        (resolved.server.as_str(), resolved.name.as_str()),
+        (widget.server.as_str(), widget.name.as_str()),
+        "both spellings resolve to the one published tool"
+    );
+    assert_eq!(resolved.server, "docs");
+    assert_eq!(resolved.name, "chart");
+    env.close().await;
+}

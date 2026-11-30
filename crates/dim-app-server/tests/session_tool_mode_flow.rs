@@ -392,6 +392,53 @@ async fn a_mixed_batch_settles_valid_calls_and_counts_only_unoffered() {
     assert!(outcome.starts_with("Completed"), "{outcome}");
 }
 
+/// A call to a former minted MCP name is no different from any other name
+/// the declaration never offered: it settles as its own error result, counts
+/// toward the unoffered budget, and the turn recovers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_to_the_former_minted_name_recovers_as_unoffered() {
+    let legacy = dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item");
+    let scripted = |rounds: &[&str]| ScriptedModel {
+        scripts: rounds
+            .iter()
+            .map(|name| vec![(name.to_string(), serde_json::json!({}))])
+            .collect(),
+        rounds: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let home = Home::new();
+    let server = launch_scripted(&home, scripted(&[&legacy, "x2", "x3", "x4"])).await;
+    let mut client = Client::connect(&server).await;
+    let events = scripted_turn(&server, &mut client, &home, json!([])).await;
+    let errors = error_results(&events);
+    assert!(
+        errors
+            .iter()
+            .any(|text| text.contains(&format!("Unknown tool: {legacy}"))),
+        "the former spelling settles as an error result: {errors:?}"
+    );
+    for round in ["x2", "x3"] {
+        assert!(
+            errors
+                .iter()
+                .any(|text| text.contains(&format!("Unknown tool: {round}"))),
+            "{round}: {errors:?}"
+        );
+    }
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|text| text.contains("Tool was not executed"))
+            .count(),
+        1,
+        "the fourth batch never commits: {errors:?}"
+    );
+    let outcome = turn_outcome(&events);
+    assert!(
+        outcome.contains("Too many calls to tools that were not offered"),
+        "the former spelling counted toward the budget: {outcome}"
+    );
+}
+
 async fn launch_with(home: &Home, builder: AgentBuilder) -> RunningServer {
     serve(builder, config(home)).await.unwrap()
 }
