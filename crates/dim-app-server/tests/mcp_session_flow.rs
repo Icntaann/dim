@@ -99,6 +99,9 @@ struct Remote {
     peek_peak: AtomicUsize,
     /// Reaches when both hinted calls are inside the server at once.
     peek_pair: tokio::sync::Barrier,
+    /// Name variants for the minting tests: 1 long original names, 2
+    /// unsanitary original names, 3 a malformed repeated original name.
+    variants: AtomicUsize,
 }
 impl Remote {
     fn new() -> Arc<Self> {
@@ -132,6 +135,7 @@ impl Remote {
             peek_inflight: AtomicUsize::new(0),
             peek_peak: AtomicUsize::new(0),
             peek_pair: tokio::sync::Barrier::new(2),
+            variants: AtomicUsize::new(0),
         })
     }
 
@@ -251,6 +255,20 @@ async fn rpc(
             }
             if remote.broken.load(Ordering::SeqCst) {
                 tools.push(json!({"name":"broken","inputSchema":{"type":"object","properties":{"x":{"type":["string","file"]}}}}));
+            }
+            match remote.variants.load(Ordering::SeqCst) {
+                1 => {
+                    tools.push(json!({"name":"t".repeat(60),"description":"A long original name","inputSchema":{"type":"object"}}));
+                }
+                2 => {
+                    tools.push(json!({"name":"read/page 页","description":"An unsanitary original name","inputSchema":{"type":"object"}}));
+                    tools.push(json!({"name":"///","description":"Sanitizes to nothing","inputSchema":{"type":"object"}}));
+                    tools.push(json!({"name":"////","description":"Sanitizes to nothing as well","inputSchema":{"type":"object"}}));
+                }
+                3 => {
+                    tools.push(json!({"name":"lookup/item","description":"A malformed repeated name","inputSchema":{"type":"object"}}));
+                }
+                _ => {}
             }
             if remote.widgets.load(Ordering::SeqCst) != 0 {
                 tools.push(json!({"name":"chart","description":"Render a counter","inputSchema":{"type":"object","properties":{"step":{"type":"integer"}}},"_meta":{"ui":{"resourceUri":"ui://widget/counter.html"}}}));
@@ -694,6 +712,14 @@ impl Env {
         }
     }
     async fn session(&self, project: bool, preset: PermissionPreset) -> Session {
+        self.session_with(project, preset, None).await
+    }
+    async fn session_with(
+        &self,
+        project: bool,
+        preset: PermissionPreset,
+        disallowed: Option<Vec<String>>,
+    ) -> Session {
         self.agent
             .create_session(
                 SessionConfig {
@@ -705,6 +731,7 @@ impl Env {
                     tools: Some(vec![]),
                     permission_policy: PermissionPolicy {
                         preset,
+                        disallowed_tools: disallowed.unwrap_or_default(),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -785,12 +812,15 @@ fn configuration(url: &str, generation: &str) -> Value {
     json!({"type":"http","url":url,"headers":{"X-Generation":generation}})
 }
 async fn ready(session: &Session) -> String {
+    ready_server(session, "docs").await
+}
+async fn ready_server(session: &Session, server: &str) -> String {
     let mcp = session.session_service::<McpSession>().unwrap();
     let mut changed = mcp.subscribe();
     let version = tokio::time::timeout(FLOW_GUARD, async {
         loop {
             if let Some(McpSourceState::Ready { version }) =
-                changed.borrow_and_update().servers.get("docs")
+                changed.borrow_and_update().servers.get(server)
             {
                 return version.clone();
             }
@@ -799,10 +829,14 @@ async fn ready(session: &Session) -> String {
     })
     .await
     .unwrap();
-    adopted(session, Some(&version)).await;
+    adopted_server(session, server, Some(&version)).await;
     version
 }
 async fn adopted(session: &Session, version: Option<&str>) {
+    adopted_server(session, "docs", version).await
+}
+async fn adopted_server(session: &Session, server: &str, version: Option<&str>) {
+    let key = format!("mcp:{server}");
     let registry = session.session_service::<ToolSourcesView>().unwrap();
     let mut changed = registry.subscribe();
     tokio::time::timeout(FLOW_GUARD, async {
@@ -810,7 +844,7 @@ async fn adopted(session: &Session, version: Option<&str>) {
             let current = changed
                 .borrow_and_update()
                 .0
-                .get("mcp:docs")
+                .get(&key)
                 .and_then(|s| s.adopted.clone());
             if current.as_deref() == version {
                 break;
@@ -824,7 +858,7 @@ async fn adopted(session: &Session, version: Option<&str>) {
                     c.settings
                         .tool_sources
                         .iter()
-                        .find(|s| s.key == "mcp:docs")
+                        .find(|s| s.key == key)
                         .map(|s| s.version.as_str()),
                 ),
                 _ => None,
@@ -1797,10 +1831,34 @@ async fn project_visibility_disable_refresh_failure_and_permission_use_real_sour
             .unwrap()
             .is_empty()
     );
-    assert!(chain_events(&user, "main", ..).await.unwrap().iter().any(|event| matches!(
-        &event.kind, EventKind::ModelOutputEnd(end)
-        if matches!(&end.outcome, ModelOutputOutcome::Failed { error, .. } if error.contains("Tool was not offered"))
-    )));
+    // The call was committed like any other; the executor denies it as that
+    // call's own error result, the model is asked again in the same turn and
+    // the turn completes on the model's text.
+    let events = chain_events(&user, "main", ..).await.unwrap();
+    let model_calls = events
+        .iter()
+        .filter(|event| matches!(&event.kind, EventKind::ModelCall(_)))
+        .count();
+    assert!(
+        model_calls >= 2,
+        "the model is asked again in the same turn: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ToolResult(batch) if batch.results.iter().any(|entry|
+                entry.result.is_error == Some(true) && serde_json::to_string(&entry.result.content).unwrap().contains("Unknown tool")
+            )
+        )),
+        "the unoffered call settles as an error result: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::TurnEnd(data) if matches!(&data.outcome, TurnOutcome::Failed { .. })
+        )),
+        "the turn no longer fails: {events:?}"
+    );
     env.update(SettingsScope::User, "docs", McpChange::SetEnabled(true))
         .await;
     ready(&user).await;
@@ -4208,5 +4266,331 @@ async fn a_stdio_entry_with_a_relative_cwd_starts() {
     .await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
     ready(&session).await;
+    env.close().await;
+}
+
+/// The minted MCP tool names carry the sanitized server and original tool
+/// names inside the registry's ceiling, for a configured entry and a
+/// temporary binding alike.
+#[tokio::test]
+async fn contribution_names_carry_server_and_tool_within_limits() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let configured = declared(request.tools.as_deref().unwrap(), "lookup/item");
+    assert_eq!(
+        configured.name,
+        dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item"),
+        "the visible name is the deterministic mint of the identity"
+    );
+    assert!(configured.name.len() <= 64, "{}", configured.name);
+    assert!(
+        configured
+            .name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+        "{}",
+        configured.name
+    );
+    assert!(
+        configured.name.starts_with("mcp_docs_lookup_item_h"),
+        "{}",
+        configured.name
+    );
+    let tail = configured.name.rsplit_once('_').unwrap().1;
+    assert_eq!(tail.len(), 13, "{tail}");
+    assert!(tail.starts_with('h'), "{tail}");
+    assert!(tail[1..].chars().all(|ch| ch.is_ascii_hexdigit()), "{tail}");
+
+    // A temporary binding of the same server mints from its own identity.
+    let binding = uuid::Uuid::new_v4().to_string();
+    temporary(
+        &session,
+        "session.mcp_temporary.attach",
+        json!({"bindingId":binding,"servers":{"client":configuration(&env.url,"temporary")}}),
+    )
+    .await
+    .unwrap();
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let native_id = format!("temporary:{binding}:client");
+    let bound = request
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mcp_server_id.as_deref() == Some(&native_id)
+                    && metadata.mcp_original_tool_name.as_deref() == Some("lookup/item")
+            })
+        })
+        .expect("the bound tool");
+    assert_eq!(
+        bound.name,
+        dim_agent_capabilities::mcp_names::mint("client", &native_id, "lookup/item"),
+        "{}",
+        bound.name
+    );
+    assert!(
+        bound.name.starts_with("mcp_client_lookup_item_h"),
+        "{}",
+        bound.name
+    );
+    env.close().await;
+}
+
+/// The same original tool name on two configured servers, and on two
+/// temporary bindings of one server, mints distinct visible names, so the
+/// registry never meets a collision. A malformed server that repeats one
+/// original name inside its own list is still refused as a duplicate.
+#[tokio::test]
+async fn same_tool_name_in_two_servers_does_not_collide() {
+    let env = Env::with_config(
+        |_, _| {},
+        |url, _| {
+            json!({"mcpServers":{
+                "docs":configuration(url, "one"),
+                "mirror":configuration(url, "one")
+            }})
+        },
+    )
+    .await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    ready_server(&session, "mirror").await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let tools = request.tools.as_deref().unwrap();
+    let docs = declared(tools, "lookup/item");
+    let mirror = tools
+        .iter()
+        .find(|tool| {
+            tool.metadata.as_ref().is_some_and(|metadata| {
+                metadata.mcp_server_id.as_deref() == Some("mirror")
+                    && metadata.mcp_original_tool_name.as_deref() == Some("lookup/item")
+            })
+        })
+        .expect("the mirror tool");
+    assert!(docs.name.starts_with("mcp_docs_"), "{}", docs.name);
+    assert!(mirror.name.starts_with("mcp_mirror_"), "{}", mirror.name);
+    assert_ne!(docs.name, mirror.name);
+
+    // Two bindings of one temporary server differ by their binding uuid.
+    let first_binding = uuid::Uuid::new_v4().to_string();
+    let second_binding = uuid::Uuid::new_v4().to_string();
+    for binding in [&first_binding, &second_binding] {
+        temporary(
+            &session,
+            "session.mcp_temporary.attach",
+            json!({"bindingId":binding,"servers":{"client":configuration(&env.url,"temporary")}}),
+        )
+        .await
+        .unwrap();
+    }
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let first_id = format!("temporary:{first_binding}:client");
+    let second_id = format!("temporary:{second_binding}:client");
+    let name_of = |id: &str| {
+        request
+            .tools
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|tool| {
+                tool.metadata.as_ref().is_some_and(|metadata| {
+                    metadata.mcp_server_id.as_deref() == Some(id)
+                        && metadata.mcp_original_tool_name.as_deref() == Some("lookup/item")
+                })
+            })
+            .unwrap_or_else(|| panic!("the binding {id} tool"))
+            .name
+            .clone()
+    };
+    assert_ne!(name_of(&first_id), name_of(&second_id));
+    env.close().await;
+}
+
+/// A server whose own list repeats one original name contributes nothing:
+/// the repeated names mint identically and the registry refuses the set.
+#[tokio::test]
+async fn a_malformed_repeated_original_name_is_refused_as_a_duplicate() {
+    let env = Env::new().await;
+    env.remote.variants.store(3, Ordering::SeqCst);
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    let mcp = session.session_service::<McpSession>().unwrap();
+    let mut changed = mcp.subscribe();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            if matches!(
+                changed.borrow_and_update().servers.get("docs"),
+                Some(McpSourceState::Failed { .. })
+            ) {
+                return;
+            }
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("a repeated original name fails the source");
+    adopted(&session, None).await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    assert!(
+        request
+            .tools
+            .as_deref()
+            .is_none_or(|tools| tools.is_empty()),
+        "no tool of the malformed source is offered"
+    );
+    env.close().await;
+}
+
+/// Long server and original names truncate within the ceiling while the
+/// original keeps its readable share; a long server with a short original
+/// leaves the original whole.
+#[tokio::test]
+async fn truncation_keeps_the_tool_name_readable() {
+    let long_key = "s".repeat(80);
+    let short_key = format!("{}-x", "s".repeat(79));
+    let (config_long, config_short) = (long_key.clone(), short_key.clone());
+    let env = Env::with_config(
+        |_, _| {},
+        move |url, _| {
+            json!({"mcpServers":{
+                config_long:configuration(url, "one"),
+                config_short:configuration(url, "one")
+            }})
+        },
+    )
+    .await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    // The long tool name arrives through the fixture variant; the fixture's
+    // own lookup tools play the short-original side.
+    env.remote.variants.store(1, Ordering::SeqCst);
+    ready_server(&session, &long_key).await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let long_tool = declared(request.tools.as_deref().unwrap(), &"t".repeat(60));
+    assert!(long_tool.name.len() <= 64, "{}", long_tool.name);
+    assert!(
+        long_tool.name.contains(&"t".repeat(24)),
+        "the original keeps its readable share: {}",
+        long_tool.name
+    );
+    let short = declared(request.tools.as_deref().unwrap(), "lookup/item");
+    assert!(short.name.len() <= 64, "{}", short.name);
+    assert!(
+        short.name.contains("lookup_item_h"),
+        "a short original is whole: {}",
+        short.name
+    );
+    env.close().await;
+}
+
+/// Spaces, slashes and non-ASCII characters are sanitized out of the
+/// visible name; names that sanitize to nothing fall back to a readable
+/// label and stay distinct through their hashes.
+#[tokio::test]
+async fn unsanitary_names_are_cleaned() {
+    let env = Env::with_config(
+        |_, _| {},
+        |url, _| json!({"mcpServers":{"my server!":configuration(url, "one")}}),
+    )
+    .await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    env.remote.variants.store(2, Ordering::SeqCst);
+    ready_server(&session, "my server!").await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let tools = request.tools.as_deref().unwrap();
+    let cleaned = declared(tools, "read/page 页");
+    assert_eq!(
+        cleaned.name,
+        dim_agent_capabilities::mcp_names::mint("my server!", "my server!", "read/page 页"),
+        "{}",
+        cleaned.name
+    );
+    assert!(
+        cleaned
+            .name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'),
+        "{}",
+        cleaned.name
+    );
+    assert!(
+        cleaned.name.contains("my_server_read_page"),
+        "{}",
+        cleaned.name
+    );
+    let first = declared(tools, "///");
+    let second = declared(tools, "////");
+    assert_eq!(first.name.len().min(64), first.name.len(), "{}", first.name);
+    assert!(
+        first.name.contains("mcp_my_server_tool_h"),
+        "the empty sanitization falls back: {}",
+        first.name
+    );
+    assert_ne!(
+        first.name, second.name,
+        "the fallback names stay distinct through the hash"
+    );
+    env.close().await;
+}
+
+/// A permission rule written against the former minted name still decides
+/// the same tool: the call settles as its own error result without ever
+/// reaching the server, and the turn continues.
+#[tokio::test]
+async fn a_legacy_permission_rule_still_denies_the_same_tool() {
+    let env = Env::new().await;
+    let session = env
+        .session_with(
+            false,
+            PermissionPreset::FullAccess,
+            Some(vec![dim_agent_capabilities::mcp_names::legacy(
+                "docs",
+                "lookup/item",
+            )]),
+        )
+        .await;
+    ready(&session).await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    let minted = declared(request.tools.as_deref().unwrap(), "lookup/item").name;
+    let before = env.remote.calls.lock().unwrap().len();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(minted),
+        },
+    )
+    .await;
+    assert_eq!(
+        env.remote.calls.lock().unwrap().len(),
+        before,
+        "the denied call never reached the server"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ToolResult(batch)
+                if batch.results.iter().any(|entry| entry.result.is_error == Some(true))
+        )),
+        "the denied call settles as an error result: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::TurnEnd(data) if matches!(&data.outcome, TurnOutcome::Failed { .. })
+        )),
+        "the turn completes: {events:?}"
+    );
     env.close().await;
 }

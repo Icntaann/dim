@@ -32,6 +32,7 @@ fn internal_controls_use_the_common_event_envelope() {
                 call: ApprovalCallData {
                     name: "echo".into(),
                     input: JsonObject::new(),
+                    legacy_name: None,
                 },
                 reason: "permission required".into(),
             }),

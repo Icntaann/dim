@@ -22,6 +22,7 @@ pub mod host;
 pub mod host_platform;
 pub mod images;
 pub mod input_queue;
+pub mod mcp_names;
 pub mod methods;
 pub mod model_provider;
 pub mod narrative;

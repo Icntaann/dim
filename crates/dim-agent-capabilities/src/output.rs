@@ -786,20 +786,10 @@ async fn parse_output(
             ModelChunk::ToolStart { id, name } => {
                 output.receive()?;
                 visible = true;
-                if !output
-                    .scope
-                    .request
-                    .tools
-                    .as_deref()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|tool| tool.name == name)
-                {
-                    return Err(HostError::failed(format!(
-                        "Tool was not offered in this request: {name}"
-                    )));
-                }
+                // A start naming a tool the request never offered commits like
+                // any other; the executor denies it as the call's own error
+                // result, so the model can correct the name instead of losing
+                // the turn.
                 if partial.contains_key(&id) || output.started.iter().any(|call| call.id == id) {
                     return Err(HostError::failed(
                         "Provider changed or reused a tool call identity",

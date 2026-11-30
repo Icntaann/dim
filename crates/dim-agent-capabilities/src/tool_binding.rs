@@ -63,6 +63,51 @@ pub struct ToolBinding {
     changed: tokio::sync::Notify,
 }
 
+/// Shortest suggestable tail segment; below this the match is noise.
+const MIN_SUGGESTION_SEGMENT: usize = 3;
+/// Cap on names listed for an ambiguous miss, so the error stays readable.
+const MAX_SUGGESTIONS: usize = 3;
+
+/// `Unknown tool: <name>`, plus the closest names of the set the call may use,
+/// matched on the trailing `_`-delimited segments of the missed name — the
+/// part a model reproduces most reliably when it mis-transcribes a long name.
+/// Purely advisory: it shapes the error text and never selects a tool.
+fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for boundary in ["__", "_"] {
+        let Some(index) = name.rfind(boundary) else {
+            continue;
+        };
+        let segment = &name[index + boundary.len()..];
+        if segment.len() >= MIN_SUGGESTION_SEGMENT && !segments.contains(&segment) {
+            segments.push(segment);
+        }
+    }
+    segments.sort_by_key(|segment| std::cmp::Reverse(segment.len()));
+    let mut matches: Vec<&str> = Vec::new();
+    for segment in segments {
+        let mut hits: Vec<&str> = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| {
+                *candidate != name
+                    && !matches.contains(candidate)
+                    && (*candidate == segment || candidate.ends_with(&format!("_{segment}")))
+            })
+            .collect();
+        hits.sort_unstable();
+        matches.extend(hits);
+    }
+    match matches.len() {
+        0 => format!("Unknown tool: {name}"),
+        1 => format!("Unknown tool: {name}. Did you mean {}?", matches[0]),
+        _ => format!(
+            "Unknown tool: {name}. Closest available: {}",
+            matches[..matches.len().min(MAX_SUGGESTIONS)].join(", ")
+        ),
+    }
+}
+
 /// The registry's tool part and the sets it was built from.
 fn current(registry: &ToolRegistry) -> (ToolSetAdoption, Vec<Arc<ToolSourceSet>>) {
     let (tools, sets) = registry.snapshot();
@@ -192,11 +237,14 @@ impl ToolBinding {
             .snapshots
             .get(request_id)
             .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
-        snapshot
-            .tools
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("Unknown tool: {name}"))
+        snapshot.tools.get(name).cloned().ok_or_else(|| {
+            let candidates: HashSet<String> = snapshot
+                .visible
+                .union(&snapshot.delegated)
+                .cloned()
+                .collect();
+            unknown_tool(name, &candidates)
+        })
     }
 
     /// Every visible declaration the request pinned, sorted by name, from the
@@ -248,7 +296,26 @@ impl ToolBinding {
         if allowed.contains(name) {
             Ok(())
         } else {
-            Err(format!("Unknown tool: {name}"))
+            Err(unknown_tool(name, allowed))
+        }
+    }
+
+    /// Narrows a bound request's visible set to the tool list its
+    /// `model/call` actually committed: before-commit hooks may narrow or
+    /// replace the declaration after the snapshot was taken, and only what
+    /// the model was finally offered may execute at the top level. Names the
+    /// final list added cannot enter the snapshot — nothing in it could serve
+    /// them. The delegated set is untouched: it is not part of the top-level
+    /// declaration a hook edits.
+    pub fn constrain(&self, request_id: &str, tools: Option<&[ToolDefinition]>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(snapshot) = state.snapshots.get_mut(request_id) {
+            let offered: HashSet<&str> = tools
+                .map(|tools| tools.iter().map(|tool| tool.name.as_str()).collect())
+                .unwrap_or_default();
+            snapshot
+                .visible
+                .retain(|name| offered.contains(name.as_str()));
         }
     }
 

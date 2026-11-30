@@ -659,7 +659,7 @@ Matchers are tested against the Dim tool name and its alias, so pasted matchers 
 | `edit` | `Edit` |
 | `glob` | `Glob` |
 | `grep` | `Grep` |
-| MCP tools (Dim names them `mcp_<label>_<digest>`) | `mcp__<server id>__<original tool name>`, from the declaration's `metadata.mcpServerId` and `metadata.mcpOriginalToolName`, which `HooksBranch` reads from the branch's adopted `context/configured`; MCP tools are always declared through an adopted tool part ([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)) |
+| MCP tools (Dim names them `mcp_<server>_<tool>_h<12 lowercase hex>`) | `mcp__<server id>__<original tool name>` and the former opaque spelling `mcp_<label>_<digest>` — matchers saved before the readable minting keep selecting the same tool, both from the declaration's `metadata.mcpServerId` and `metadata.mcpOriginalToolName`, which `HooksBranch` reads from the branch's adopted `context/configured`; MCP tools are always declared through an adopted tool part ([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)) |
 
 Codex `apply_patch` has no alias: its input is a patch, while Dim's `write` and `edit` take file arguments, so a script for it must be rewritten.
 

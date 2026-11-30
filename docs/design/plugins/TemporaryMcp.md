@@ -50,7 +50,16 @@ model tool calls.
 
 Bindings add namespaced tool sources; they never replace user/project MCP
 entries or another client's binding. Server/tool identities include the binding
-id to avoid collisions. Tool definitions, calls, result conversion, cancellation
+id to avoid collisions: the published name is
+`mcp_<server>_<tool>_h<12 lowercase hex>`, the hash over the full server id and
+the original tool name, so a temporary binding uses the server's display name in
+its readable parts, never the binding uuid, and two bindings of one server never
+collide. Long names truncate, keeping at least 24 characters of the original
+tool name readable. Permission rules and hook matchers written against the
+former opaque minting still govern the same tool, whose old spelling is purely
+derived from the same identity
+([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源),
+[session boundary A.5](../contracts/session-boundary.md#a5-tool-contribution)). Tool definitions, calls, result conversion, cancellation
 and list-change observation reuse existing MCP implementation. Schemas follow
 the shared [tool declaration contract](../contracts/session-boundary.md#a5-tool-contribution),
 including composition nodes without a `type`. Static headers

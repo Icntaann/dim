@@ -123,6 +123,7 @@ impl Probes {
                 .as_object()
                 .unwrap()
                 .clone(),
+            legacy_name: None,
         }
     }
 }

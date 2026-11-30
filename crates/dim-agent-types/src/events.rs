@@ -40,6 +40,13 @@ pub enum ApprovalDecision {
 pub struct ApprovalCallData {
     pub name: String,
     pub input: JsonObject,
+    /// The former opaque internal spelling of one minted MCP tool, recomputed
+    /// from the contribution's identity: permission rules written against it
+    /// govern the same tool under its current name. Absent for every other
+    /// call; `None` serializes to nothing, so stored events and older
+    /// requests parse unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

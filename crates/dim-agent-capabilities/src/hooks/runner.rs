@@ -221,7 +221,7 @@ impl HooksRuntime {
                 warnings: Vec::new(),
             });
         };
-        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
+        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
         if matching.is_empty() {
             return Ok(SubmitCheckReply::Proceed {
                 blocks: Vec::new(),
@@ -1084,24 +1084,30 @@ struct View {
     started: bool,
 }
 
-/// The migration alias a pasted Claude or Codex matcher selects (G.2).
+/// The migration aliases a pasted Claude or Codex matcher selects (G.2):
+/// for an MCP tool the `mcp__<server>__<tool>` spelling and the former
+/// opaque internal name — both spellings of rules written before the
+/// readable minting still select the same tool.
 fn alias(
     name: &str,
     risk: Option<&str>,
     server: Option<&str>,
     original: Option<&str>,
-) -> Option<String> {
+) -> Vec<String> {
     if let (Some(server), Some(original)) = (server, original) {
-        return Some(format!("mcp__{server}__{original}"));
+        return vec![
+            format!("mcp__{server}__{original}"),
+            crate::mcp_names::legacy(server, original),
+        ];
     }
     match (name, risk) {
-        (_, Some("execute_process")) => Some("Bash".into()),
-        ("read", _) => Some("Read".into()),
-        ("write", _) => Some("Write".into()),
-        ("edit", _) => Some("Edit".into()),
-        ("glob", _) => Some("Glob".into()),
-        ("grep", _) => Some("Grep".into()),
-        _ => None,
+        (_, Some("execute_process")) => vec!["Bash".into()],
+        ("read", _) => vec!["Read".into()],
+        ("write", _) => vec!["Write".into()],
+        ("edit", _) => vec!["Edit".into()],
+        ("glob", _) => vec!["Glob".into()],
+        ("grep", _) => vec!["Grep".into()],
+        _ => Vec::new(),
     }
 }
 
@@ -1158,7 +1164,7 @@ impl Branch {
     async fn aliases(
         &self,
         through: u64,
-    ) -> dim_agent_runtime::Result<Option<HashMap<String, String>>> {
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
         let reply = self
             .timeline
             .query(TimelineQuery {
@@ -1231,26 +1237,27 @@ impl Branch {
             else {
                 unreachable!("tool name")
             };
-            if let Some(value) = alias(
+            let values = alias(
                 &name,
                 text(risk).as_deref(),
                 text(server).as_deref(),
                 text(original).as_deref(),
-            ) {
-                aliases.insert(name, value);
+            );
+            if !values.is_empty() {
+                aliases.insert(name, values);
             }
         }
         Ok(Some(aliases))
     }
 
-    fn alias(&self, aliases: &Option<HashMap<String, String>>, name: &str) -> Option<String> {
+    fn alias(&self, aliases: &Option<HashMap<String, Vec<String>>>, name: &str) -> Vec<String> {
         if let Some(aliases) = aliases {
-            return aliases.get(name).cloned();
+            return aliases.get(name).cloned().unwrap_or_default();
         }
         self.registry
             .fixed(name)
             .or_else(|| self.registry.contributed(name))
-            .and_then(|tool| {
+            .map(|tool| {
                 alias(
                     &tool.definition.name,
                     tool.definition.risk.as_deref(),
@@ -1264,6 +1271,7 @@ impl Branch {
                         .and_then(|m| m.mcp_original_tool_name.as_deref()),
                 )
             })
+            .unwrap_or_default()
     }
 
     async fn session_started(&self, through: u64) -> dim_agent_runtime::Result<bool> {
@@ -1743,7 +1751,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::SessionStart, None, None);
+        let matching = handlers(&snapshot, HookEvent::SessionStart, None, &[]);
         if matching.is_empty() || self.session_started(trigger).await? {
             return Ok(());
         }
@@ -1799,8 +1807,8 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let success = !handlers(&snapshot, HookEvent::PostToolUse, None, None).is_empty();
-        let failure = !handlers(&snapshot, HookEvent::PostToolUseFailure, None, None).is_empty();
+        let success = !handlers(&snapshot, HookEvent::PostToolUse, None, &[]).is_empty();
+        let failure = !handlers(&snapshot, HookEvent::PostToolUseFailure, None, &[]).is_empty();
         if !results.iter().any(|item| {
             if item.result.is_error == Some(true) {
                 failure
@@ -1873,7 +1881,7 @@ impl Branch {
                 HookEvent::PostToolUse
             };
             let alias = self.alias(&aliases, &name);
-            let matching = handlers(&snapshot, event, Some(&name), alias.as_deref());
+            let matching = handlers(&snapshot, event, Some(&name), &alias);
             if matching.is_empty() {
                 continue;
             }
@@ -1925,7 +1933,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(());
         };
-        let matching = handlers(&snapshot, HookEvent::Stop, None, None);
+        let matching = handlers(&snapshot, HookEvent::Stop, None, &[]);
         if matching.is_empty() {
             return Ok(());
         }
@@ -1981,8 +1989,8 @@ impl Branch {
             return Ok(());
         };
         if cancel.is_cancelled()
-            || (handlers(&snapshot, HookEvent::PermissionRequest, None, None).is_empty()
-                && handlers(&snapshot, HookEvent::Notification, None, None).is_empty())
+            || (handlers(&snapshot, HookEvent::PermissionRequest, None, &[]).is_empty()
+                && handlers(&snapshot, HookEvent::Notification, None, &[]).is_empty())
         {
             return Ok(());
         }
@@ -1991,7 +1999,7 @@ impl Branch {
         let runs = approval_point(
             &self.runtime,
             &self.branch_id,
-            alias.as_deref(),
+            &alias,
             &data,
             &cancel,
             &snapshot,
@@ -2032,7 +2040,7 @@ impl Branch {
         let Some(snapshot) = self.runtime.snapshot().await else {
             return Ok(ToolAdviceReply::None);
         };
-        if handlers(&snapshot, HookEvent::PreToolUse, None, None).is_empty() {
+        if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
             return Ok(ToolAdviceReply::None);
         }
         let aliases = self
@@ -2044,7 +2052,7 @@ impl Branch {
             &snapshot,
             HookEvent::PreToolUse,
             Some(&request.call.name),
-            alias.as_deref(),
+            &alias,
         );
         if matching.is_empty() {
             return Ok(ToolAdviceReply::None);
@@ -2175,7 +2183,7 @@ impl Branch {
 async fn approval_point(
     runtime: &Arc<HooksRuntime>,
     branch_id: &str,
-    alias: Option<&str>,
+    aliases: &[String],
     data: &ApprovalRequestData,
     cancel: &CancellationToken,
     snapshot: &HookSourcesSnapshot,
@@ -2204,7 +2212,7 @@ async fn approval_point(
         fields.push(("turn_id".to_owned(), Value::String(turn_id.clone())));
     }
 
-    let noticed = handlers(snapshot, HookEvent::Notification, Some(&name), alias);
+    let noticed = handlers(snapshot, HookEvent::Notification, Some(&name), aliases);
     if !noticed.is_empty() {
         let mut payload = runtime.payload(HookEvent::Notification, branch_id);
         for (key, value) in &fields {
@@ -2222,7 +2230,7 @@ async fn approval_point(
         });
     }
 
-    let asking = handlers(snapshot, HookEvent::PermissionRequest, Some(&name), alias);
+    let asking = handlers(snapshot, HookEvent::PermissionRequest, Some(&name), aliases);
     if asking.is_empty() {
         return None;
     }
@@ -2434,7 +2442,7 @@ mod tests {
             )
             .await;
             let snapshot = runtime.snapshot().await.expect("the sources");
-            let matching = handlers(&snapshot, event, None, None);
+            let matching = handlers(&snapshot, event, None, &[]);
             assert_eq!(matching.len(), 1, "{} matched no handler", event.name());
             let run = HookRun {
                 result: runtime
@@ -2478,7 +2486,7 @@ mod tests {
         )
         .await;
         let snapshot = runtime.snapshot().await.expect("the sources");
-        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
+        let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, &[]);
         assert_eq!(matching.len(), 1, "the prompt handler did not match");
         let handler = &matching[0];
         // The entry's own token stays live, as it does when only Hooks
@@ -2725,12 +2733,84 @@ mod tests {
             call: ApprovalCallData {
                 name: "exec".into(),
                 input: JsonObject::new(),
+                legacy_name: None,
             },
             reason: "needs permission".into(),
         }
     }
 
     #[cfg(unix)]
+    /// Hooks G.2: a PreToolUse matcher written against either alias — the
+    /// Claude spelling or the former opaque internal name — still selects an
+    /// MCP tool by its aliases, beside its current name.
+    #[test]
+    fn a_pretooluse_matcher_selects_by_current_name_or_either_alias() {
+        // Generated the way Branch::aliases() composes them for one MCP tool.
+        let legacy = crate::mcp_names::legacy("docs", "lookup/item");
+        let aliases = alias("unused", None, Some("docs"), Some("lookup/item"));
+        let document = |matcher: &str| {
+            serde_json::from_value::<HooksDocument>(serde_json::json!({
+                "hooks": {
+                    "PreToolUse": [{
+                        "matcher": matcher,
+                        "hooks": [{"type": "command", "command": "true"}],
+                    }],
+                },
+            }))
+            .unwrap()
+        };
+        let snapshot = |matcher: &str| HookSourcesSnapshot {
+            sources: vec![HookSourceSnapshot {
+                id: HookSourceId::User,
+                path: None,
+                enabled: true,
+                state: HookSourceState::Ok,
+                document: Some(document(matcher)),
+            }],
+        };
+        let name = crate::mcp_names::mint("docs", "docs", "lookup/item");
+        assert!(
+            !handlers(
+                &snapshot(&name),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the current name matches"
+        );
+        assert!(
+            !handlers(
+                &snapshot("mcp__docs__lookup/item"),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the Claude spelling matches"
+        );
+        assert!(
+            !handlers(
+                &snapshot(&legacy),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "the former internal name matches"
+        );
+        assert!(
+            handlers(
+                &snapshot("unrelated"),
+                HookEvent::PreToolUse,
+                Some(&name),
+                &aliases
+            )
+            .is_empty(),
+            "an unrelated matcher selects nothing"
+        );
+    }
+
     fn permission_document(marker: &Path) -> HooksDocument {
         serde_json::from_value(serde_json::json!({
             "hooks": {
@@ -2888,7 +2968,7 @@ mod tests {
             approval_point(
                 &runtime,
                 "main",
-                None,
+                &[],
                 &approval_request(),
                 &cancel,
                 &runtime.snapshot().await.unwrap()
@@ -2927,7 +3007,7 @@ mod tests {
             let data = approval_request();
             tokio::spawn(async move {
                 let snapshot = runtime.snapshot().await.unwrap();
-                approval_point(&runtime, "main", None, &data, &cancel, &snapshot).await
+                approval_point(&runtime, "main", &[], &data, &cancel, &snapshot).await
             })
         };
         entered_rx.await.unwrap();

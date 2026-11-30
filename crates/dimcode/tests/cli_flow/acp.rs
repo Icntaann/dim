@@ -4329,7 +4329,7 @@ fn acp_stdio_temporary_mcp_calls_tools_and_settles_the_child_on_eof() {
                             let function = &tool["function"];
                             function["name"]
                                 .as_str()
-                                .is_some_and(|name| name.starts_with("mcp_temporary_"))
+                                .is_some_and(|name| name.starts_with("mcp_client_"))
                                 && function["parameters"]["properties"].get("a").is_some()
                                     == (index == 0)
                         })

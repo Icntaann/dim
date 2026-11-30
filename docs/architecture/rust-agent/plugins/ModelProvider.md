@@ -63,6 +63,7 @@ Waiting is cancellable and owner shutdown releases the waiters.
 | Service | Purpose |
 | --- | --- |
 | `B:ContextPreparation` | Validate budget and access prepared context. |
+| `B:ToolBinding` | Narrow each request's visible set to the tool list its committed `model/call` declares, before the output starts: a before hook may have narrowed or replaced the declaration after the binding snapshot was taken, so only what the model was finally offered may execute at the top level. |
 | `P:ModelHost` | The process model driver; scripted in this local graph. |
 | `P:sessionFiles` (optional) | Resolve durable images through the [SessionStore data face](../../../design/appserver/session-files.md#9-interface) before request adaptation. Read at load without a gate; standalone hosts need no file service for text or inline-image requests. |
 | `B:Dispatcher` | Replay unsettled calls, receive calls/steers/interrupts and report faults. |
@@ -126,8 +127,9 @@ budget left. The bridge
 from the origin, the status, the normalized codes, the `AiMuxError` variant, the
 finish reason and the reply's shape, never from message text. A host with no
 provider boundary gets `unknown` and the message it already carried. A tool
-start whose name is not in `request.tools` fails the request before a call is
-committed; it is a host failure, so its `failure.kind` is `unknown`. Arguments
+start whose name is not in `request.tools` commits like any other call; the
+executor denies it as that call's own error tool result, with names close to
+the final declaration suggested in the message. Arguments
 that never complete fail it with `failure.kind = malformed_response`, the kind
 the same defect carries when the bridge reports unparseable arguments, unless
 the stream reports a content filter after the interrupted call: the known filter
@@ -154,8 +156,7 @@ part of a chain.
 
 A chain-carrying request's terminal `failure` reports the chain totals, so
 `Tried N times over M s` covers the whole chain. That holds for a provider
-failure, for the stream's refusal of an undeclared tool start settled through
-`invoke`'s `map_err`, for a failure before or outside the invocation, and on a
+failure, for a failure before or outside the invocation, and on a
 reload. A continuation whose `context/prepare` fails never reaches ModelProvider:
 its `step/model-output-end` carries no `failure`, and the turn ends Failed. Only
 the attempt count and the wait budget are shared: the backoff curve and the one

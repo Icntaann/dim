@@ -372,11 +372,12 @@ attempt and the chain keeps one budget of 8 calls and 300 s of sleep. With no
 attempt or wait budget left, the request settles failed without a call. A
 chain-carrying request's terminal `failure` reports the chain totals, so the
 failed line's `Tried N times over M s` covers the whole chain. That holds for a
-provider failure, for the stream's refusal of an undeclared tool start settled
-through `invoke`'s `map_err`, for a failure before or outside the invocation,
-and on a reload. A continuation whose `context/prepare` fails never reaches
-ModelProvider: its `step/model-output-end` carries no `failure`, and the turn
-ends Failed. Only the attempt count and the wait budget are shared: the backoff
+provider failure, for a failure before or outside the invocation, and on a
+reload. A call to a tool the request never declared takes no failure-chain
+path: the stream commits it like any other call, and the executor denies it as
+that call's own error tool result. A continuation whose `context/prepare`
+fails never reaches ModelProvider: its `step/model-output-end` carries no
+`failure`, and the turn ends Failed. Only the attempt count and the wait budget are shared: the backoff
 curve and the one `malformed_response` retry are request-local and restart in
 the continuation. A request without the field gets a fresh budget; a normal
 request after a tool step is never part of a chain.

@@ -176,14 +176,15 @@ impl Matcher {
             .map(Self::Pattern)
             .map_err(|error| error.to_string())
     }
-    fn matches(&self, name: &str, alias: Option<&str>) -> bool {
+    fn matches(&self, name: &str, aliases: &[String]) -> bool {
+        let aliased = |candidate: &str| aliases.iter().any(|alias| candidate == alias);
         match self {
             Self::All => true,
-            Self::Names(names) => names.iter().any(|candidate| {
-                candidate == name || alias.is_some_and(|alias| candidate == alias)
-            }),
+            Self::Names(names) => names
+                .iter()
+                .any(|candidate| candidate == name || aliased(candidate)),
             Self::Pattern(pattern) => {
-                pattern.is_match(name) || alias.is_some_and(|alias| pattern.is_match(alias))
+                pattern.is_match(name) || aliases.iter().any(|alias| pattern.is_match(alias))
             }
         }
     }
@@ -246,13 +247,13 @@ fn effective(snapshot: &HookSourcesSnapshot) -> bool {
 /// then document order; handlers sharing a command and a plugin directory run
 /// once (A.2).
 ///
-/// `name` is the tool name of a tool event and `alias` its migration alias;
-/// `None` for an event whose matcher is an input of its own.
+/// `name` is the tool name of a tool event and `aliases` its migration
+/// aliases; `None` for an event whose matcher is an input of its own.
 pub fn handlers(
     snapshot: &HookSourcesSnapshot,
     event: HookEvent,
     name: Option<&str>,
-    alias: Option<&str>,
+    aliases: &[String],
 ) -> Vec<HookHandler> {
     if !effective(snapshot) {
         return Vec::new();
@@ -275,9 +276,9 @@ pub fn handlers(
             };
             let matches = match (event.matcher_ignored(), event.matcher_input()) {
                 (true, _) => true,
-                (_, Some(input)) => matcher.matches(input, None),
+                (_, Some(input)) => matcher.matches(input, &[]),
                 (_, None) => match name {
-                    Some(name) => matcher.matches(name, alias),
+                    Some(name) => matcher.matches(name, aliases),
                     None => true,
                 },
             };

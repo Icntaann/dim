@@ -772,7 +772,10 @@ async fn failed_native_outputs_do_not_execute_tools_or_invent_usage() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
         let agent = model_agent(server.models(), None).await;
-        for prompt in ["unauthorized", "truncated", "length"] {
+        // `unauthorized` is not a failure fixture: a call to a tool the
+        // request never offered is committed and answered with an error
+        // result instead of failing the output (#2407).
+        for prompt in ["truncated", "length"] {
             let session = agent.create_session(session_config(), Default::default()).await.unwrap();
             session.submit(prompt.into(), InputMode::Queue, "main").await.unwrap();
             session.idle("main").await.unwrap();
@@ -1055,16 +1058,21 @@ async fn before_committed_request_controls_model_settings_and_tool_admission() {
             session.idle("main").await.unwrap();
             let events = chain_events(&session, "main", ..).await.unwrap();
             if remove_tools {
-                assert!(!events.iter().any(|event| matches!(
-                    event.kind,
-                    EventKind::ToolCall(_) | EventKind::ToolResult(_)
-                )));
-                assert!(events.iter().any(|event| matches!(&event.kind, EventKind::ModelOutputEnd(end) if matches!(end.outcome, ModelOutputOutcome::Failed { .. }))));
+                // The committed declaration is empty, so the echo call is
+                // not executable: the executor answers it with an error
+                // result and the turn recovers instead of failing (#2407).
+                assert!(events.iter().any(|event| matches!(
+                    &event.kind,
+                    EventKind::ToolResult(data)
+                        if data.results.iter().any(|result| result.result.is_error == Some(true))
+                )), "{events:?}");
             } else {
                 assert!(events.iter().any(|event| matches!(&event.kind, EventKind::Text(text) if text.delta == "tool completed")));
             }
             let requests = std::mem::take(&mut *selected.endpoint.requests.lock().unwrap());
-            assert_eq!(requests.len(), if remove_tools { 1 } else { 2 });
+            // The refused call is answered with a tool result and the model
+            // is asked again in both cases (#2407).
+            assert_eq!(requests.len(), 2);
             for request in requests {
                 assert_eq!(request["model"], "selected-model");
                 assert_eq!(request["messages"][0]["content"], "final system");

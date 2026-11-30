@@ -657,7 +657,7 @@ Dim 不读取 Claude 或 Codex 的文件，也没有导入命令。迁移时复�
 | `edit` | `Edit` |
 | `glob` | `Glob` |
 | `grep` | `Grep` |
-| MCP 工具（Dim 把它们命名为 `mcp_<label>_<digest>`） | `mcp__<server id>__<original tool name>`，取自声明的 `metadata.mcpServerId` 与 `metadata.mcpOriginalToolName`，`HooksBranch` 从分支已采用的 `context/configured` 读取；MCP 工具总是经已采用的工具部分声明（[工具贡献 §7](../../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)） |
+| MCP 工具（Dim 把它们命名为 `mcp_<server>_<tool>_h<12 位小写十六进制>`） | `mcp__<server id>__<original tool name>` 与旧铸名格式 `mcp_<label>_<digest>`——改名前保存的匹配器继续选中同一工具，二者取自声明的 `metadata.mcpServerId` 与 `metadata.mcpOriginalToolName`，`HooksBranch` 从分支已采用的 `context/configured` 读取；MCP 工具总是经已采用的工具部分声明（[工具贡献 §7](../../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)） |
 
 Codex 的 `apply_patch` 没有别名：它的输入是补丁，而 Dim 的 `write` 与 `edit` 接受文件参数，所以针对它的脚本必须改写。
 

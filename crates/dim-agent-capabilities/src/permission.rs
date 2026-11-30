@@ -367,12 +367,24 @@ impl Permission {
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
         let name = &call.name;
-        if policy.disallowed_tools.contains(name) {
+        // Rules written against the former opaque minting still govern the
+        // same tool: both spellings name one minted MCP tool.
+        let matches_rule = |item: &String| {
+            item == name
+                || call
+                    .legacy_name
+                    .as_ref()
+                    .is_some_and(|legacy| item == legacy)
+        };
+        if policy.disallowed_tools.iter().any(matches_rule) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
-        if write && let decision @ Decision::Deny { .. } = decide(&policy, name, risk) {
+        if write
+            && let decision @ Decision::Deny { .. } =
+                decide(&policy, name, call.legacy_name.as_deref(), risk)
+        {
             return Ok(decision);
         }
         if write && access == FileAccess::ReadOnly {
@@ -427,7 +439,7 @@ impl Permission {
                 }
                 if access == FileAccess::WorkspaceReadWrite {
                     if facts.workspace || facts.grant {
-                        return Ok(decide(&policy, name, risk));
+                        return Ok(decide(&policy, name, call.legacy_name.as_deref(), risk));
                     }
                     return Ok(Decision::Ask {
                         reason: format!(
@@ -444,7 +456,7 @@ impl Permission {
             } else if access == FileAccess::WorkspaceReadWrite {
                 return Ok(match target {
                     Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
-                        decide(&policy, name, risk)
+                        decide(&policy, name, call.legacy_name.as_deref(), risk)
                     }
                     Some(Ok((_, target))) => Decision::Ask {
                         reason: format!(
@@ -519,7 +531,7 @@ impl Permission {
             }
         }
         let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok(decide(&policy, name, risk));
+            return Ok(decide(&policy, name, call.legacy_name.as_deref(), risk));
         };
         let rules = match rules {
             Ok(rules) => rules,
@@ -546,17 +558,19 @@ impl Permission {
                 ),
             });
         }
-        Ok(match decide(&policy, name, risk) {
-            Decision::Ask { .. }
-                if !command.contains(COMMAND_SEPARATORS)
-                    && rules.iter().any(|rule| {
-                        rule.decision == CommandRuleDecision::Allow && matches(rule, command)
-                    }) =>
-            {
-                Decision::Allow
-            }
-            decision => decision,
-        })
+        Ok(
+            match decide(&policy, name, call.legacy_name.as_deref(), risk) {
+                Decision::Ask { .. }
+                    if !command.contains(COMMAND_SEPARATORS)
+                        && rules.iter().any(|rule| {
+                            rule.decision == CommandRuleDecision::Allow && matches(rule, command)
+                        }) =>
+                {
+                    Decision::Allow
+                }
+                decision => decision,
+            },
+        )
     }
 
     /// Resolves the call's file target before admission, like the tool owner
@@ -802,8 +816,19 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-fn decide(policy: &PermissionPolicy, name: &str, risk: Option<&str>) -> Decision {
-    if policy.allowed_tools.iter().any(|item| item == name) {
+/// `legacy` is the former internal spelling of one minted MCP tool; rules
+/// written against it govern the same tool under either spelling.
+fn decide(
+    policy: &PermissionPolicy,
+    name: &str,
+    legacy: Option<&str>,
+    risk: Option<&str>,
+) -> Decision {
+    if policy
+        .allowed_tools
+        .iter()
+        .any(|item| item == name || legacy.is_some_and(|legacy| item == legacy))
+    {
         return Decision::Allow;
     }
     let risk = Risk::of(risk);

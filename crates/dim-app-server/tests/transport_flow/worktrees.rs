@@ -191,6 +191,7 @@ async fn verdict(session: &Session, path: &Path, write: bool) -> Decision {
             &ApprovalCallData {
                 name: if write { "write" } else { "read" }.into(),
                 input: json!({"path":path}).as_object().unwrap().clone(),
+                legacy_name: None,
             },
             Some(if write {
                 "write_filesystem"
@@ -296,7 +297,8 @@ async fn ordinary_exec_worktrees_admit_files_and_share_current_branch_policy() {
                     input: json!({"path":tree.join("child.txt")})
                         .as_object()
                         .unwrap()
-                        .clone()
+                        .clone(),
+                    legacy_name: None,
                 },
                 Some("write_filesystem"),
                 &CancellationToken::new()
@@ -318,7 +320,8 @@ async fn ordinary_exec_worktrees_admit_files_and_share_current_branch_policy() {
                     input: json!({"path":tree.join("child.txt")})
                         .as_object()
                         .unwrap()
-                        .clone()
+                        .clone(),
+                    legacy_name: None,
                 },
                 Some("write_filesystem"),
                 &CancellationToken::new()
