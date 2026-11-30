@@ -11,9 +11,10 @@ and `ask_user`: the three Scheduler tools refuse it at the handler, no client se
 no route answers a member's question, and following external events is not its task. An automation
 Session that no one can answer declares `ask_user`, the Scheduler tools and the approval decisions.
 This design fixes the tool set once, when the Session is created, from what the Session is: each
-plugin decides from the Session's creation configuration whether its tool part mounts. It also
-folds `member_approval_allow` and `member_approval_reject` into `agent`, where the rest of the
-leader's control of members already lives.
+plugin decides from the Session's creation configuration whether its tool part mounts, and keeps
+its guide entries and the controls of work it already persisted wherever they still apply. It
+also folds `member_approval_allow` and `member_approval_reject` into `agent`, where the rest of
+the leader's control of members already lives.
 
 ## 1. Use and scope
 
@@ -59,7 +60,7 @@ design.
 | Caller | Wants | After this design |
 | --- | --- | --- |
 | User in a client Session | Every capability the product offers | Unchanged set, minus the two approval names, which become `agent` actions |
-| Leader delegating a survey, review or analysis | A member that sees the tools for the work | No Goal, Scheduler, EventHub or Questions tool, and no `dim-goal` guide entry |
+| Leader delegating a survey, review or analysis | A member that sees the tools for the work | No Goal, Scheduler, EventHub or Questions tool; every guide entry whose marker can reach it stays |
 | Scheduler and Workflow launches (`sessions.launch`) | An unattended run | No `ask_user`, no Scheduler tool, no approval decision; keeps Goal and EventHub |
 | `session.create {interactive: false}` | Same as a launch | Same as a launch |
 | Fork of a Session | Same prefix as the source | Unchanged: the fork copies the configuration, so it mounts the same parts |
@@ -111,10 +112,18 @@ returns `Option`, [parts.rs](../../crates/dim-agent-runtime/src/parts.rs)); no p
 uses it yet.
 
 **A guide entry follows the marker, not the tool.** A guide entry explains a marker the model can
-receive. Where a process part can write a plugin's marker into a Session that does not mount the
-plugin's tool part, the plugin keeps the guide entry in a separate, unconditional guide part
-(§3.1, §3.3). Only a plugin whose markers are written solely by its own tool part's calls moves
-the guide with the tool part.
+receive. Where another part of the plugin (a process part or a branch part) can write the marker
+into a Session that does not mount the tool part, the plugin keeps the guide entry, and any
+method that manages what it wrote, in an unconditional part. Goal, Scheduler and EventHub each
+have such a part (§3.1 to §3.3). Only a marker written solely by the tool part's own calls moves
+with the tool part, as `dim-agent-approval` does (§3.5).
+
+**A `sessionMethods` namespace has one registrar.** `SessionMethods` fails a second registration
+of a namespace ([methods.rs](../../crates/dim-agent-capabilities/src/methods.rs) `register`), so a
+namespace cannot be split between a conditional and an unconditional part. Where a namespace
+mixes methods every Session keeps with methods only some Sessions offer, the unconditional part
+registers the whole namespace and the conditional methods answer with an error in Sessions that
+do not offer them (§3.1).
 
 Why the generator and not a central table:
 
@@ -138,9 +147,10 @@ Why it keeps the prompt cache:
 **One-time change at upgrade.** A member or non-interactive Session created before this change
 restores with fewer tools than it last declared. Its next request carries a different tool list,
 so that one request misses the prompt cache, and the model no longer sees tools that its history
-may show it calling. The removed tools could not complete their work in those Sessions (§1.1),
-so no recorded call is left without a meaning; the persisted work they created is handled in
-§3.1 and §3.3.
+may show it calling. The Scheduler tools and `ask_user` could not complete their work in those
+Sessions (§1.1). `events` and `goal_update` could: a member could subscribe itself, and could
+report a goal that an external client had set on it. The persisted work of the removed tools and
+methods is settled in §3.1 (wakeups and loops), §3.2 (goals) and §3.3 (subscriptions).
 
 ### 2.1 Change to an existing contract
 
@@ -165,8 +175,8 @@ confirmation before implementation.
 
 | Part (plugin) | Mounts when | Removed where it does not mount | Stays everywhere |
 | --- | --- | --- | --- |
-| `GoalSession` (Goal) | `collaboration_role == leader` | `goal_update`, `dim-goal` guide entry, `session.goal.*` | `GoalBranch` |
-| `SchedulerSession` (Scheduler) | `interactive && collaboration_role == leader` | `schedule`, `loop`, `wakeup`; `session.wakeup.create`, `session.loop.start` | new `SchedulerGuide` part: the `dim-scheduler` entry; `session.wakeup.list` / `cancel`, `session.loop.list` / `stop` |
+| `GoalSession` (Goal) | `collaboration_role == leader` | `goal_update`, `session.goal.*` | `GoalBranch`; new `GoalGuide` part: the `dim-goal` entry |
+| `SchedulerTools` (Scheduler) | `interactive && collaboration_role == leader` | `schedule`, `loop`, `wakeup` | `SchedulerSession`: the `dim-scheduler` entry and both `session.wakeup` / `session.loop` namespaces, whose create methods answer `scheduler_unavailable` where the tools do not mount |
 | `EventHubSession` (EventHub) | `collaboration_role == leader` | `events` | new `EventHubGuide` part: the `dim-event` / `dim-event-guide` entry |
 | `Questions` (Questions) | `interactive && collaboration_role == leader` | `ask_user`, `session.question.*` | — |
 | `agent` approval actions (Collaboration) | `interactive && collaboration_role == leader` | the `approve` and `reject` actions (§4), `dim-agent-approval` entry | — |
@@ -181,8 +191,9 @@ Resulting surfaces, computed from the §1.1 measurement by removing the measured
 
 Member: 26 827 − 4 055 (Scheduler) − 1 362 (`events`) − 347 (`goal_update`) − 1 456 (`ask_user`).
 Non-interactive leader: 33 439 − 4 055 − 1 456 − 706 (two approval tools); it keeps `goal_update`
-and `events` (§3.2, §3.3). The guide text a member loses is the `dim-goal` entry; the
-`dim-scheduler` and `dim-event` entries stay (§2).
+and `events` (§3.2, §3.3). Every guide entry of these plugins stays in every Session (§2); the
+member keeps the `dim-goal`, `dim-scheduler` and `dim-event` entries and lacks only
+`dim-agent-approval`, as today.
 
 ### 3.1 Scheduler
 
@@ -190,40 +201,62 @@ Its tool handlers already refuse exactly these Sessions (`!interactive || member
 [session.rs](../../crates/dim-agent-scheduler/src/session.rs)); the declarations are cost with no
 use.
 
-**The guide stays.** A `launch` job's Session is non-interactive and receives
-`<dim-scheduler kind="scheduled-run" ...>` from the process part
+**One part keeps the guide and the methods.** A `launch` job's Session is non-interactive and
+receives `<dim-scheduler kind="scheduled-run" ...>` from the process part
 ([engine.rs](../../crates/dim-agent-scheduler/src/engine.rs) `marker`), and a wakeup or loop
 created before the upgrade can still deliver its marker into a member or non-interactive Session.
-Today the only registrar of the `dim-scheduler` entry is `SchedulerSession`. Scheduler splits it:
-a new `SchedulerGuide` Session part, registered without a condition, registers the entry and the
-list and stop methods below; `SchedulerSession` keeps the tools and the create methods.
+Today `SchedulerSession` registers the `dim-scheduler` entry, the three tools and both method
+namespaces in every Session. After the change:
+
+- `SchedulerSession` stays unconditional. It keeps the `dim-scheduler` entry and registers both
+  namespaces whole, because a namespace has one registrar (§2).
+- A new `SchedulerTools` part mounts only in interactive leaders and registers the three tools.
 
 **Existing work stays manageable.** Removing the tools in a Session must not remove control of
-work already persisted for it. Scheduler keeps, in every Session, the methods that read and end
-existing records:
+work already persisted for it:
 
-| Method | In every Session | Only where `SchedulerSession` mounts |
+| Method | Interactive leader | Member or non-interactive Session |
 | --- | --- | --- |
-| `session.wakeup.list`, `session.wakeup.cancel` | yes | — |
-| `session.loop.list`, `session.loop.stop` | yes | — |
-| `session.wakeup.create`, `session.loop.start` | — | yes |
+| `session.wakeup.list`, `session.wakeup.cancel` | works | works |
+| `session.loop.list`, `session.loop.stop` | works | works |
+| `session.wakeup.create`, `session.loop.start` | works | `scheduler_unavailable`: "Scheduling is available only in interactive leader Sessions." |
 
-The `wakeups` and `loops` process data faces (`list`, `cancel`, `stop`) are unchanged and remain
-the owner operations those methods call ([Scheduler §12.6](plugins/Scheduler.md#126-interfaces)).
-Jobs are unaffected: `schedule.*` are management methods and keep working on every job, whatever
-its target.
+The `wakeups` and `loops` process data faces are unchanged and remain the owner operations these
+methods call ([Scheduler §12.6](plugins/Scheduler.md#126-interfaces)). Jobs are unaffected:
+`schedule.*` are management methods and keep working on every job, whatever its target.
 
-Upgrade case. A loop started in a member before the upgrade keeps firing after the restore: the
-timer pass is the process part's and writes inputs, not tool calls. After the restore,
-`session.loop.list {sessionId}` on the member returns it, and `session.loop.stop {sessionId,
-loopId}` stops it; the next pass writes nothing for it. A wakeup is cancelled the same way through
-`session.wakeup.cancel`. A loop's seven-day expiry still applies, but it is a bound, not the way
-such a record is stopped.
+**This removes a working capability.** Today the create methods have no Session-kind check: only
+the tool handlers refuse ([session.rs](../../crates/dim-agent-scheduler/src/session.rs)). A client
+can create a wakeup or start a loop in a member or non-interactive Session, which is how the
+records in the upgrade case below can exist. After the change those two calls answer
+`scheduler_unavailable` there. No client in this repository makes them: the CLI and Web `/loop`
+run in client Sessions, which are interactive leaders, and Scheduler's job delivery writes
+through `timelineContext.input`. Scheduler §12.6, which says the methods refuse such Sessions,
+is corrected to match (R4).
 
-Affected callers: none known for the create methods. The CLI's `/loop` runs in client Sessions,
-which are interactive leaders, and Scheduler's job delivery writes through
-`timelineContext.input`. A create call on a member or non-interactive Session answers
-`unknown_method` instead of today's refusal.
+**Upgrade case.** For a record that targets a member or non-interactive Session and was created
+before the upgrade:
+
+| Record | After the restore | How it ends |
+| --- | --- | --- |
+| Fixed-cadence loop | Keeps firing: the timer pass is the process part's, and each round arms the next window itself | `session.loop.stop`; the next pass writes nothing for it |
+| Self-paced loop | Delivers the round already armed, then waits: only the `loop` tool's `next` arms another round, and that tool is not mounted | `session.loop.stop` |
+| Wakeup | Fires once at its instant | `session.wakeup.cancel` before then |
+
+A loop's seven-day expiry still applies, but it is a bound, not the way such a record is stopped.
+
+**The retained guide entry must be true without the tool.** The `dim-scheduler` entry ends "the
+loop continues only through the model's `loop` action=next"
+([session.rs](../../crates/dim-agent-scheduler/src/session.rs) `ENTRY`). In a Session without the
+`loop` tool that sentence names a tool the model does not have. The entry gains one sentence and
+the guide part registers the matching text for the Session it serves:
+
+- interactive leader: unchanged;
+- otherwise: "…and the loop continues only through the model's `loop` action=next, which this
+  Session does not offer, so a self-paced loop here delivers no further round."
+
+The text is a protocol change of Scheduler's model-facing texts ([Scheduler §5.1](plugins/Scheduler.md#51-model-facing-texts));
+it ships with the flow test that asserts it (R4).
 
 ### 3.2 Goal
 
@@ -238,15 +271,23 @@ member removes a tool and a namespace no product caller reaches.
   goal only when `session.goal.get` is listed ([chat.ts](../../web/src/stores/chat.ts)). A Session
   without the namespace shows no goal instead of failing.
 - `GoalBranch` stays mounted on every branch: it folds `goal/*` facts and owns the goal's state and
-  tasks. A member branch with no goal stays idle.
-- A goal that an external client set on a member before the upgrade: its `goal/*` facts stay in
-  history and `GoalBranch` folds them as today, so an active goal keeps continuing and can still
-  finish through the turn budget, interruption or the member's close. Without `GoalSession` the
-  model has no `goal_update` and no client can `pause` or `clear` it. Goal's reload rule already
-  pauses an active goal in memory when a new instance loads it, and only a new `set` or `resume`
-  starts it again ([Goal state](plugins/Goal-state-read.md), items 3 and 4), so a member restored
-  after the upgrade does not continue it, and nothing can resume it there. R2 asks Goal to state
-  this.
+  tasks. On a member branch with no goal it writes no marker: it clears an inherited goal only
+  when the branch's history has one ([branch.rs](../../crates/dim-goal/src/branch.rs)
+  `decide_start`), and a member's history starts with its own Session.
+- **The guide stays.** `GoalBranch` writes `<dim-goal>` state, continuation and clear blocks
+  ([branch.rs](../../crates/dim-goal/src/branch.rs); marker text in [text.rs](../../crates/dim-goal/src/text.rs)),
+  and the only registrar of the `dim-goal` entry is `GoalSession`. Goal adds a `GoalGuide` Session
+  part, registered without a condition, that registers the entry; `GoalSession` keeps the tool and
+  `session.goal.*`. The entry names `goal_update` as the source of `op="completed"` and
+  `op="blocked"` blocks. Those blocks still describe history correctly in a member, so the text is
+  unchanged.
+- **A goal set on a member before the upgrade** (only an external client can have set it). The
+  upgrade restarts the daemon, so the member is restored by a new Goal instance. Goal's reload rule
+  applies: the new instance reads the last state, and an `active` goal becomes `paused` in memory
+  with reason `interrupted_reload`; only a new `set` or `resume` starts it again
+  ([Goal state](plugins/Goal-state-read.md), items 3 and 4). A member has no `session.goal.*`, so
+  nothing can resume it. The goal ends paused. Its remaining work is not done, and its history and
+  last state stay readable. This is a deliberate capability removal, stated by R2.
 - A non-interactive leader keeps Goal: Workflow or a future launch may set a goal on an unattended
   run, and the evaluator judge needs no answering counterpart.
 
@@ -258,8 +299,9 @@ follow events"). A non-interactive leader keeps the tool: a launched Session may
 event within its run.
 
 **The guide stays.** A client can subscribe any Session through `eventhub.subscribe`, a member
-included, and the process part then writes `<dim-event-guide>` and `<dim-event>` into it
-([subscribe.rs](../../crates/dim-event-hub/src/subscribe.rs)). The generic entry, including its
+included. The process part then writes `<dim-event-guide>` when the subscription is created
+([subscribe.rs](../../crates/dim-event-hub/src/subscribe.rs)) and `<dim-event>` with each delivery
+([publish.rs](../../crates/dim-event-hub/src/publish.rs)). The generic entry, including its
 sentence that event content does not bind, is registered today only by `EventHubSession`
 ([session.rs](../../crates/dim-event-hub/src/session.rs)). EventHub splits it: a new `EventHubGuide`
 Session part, registered without a condition, registers the entry; `EventHubSession` keeps the
@@ -301,8 +343,15 @@ The `approve` and `reject` actions of §4 are offered only to interactive leader
 non-interactive leader already takes the "leader cannot decide" path for every forwarded ask
 ([subagent tool approval §6](subagent-tool-approval.md#6-cancellation-races-and-recovery)):
 Collaboration denies the member's ask and messages the member before any leader approval input
-exists. The two actions could never be called there. The `dim-agent-approval` entry is registered
-only where the actions are offered.
+exists. The two actions could never be called there.
+
+The `dim-agent-approval` entry is registered only where the actions are offered: Collaboration
+writes that marker only into a leader branch it forwards an ask to, which is exactly where the
+actions exist. Its text today ends "Decide with member_approval_allow or member_approval_reject
+using that approvalId" ([approvals.rs](../../crates/dim-app-server/src/collaboration/approvals.rs)).
+With the move it reads "Decide with the agent tool, action approve or reject, using that
+approvalId", and every other sentence is unchanged. The text change is part of R3, and the
+member-approval flow test asserts it (§5).
 
 ### 3.6 Profile and member mount lists
 
@@ -383,30 +432,48 @@ Clients recognise a leader's member-approval request by the call's tool name tod
 After the change each recognises `call.name == "agent" && call.input.action == "approve"`, and
 `dim-agent-types` replaces the two name constants with the action names.
 
-**The compatibility window.** An older client receives an Approval request for `agent` and shows
-it as an ordinary tool approval: it does not fetch `session.collaboration.approval.get`, so the
-user could allow a member action without reviewing it. The [release notes](../release/README.md#member-approval-client-compatibility)
-already name this risk for protocol-v3 clients.
+**The risk the gate removes.** A client that does not know the new call shape would show an
+`agent approve` request as an ordinary tool approval and would not fetch
+`session.collaboration.approval.get`, so the user could allow a member action without reviewing
+it. The [release notes](../release/README.md#member-approval-client-compatibility) already name
+this risk for protocol-v3 clients. The gate keeps such a request away from any client that cannot
+review it.
 
-The daemon cannot learn a client's features today: `hello` carries only `protocolVersion`,
-`clientKind` and `clientName` ([protocol.rs](../../crates/dim-app-server/src/protocol.rs) `Hello`),
-and `features` flows from daemon to client. The gate therefore uses the protocol version, which the
-daemon knows per connection:
+**A per-attachment capability, not a protocol bump.** The daemon learns nothing about a client's
+features today: `hello` carries only `protocolVersion`, `clientKind` and `clientName`
+([protocol.rs](../../crates/dim-app-server/src/protocol.rs) `Hello`), and `features` flows from
+daemon to client. Raising `PROTOCOL_VERSION` is not an option: the Web handshake, native file
+upload and the Web asset check admit only the exact current version
+([transport.rs](../../crates/dim-app-server/src/transport.rs), [web_entry.rs](../../crates/dim-app-server/src/web_entry.rs)),
+so a bump would refuse v4 Web clients and v4 uploads in every Session. The gate instead follows
+the pattern `session.attach.expectedConfig` already uses: the daemon advertises a feature, and a
+client that has it sends an optional parameter.
 
-- The change raises `PROTOCOL_VERSION` from 4 to 5 ([protocol.rs](../../crates/dim-app-server/src/protocol.rs)),
-  and every client that renders `agent approve` speaks 5.
+- The daemon lists `session.attach.memberApproval` in `hello.features`. `session.attach` accepts
+  an optional `memberApproval: true`. A client sends it only when the feature is listed, because
+  `session.attach` rejects unknown fields on older daemons. A client sends it only if it renders
+  `agent approve` with the detail query.
 - Collaboration creates the leader's `agent approve` Approval request only while the leader Session
-  has at least one attached connection and every attached connection speaks protocol 5 or later.
-  Otherwise it takes the existing "leader cannot decide" path: it denies the member's ask and
-  messages the member with the cause.
-- A connection below 5 that attaches while an `agent approve` request is pending cancels that
-  request through Approval's existing cancellation, and the member's ask is denied with the same
-  message. A pending request is never shown to a client that cannot review it.
-- With no attached connection the request is not created, as today's headless `exec` denies.
+  has at least one attachment and every attachment declared `memberApproval`. Otherwise it takes
+  the "leader cannot decide" path: it denies the member's ask and messages the member with the
+  cause.
+- An attachment without `memberApproval` made while an `agent approve` request is pending cancels
+  that request through Approval's existing cancellation, and the member's ask is denied with the
+  same message.
+- With no attachment, the request is not created. **This is a change.** Today a pending leader
+  request with no attached client waits, and a client that attaches later can answer it
+  ([subagent tool approval §6](subagent-tool-approval.md#6-cancellation-races-and-recovery),
+  "Leader detaches"). Under the gate, a member ask that arrives while the leader has no attachment
+  is denied at once. A request created while an attachment existed keeps waiting after that client
+  detaches, as today, and the next attachment is checked as above. The new cause is added to
+  subagent tool approval §6 (R3).
 
-This needs the App Server to expose, per Session, the protocol versions of its attached
-connections and an attach notice that carries one (R6). The new cause is added to subagent tool
-approval §6 (R3).
+Nothing else changes for older clients: they keep their protocol version, their handshake, their
+uploads and every method they use today. The only difference they see is that a member's ask is
+denied with an explanation instead of reaching them.
+
+This needs the App Server to record the attachment parameter, to expose per Session whether every
+attachment declared it, and to send a Session notice when an attachment changes that answer (R6).
 
 **Mount lists.** A stored `tools` list that names `member_approval_allow` and
 `member_approval_reject` mounts the approval route today. After the change `agent` decides it; the
@@ -436,18 +503,21 @@ re-measures it.
 
 | What | How |
 | --- | --- |
-| Member surface | Collaboration flow test: an `agent request` without `profile.tools` creates a member whose first request declares none of `goal_update`, `schedule`, `loop`, `wakeup`, `events`, `ask_user`; its input guide has no `dim-goal` entry and keeps `dim-scheduler` and `dim-event` |
+| Member surface | Collaboration flow test: an `agent request` without `profile.tools` creates a member whose first request declares none of `goal_update`, `schedule`, `loop`, `wakeup`, `events`, `ask_user`; its input guide keeps the `dim-goal`, `dim-scheduler` and `dim-event` entries, and its `dim-scheduler` entry carries the sentence for a Session without the `loop` tool (§3.1) |
 | Launch surface | Flow test: a `sessions.launch` Session declares `goal_update` and `events` and none of `ask_user`, the Scheduler tools or the approval actions; `session.question.pending` answers `unknown_method` |
 | Scheduled launch guide | Flow test: a `launch` job's Session receives `<dim-scheduler kind="scheduled-run">` and its first request carries the `dim-scheduler` entry |
 | Subscribed member guide | Flow test: `eventhub.subscribe` on a member, then a publish; the member's request carries `<dim-event>` and the generic `dim-event` entry |
-| Persisted work across upgrade | Flow test with a store that already holds a loop and a wakeup targeting a member and a non-interactive Session, written by the previous build: after restore, `session.loop.list` and `session.wakeup.list` return them, `session.loop.stop` and `session.wakeup.cancel` end them, and the next timer pass writes nothing |
+| Persisted work across upgrade | Flow test with a store written by the previous build that holds a fixed-cadence loop, a self-paced loop and a wakeup, each targeting a member and a non-interactive Session: after restore, `session.loop.list` and `session.wakeup.list` return them; the self-paced loop delivers its armed round and then waits; `session.loop.stop` and `session.wakeup.cancel` end them, and the next timer pass writes nothing |
+| Scheduler create methods | `session.wakeup.create` and `session.loop.start` answer `scheduler_unavailable` in a member and a non-interactive Session, and work in an interactive leader, with both namespaces registered once |
+| Pre-upgrade member goal | Flow test with a store whose member holds an `active` goal: after restore the goal reads `paused` with `interrupted_reload`, no continuation is written, and the member declares no `goal_update` |
 | Member subscription removal | Flow test: a member subscription created before the upgrade is listed by `eventhub.subscriptions` and removed by `eventhub.unsubscribe` |
 | Interactive leader | Existing tool-set fixtures, updated only for the approval move |
-| Restore and fork | A restored member and a forked leader declare the same set as before the restore or fork |
+| Restore and fork | A member created under this rule, restored, and a forked leader declare the same set as before the restore or fork |
 | Plugin toggle | Disabling and re-enabling Scheduler while a leader is open removes and restores its tools, as today |
-| Approval actions | Member-approval flow tests rewritten for `agent approve`/`reject`: risk per preset (§4.2), `not_pending`, the detail query binding |
+| Approval actions | Member-approval flow tests rewritten for `agent approve`/`reject`: risk per preset (§4.2), `not_pending`, the detail query binding, and the `dim-agent-approval` entry's new last sentence (§3.5) |
 | Policy transition | One case per row of the §4.2 policy table, including a stored policy that allows `agent` and must still be asked for `approve` |
-| Mixed clients | A leader with a protocol-4 and a protocol-5 connection: a forwarded ask is denied with the message; a protocol-4 connection attaching while a request is pending cancels it |
+| Mixed clients | A leader attached by one client with `memberApproval` and one without: a forwarded ask is denied with the message. A client without it attaching while a request is pending cancels the request. With no attachment, an ask is denied; a request created while attached keeps waiting after the client detaches |
+| Older clients outside approval | A protocol-4 Web client and a protocol-4 CLI keep their handshake, a native file upload and `session.attach` without `memberApproval`, in a Session that never forwards an ask |
 | Clients | CLI, Web and ACP approval tests for the new call shape |
 | Size | Re-run the §1.1 capture and record the per-kind table in the PR |
 | Evaluation | Scenario evaluation on delegation tasks: the leader still delegates and approves, members finish without reaching for removed tools. Results go in the issue |
@@ -463,7 +533,7 @@ Material uncertainties:
 
 | Rule | Answer |
 | --- | --- |
-| Principles §1 (bounded parts, Capabilities) | Two new Session parts, `SchedulerGuide` and `EventHubGuide`, each registering only its plugin's guide entry (and, for Scheduler, the list and stop methods); neither is a Capability. GoalBranch stays the only Capability involved and is unchanged |
+| Principles §1 (bounded parts, Capabilities) | Three new Session parts: `GoalGuide` and `EventHubGuide`, each registering only its plugin's guide entry, and `SchedulerTools`, registering only Scheduler's three tools. None is a Capability. GoalBranch stays the only Capability involved and is unchanged |
 | §4.1 commands and results | Unchanged: approval still answers through the member branch's Approval |
 | §4.2 handover | Unchanged |
 | §4.3 before callbacks | None added |
@@ -471,9 +541,9 @@ Material uncertainties:
 | §4.5 batches | No new facts |
 | §4.6 context | Fewer declarations; guide entries stay wherever their markers can arrive; no new context path |
 | §4.7 public interaction only | Generators read their own Session's creation configuration, a value Agents hands every part |
-| §4.8 infrastructure | Part registry semantics unchanged (`Option` generators exist). Session access, Permission and the protocol change only through R1, R5 and R6, each closing within its owner |
+| §4.8 infrastructure | Part registry and `SessionMethods` semantics unchanged (`Option` generators exist; each namespace keeps one registrar). Session access, Permission and the App Server's attachment record change only through R1, R5 and R6, each closing within its owner; the protocol version is unchanged |
 | §4.9 Timeline | No new events |
-| §7.2 owners | Each part's owner decides its own mounting; Collaboration owns the approval actions and their risk; Permission owns the policy lookup; Scheduler keeps its list and stop operations on its own faces |
+| §7.2 owners | Each part's owner decides its own mounting; Collaboration owns the approval actions, their risk and the gate; Permission owns the policy lookup; the App Server owns the attachment record; Scheduler keeps its list, stop and cancel operations on its own faces |
 | ADR 002 D1 | Parts stay in their scopes |
 | ADR 002 D2 | No wiring module or central exclusion table |
 | ADR 002 D3 | Core parts do not depend on the changed plugins; a missing part affects only its feature |
@@ -501,7 +571,7 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | --- | --- |
 | Blocked by | Goal's document defines `GoalSession` for every Session and is silent on roles |
 | Existing mechanisms considered | Keeping `GoalSession` and refusing in the handler: the declaration and namespace remain for no caller |
-| Generic capability | None: Goal's document gains "`GoalSession` mounts only in leader Sessions; a member has no `goal_update` or `session.goal.*`; `GoalBranch` mounts on every branch", and states what a goal set before the change does (§3.2) |
+| Generic capability | None: Goal's document gains "`GoalSession` mounts only in leader Sessions; a member has no `goal_update` or `session.goal.*`; `GoalBranch` and the new `GoalGuide` part, which registers the `dim-goal` entry, mount everywhere", and states that a goal set on a member before the change restores paused and cannot be resumed (§3.2) |
 | Effect on sequence, batch, interrupt, reload | None beyond §3.2 |
 | Owner and issue | Goal; #2389 |
 
@@ -509,9 +579,9 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 
 | Item | Content |
 | --- | --- |
-| Blocked by | Collaboration: an omitted `profile.tools` declares the full set. Subagent tool approval §3.1: `approvalTools` means both decision tools are mounted; §5: the two decision tools, and "role controls declarations; `interactive` does not alter assembly"; §6: the causes of "leader cannot decide" |
+| Blocked by | Collaboration: an omitted `profile.tools` declares the full set. Subagent tool approval §3.1: `approvalTools` means both decision tools are mounted; §4: the guide tells the leader to choose one of the decision tools, and "`interactive` never selects assembly or the prompt prefix"; §5: the two decision tools, and "role controls declarations; `interactive` does not alter assembly"; §6: the causes of "leader cannot decide", and a pending request with no attached client waits. The `dim-agent-approval` entry text names the two tools |
 | Existing mechanisms considered | None; these are Collaboration's own contracts |
-| Generic capability | None. The full set reads "the full set a member Session offers"; §3.1's `approvalTools` reads "`agent` is mounted and offers the approval actions"; §5 replaces the two tools with the `agent` actions of §4, offered to interactive leaders; §6 adds the protocol-version cause of §4.3 |
+| Generic capability | None. The full set reads "the full set a member Session offers". §3.1's `approvalTools` reads "`agent` is mounted and offers the approval actions". §4 and the entry text name the `agent` actions, and §4 and §5 state that the actions and the entry are offered only to interactive leaders. §5 replaces the two tools with the `agent` actions of §4. §6 adds the attachment-capability cause of §4.3 and the denial of an ask that arrives with no attachment |
 | Effect on sequence, batch, interrupt, reload | None |
 | Owner and issue | Collaboration; #2389 |
 
@@ -519,9 +589,9 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 
 | Item | Content |
 | --- | --- |
-| Blocked by | Scheduler §5 and §1.3: `schedule`, `wakeup` and `loop` stay declared in launched Sessions and refuse. EventHub: `EventHubSession` registers the tool and the generic entry together. Questions §3.3: `ask_user` stays declared and refuses |
+| Blocked by | Scheduler §5 and §1.3: `schedule`, `wakeup` and `loop` stay declared in launched Sessions and refuse. Scheduler §5.2: the `dim-scheduler` entry text. Scheduler §12.6: the `session.loop.*` methods refuse non-interactive and member Sessions, which the code does not do. EventHub: `EventHubSession` registers the tool and the generic entry together. Questions §3.3: `ask_user` stays declared and refuses |
 | Existing mechanisms considered | None; these are the plugins' own contracts |
-| Generic capability | None. Each document states its mount condition from §3; Scheduler and EventHub add their guide parts, and Scheduler states which `session.wakeup.*` and `session.loop.*` methods every Session keeps |
+| Generic capability | None. Each document states its mount condition from §3. Scheduler moves its tools to `SchedulerTools`, keeps the entry and both namespaces in `SchedulerSession`, gives `session.wakeup.create` and `session.loop.start` the `scheduler_unavailable` error outside interactive leaders, corrects §12.6, and adds the entry sentence for a Session without the `loop` tool (§3.1). EventHub adds `EventHubGuide` |
 | Effect on sequence, batch, interrupt, reload | None |
 | Owner and issue | Scheduler, EventHub, Questions; #2389 |
 
@@ -535,31 +605,33 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | Effect on sequence, batch, interrupt, reload | None: admission reads the call once, as today |
 | Owner and issue | Permission; #2389 |
 
-**R6. App Server: protocol versions of a Session's attached connections.**
+**R6. App Server: a capability a client declares when it attaches.**
 
 | Item | Content |
 | --- | --- |
-| Blocked by | The daemon learns no client feature (`hello` has `protocolVersion`, `clientKind`, `clientName`; [protocol.rs](../../crates/dim-app-server/src/protocol.rs)), and the per-Session presence read exposes only channel and label |
-| Existing mechanisms considered | A client feature list in `hello`: a protocol change of its own, and a client can claim a feature it renders wrongly. The protocol version is already negotiated per connection |
-| Generic capability | A Session-scoped read of the protocol versions of its attached connections, and a Session notice when a connection attaches carrying its version |
-| Effect on sequence, batch, interrupt, reload | None: a read of connection state outside the Timeline |
+| Blocked by | The daemon learns no client feature: `hello` has `protocolVersion`, `clientKind` and `clientName` ([protocol.rs](../../crates/dim-app-server/src/protocol.rs)), `features` flows from daemon to client, and the per-Session presence read exposes only channel and label |
+| Existing mechanisms considered | Raising `PROTOCOL_VERSION`: the Web handshake, native upload and Web asset check admit only the exact current version ([transport.rs](../../crates/dim-app-server/src/transport.rs), [web_entry.rs](../../crates/dim-app-server/src/web_entry.rs)), so v4 Web clients and uploads would be refused in every Session. A client feature list in `hello`: a handshake change for every client, when only attachments to a leader matter |
+| Generic capability | `session.attach` accepts an optional `memberApproval: true`, advertised as `session.attach.memberApproval` in `hello.features` (the `session.attach.expectedConfig` pattern). The App Server records it per attachment, exposes per Session whether there is at least one attachment and every attachment declared it, and sends a Session notice when an attach or detach changes that answer. The protocol version is unchanged |
+| Effect on sequence, batch, interrupt, reload | None: connection state outside the Timeline. Collaboration reads the answer when it forwards an ask and on each notice |
 | Owner and issue | App Server (Rpc, connections); #2389 |
 
 ## Appendix A. Rust binding
 
 A plugin keeps registering its tool part with `PartRegistry::register` (or `Feature::when`) and
-returns `Ok(None)` for a Session it does not serve; the guide part is registered unconditionally:
+returns `Ok(None)` for a Session it does not serve. The part that holds the guide entry and the
+method namespaces is registered unconditionally and reads the same fields to choose the entry
+text and to refuse the create methods:
 
 ```rust
-parts.register(ctx, PartScope::Session, "SchedulerGuide", move |mount| {
-    Ok(Some(Box::new(SchedulerGuide::new(mount.names)?)))
-})?;
 parts.register(ctx, PartScope::Session, "SchedulerSession", move |mount| {
+    Ok(Some(Box::new(SchedulerSession::new(mount.names)?)))
+})?;
+parts.register(ctx, PartScope::Session, "SchedulerTools", move |mount| {
     let config = mount.session;
     if !config.interactive || config.collaboration_role == CollaborationRole::Member {
         return Ok(None);
     }
-    Ok(Some(Box::new(SchedulerSession::new(mount.names, description.clone())?)))
+    Ok(Some(Box::new(SchedulerTools::new(mount.names, description.clone())?)))
 })?;
 ```
 
