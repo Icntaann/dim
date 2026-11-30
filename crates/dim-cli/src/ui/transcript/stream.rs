@@ -1569,7 +1569,7 @@ mod tests {
                 base = floor;
             }
         }
-        buffer.push_str(&text[end..].to_owned());
+        buffer.push_str(&text[end..]);
         let full_plan = full.plan(1, &[block("s", &text)], &[], 30, &render_marked);
         let rolling_plan = rolling.plan(
             1,
