@@ -22094,6 +22094,16 @@ mod tests {
         /// bytes each stage of the pipeline consumed over the measured
         /// frames.
         fn measure(paras: usize, append: bool) -> Cost {
+            measure_with_fence(paras, 0, append)
+        }
+
+        /// `measure` with `fence_prefix` complete fence body lines streamed
+        /// and committed before the warmup ends. The drain batches an open
+        /// fence produces copy the fence's whole window when the planner
+        /// carries batch sources, so only with body already inside the fence
+        /// does the copy's growth with what the stream already committed
+        /// become measurable.
+        fn measure_with_fence(paras: usize, fence_prefix: usize, append: bool) -> Cost {
             let mut drawn = Drawn::new((60, 24), Some(0), true);
             drawn.app.thinking_detail = Detail::Expanded;
             let mut text = String::new();
@@ -22105,7 +22115,24 @@ mod tests {
             for end in [text.len() / 2, text.len()] {
                 show(&mut drawn, vec![thinking_row(&text[..end], true)]);
             }
-            drawn.draw();
+            // Stream the fence prefix in one line per frame, then stop: the
+            // drain batches of those frames belong to the warmup and their
+            // cost is reset below. The warm frames keep draining rows into
+            // scrollback past the last input, so the warmup ends only when
+            // the transcript stops changing.
+            for n in 0..fence_prefix {
+                text.push_str(&format!("fn committed_{n:03}() {{ initial({n:03}); }}\n"));
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+            }
+            let mut before = String::new();
+            for _ in 0..60 {
+                drawn.draw();
+                let now = drawn.transcript();
+                if now == before {
+                    break;
+                }
+                before = now;
+            }
             take_scanned_bytes();
             take_sanitized_bytes();
             take_batch_source_bytes();
@@ -22149,6 +22176,28 @@ mod tests {
                     "{name}: an unchanged frame must scan, sanitize and hash nothing: {short:?}"
                 );
             }
+        }
+
+        // The same appends into a fence whose body is already long: nothing
+        // may re-walk the committed fence body either. The drain batches of
+        // a planner that copied the fence's window into every batch would
+        // cost the whole fence per line — the batch source column catches it
+        // only because the fence prefix exists before the measured frames.
+        for (stage, a, b) in {
+            let short = measure_with_fence(2, 4, true);
+            let long = measure_with_fence(2, 200, true);
+            [
+                ("scan", short.scan, long.scan),
+                ("sanitize", short.sanitize, long.sanitize),
+                ("hash", short.hash, long.hash),
+                ("batch source", short.source, long.source),
+                ("assembly", short.assembly, long.assembly),
+            ]
+        } {
+            assert_eq!(
+                a, b,
+                "fenced: {stage} cost must not grow with the committed fence body: short={a} long={b}"
+            );
         }
     }
 
