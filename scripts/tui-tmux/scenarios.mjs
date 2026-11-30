@@ -751,7 +751,7 @@ const scenarios = [
         assert(!unwrapped.includes('`guard`'), `${cols}x${rows} drops the inline code markup`);
       }
 
-      await terminal.waitFor(answer, {timeout: 30_000, describe: 'the answer after the reasoning'});
+      await terminal.waitFor(answer, {describe: 'the answer after the reasoning'});
       const settled = terminal.screen({history: true});
       for (const step of steps) {
         const plain = step.replaceAll('**', '').replaceAll('`', '');
