@@ -3065,10 +3065,10 @@ async fn a_call_a_before_hook_removed_is_refused() {
     let events = chain_events(&session, "main", ..).await.unwrap();
     let mut declared: Vec<String> = Vec::new();
     for event in &events {
-        if let EventKind::ModelCall(call) = &event.kind {
-            if let Some(tools) = call.request.tools.as_ref() {
-                declared.extend(tools.iter().map(|tool| tool.name.clone()));
-            }
+        if let EventKind::ModelCall(call) = &event.kind
+            && let Some(tools) = call.request.tools.as_ref()
+        {
+            declared.extend(tools.iter().map(|tool| tool.name.clone()));
         }
     }
     assert!(

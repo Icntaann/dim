@@ -15,6 +15,14 @@ export type BranchSource =
 export type ApprovalCallData = {
   name: string
   input: import('./plugin.js').BridgeJsonObject
+  /**
+   * The former opaque internal spelling of one minted MCP tool, recomputed
+   * from the contribution's identity: permission rules written against it
+   * govern the same tool under its current name. Absent for every other
+   * call; `None` serializes to nothing, so stored events and older
+   * requests parse unchanged.
+   */
+  legacy_name?: string | null
 }
 
 export type ApprovalRequestData = {
