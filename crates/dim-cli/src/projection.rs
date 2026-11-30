@@ -3926,15 +3926,17 @@ mod tests {
     /// A native thought between two text blocks cuts them: the block after
     /// the thought is a block of its own, scans its own beginning, and
     /// groups the tag it opens with. The block's rows carry the durable ids
-    /// of the events that opened them, and the paged projection of the same
-    /// events — cut right through the thought — lands on the same rows.
+    /// of the events that opened them, a continuation without an id lands on
+    /// the row its block opened, and the paged projection of the same events
+    /// — cut right through the thought — lands on the same rows.
     #[test]
     fn a_thought_between_text_blocks_starts_a_block_that_scans_anew() {
         let events = [
             step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
             thinking_step(3, "th-1", "r1", "a thought"),
-            step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer2"),
-            output_end(5),
+            step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer"),
+            step(5, "text", "2 continues"),
+            output_end(6),
         ];
         let mut live = Projection::default();
         apply(&mut live, &events);
@@ -3968,7 +3970,7 @@ mod tests {
                 ),
                 (
                     RowKind::AssistantMessage,
-                    "answer2".to_owned(),
+                    "answer2 continues".to_owned(),
                     "assistant-text-2".to_owned()
                 ),
             ],
@@ -6321,8 +6323,9 @@ mod tests {
                     step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer1"),
                     thinking_step(3, "th-1", "r1", "w0"),
                     step_with_id(4, "text-2", "text", "<thinking>y</thin"),
-                    step_with_id(5, "text-2", "text", "king>answer2"),
-                    output_end(6),
+                    step_with_id(5, "text-2", "text", "king>answer"),
+                    step(6, "text", "2 continues"),
+                    output_end(7),
                 ],
             ),
             (
