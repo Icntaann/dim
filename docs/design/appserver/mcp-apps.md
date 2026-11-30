@@ -33,7 +33,9 @@ credentials and OAuth state.
 
 Two words are used precisely below. An entry's **discovered** tools are the ones its server declares in
 `tools/list`; they are what a view's call is looked up in. The **published** tools are the subset the
-Session offers the model, under the namespaced name `mcp_<label>_<hash>` a `tool/call` fact carries.
+Session offers the model, under the namespaced name `mcp_<server>_<tool>_h<12 lowercase hex>` a
+`tool/call` fact carries; a mount read also accepts the former opaque spelling of the same tool, which
+is purely derived from the same identity.
 
 It does not own:
 
@@ -114,7 +116,7 @@ identities ([design rules §4 rule 8](../../architecture/rust-agent/principles.m
 
 ### D4. The mount read starts from the tool name the client already has
 
-A `tool/call` fact carries the published tool name (`mcp_<label>_<hash>`), not the entry and not the
+A `tool/call` fact carries the published tool name (`mcp_<server>_<tool>_h<12 lowercase hex>`), not the entry and not the
 server's own tool name. So the mount read takes the published name, and its reply names the entry and
 the server's tool, which the view's later calls need. It returns the document and everything the host
 must apply to render it: the MIME type, the content, and `_meta.ui` (CSP domains, sandbox

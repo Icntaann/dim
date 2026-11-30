@@ -55,7 +55,7 @@ id to avoid collisions: the published name is
 the original tool name, so a temporary binding uses the server's display name in
 its readable parts, never the binding uuid, and two bindings of one server never
 collide. Long names truncate, keeping at least 24 characters of the original
-tool name readable. Permission rules and hook matchers written against the
+tool name readable; an original within that share stays whole. Permission rules and hook matchers written against the
 former opaque minting still govern the same tool, whose old spelling is purely
 derived from the same identity
 ([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源),
