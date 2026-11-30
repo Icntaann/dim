@@ -57,6 +57,19 @@ pub struct Plan {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Hash(u64);
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes passed to `Hash::of` in the current thread: the measure the
+    /// per-frame work tests count. Incremental extension hashing (`advance`,
+    /// `commit_to`) never re-reads the prefix, so it does not count here.
+    static HASH_INPUT_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_hashed_bytes() -> usize {
+    HASH_INPUT_BYTES.with(|cell| cell.replace(0))
+}
+
 impl Default for Hash {
     fn default() -> Self {
         Self::new()
@@ -79,6 +92,8 @@ impl Hash {
     }
 
     fn of(bytes: &[u8]) -> Self {
+        #[cfg(test)]
+        HASH_INPUT_BYTES.with(|cell| cell.set(cell.get() + bytes.len()));
         Self::new().bytes(bytes)
     }
 }
@@ -269,6 +284,14 @@ impl StreamPlanner {
 
     /// `settled` holds the settled assistant blocks that have not been
     /// written to scrollback yet; a parked stream pairs only with one of them.
+    ///
+    /// The text of a live block must only ever grow by appending: bytes the
+    /// planner already consumed are not re-read, so a rewrite in place would
+    /// go unnoticed. When the source rewrote rows already shown — a history
+    /// page prepending older text, a new projection — the caller passes a new
+    /// `revision` instead, which starts every stream over and re-validates.
+    /// Re-identified rows, unparked streams and settled twins still validate
+    /// their consumed prefix themselves.
     pub fn plan(
         &mut self,
         revision: u64,
@@ -330,15 +353,30 @@ impl StreamPlanner {
         }
 
         for block in live {
-            let existing = self.take_active(block.id).or_else(|| self.unpark(block));
+            let existing = self.take_active(block.id);
             let mut stream = match existing {
-                Some(stream) if stream.consistent_with(block.text) => stream,
+                // A stream still active under its own id is the caller's
+                // append-only stream: only a shrink of the input below what
+                // was already consumed can break it. Re-validating the whole
+                // consumed prefix here cost O(input) per frame — O(input²)
+                // over a stream — while the projection the planner serves
+                // only ever extends a live row's text; a rewrite of already
+                // consumed rows comes with a revision bump instead (the
+                // contract on `plan`). Streams that were parked or arrive
+                // under a new id still validate their prefix byte by byte.
+                Some(stream) if block.text.len() >= stream.consumed => stream,
                 other => {
                     drop(other);
-                    self.parked.clear();
-                    ActiveStream {
-                        id: block.id.to_owned(),
-                        ..ActiveStream::default()
+                    let unparked = self.unpark(block);
+                    match unparked {
+                        Some(stream) => stream,
+                        None => {
+                            self.parked.clear();
+                            ActiveStream {
+                                id: block.id.to_owned(),
+                                ..ActiveStream::default()
+                            }
+                        }
                     }
                 }
             };
@@ -494,7 +532,7 @@ fn plan_blocks(
             scanned = tail;
         }
     }
-    if end > stream.committed_len {
+    let batch = if end > stream.committed_len {
         commit_block(stream, text, end, width, finalize, render)
     } else if stream.fence.is_some() {
         // A machine is alive until its closing line passes through it,
@@ -506,7 +544,24 @@ fn plan_blocks(
     } else {
         refresh_window(stream, text, width, render);
         Batch::default()
+    };
+    // The machine's commit stops at the closing fence line; a live stream
+    // picks the blocks behind it up in the frames that follow. A finalizing
+    // stream has no next frame: its one batch must carry every block the
+    // text closes, or the rows behind the closer never reach scrollback.
+    if finalize && stream.committed_len < text.len() {
+        let mut batch = batch;
+        while stream.committed_len < text.len() {
+            let next = commit_block(stream, text, text.len(), width, true, render);
+            if next.lines.is_empty() && next.source.is_none() {
+                break;
+            }
+            batch.lines.extend(next.lines);
+            batch.source = next.source.or(batch.source);
+        }
+        return batch;
     }
+    batch
 }
 
 /// The rows of the tail the live region draws, laid out once per change:
@@ -1058,6 +1113,126 @@ mod tests {
                 .filter(|l| l.trim().ends_with(phrase))
                 .count();
             assert_eq!(count, 2, "{phrase:?} once per answer: {written:#?}");
+        }
+    }
+
+    /// Rows that were already committed must publish nothing when the
+    /// source rewrites them in place: a shortened text and an in-place
+    /// replacement both restart the stream instead of being swallowed by the
+    /// watermark.
+    #[test]
+    fn rewritten_input_republishes_nothing_committed() {
+        fn frame(p: &mut StreamPlanner, written: &mut Vec<String>, text: &str) {
+            let out = plan(p, &[block("s", text)], &[]);
+            for batch in out.active.iter().chain(
+                [out.finalized.get("s").cloned().unwrap_or_default()]
+                    .iter()
+                    .filter(|batch| !batch.lines.is_empty()),
+            ) {
+                written.extend(batch.lines.iter().cloned());
+            }
+        }
+
+        let mut p = StreamPlanner::new();
+        let mut written: Vec<String> = Vec::new();
+        frame(&mut p, &mut written, "One.\n\nTwo.");
+        frame(&mut p, &mut written, "One.\n\nTwo.\n\nThree.");
+        assert!(written.iter().any(|l| l.contains("One.")), "{written:?}");
+        let committed = written.len();
+        for text in ["One.\n\nT", "DIFFERENT.\n\nDIFFERENT-TWO."] {
+            frame(&mut p, &mut written, text);
+            for line in &written[committed..] {
+                assert!(
+                    !line.contains("Two."),
+                    "{text:?} republished a committed row {line:?}: {written:?}"
+                );
+            }
+        }
+    }
+
+    /// The watermark follows a re-identification only while the row still
+    /// carries the same bytes. After a rewrite, the stream starts over.
+    #[test]
+    fn a_reidentification_with_rewritten_text_starts_over() {
+        let mut p = StreamPlanner::new();
+        plan(&mut p, &[block("old", "Done.\n\nMore")], &[]);
+        let out = plan(&mut p, &[block("new", "DIFFERENT.\n\nMore")], &[]);
+        assert!(
+            text_of(&out.active).iter().any(|l| l.contains("DIFFERENT.")),
+            "the rewritten text must start over: {:?}",
+            out.active
+        );
+    }
+
+    /// Per-frame validation and rendering work stays with the new input, not
+    /// with what the stream already committed. Two streams of equal shape,
+    /// one behind a short committed prefix and one behind a long one, must
+    /// cost the same bytes — so the cost is independent of the committed
+    /// length.
+    #[test]
+    fn frame_cost_is_independent_of_the_committed_prefix() {
+        use crate::ui::render::markdown::{MarkdownRenderer, OpenFenceRows};
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+
+        /// Runs `frames` frames against one planner and returns the (hashed,
+        /// rendered) bytes over the measured frames. `append` grows the text
+        /// by one character per frame; with `newline` the frames end the
+        /// tail line once, pushing one fresh fence line through the machine.
+        fn measure(prefix: &str, tail: &str, append: bool) -> (usize, usize) {
+            let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+            let fence_renderer = MarkdownRenderer::new(&theme);
+            let renderer = MarkdownRenderer::new(&theme);
+            let factory = Box::new(move |opener: &str, width: usize| {
+                OpenFenceRows::new(&fence_renderer, opener, width).map(|machine| {
+                    Box::new(machine) as Box<dyn crate::ui::render::markdown::FenceMachine>
+                })
+            }) as Box<crate::ui::render::markdown::FenceFactory>;
+            let rendered_bytes = std::cell::Cell::new(0usize);
+            let render = |source: &str, width: usize| {
+                rendered_bytes.set(rendered_bytes.get() + source.len());
+                renderer.render(source, width, 0)
+            };
+            let mut p = StreamPlanner::with_fence_factory(factory);
+            let mut text = format!("{prefix}{tail}");
+            // Reach the steady state: the prefix is committed and the tail
+            // window is open, before the measure starts.
+            p.plan(1, &[block("s", &text)], &[], W, &render);
+            p.plan(1, &[block("s", &text)], &[], W, &render);
+            rendered_bytes.set(0);
+            take_hashed_bytes();
+            for _ in 0..20 {
+                if append {
+                    text.push('x');
+                }
+                p.plan(1, &[block("s", &text)], &[], W, &render);
+            }
+            (take_hashed_bytes(), rendered_bytes.get())
+        }
+
+        let prose_prefix = |paras: usize| -> String {
+            (1..=paras)
+                .map(|n| format!("committed paragraph {n}."))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+                + "\n\n"
+        };
+        // The committed prefix is prose that closes ahead of the tail. The
+        // fence tail never closes, so its lines stay in the pending window:
+        // the measure compares the cost of the committed prose behind it,
+        // not of the window itself.
+        let fence_tail = "```rust\nfn one() {}\nfn live()";
+        for (name, tail, append) in [
+            ("prose unchanged", "tail line", false),
+            ("prose appended", "tail line", true),
+            ("open fence unchanged", fence_tail, false),
+            ("open fence appended", fence_tail, true),
+        ] {
+            let short = measure(&prose_prefix(2), tail, append);
+            let long = measure(&prose_prefix(120), tail, append);
+            assert_eq!(
+                short, long,
+                "{name}: the cost must not grow with the committed prefix: short={short:?} long={long:?}"
+            );
         }
     }
 
