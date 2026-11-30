@@ -48,7 +48,8 @@ use crate::ui::providers_panel::ProvidersPanel;
 use crate::ui::queue_panel::QueuePanel;
 use crate::ui::render::fullscreen::Document;
 use crate::ui::render::fullscreen::MouseOutcome;
-use crate::ui::render::markdown::MarkdownRenderer;
+use crate::ui::render::markdown::FenceMachine;
+use crate::ui::render::markdown::{MarkdownRenderer, OpenFenceRows};
 use crate::ui::render::panel::{clip, wrap, wrap_words};
 use crate::ui::render::{Frame, FullScreen, Overlay, Screen};
 use crate::ui::report_panel;
@@ -1239,11 +1240,85 @@ impl ModelLabel {
 /// How far one thought block went into scrollback: the Markdown rows the
 /// stream planner already wrote (plus the one blank before the first batch),
 /// the source text they came from, and where the block sits in history.
+// A placeholder planner until `thought_frames` replaces it with the
+// renderer-wired one.
 #[derive(Default)]
 struct ThoughtStream {
     planner: StreamPlanner,
     written: usize,
     block: Option<usize>,
+}
+
+/// The fence machine factory of a thought planner: rows are the thinking
+/// rows the batch path commits (the `▎` bar in front), so committed and live
+/// rows share one shape.
+fn thought_fence_factory(
+    markdown: MarkdownRenderer,
+    palette: crate::ui::theme::Palette,
+) -> Box<crate::ui::render::markdown::FenceFactory> {
+    Box::new(move |opener: &str, width: usize| {
+        let content = width
+            .saturating_sub(crate::ui::text::gutter_width(width))
+            .max(1);
+        let machine = OpenFenceRows::new(&markdown, opener, content)?;
+        Some(Box::new(ThoughtRows {
+            inner: machine,
+            width,
+            palette: palette.clone(),
+        }) as Box<dyn FenceMachine>)
+    })
+}
+
+/// A fence machine whose rows carry the thinking gutter bar, wrapping the
+/// plain machine the way the batch render closure does.
+struct ThoughtRows {
+    inner: OpenFenceRows,
+    width: usize,
+    palette: crate::ui::theme::Palette,
+}
+
+impl FenceMachine for ThoughtRows {
+    fn feed_line(&mut self, line: &str) {
+        self.inner.feed_line(line);
+    }
+
+    fn feed_line_dropping_rows(&mut self, line: &str) {
+        self.inner.feed_line_dropping_rows(line);
+    }
+
+    fn drain_committed(&mut self) -> (Vec<String>, usize) {
+        let (rows, lines) = self.inner.drain_committed();
+        (
+            rows.iter()
+                .map(|row| {
+                    crate::ui::transcript::blocks::thinking_markdown_row(
+                        row,
+                        self.width,
+                        &self.palette,
+                    )
+                })
+                .collect(),
+            lines,
+        )
+    }
+
+    fn tail(&mut self, partial: &str) -> Vec<String> {
+        let rows = self.inner.tail(partial);
+        rows.iter()
+            .map(|row| {
+                crate::ui::transcript::blocks::thinking_markdown_row(row, self.width, &self.palette)
+            })
+            .collect()
+    }
+
+    fn finish(&mut self, remainder: &str) -> Vec<String> {
+        let rows = self.inner.finish(remainder);
+        rows.iter()
+            .map(|row| {
+                crate::ui::transcript::blocks::thinking_markdown_row(row, self.width, &self.palette)
+            })
+            .collect()
+    }
 }
 
 struct ThoughtFrame {
@@ -1304,6 +1379,15 @@ impl PendingSwitches {
     fn clear(&mut self) {
         *self = Self::default();
     }
+}
+
+/// The fence machine factory of the answer planner: the machine shares the
+/// renderer's syntect, so feeding one line costs one line of highlighting.
+fn fence_factory(markdown: MarkdownRenderer) -> Box<crate::ui::render::markdown::FenceFactory> {
+    Box::new(move |opener: &str, width: usize| {
+        OpenFenceRows::new(&markdown, opener, width)
+            .map(|machine| Box::new(machine) as Box<dyn FenceMachine>)
+    })
 }
 
 struct App {
@@ -1885,7 +1969,7 @@ impl App {
             failure_resumable: true,
             exit_code: None,
             failure_committed: false,
-            planner: StreamPlanner::new(),
+            planner: StreamPlanner::with_fence_factory(fence_factory(markdown.clone())),
             thoughts: HashMap::new(),
             excerpts: HashMap::new(),
             commits: CommitState::default(),
@@ -2016,6 +2100,7 @@ impl App {
         context.active = id.to_owned();
         self.markdown = MarkdownRenderer::new(&theme);
         self.palette = theme.palette;
+        self.planner = StreamPlanner::with_fence_factory(fence_factory(self.markdown.clone()));
         self.reflow_requested = true;
     }
 
@@ -7651,8 +7736,8 @@ impl App {
         let expanded = self.thinking_detail == Detail::Expanded;
         let markdown = &self.markdown;
         let p = &self.palette;
-        let content = width.saturating_sub(gutter_width(width)).max(1);
-        let render = |source: &str, content: usize| {
+        let render = |source: &str, width: usize| {
+            let content = width.saturating_sub(gutter_width(width)).max(1);
             markdown
                 .render(source, content, 0)
                 .into_iter()
@@ -7686,7 +7771,17 @@ impl App {
                 // and the rewrite that follows the collapse replaces them.
                 // The entry retires with this frame; re-expanding re-renders
                 // the full text from the history block instead.
-                let stream = self.thoughts.entry(row.row_id.clone()).or_default();
+                let stream =
+                    self.thoughts
+                        .entry(row.row_id.clone())
+                        .or_insert_with(|| ThoughtStream {
+                            planner: StreamPlanner::with_fence_factory(thought_fence_factory(
+                                markdown.clone(),
+                                p.clone(),
+                            )),
+                            written: 0,
+                            block: None,
+                        });
                 let source = Block::Thinking {
                     source_id: row.row_id.clone(),
                     text: text.clone(),
@@ -7719,7 +7814,17 @@ impl App {
                 );
                 continue;
             }
-            let stream = self.thoughts.entry(row.row_id.clone()).or_default();
+            let stream = self
+                .thoughts
+                .entry(row.row_id.clone())
+                .or_insert_with(|| ThoughtStream {
+                    planner: StreamPlanner::with_fence_factory(thought_fence_factory(
+                        markdown.clone(),
+                        p.clone(),
+                    )),
+                    written: 0,
+                    block: None,
+                });
             let block = TextBlock {
                 id: row.row_id.as_str(),
                 text: text.as_str(),
@@ -7727,22 +7832,23 @@ impl App {
             let plan = if row.streaming {
                 stream
                     .planner
-                    .plan(SESSION_REVISION, &[block], &[], content, &render)
+                    .plan(SESSION_REVISION, &[block], &[], width, &render)
             } else {
                 stream
                     .planner
-                    .plan(SESSION_REVISION, &[], &[block], content, &render)
+                    .plan(SESSION_REVISION, &[], &[block], width, &render)
             };
             let pending = stream.planner.pending(&row.row_id);
-            let (pending_text, pending_written, pending_fence) = match pending {
+            let (stable_len, pending_text, pending_written, tail_cache) = match pending {
                 Some(pending) => (
+                    pending.stable_len,
                     pending.text.to_owned(),
                     pending.written,
-                    pending.open_fence.is_some(),
+                    pending.tail_rows.map(|rows| rows.to_vec()),
                 ),
                 // No active stream: the row settled and the planner gave the
                 // whole text to the settlement batch, so nothing is pending.
-                None => (String::new(), 0, false),
+                None => (text.len(), String::new(), 0, None),
             };
             let mut batches: Vec<&crate::ui::transcript::stream::Batch> =
                 plan.active.iter().collect();
@@ -7794,15 +7900,7 @@ impl App {
             // in scrollback: the closed blocks, plus the finished lines of a
             // fence still open. A settled row carries its whole text. The
             // rest re-renders live, so the rewrite never repeats a row.
-            let committed = {
-                let base = text.len().saturating_sub(pending_text.len());
-                let stable = if pending_fence {
-                    text.rfind('\n').map_or(base, |at| (at + 1).max(base))
-                } else {
-                    base
-                };
-                text[..stable.min(text.len())].to_owned()
-            };
+            let committed = text[..stable_len.min(text.len())].to_owned();
             let source = Block::Thinking {
                 source_id: row.row_id.clone(),
                 text: committed,
@@ -7818,11 +7916,14 @@ impl App {
                 if written == 0 {
                     tail_rows.extend(thinking_open_rows(width, p));
                 }
-                tail_rows.extend(
-                    thinking_tail_rows(&pending_text, width, p, markdown)
-                        .into_iter()
-                        .skip(pending_written),
-                );
+                match tail_cache {
+                    Some(rows) => tail_rows.extend(rows),
+                    None => tail_rows.extend(
+                        thinking_tail_rows(&pending_text, width, p, markdown)
+                            .into_iter()
+                            .skip(pending_written),
+                    ),
+                }
                 tail_rows
             };
             frames.insert(
@@ -8141,15 +8242,23 @@ impl App {
                             ),
                         ]
                     }
-                    Some(pending) if !pending.text.trim().is_empty() => {
+                    Some(pending) => {
                         let written = pending.written;
-                        let rows = render_open(pending.text, pending.open_fence, &|text| {
-                            render(text, width)
-                        });
-                        if written > 0 {
-                            tail.extend(
-                                rows.into_iter().skip(written).map(|r| format!("{pad}{r}")),
-                            );
+                        let rows = match pending.tail_rows {
+                            // The planner laid the tail out once for this
+                            // frame already, the written rows skipped; a
+                            // machine-served fence's rows exist only there.
+                            Some(rows) => rows.to_vec(),
+                            None if !pending.text.trim().is_empty() => {
+                                let rows = render_open(pending.text, pending.open_fence, &|text| {
+                                    render(text, width)
+                                });
+                                rows.into_iter().skip(written).collect()
+                            }
+                            _ => Vec::new(),
+                        };
+                        if pending.written > 0 || !rows.is_empty() {
+                            tail.extend(rows.into_iter().map(|r| format!("{pad}{r}")));
                             continue;
                         }
                         rows
@@ -19061,6 +19170,524 @@ mod tests {
             2,
             "{transcript}"
         );
+    }
+
+    /// A thinking row streaming `text`: the shape the projection gives.
+    fn thinking_row(text: &str, streaming: bool) -> std::sync::Arc<ViewRow> {
+        let mut thought = (*message(false)).clone();
+        thought.row_id = "thought".into();
+        thought.kind = RowKind::Thinking;
+        thought.streaming = streaming;
+        thought.text = text.into();
+        std::sync::Arc::new(thought)
+    }
+
+    #[test]
+    fn an_open_fence_streams_without_feeding_committed_lines_to_the_renderer() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        // Growth steps: the fence opens and then one body line completes per
+        // frame, none of them ever forming part of a re-rendered source.
+        let opener = "```rust\n";
+        let body: Vec<String> = (0..12)
+            .map(|n| format!("fn step{n}() {{ step{n}(); }}\n"))
+            .collect();
+        let mut text = opener.to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        for line in &body {
+            text.push_str(line);
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+        }
+        // Mid-stream: no render may contain any completed body line — the
+        // machine commits them line by line and the tail is only the
+        // unfinished remainder.
+        let rendered = drawn.app.markdown.rendered.borrow();
+        let first_done = body[0].trim_end().to_owned();
+        for source in rendered.iter() {
+            assert!(
+                !source.contains(&first_done),
+                "a completed line re-entered the renderer: {source:?}"
+            );
+        }
+        assert!(
+            rendered
+                .iter()
+                .all(|source| !source.contains("step10") || !source.contains("step5")),
+            "no render spans several completed lines: {rendered:?}"
+        );
+        drop(rendered);
+
+        // The fence closes; the transcript shows every line exactly once.
+        text.push_str("```\n");
+        text.push_str("After the fence.\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for n in 0..12 {
+            let needle = format!("step{n}() {{");
+            assert_eq!(
+                transcript.matches(&needle).count(),
+                1,
+                "step{n} appears {} times: {transcript}",
+                transcript.matches(&needle).count()
+            );
+        }
+    }
+
+    #[test]
+    fn settling_inside_a_fence_commits_every_row_exactly_once() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\nfn alpha() {}\nfn beta() {}\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("fn gamma() {}\nfn delta");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // Settlement lands mid-line inside the open fence.
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["fn alpha()", "fn beta()", "fn gamma()", "fn delta"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+    }
+
+    #[test]
+    fn a_rewrapping_open_fence_neither_repeats_nor_reorders_rows() {
+        let mut drawn = Drawn::new((40, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\n".to_owned();
+        for n in 0..8 {
+            text.push_str(&format!("let item_{n} = compute(item_{n});\n"));
+        }
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("let item_8 = compute(");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("item_8);\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // Resize narrower and back while the fence is still open.
+        for size in [(30u16, 24u16), (70, 24)] {
+            drawn.size = size;
+            drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+            drawn.screen = Screen::new(size, true);
+            drawn.app.reflow_requested = true;
+            let _ = drawn.app.take_reflow_request();
+            let rows = drawn.app.reflow_history(size.0 as usize);
+            let frame = drawn.app.frame(drawn.size);
+            let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+            let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+            bytes.extend(drawn.screen.render(&frame, drawn.size));
+            drawn.emu.feed(&bytes);
+            drawn.draw();
+        }
+        text.push_str("```\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        let mut last = 0;
+        for n in 0..=8 {
+            let needle = format!("let item_{n} =");
+            let count = transcript.matches(&needle).count();
+            assert_eq!(count, 1, "item_{n} appears {count} times: {transcript}");
+            let at = transcript.find(&needle).unwrap();
+            assert!(at >= last, "item_{n} out of order: {transcript}");
+            last = at;
+        }
+    }
+
+    #[test]
+    fn an_opening_diagram_fence_never_hides_the_lines_before_it() {
+        use crate::ui::render::panel::strip_escapes;
+
+        // Text streams, then an unfinished mermaid fence begins: the rows
+        // ahead of it stay visible exactly once, the diagram segment is the
+        // placeholder, and the unfinished diagram itself never shows.
+        let mut text = "Read callers.\nKeep locks.".to_owned();
+        text.push_str("\n```mermaid\nflowchart LR\nA --> B");
+        for fullscreen in [true, false] {
+            let mut drawn = attached();
+            drawn.size = (100, 40);
+            drawn.app.set_fullscreen(fullscreen);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut thought = (*message(false)).clone();
+            thought.row_id = "diagram-thought".into();
+            thought.kind = RowKind::Thinking;
+            thought.streaming = true;
+            thought.text = text.clone();
+            thought.display = Some("diagram".into());
+            show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+            drawn.draw();
+            let transcript = drawn.transcript();
+            let visible = strip_escapes(&transcript);
+            assert_eq!(
+                visible.matches("Read callers.").count(),
+                1,
+                "fullscreen={fullscreen}: the lines before the fence show once: {visible}"
+            );
+            assert_eq!(
+                visible.matches("Keep locks.").count(),
+                1,
+                "fullscreen={fullscreen}: the last line before the fence shows once: {visible}"
+            );
+            assert!(
+                visible.contains("drawing diagram"),
+                "fullscreen={fullscreen}: the diagram segment is the placeholder: {visible}"
+            );
+            assert!(
+                !visible.contains("flowchart LR"),
+                "fullscreen={fullscreen}: the unfinished diagram itself stays hidden: {visible}"
+            );
+        }
+    }
+
+    #[test]
+    fn thinking_marks_bold_code_and_fences_in_cell_styles_under_both_layouts() {
+        use crate::ui::render::panel::strip_escapes;
+
+        // The same markdown thought renders with its styles on the rows in
+        // fullscreen and in the default layout — the rows going into the
+        // terminal carry the SGR the cell attributes come from — and the
+        // click-to-collapse gesture on the styled thought works in both.
+        let text = "**bold move** and `inline_code`\n\n```rust\nlet x = 1;\n```\n";
+        for fullscreen in [true, false] {
+            let mut drawn = attached();
+            drawn.size = (100, 40);
+            drawn.app.set_fullscreen(fullscreen);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut thought = (*message(false)).clone();
+            thought.row_id = "styled-thought".into();
+            thought.kind = RowKind::Thinking;
+            thought.streaming = true;
+            thought.text = text.into();
+            thought.display = Some("styled".into());
+            show(&mut drawn, vec![std::sync::Arc::new(thought)]);
+            drawn.draw();
+            // The rows the terminal received this frame (committed batches
+            // plus the live rewrite), with their escape sequences intact.
+            let transcript = strip_escapes(&drawn.transcript());
+            assert!(
+                transcript.contains("bold move"),
+                "fullscreen={fullscreen}: {transcript}"
+            );
+            assert!(
+                transcript.contains("inline_code"),
+                "fullscreen={fullscreen}: {transcript}"
+            );
+            assert!(
+                transcript.contains("let x = 1;"),
+                "fullscreen={fullscreen}: {transcript}"
+            );
+            assert!(
+                transcript.contains("    let x = 1;"),
+                "fullscreen={fullscreen}: the fence row is indented: {transcript}"
+            );
+            // The frame rows themselves carry the markup: bold as an SGR
+            // effect, inline code with its own treatment.
+            let frame = drawn.app.frame(drawn.size);
+            let mut raw: Vec<String> = frame.commits.clone();
+            raw.extend(frame.live.iter().cloned());
+            let joined = raw.join("\n");
+            let bold_row = raw
+                .iter()
+                .find(|row| strip_escapes(row).contains("bold move"))
+                .cloned()
+                .or_else(|| {
+                    drawn
+                        .app
+                        .reflow_history(100)
+                        .into_iter()
+                        .find(|row| strip_escapes(row).contains("bold move"))
+                })
+                .expect("bold row");
+            assert!(
+                bold_row.contains("\x1b[1m"),
+                "fullscreen={fullscreen}: bold SGR reaches the row: {bold_row:?}"
+            );
+            assert!(
+                !joined.is_empty(),
+                "fullscreen={fullscreen}: rows exist: {joined:?}"
+            );
+            // The collapse gesture on the styled thought still works.
+            let live = drawn.app.frame(drawn.size).live;
+            if let Some(header) = live.iter().position(|row| row.contains("Thinking")) {
+                assert!(
+                    drawn.app.click(None, header, 100),
+                    "fullscreen={fullscreen}"
+                );
+                let collapsed = drawn.app.frame(drawn.size);
+                let now = strip_escapes(&collapsed.live.join("\n"));
+                assert!(
+                    !now.contains("let x = 1;"),
+                    "fullscreen={fullscreen}: the styled thought collapsed: {now}"
+                );
+            }
+        }
+    }
+
+    /// Resize at `size` inside the fence scenario: narrow-to-wide and back
+    /// each once, at three moments — before the first fence row commits,
+    /// with a wrapping fence half written, and after settlement. Every body
+    /// line shows exactly once, in order.
+    fn resize_scenario(sizes: [(u16, u16); 2], timing: &str) {
+        let mut drawn = Drawn::new(sizes[0], Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\n".to_owned();
+        let mut shown = 0usize;
+        let feed = |drawn: &mut Drawn, text: &str| {
+            show(drawn, vec![thinking_row(text, true)]);
+        };
+        for n in 0..8u32 {
+            text.push_str(&format!("let item_{n} = compute(item_{n});\n"));
+            feed(&mut drawn, &text);
+            shown = n as usize;
+            let before_commit = timing == "before-commit" && n == 0;
+            let mid_fence = timing == "mid-fence" && n == 4;
+            if before_commit || mid_fence {
+                for size in [sizes[1], sizes[0]] {
+                    drawn.size = size;
+                    drawn.emu =
+                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                    drawn.screen = Screen::new(size, true);
+                    drawn.app.reflow_requested = true;
+                    let _ = drawn.app.take_reflow_request();
+                    let rows = drawn.app.reflow_history(size.0 as usize);
+                    let frame = drawn.app.frame(drawn.size);
+                    let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                    let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                    bytes.extend(drawn.screen.render(&frame, drawn.size));
+                    drawn.emu.feed(&bytes);
+                    drawn.draw();
+                }
+            }
+        }
+        let _ = shown;
+        text.push_str("```\n");
+        feed(&mut drawn, &text);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        if timing == "at-settle" {
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+        }
+        drawn.draw();
+        let transcript = drawn.transcript();
+        let mut last = 0;
+        for n in 0..8u32 {
+            let needle = format!("let item_{n} =");
+            let count = transcript.matches(&needle).count();
+            assert_eq!(
+                count, 1,
+                "{timing} {sizes:?}: item_{n} appears {count} times: {transcript}"
+            );
+            let at = transcript.find(&needle).unwrap();
+            assert!(
+                at >= last,
+                "{timing} {sizes:?}: item_{n} out of order: {transcript}"
+            );
+            last = at;
+        }
+        let elapsed_rows = transcript
+            .lines()
+            .filter(|row| row.contains("Thought for") || row.contains("Thinking for"))
+            .count();
+        assert!(
+            elapsed_rows <= 1,
+            "{timing} {sizes:?}: the elapsed-time chrome shows {elapsed_rows} times: {transcript}"
+        );
+    }
+
+    /// While the answer in front of a thought is still streaming into the
+    /// live region, nothing of the thought jumps the queue into scrollback.
+    #[test]
+    fn a_thought_behind_a_streaming_answer_never_jumps_into_scrollback() {
+        for sizes in [
+            [(30u16, 24u16), (70u16, 24u16)],
+            [(70u16, 24u16), (30u16, 24u16)],
+        ] {
+            let mut drawn = Drawn::new(sizes[0], Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut answer = String::new();
+            // A thought long enough to reach scrollback: prose filler lines
+            // before an open fence.
+            let mut thought = "before the fence.\n\n".to_owned();
+            for n in 0..20 {
+                thought.push_str(&format!("fn filler{n}() {{ filler{n}(); }}\n"));
+            }
+            thought.push_str(
+                "```rust\nlet hidden = compute(hidden);\nlet second = compute(second);\n",
+            );
+            for n in 0..12u32 {
+                answer.push_str(&format!(
+                    "the answer keeps growing steadily step {n} of the way "
+                ));
+                let mut answering = (*message(false)).clone();
+                answering.row_id = "answer".into();
+                answering.kind = RowKind::StreamingAssistant;
+                answering.streaming = true;
+                answering.text = answer.clone();
+                show(
+                    &mut drawn,
+                    vec![std::sync::Arc::new(answering), thinking_row(&thought, true)],
+                );
+            }
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+            drawn.draw();
+            // While the answer still streams, the scrollback holds nothing
+            // of the thought's fence body.
+            let scrollback: String = drawn.emu.scrollback.join("\n");
+            assert!(
+                !scrollback.contains("compute(hidden)"),
+                "{sizes:?}: the thought jumped into scrollback ahead of the streaming answer: {scrollback}"
+            );
+            // Resize replays of the thought's prose rows commit each exactly
+            // once across the whole transcript.
+            let transcript = drawn.transcript();
+            for needle in ["filler3(); }", "compute(hidden)"] {
+                let count = transcript.matches(needle).count();
+                assert_eq!(
+                    count, 1,
+                    "{sizes:?}: {needle} appears {count} times after the resizes: {transcript}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn resizing_neither_repeats_nor_reorders_fence_rows() {
+        for sizes in [
+            [(30u16, 24u16), (70u16, 24u16)],
+            [(70u16, 24u16), (30u16, 24u16)],
+        ] {
+            for timing in ["before-commit", "mid-fence", "at-settle"] {
+                resize_scenario(sizes, timing);
+            }
+        }
+    }
+
+    /// A streamed-and-settled thought never needs more of its source than
+    /// the unfinished tail: every finished line went out row by row, so the
+    /// settled twin is written from the machine's remainder alone. If a
+    /// second full copy of the body came back, the committed fence lines
+    /// would go out twice.
+    #[test]
+    fn a_settled_fence_thought_needs_no_second_copy_of_its_body() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\n".to_owned();
+        for n in 0..30u32 {
+            text.push_str(&format!("fn work_{n}() {{ step({n}); }}\n"));
+        }
+        for end in [
+            text.len() / 3,
+            text.len() / 2,
+            text.len() * 2 / 3,
+            text.len(),
+        ] {
+            let mut end = end;
+            while !text.is_char_boundary(end) {
+                end += 1;
+            }
+            show(&mut drawn, vec![thinking_row(&text[..end], true)]);
+        }
+        text.push_str("```\n");
+        text.push_str("after the fence.\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for n in 0..30u32 {
+            let needle = format!("fn work_{n}()");
+            let count = transcript.matches(&needle).count();
+            assert_eq!(count, 1, "work_{n} appears {count} times: {transcript}");
+        }
+        assert_eq!(
+            transcript.matches("after the fence.").count(),
+            1,
+            "the text after the fence shows once: {transcript}"
+        );
+        // The paragraph after the fence renders as prose, not as a fence
+        // body line: no code indentation ahead of it.
+        assert!(
+            !transcript.contains("    after the fence."),
+            "the text after the fence must not render as fence body: {transcript}"
+        );
+    }
+
+    /// A blank line inside a fence is a content row once another line
+    /// follows it; a trailing blank stays live instead of committing, so a
+    /// resize cannot drop rows the batch render would have trimmed.
+    #[test]
+    fn blank_fence_lines_survive_resizes_without_duplication() {
+        for sizes in [
+            [(30u16, 24u16), (70u16, 24u16)],
+            [(70u16, 24u16), (30u16, 24u16)],
+        ] {
+            let mut drawn = Drawn::new(sizes[0], Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let text = "```rust\nfn first() {}\n\nfn second() {}\n";
+            show(&mut drawn, vec![thinking_row(text, true)]);
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+            let mut closed = text.to_owned();
+            closed.push_str("```\n");
+            show(&mut drawn, vec![thinking_row(&closed, true)]);
+            show(&mut drawn, vec![thinking_row(&closed, false)]);
+            drawn.draw();
+            let transcript = drawn.transcript();
+            for needle in ["fn first()", "fn second()"] {
+                assert_eq!(
+                    transcript.matches(needle).count(),
+                    1,
+                    "{sizes:?}: {needle} count wrong: {transcript}"
+                );
+            }
+            let first = transcript.find("fn first()").unwrap();
+            let second = transcript.find("fn second()").unwrap();
+            assert!(first < second, "order broken: {transcript}");
+        }
     }
 
     #[test]

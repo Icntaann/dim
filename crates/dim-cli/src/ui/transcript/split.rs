@@ -89,7 +89,7 @@ fn opening_fence(line: &str) -> Option<(&str, &str)> {
     (run >= 3).then(|| (&body[..run], body[run..].trim()))
 }
 
-fn closes_fence(line: &str, fence: &str) -> bool {
+pub(crate) fn closes_fence(line: &str, fence: &str) -> bool {
     if line.chars().take_while(|c| c.is_whitespace()).count() > 3 {
         return false;
     }

@@ -138,7 +138,7 @@ watch(() => props.expanded, (value) => {
       class="collapse-grid"
       :class="{ 'collapse-grid-open': expanded }"
     >
-      <div class="collapse-grid-inner">
+      <div class="collapse-grid-inner" :inert="!expanded || undefined">
         <div class="thinking-quote-wrap">
           <div
             ref="quoteRef"

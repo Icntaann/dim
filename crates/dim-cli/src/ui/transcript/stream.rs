@@ -5,10 +5,18 @@
 //! scrollback (`committed_len`). Each frame it reports the newly closed
 //! batches of live streams, and for streams that finished (their settled twin
 //! arrived) only the remainder — never the part already written.
+//!
+//! A code fence still open at the end of the text commits its finished lines
+//! as they arrive. Those rows come from a [`FenceMachine`] fed each line
+//! once, not from re-rendering the fence's whole source every frame: the
+//! machine's rows are byte-identical to the batch render of the closed fence
+//! (the tests in `render/markdown.rs` pin that contract), and the planner
+//! keeps no copy of the source it already consumed.
 
 /// Lays out one batch of Markdown source at a width.
 pub type RenderFn<'a> = dyn Fn(&str, usize) -> Vec<String> + 'a;
-use super::split::split_streaming_markdown;
+use super::split::{closes_fence, split_streaming_markdown};
+use crate::ui::render::markdown::{FenceFactory, FenceMachine};
 use std::collections::HashMap;
 
 /// An assistant text block as the projection sees it.
@@ -43,19 +51,83 @@ pub struct Plan {
     pub active: Vec<Batch>,
 }
 
-#[derive(Debug, Clone)]
+/// FNV-1a: the consumed prefix is compared by hash instead of byte by byte
+/// on every frame, so the planner never keeps the source it already consumed
+/// just to detect a rewrite.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Hash(u64);
+
+impl Default for Hash {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Hash {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(mut self, bytes: &[u8]) -> Self {
+        // Byte at a time: only this order composes across the extension
+        // boundaries consumption advances at.
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self
+    }
+
+    fn of(bytes: &[u8]) -> Self {
+        Self::new().bytes(bytes)
+    }
+}
+
+#[derive(Default)]
 struct ActiveStream {
     id: String,
-    text: String,
+    /// Byte length of the text already consumed: committed blocks plus the
+    /// finished fence lines fed to the machine.
+    consumed: usize,
+    /// Hash of the consumed prefix when it was consumed, extended as
+    /// consumption advances. Compared against the live text each frame, so
+    /// a stream whose committed rows came from other text starts over
+    /// instead of building on them.
+    consumed_hash: Hash,
+    /// Byte length of the text committed into scrollback as whole blocks,
+    /// and the hash of that prefix.
     committed_len: usize,
-    committed_rows: usize,
+    committed_hash: Hash,
     /// Rows of the block at `committed_len` already written (an open fence's
     /// finished lines).
     open_rows: usize,
+    /// The machine of the fence open at the end of the text, and the width
+    /// it was built for.
+    fence: Option<Box<dyn FenceMachine>>,
+    fence_width: usize,
+    /// Offset where the fence window (its opener line) starts in the full
+    /// text: batch sources of fence commits span the whole window.
+    window_start: usize,
+    /// The machine fence's marker run. `open_fence` reports a fence still
+    /// open at the end of the text, so it cannot serve here: the machine
+    /// must recognize its closing line in the frame it arrives, when the
+    /// split no longer reports an open fence.
+    marker: String,
+    /// End offset of every fed fence line whose rows have not committed yet,
+    /// in order; `committed_len` is the end of the last released one.
+    line_ends: std::collections::VecDeque<usize>,
     /// The marker run of the fence open at the end of the text.
     open_fence: Option<String>,
     /// The fence open at the end of the text is a diagram (mermaid).
     open_diagram: bool,
+    /// The source not yet consumed: the unfinished block for ordinary
+    /// streams, the unfinished trailing line for a machine-served fence.
+    /// Never a copy of what scrollback already has.
+    window: String,
+    /// Rows of the live region laid out once per change, keyed by
+    /// (width, consumed, text length, hash of the window): an unchanged
+    /// frame at the same width does not lay out again.
+    tail_cache: Option<(usize, usize, usize, Hash, Vec<String>)>,
 }
 
 impl ActiveStream {
@@ -64,17 +136,63 @@ impl ActiveStream {
     fn wrote(&self) -> bool {
         self.committed_len > 0 || self.open_rows > 0
     }
+
+    /// Extends the consumed watermark over `text[..end]`, which must extend
+    /// the prefix already consumed.
+    fn advance(&mut self, text: &str, end: usize) {
+        if end <= self.consumed {
+            return;
+        }
+        self.consumed_hash = self
+            .consumed_hash
+            .bytes(&text.as_bytes()[self.consumed..end]);
+        self.consumed = end;
+    }
+
+    /// Marks the blocks up to `end` committed into scrollback; `end` must
+    /// have been consumed.
+    fn commit_to(&mut self, text: &str, end: usize) {
+        // Commits only ever move forward over the same text, so the prefix
+        // hash extends instead of re-hashing the document.
+        self.committed_hash = self
+            .committed_hash
+            .bytes(&text.as_bytes()[self.committed_len..end]);
+        self.committed_len = end;
+    }
+
+    /// The live text still matches everything already consumed.
+    fn consistent_with(&self, text: &str) -> bool {
+        text.len() >= self.consumed
+            && Hash::of(&text.as_bytes()[..self.consumed]) == self.consumed_hash
+    }
+
+    /// The live text's committed prefix matches what was committed.
+    fn shares_committed_prefix(&self, text: &str) -> bool {
+        text.len() >= self.committed_len
+            && Hash::of(&text.as_bytes()[..self.committed_len]) == self.committed_hash
+    }
 }
 
 /// The live part of a stream (see [`StreamPlanner::pending`]).
 pub struct Pending<'a> {
+    /// The uncommitted source: the unfinished block, or only the fence's
+    /// unfinished trailing line when a machine serves the fence (`tail_rows`
+    /// carries its rows then).
     pub text: &'a str,
-    /// Rendered rows of `text` already committed: the live region skips them.
+    /// Rendered rows of the open block already committed: the live region
+    /// skips them in a whole-window render. Zero for a machine-served fence,
+    /// whose `tail_rows` are already the remainder.
     pub written: usize,
-    /// The marker run of a fence still open at the end of `text`.
+    /// The marker run of a fence still open at the end of the text.
     pub open_fence: Option<&'a str>,
-    /// `text` is an open diagram fence: it is drawn only once it closes.
+    /// The tail is an open diagram fence: it is drawn only once it closes.
     pub diagram: bool,
+    /// The live rows of a machine-served fence, already laid out at the
+    /// current width. `None` otherwise: the caller renders `text` through
+    /// [`render_open`].
+    pub tail_rows: Option<&'a [String]>,
+    /// How much of the stream's text the rows in scrollback cover.
+    pub stable_len: usize,
 }
 
 /// Lays out `text` whose last fence is still open as the code block it will
@@ -94,19 +212,44 @@ pub fn render_open(
     rows
 }
 
-#[derive(Default)]
 pub struct StreamPlanner {
     active: Vec<ActiveStream>,
     /// Streams whose live row is gone but whose settled twin has not arrived:
     /// forgetting them would commit the settled block whole on top of the rows
     /// already streamed.
     parked: Vec<ActiveStream>,
-    revision: Option<u64>,
+    revision: u64,
+    started: bool,
+    fence: Option<Box<FenceFactory>>,
+}
+
+impl Default for StreamPlanner {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl StreamPlanner {
+    /// A planner without a fence renderer: open fences commit through
+    /// [`render_open`], re-rendering their window. Production wiring uses
+    /// [`with_fence_factory`](Self::with_fence_factory).
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            active: Vec::new(),
+            parked: Vec::new(),
+            revision: 0,
+            started: false,
+            fence: None,
+        }
+    }
+
+    /// A planner whose open fences stream through machines built by
+    /// `factory`, one machine per fence window.
+    pub fn with_fence_factory(factory: Box<FenceFactory>) -> Self {
+        Self {
+            fence: Some(factory),
+            ..Self::new()
+        }
     }
 
     pub fn reset(&mut self) {
@@ -124,8 +267,9 @@ impl StreamPlanner {
         width: usize,
         render: &RenderFn<'_>,
     ) -> Plan {
-        if self.revision != Some(revision) {
-            self.revision = Some(revision);
+        if !self.started || self.revision != revision {
+            self.started = true;
+            self.revision = revision;
             self.reset();
         }
         self.transfer_reidentified(live);
@@ -144,7 +288,6 @@ impl StreamPlanner {
         let mut plan = Plan::default();
         let mut used_settled: Vec<&str> = Vec::new();
         for mut stream in std::mem::take(&mut self.parked) {
-            let prefix = &stream.text[..stream.committed_len];
             // The row keeps its id when it settles; a prefix match is only for
             // a stream that was re-identified, and an earlier answer with the
             // same text must never be taken for the twin.
@@ -152,19 +295,25 @@ impl StreamPlanner {
             let twin = settled
                 .iter()
                 .filter(unused)
-                .find(|b| b.id == stream.id && b.text.starts_with(prefix))
+                .find(|b| b.id == stream.id && stream.consistent_with(b.text))
                 .or_else(|| {
                     settled
                         .iter()
                         .filter(unused)
-                        .find(|b| b.text.starts_with(prefix))
+                        .find(|b| stream.consistent_with(b.text))
                 });
             match twin {
                 None => self.parked.push(stream),
                 Some(block) => {
                     used_settled.push(block.id);
-                    stream.text = block.text.to_owned();
-                    let batch = plan_blocks(&mut stream, width, true, render);
+                    let batch = plan_blocks(
+                        &mut stream,
+                        block.text,
+                        width,
+                        true,
+                        render,
+                        self.fence.as_deref(),
+                    );
                     plan.finalized.insert(block.id.to_owned(), batch);
                 }
             }
@@ -173,27 +322,24 @@ impl StreamPlanner {
         for block in live {
             let existing = self.take_active(block.id).or_else(|| self.unpark(block));
             let mut stream = match existing {
-                Some(mut stream) if block.text.starts_with(&stream.text) => {
-                    if block.text.len() != stream.text.len() {
-                        stream.text = block.text.to_owned();
-                    }
-                    stream
-                }
+                Some(stream) if stream.consistent_with(block.text) => stream,
                 other => {
                     drop(other);
                     self.parked.clear();
                     ActiveStream {
                         id: block.id.to_owned(),
-                        text: block.text.to_owned(),
-                        committed_len: 0,
-                        committed_rows: 0,
-                        open_rows: 0,
-                        open_fence: None,
-                        open_diagram: false,
+                        ..ActiveStream::default()
                     }
                 }
             };
-            let batch = plan_blocks(&mut stream, width, false, render);
+            let batch = plan_blocks(
+                &mut stream,
+                block.text,
+                width,
+                false,
+                render,
+                self.fence.as_deref(),
+            );
             if !batch.lines.is_empty() {
                 plan.active.push(batch);
             }
@@ -202,18 +348,34 @@ impl StreamPlanner {
         plan
     }
 
-    /// The part of a live stream's text whose block is not committed yet,
-    /// whether it opens the message, and how many of its rendered rows are
-    /// already written (they are skipped). The live region renders this
-    /// through the same renderer the commit uses, so a row never changes
+    /// The live part of a stream: its uncommitted source, whether its tail
+    /// is an open fence or diagram, and for a machine-served fence its rows
+    /// already laid out at the current width. The live region renders rows
+    /// through the same pipeline the commit uses, so a row never changes
     /// shape when it moves from the live region into scrollback.
     pub fn pending(&self, id: &str) -> Option<Pending<'_>> {
         let stream = self.active.iter().find(|s| s.id == id)?;
+        let machine = stream.fence.is_some();
         Some(Pending {
-            text: &stream.text[stream.committed_len..],
-            written: stream.open_rows,
+            text: &stream.window,
+            written: if machine { 0 } else { stream.open_rows },
             open_fence: stream.open_fence.as_deref(),
             diagram: stream.open_diagram,
+            tail_rows: stream.tail_cache.as_ref().map(|(_, _, _, _, rows)| {
+                if machine {
+                    rows.as_slice()
+                } else {
+                    &rows[stream.open_rows.min(rows.len())..]
+                }
+            }),
+            // The machine's committed prefix stops at the last line whose
+            // rows went out; the legacy path consumes whole lines at once,
+            // so both are the watermark the live region must not repeat.
+            stable_len: if machine {
+                stream.committed_len
+            } else {
+                stream.consumed
+            },
         })
     }
 
@@ -224,8 +386,7 @@ impl StreamPlanner {
 
     fn unpark(&mut self, block: &TextBlock) -> Option<ActiveStream> {
         let index = self.parked.iter().position(|s| s.id == block.id)?;
-        let prefix = &self.parked[index].text[..self.parked[index].committed_len];
-        if !block.text.starts_with(prefix) {
+        if !self.parked[index].consistent_with(block.text) {
             return None;
         }
         Some(self.parked.remove(index))
@@ -246,14 +407,13 @@ impl StreamPlanner {
                 .filter(|(_, s)| {
                     !live_ids.contains(&s.id.as_str())
                         && s.wrote()
-                        && block.text.starts_with(&s.text[..s.committed_len])
+                        && s.shares_committed_prefix(block.text)
                 })
                 .max_by_key(|(_, s)| s.committed_len)
                 .map(|(i, _)| i);
             if let Some(index) = candidate {
                 let stream = &mut self.active[index];
                 stream.id = block.id.to_owned();
-                stream.text = block.text.to_owned();
             }
         }
     }
@@ -287,11 +447,13 @@ pub fn close_open_fence(text: &str) -> String {
 
 fn plan_blocks(
     stream: &mut ActiveStream,
+    text: &str,
     width: usize,
     finalize: bool,
     render: &RenderFn<'_>,
+    factory: Option<&FenceFactory>,
 ) -> Batch {
-    let split = (!finalize).then(|| split_streaming_markdown(&stream.text));
+    let split = (!finalize).then(|| split_streaming_markdown(text));
     stream.open_diagram = split
         .as_ref()
         .is_some_and(|s| is_diagram(s.open_fence_info.as_deref()));
@@ -299,43 +461,298 @@ fn plan_blocks(
         .as_ref()
         .and_then(|s| s.open_fence.clone())
         .filter(|_| !stream.open_diagram);
-    let end = split.as_ref().map_or(stream.text.len(), |s| s.settled_len);
-    let batch = |stream: &ActiveStream, source: &str, lines: Vec<String>| Batch {
+    let end = split.as_ref().map_or(text.len(), |s| s.settled_len);
+    if end > stream.committed_len {
+        commit_block(stream, text, end, width, finalize, render)
+    } else if stream.fence.is_some() {
+        // A machine is alive until its closing line passes through it,
+        // whether the fence still ends the text or closed in an earlier
+        // frame inside a frame's scanned lines.
+        feed_open_fence(stream, text, width, finalize, render, factory)
+    } else if stream.open_fence.is_some() && !stream.open_diagram {
+        feed_open_fence(stream, text, width, finalize, render, factory)
+    } else {
+        refresh_window(stream, text, width, render);
+        Batch::default()
+    }
+}
+
+/// The rows of the tail the live region draws, laid out once per change:
+/// the same width and the same text redraw the same rows.
+fn refresh_window(stream: &mut ActiveStream, text: &str, width: usize, render: &RenderFn<'_>) {
+    stream.window = text[stream.consumed.min(text.len())..].to_owned();
+    if stream.open_diagram {
+        // An unfinished diagram never shows its source: no cached rows, so
+        // the live region falls back to the placeholder instead.
+        stream.tail_cache = None;
+        return;
+    }
+    let key = (
+        width,
+        stream.consumed,
+        text.len(),
+        Hash::of(stream.window.as_bytes()),
+    );
+    if stream
+        .tail_cache
+        .as_ref()
+        .is_some_and(|(w, c, l, h, _)| (*w, *c, *l, *h) == key)
+    {
+        return;
+    }
+    let rows = render_open(&stream.window, stream.open_fence.as_deref(), &|t| {
+        render(t, width)
+    });
+    stream.tail_cache = Some((width, stream.consumed, text.len(), key.3, rows));
+}
+
+/// Renders and commits the blocks closing at `end`; for the block a
+/// machine-served fence ends in, the machine yields the remaining rows.
+fn commit_block(
+    stream: &mut ActiveStream,
+    text: &str,
+    end: usize,
+    width: usize,
+    finalize: bool,
+    render: &RenderFn<'_>,
+) -> Batch {
+    let mut source = &text[stream.committed_len..end];
+    let closed;
+    if finalize {
+        closed = close_open_fence(source);
+        source = &closed;
+    }
+    let batch_source = BatchSource {
+        text: source.to_owned(),
+    };
+    let (lines, skip) = if stream.fence.is_some() {
+        let mut machine = stream.fence.take().expect("fence machine");
+        let fed = stream.consumed - stream.committed_len;
+        // The machine's rows are already past everything it committed
+        // mid-stream: `finish` emits only what the drain held back.
+        (machine.finish(&source[fed.min(source.len())..]), 0)
+    } else {
+        (render(source, width), stream.open_rows)
+    };
+    let out = Batch {
+        lines: lines[skip.min(lines.len())..].to_vec(),
+        source: Some(batch_source),
+        continues: stream.open_rows > 0,
+    };
+    stream.advance(text, end);
+    stream.commit_to(text, end);
+    stream.open_rows = 0;
+    stream.tail_cache = None;
+    stream.line_ends.clear();
+    stream.window = text[end..].to_owned();
+    out
+}
+
+/// Feeds the fence machine every finished line not yet consumed and commits
+/// the rows that became stable. Without a machine (no factory, or a fence
+/// the renderer does not draw line by line) the window renders whole through
+/// [`render_open`], as before.
+fn feed_open_fence(
+    stream: &mut ActiveStream,
+    text: &str,
+    width: usize,
+    finalize: bool,
+    render: &RenderFn<'_>,
+    factory: Option<&FenceFactory>,
+) -> Batch {
+    if finalize {
+        return Batch::default();
+    }
+    let stable = text.rfind('\n').map_or(0, |at| at + 1);
+    if stream.fence.is_none()
+        && stream.consumed < stable
+        && let Some(factory) = factory
+        && let Some(at) = text[stream.committed_len..].find('\n')
+    {
+        let opener_end = stream.committed_len + at;
+        stream.fence = factory(&text[stream.committed_len..opener_end], width);
+        stream.fence_width = width;
+        stream.window_start = stream.committed_len;
+        let opener = &text[stream.committed_len..opener_end];
+        stream.marker = opener
+            .trim_start_matches([' ', '\t'])
+            .chars()
+            .take_while(|c| matches!(c, '`' | '~'))
+            .collect::<String>();
+    }
+    if let Some(factory) = factory
+        && stream.fence.is_some()
+        && stream.fence_width != width
+    {
+        rebuild_machine(stream, text, width, factory);
+    }
+    if stream.fence.is_none() {
+        return legacy_open_fence(stream, text, width, render);
+    }
+    // Feed finished lines up to the closing fence line. The closer ends
+    // the machine: it emits the rows it held back plus the closer's, the
+    // whole fence is committed source, and the text after it flows through
+    // the ordinary block machinery in the frames that follow.
+    let marker = stream.marker.clone();
+    let mut closing: Option<usize> = None;
+    let mut rest = &text[stream.consumed..stable.max(stream.consumed)];
+    {
+        let machine = stream.fence.as_mut().expect("fence machine");
+        let mut at_line = stream.consumed;
+        while let Some(at) = rest.find('\n') {
+            let (line, tail) = rest.split_at(at + 1);
+            if closes_fence(line.trim_end_matches('\n'), &marker) {
+                closing = Some(at_line + line.len());
+                break;
+            }
+            machine.feed_line(line);
+            at_line += line.len();
+            stream.line_ends.push_back(at_line);
+            rest = tail;
+        }
+    }
+    if let Some(end) = closing {
+        return finish_fence(stream, text, end);
+    }
+    stream.advance(text, stable);
+    let partial = text[stable..].to_owned();
+    let machine = stream.fence.as_mut().expect("fence machine");
+    let (rows, lines) = machine.drain_committed();
+    let tail_rows = machine.tail(&partial);
+    stream.window = partial.clone();
+    stream.tail_cache = Some((
+        width,
+        stream.consumed,
+        text.len(),
+        Hash::of(partial.as_bytes()),
+        tail_rows,
+    ));
+    if rows.is_empty() {
+        return Batch::default();
+    }
+    for _ in 0..lines {
+        if let Some(end) = stream.line_ends.pop_front() {
+            stream.commit_to(text, end);
+        }
+    }
+    stream.open_rows += rows.len();
+    let continues = stream.open_rows > rows.len();
+    let source = text[stream.window_start..stream.committed_len].to_owned();
+    Batch {
+        lines: rows,
+        source: Some(BatchSource { text: source }),
+        continues,
+    }
+}
+
+/// The closing fence line completes: the machine finishes its window at the
+/// closer (so its rows are the rows the batch render of the closed fence
+/// gives), the fence's whole source commits, and the machine is gone.
+fn finish_fence(stream: &mut ActiveStream, text: &str, end: usize) -> Batch {
+    let mut machine = stream.fence.take().expect("fence machine");
+    let fed = stream.consumed - stream.window_start;
+    let window = &text[stream.window_start..end];
+    let mut lines = machine.finish(&window[fed.min(window.len())..]);
+    // Held-back rows in the live region belong to lines already visible;
+    // the drain rows of this finish are the remainder, so all of them go
+    // out now.
+    stream.advance(text, end);
+    stream.commit_to(text, end);
+    stream.line_ends.clear();
+    stream.window = text[end..].to_owned();
+    stream.tail_cache = None;
+    stream.open_fence = None;
+    stream.open_diagram = false;
+    if lines.is_empty() {
+        return Batch::default();
+    }
+    // The fence window is over: the rows the next blocks commit are a new
+    // region, never a continuation of this batch, and nothing of them is
+    // already written.
+    let continues = stream.open_rows > 0;
+    stream.open_rows = 0;
+    let source = text[stream.window_start..end].to_owned();
+    Batch {
+        lines: std::mem::take(&mut lines),
+        source: Some(BatchSource { text: source }),
+        continues,
+    }
+}
+
+/// A resize replays the window's finished lines into a fresh machine at
+/// the new width. Lines whose rows already committed are fed without their
+/// rows (the highlighter state needs them, scrollback already has them), so
+/// the machine's pending rows cover exactly the lines after the watermark —
+/// the same split the drain before the resize produced.
+fn rebuild_machine(stream: &mut ActiveStream, text: &str, width: usize, factory: &FenceFactory) {
+    if stream.consumed <= stream.window_start {
+        stream.fence = None;
+        return;
+    }
+    let fed = &text[stream.window_start..stream.consumed];
+    let Some(at) = fed.find('\n') else {
+        stream.fence = None;
+        return;
+    };
+    let Some(mut machine) = factory(&fed[..at], width) else {
+        stream.fence = None;
+        return;
+    };
+    let committed = stream.committed_len;
+    stream.line_ends.clear();
+    let mut rest = fed;
+    let mut at_line = stream.window_start;
+    while let Some(at) = rest.find('\n') {
+        let (line, tail) = rest.split_at(at + 1);
+        at_line += line.len();
+        if at_line <= committed {
+            machine.feed_line_dropping_rows(line);
+        } else {
+            machine.feed_line(line);
+            stream.line_ends.push_back(at_line);
+        }
+        rest = tail;
+    }
+    stream.fence = Some(machine);
+    stream.fence_width = width;
+    stream.tail_cache = None;
+}
+
+/// The pre-machine open-fence path: the whole finished window re-renders
+/// every time a line completes. Kept for planners without a fence factory.
+fn legacy_open_fence(
+    stream: &mut ActiveStream,
+    text: &str,
+    width: usize,
+    render: &RenderFn<'_>,
+) -> Batch {
+    let Some(run) = stream.open_fence.clone() else {
+        refresh_window(stream, text, width, render);
+        return Batch::default();
+    };
+    let stable = text.rfind('\n').map_or(0, |at| at + 1);
+    if stable <= stream.consumed {
+        refresh_window(stream, text, width, render);
+        return Batch::default();
+    }
+    let source = &text[stream.committed_len..stable];
+    let lines = render_open(source, Some(&run), &|text| render(text, width));
+    if lines.len() <= stream.open_rows {
+        refresh_window(stream, text, width, render);
+        return Batch::default();
+    }
+    let out = Batch {
         lines: lines[stream.open_rows.min(lines.len())..].to_vec(),
         source: Some(BatchSource {
             text: source.to_owned(),
         }),
         continues: stream.open_rows > 0,
     };
-    if end > stream.committed_len {
-        let closed;
-        let mut source = &stream.text[stream.committed_len..end];
-        if finalize {
-            closed = close_open_fence(source);
-            source = &closed;
-        }
-        let lines = render(source, width);
-        let out = batch(stream, source, lines.clone());
-        stream.committed_len = end;
-        stream.committed_rows += lines.len();
-        stream.open_rows = 0;
-        return out;
-    }
-    if let Some(run) = stream.open_fence.clone() {
-        let stable = stream.text.rfind('\n').map_or(0, |at| at + 1);
-        if stable > stream.committed_len {
-            let source = &stream.text[stream.committed_len..stable];
-            let lines = render_open(source, Some(&run), &|text| render(text, width));
-            if lines.len() > stream.open_rows {
-                let out = batch(stream, source, lines.clone());
-                stream.open_rows = lines.len();
-                return out;
-            }
-        }
-    }
-    Batch::default()
+    stream.open_rows = lines.len();
+    stream.advance(text, stable);
+    refresh_window(stream, text, width, render);
+    out
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

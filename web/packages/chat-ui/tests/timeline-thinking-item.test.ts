@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createApp, h, type App, type VNode } from 'vue'
+import { createApp, h, reactive, type App, type VNode } from 'vue'
 import { TimelineThinkingItem } from '../src'
 
 const mounted: App[] = []
@@ -139,5 +139,58 @@ describe('TimelineThinkingItem', () => {
 
     expect(host.querySelector('[data-testid="timeline-thinking-excerpt"]')
       ?.classList.contains('has-source-gate')).toBe(true)
+  })
+
+  it('keeps collapsed reasoning controls out of keyboard navigation', async () => {
+    const state = reactive({ expanded: true })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const app = createApp({
+      render: () => h(TimelineThinkingItem, {
+        blockId: 'thinking-nav',
+        content: 'see [the guide](https://example.com) for details',
+        isRunning: false,
+        expanded: state.expanded,
+        titleText: 'Thought for 2s',
+        excerpt: 'see the guide for details',
+        excerptTruncated: false,
+        onToggle: () => { state.expanded = !state.expanded },
+      } as never),
+    })
+    app.mount(host)
+    mounted.push(app)
+
+    // Expanded: the rendered markdown link is keyboard reachable (no inert
+    // ancestor stands between it and the block).
+    await Promise.resolve()
+    const quote = host.querySelector('[data-testid="timeline-thinking-quote"]')
+    const link = quote?.querySelector('a')
+    expect(link?.getAttribute('href')).toBe('https://example.com')
+    expect(link?.closest('[inert]')).toBeNull()
+
+    // Collapse through the toggle: the quote stays mounted (the collapse
+    // animates over real content) but its controls leave the keyboard order.
+    host.querySelector('button')?.click()
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(state.expanded).toBe(false)
+    const collapsedLink = host.querySelector('[data-testid="timeline-thinking-quote"] a')
+    expect(collapsedLink).not.toBeNull()
+    expect(collapsedLink?.closest('[inert]')).not.toBeNull()
+
+    // The excerpt and the toggle itself stay available.
+    const button = host.querySelector('button')
+    expect(button?.closest('[inert]')).toBeNull()
+    expect(button?.getAttribute('aria-expanded')).toBe('false')
+    expect(host.querySelector('[data-testid="timeline-thinking-excerpt-text"]')?.textContent)
+      .toBe('see the guide for details')
+
+    // Expanding again restores keyboard access to the same link.
+    button?.click()
+    await Promise.resolve()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(state.expanded).toBe(true)
+    expect(host.querySelector('[data-testid="timeline-thinking-quote"] a')?.closest('[inert]'))
+      .toBeNull()
   })
 })

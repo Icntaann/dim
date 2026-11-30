@@ -158,21 +158,31 @@ pub(crate) fn thinking_tail_rows(
     let content = width.saturating_sub(gutter_width(width)).max(1);
     let split = split_streaming_markdown(text);
     if split_streaming_diagram(&split) {
-        let lines = text.lines().count().saturating_sub(1);
+        // Only the unfinished diagram segment is replaced: the text written
+        // before its fence keeps rendering as it would without the diagram,
+        // so an opening diagram fence never hides the rows ahead of it.
+        let before = &text[..split.settled_len.min(text.len())];
+        let mut rows: Vec<String> =
+            render_open(before, None, &|text| markdown.render(text, content, 0))
+                .into_iter()
+                .collect();
+        let lines = text[split.settled_len.min(text.len())..]
+            .lines()
+            .count()
+            .saturating_sub(1);
         let lead = "    ";
-        return [
-            format!("{lead}{}", "mermaid"),
-            format!(
-                "{lead}{}",
-                tf(
-                    "drawing diagram… {count} lines",
-                    &[("count", &lines.to_string())]
-                )
-            ),
-        ]
-        .into_iter()
-        .map(|row| thinking_markdown_row(&row, width, p))
-        .collect();
+        rows.push(format!("{lead}{}", "mermaid"));
+        rows.push(format!(
+            "{lead}{}",
+            tf(
+                "drawing diagram… {count} lines",
+                &[("count", &lines.to_string())]
+            )
+        ));
+        return rows
+            .into_iter()
+            .map(|row| thinking_markdown_row(&row, width, p))
+            .collect();
     }
     render_open(text, split.open_fence.as_deref(), &|text| {
         markdown.render(text, content, 0)
@@ -1146,5 +1156,29 @@ mod tests {
             visible.push('\n');
         }
         (visible, bold)
+    }
+
+    #[test]
+    fn an_unfinished_diagram_replaces_only_its_own_segment() {
+        use crate::ui::render::markdown::MarkdownRenderer;
+        use crate::ui::render::panel::strip_escapes;
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let renderer = MarkdownRenderer::new(&theme);
+        let palette = &theme.palette;
+        let text = "Read callers.\nKeep locks.\n```mermaid\nflowchart LR\nA --> B";
+        let rows = thinking_tail_rows(text, 60, palette, &renderer);
+        let visible: Vec<String> = rows.iter().map(|row| strip_escapes(row)).collect();
+        let joined = visible.join("\n");
+        assert!(joined.contains("Read callers."), "{joined}");
+        assert!(joined.contains("Keep locks."), "{joined}");
+        assert!(joined.contains("drawing diagram"), "{joined}");
+        assert!(!joined.contains("flowchart"), "{joined}");
+        let order = |needle: &str| joined.find(needle).unwrap_or(usize::MAX);
+        assert!(
+            order("Keep locks.") < order("drawing diagram"),
+            "the placeholder follows the text ahead of the fence: {joined}"
+        );
     }
 }
