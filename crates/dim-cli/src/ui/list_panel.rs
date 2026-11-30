@@ -448,6 +448,31 @@ impl ListPanel {
         p: &Palette,
         footer: &[String],
     ) -> Vec<String> {
+        self.render_list(width, rows, p, footer, false, None)
+    }
+
+    /// Fill the row budget without moving the query when the results or footer change.
+    /// If the footer is clipped, keep its focused row when one is supplied.
+    pub fn render_filled(
+        &self,
+        width: usize,
+        rows: usize,
+        p: &Palette,
+        footer: &[String],
+        focused_footer_row: Option<usize>,
+    ) -> Vec<String> {
+        self.render_list(width, rows, p, footer, true, focused_footer_row)
+    }
+
+    fn render_list(
+        &self,
+        width: usize,
+        rows: usize,
+        p: &Palette,
+        footer: &[String],
+        fill: bool,
+        focused_footer_row: Option<usize>,
+    ) -> Vec<String> {
         if rows < 2 {
             self.query_row.set(None);
             self.page.set(0);
@@ -498,19 +523,30 @@ impl ListPanel {
             .filter(|(_, r)| r.selectable())
             .map(|(i, _)| i)
             .collect();
-        let list_total = if selectable.is_empty() {
-            shown.iter().filter(|item| item.sticky).count().max(1)
+        let hint_count = hint_above.as_ref().map_or(0, Vec::len);
+        let fitted = if fill {
+            let mut parts = self.fit(rows, rows, notes.len(), 1, 0, lead.is_some());
+            let trailing = parts.list + parts.footer;
+            parts.footer = footer.len().min(trailing.saturating_sub(1));
+            let available = trailing - parts.footer;
+            parts.hint_above = hint_count > 0 && hint_count < available;
+            parts.list = available - if parts.hint_above { hint_count } else { 0 };
+            parts
         } else {
-            list.len()
+            let list_total = if selectable.is_empty() {
+                shown.iter().filter(|item| item.sticky).count().max(1)
+            } else {
+                list.len()
+            };
+            self.fit(
+                rows,
+                list_total,
+                notes.len(),
+                footer.len(),
+                hint_count,
+                lead.is_some(),
+            )
         };
-        let fitted = self.fit(
-            rows,
-            list_total,
-            notes.len(),
-            footer.len(),
-            hint_above.as_ref().map_or(0, Vec::len),
-            lead.is_some(),
-        );
         self.query_row.set(match (self.filterable, fitted.query) {
             (true, true) => Some(1 + usize::from(fitted.lead) + usize::from(fitted.above)),
             _ => None,
@@ -533,6 +569,7 @@ impl ListPanel {
                 content.push(String::new());
             }
         }
+        let list_start = content.len();
         if selectable.is_empty() {
             if fitted.list > 0 {
                 let sticky: Vec<&Item> = shown.iter().filter(|item| item.sticky).copied().collect();
@@ -590,11 +627,16 @@ impl ListPanel {
                 }
             }
         }
+        if fill {
+            content.resize(list_start + fitted.list, String::new());
+        }
         if fitted.notes > 0 {
             content.push(String::new());
             content.extend(notes.into_iter().take(fitted.notes));
         }
-        content.extend_from_slice(&footer[footer.len() - fitted.footer..]);
+        let footer_end =
+            focused_footer_row.map_or(footer.len(), |row| footer.len().min(row + fitted.footer));
+        content.extend_from_slice(&footer[footer_end - fitted.footer..footer_end]);
         if fitted.hint_above
             && let Some(hint) = &hint_above
         {

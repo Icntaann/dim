@@ -4,13 +4,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base32"
 	"errors"
-	"fmt"
-	"math/big"
 	"strings"
 	"time"
 )
@@ -58,6 +55,18 @@ func (c credential) token() string {
 	return "DIM1-" + encoding.EncodeToString(c.pin) + "-" + encoding.EncodeToString(c.secret)
 }
 
+func (c credential) MarshalText() ([]byte, error) {
+	return []byte(c.token()), nil
+}
+
+func (c *credential) UnmarshalText(text []byte) error {
+	parsed, err := parseCredential(string(text))
+	if err == nil {
+		*c = parsed
+	}
+	return err
+}
+
 // parseCredential reads a token typed by hand: the separators the settings
 // page inserts every four characters are optional, so the grouped form on
 // screen and the compact form on the wire both parse.
@@ -92,18 +101,11 @@ func (i identity) certificate() (tls.Certificate, error) {
 	key := ed25519.NewKeyFromSeed(i.Seed)
 	pub := key.Public().(ed25519.PublicKey)
 	now := time.Now()
-	cert := &x509.Certificate{SerialNumber: new(big.Int).SetBytes(fingerprint(pub)), NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(1, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	cert := &x509.Certificate{
+		DNSNames:  []string{lanServerName(fingerprint(pub))},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(1, 0, 0),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, key)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, err
-}
-
-func (c credential) verify(state tls.ConnectionState) error {
-	if len(state.PeerCertificates) != 1 {
-		return errors.New("unexpected sharing certificate chain")
-	}
-	pub, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-	if !ok || subtle.ConstantTimeCompare(c.pin, fingerprint(pub)) != 1 {
-		return fmt.Errorf("sharing computer identity does not match the token")
-	}
-	return nil
 }

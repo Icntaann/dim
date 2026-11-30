@@ -235,12 +235,18 @@ profile supplies its name immediately; an existing Agent uses its id until
 use the same projected task title and Agent identity, including after resume
 and when the originating branch is not the displayed line.
 
-Above the composer, each task occupies its own row; never concatenate several
-task labels horizontally. Show the task's status mark, title, member Agent name
-where applicable, and elapsed time. Truncate the title and then the Agent name
-to fit a narrow terminal, preserving the elapsed time when it fits. Running
-rows use an activity mark; terminal rows retain their actual outcome mark for
-five seconds and then disappear. With no visible task there is no task strip.
+Above the composer, both modes draw a live `Background tasks` strip aligned
+with the composer. The heading and task rows share a subtle theme background
+and a left rule. The heading and rule still distinguish the strip on terminals
+without that background. The strip is not part of the transcript or committed
+scrollback. With no visible task there is no strip.
+
+Each task occupies its own row; never concatenate several task labels
+horizontally. Show the task's status mark, title, member Agent name where
+applicable, and right-aligned elapsed time. Truncate the title and then the
+Agent name to fit a narrow terminal, preserving the elapsed time when it fits.
+Running rows use an activity mark; terminal rows retain their actual outcome
+mark for five seconds and then disappear.
 The strip stays drawn while a tasks prompt is open (the `/tasks` list, a command
 or workflow detail, or a detail opened from a row or card), in both modes, so
 the other tasks and their elapsed times stay in view. Every other prompt
@@ -251,7 +257,8 @@ strip.
 
 Render every visible task as its own row, without a fixed row cap or a
 hidden-task count replacing task rows. The existing terminal viewport still
-preserves the composer when the rows exceed the available screen height.
+preserves the composer when the rows exceed the available screen height. The
+heading can be clipped before task rows and does not reduce the draft's height.
 The existing empty-composer Enter shortcut opens `/tasks` while the strip
 shows, subject to the earlier shell/queue actions in
 [CLI run keys](cli-commands.md#run-keys-and-queue).
@@ -270,15 +277,17 @@ are not clickable. An open prompt or overlay blocks task-row clicks, except
 a tasks prompt: there a row click replaces the open list or detail with the
 clicked task's detail, and the live-output watch moves to that task. The
 fullscreen tasks box is sized to leave the strip visible below it; on a
-terminal too short for both, rows the box covers are not clickable.
+terminal too short for both, rows the box covers are not clickable. The heading
+is not a task row and does not open a detail.
 Scrollback mode retains its keyboard-only entry points.
 
 ```text
-  ◐ Fix esbuild bundling · Builder                         27m57s
-  ◐ Review the runtime · Reviewer                          25m27s
-  ◐ Extend integration coverage · Test Explorer             13m01s
-  ◐ Check generated types · Type Checker                     8m42s
-  ◐ Audit cancellation · Safety Reviewer                     3m18s
+  | Background tasks
+  | ◐ Fix esbuild bundling · Builder                       27m57s
+  | ◐ Review the runtime · Reviewer                        25m27s
+  | ◐ Extend integration coverage · Test Explorer          13m01s
+  | ◐ Check generated types · Type Checker                   8m42s
+  | ◐ Audit cancellation · Safety Reviewer                  3m18s
 
   ╭────────────────────────────────────────────────────────────╮
   │ › Ask anything...                                          │
@@ -296,8 +305,10 @@ Fullscreen, a detail opened from a row
         │ for i in $(seq 1 60); do echo tick-a-$i; ...     │
         │ tick-a-7                                         │
         ╰───────────────────── x stop command · Esc close ─╯
-  ◐ Ticker A                                             7s   <- still drawn
-  ◐ Ticker B                                             7s   <- click: switch the detail
+  | Background tasks
+  | ◐ Ticker A                                           7s   <- still drawn
+  | ◐ Ticker B                                           7s   <- click: switch the detail
+
   ╭────────────────────────────────────────────────────────────╮
   │ keep this draft                                            │
   ╰─ 2 in background · /tasks ─────────────────────────────────╯

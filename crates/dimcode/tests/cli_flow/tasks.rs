@@ -1016,7 +1016,9 @@ fn tui_fullscreen_resize_cancels_a_task_release_before_reflow() {
         .expect("task row 17 was painted")
         .1;
     assert!(
-        strip_ansi(task_row).trim_start().starts_with("◐ sleep 60"),
+        strip_ansi(task_row)
+            .trim_start()
+            .starts_with("│ ◐ sleep 60"),
         "{task_row}"
     );
     terminal.write(b"\x1b[<0;5;17M processed");
@@ -1782,7 +1784,7 @@ wire.reply(&second, json!({"events":[fact("member-input",1,1000,"input","message
     assert!(
         strip_ansi(task_row)
             .trim_start()
-            .starts_with("◐ Inspect member code"),
+            .starts_with("│ ◐ Inspect member code"),
         "{task_row}"
     );
     terminal.write(b"\x1b[<0;5;17M\x1b[<0;5;17m");

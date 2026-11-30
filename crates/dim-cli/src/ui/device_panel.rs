@@ -12,7 +12,8 @@ use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
 
 enum Page {
-    Computers,
+    Computers(Vec<Device>),
+    Addresses,
     Sessions(Vec<OverviewSession>),
     Directories,
 }
@@ -49,6 +50,7 @@ pub(super) struct DevicePanel {
     resume_current: bool,
     pending: Option<Pending>,
     pairing: Option<String>,
+    selected_identity: Option<String>,
     directory: Option<Directories>,
     prepared: Option<Prepared>,
     local_return: Option<(String, Option<String>)>,
@@ -77,12 +79,13 @@ impl DevicePanel {
             )
             .with_inline_rows()
             .without_filter(),
-            page: Page::Computers,
+            page: Page::Computers(Vec::new()),
             field: None,
             remember: true,
             resume_current: false,
             pending: None,
             pairing: None,
+            selected_identity: None,
             directory: None,
             prepared: None,
             local_return,
@@ -102,8 +105,8 @@ impl DevicePanel {
     }
     fn computers(&mut self) {
         self.pending = None;
-        self.page = Page::Computers;
         self.resume_current = false;
+        self.selected_identity = None;
         self.target = None;
         self.pairing = None;
         self.field = None;
@@ -132,10 +135,10 @@ impl DevicePanel {
                 ""
             },
         ));
-        for device in found {
+        for device in &found {
             if let Some(addr) = device.addresses.first() {
                 items.push(Item::new(
-                    format!("remote:{addr}"),
+                    format!("device:{}", device.identity.as_ref().unwrap_or(addr)),
                     crate::sanitize::safe_line(&device.name),
                     format!(
                         "{}  {addr}",
@@ -155,10 +158,48 @@ impl DevicePanel {
         ));
         let selected = self.list.selected_id();
         self.list.set_items(Ok(items), selected.as_deref());
+        self.page = Page::Computers(found);
+    }
+    fn select_device(&mut self, key: &str) {
+        let Page::Computers(devices) = &self.page else {
+            return;
+        };
+        let Some((device, address)) = devices.iter().find_map(|device| {
+            let address = device.addresses.first()?;
+            (device.identity.as_ref().unwrap_or(address) == key).then_some((device, address))
+        }) else {
+            return;
+        };
+        self.selected_identity = device.identity.clone();
+        if device.addresses.len() == 1 {
+            self.connect(Some(address.clone()), String::new());
+            return;
+        }
+        self.pending = None;
+        self.list.set_title(format!(
+            "{} · {}",
+            crate::sanitize::safe_line(&device.name),
+            t("Addresses")
+        ));
+        let items = device
+            .addresses
+            .iter()
+            .map(|addr| {
+                Item::new(
+                    format!("remote:{addr}"),
+                    crate::sanitize::safe_line(addr),
+                    "",
+                )
+            })
+            .collect();
+        self.list
+            .set_items(Ok(items), Some(&format!("remote:{address}")));
+        self.page = Page::Addresses;
     }
     fn connect(&mut self, address: Option<String>, token: String) {
         let runtime = self.devices.clone();
         let remember = self.remember;
+        let identity = self.selected_identity.clone();
         self.pairing = address.clone();
         self.list.set_hint(t("Connecting…").into());
         let local_return = self.local_return.clone();
@@ -168,7 +209,9 @@ impl DevicePanel {
             .flatten();
         let current = self.current.id.clone();
         self.request(async move {
-            let target = runtime.connect(address.clone(), token, remember).await?;
+            let target = runtime
+                .connect(address.clone(), token, remember, identity)
+                .await?;
             if let Some((cwd, id)) = reopen {
                 if target.id != current {
                     return Err("The selected computer identity changed".into());
@@ -348,7 +391,7 @@ impl DevicePanel {
                     self.field = None;
                     self.error.clear();
                     self.pairing = None;
-                    if matches!(self.page, Page::Computers) {
+                    if matches!(self.page, Page::Computers(_)) {
                         self.computers();
                     }
                 }
@@ -373,8 +416,8 @@ impl DevicePanel {
         if key.code == KeyCode::Esc {
             self.pending = None;
             match self.page {
-                Page::Computers => return Effect::Close,
-                Page::Sessions(_) => self.computers(),
+                Page::Computers(_) => return Effect::Close,
+                Page::Addresses | Page::Sessions(_) => self.computers(),
                 Page::Directories => {
                     let target = self.target.as_ref().unwrap().clone();
                     self.request(async move {
@@ -390,9 +433,11 @@ impl DevicePanel {
             match id.as_str() {
                 "local" => self.connect(None, String::new()),
                 "reconnect" => {
+                    self.selected_identity = Some(self.current.id.clone());
                     self.connect(self.current.address.clone(), String::new());
                 }
                 "address" => {
+                    self.selected_identity = None;
                     self.pending = None;
                     self.field = Some((Field::Address, LineInput::new("")));
                 }
@@ -404,7 +449,9 @@ impl DevicePanel {
                     }
                 }
                 _ => {
-                    if let Some(a) = id.strip_prefix("remote:") {
+                    if let Some(a) = id.strip_prefix("device:") {
+                        self.select_device(a);
+                    } else if let Some(a) = id.strip_prefix("remote:") {
                         self.connect(Some(a.into()), String::new());
                     } else if let Some(id) = id.strip_prefix("session:")
                         && let Page::Sessions(sessions) = &self.page
@@ -428,6 +475,21 @@ impl DevicePanel {
     }
     pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
         let Some((field, input)) = &self.field else {
+            if matches!(self.page, Page::Addresses)
+                && let Some(id) = self.list.selected_id()
+                && let Some(address) = id.strip_prefix("remote:")
+            {
+                let safe = crate::sanitize::safe_line(address);
+                let inner = width.saturating_sub(4).max(1);
+                if crate::ui::render::panel::visible_width(&safe) + 4 > inner {
+                    return self.list.render_with_footer(
+                        width,
+                        rows,
+                        p,
+                        &crate::ui::text::wrap_cells(&safe, inner),
+                    );
+                }
+            }
             return self.list.render(width, rows, p);
         };
         let (title, shown) = match field {

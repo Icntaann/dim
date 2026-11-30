@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -37,10 +36,10 @@ type discoveryOptions struct {
 type goBinaries struct {
 	Binaries []string `json:"binaries"`
 }
-type manifest struct {
+type manifest[R any] struct {
 	ID       string                `json:"id"`
 	Runtimes map[string]goBinaries `json:"runtimes"`
-	Rows     []discoveryRow        `json:"rows"`
+	Rows     []R                   `json:"rows"`
 }
 
 const serviceType = "_dim-alpha._tcp"
@@ -87,7 +86,7 @@ func discovery(ctx context.Context, publish *advertisement, bound net.IP, out io
 		return nil
 	}
 	file := filepath.Join(tmp, "rutis.json")
-	if err = save(file, manifest{"dim-discovery", map[string]goBinaries{"go": {[]string{sibling("dim-sharing")}}}, rows}); err != nil {
+	if err = save(file, manifest[discoveryRow]{"dim-discovery", map[string]goBinaries{"go": {[]string{sibling("dim-sharing")}}}, rows}); err != nil {
 		return err
 	}
 	mode := "announce"
@@ -130,18 +129,13 @@ type device struct {
 	Name      string   `json:"name"`
 	Addresses []string `json:"addresses"`
 	Verified  bool     `json:"verified"`
+	Identity  string   `json:"identity,omitempty"`
 }
 
 func savedDevices(k known) []device {
 	devices := []device{}
-	for id, saved := range k.Tokens {
-		d := device{Name: saved.Name, Verified: true}
-		for address, owner := range k.Routes {
-			if owner == id {
-				d.Addresses = append(d.Addresses, address)
-			}
-		}
-		slices.Sort(d.Addresses)
+	for pin, saved := range k.Devices {
+		d := device{Name: saved.Name, Identity: pin, Verified: true, Addresses: saved.lanEndpoints()}
 		if len(d.Addresses) > 0 {
 			devices = append(devices, d)
 		}
@@ -174,11 +168,17 @@ func browse(ctx context.Context, dir string) error {
 		}
 	}
 	devices := savedDevices(k)
+	seen := make(map[string]bool)
+	for _, d := range devices {
+		for _, endpoint := range d.Addresses {
+			seen[endpoint] = true
+		}
+	}
 	for _, c := range candidates {
-		d := device{Name: c.Instance}
-		if !validName(d.Name) {
+		if !validName(c.Instance) {
 			continue
 		}
+		candidate := device{Name: c.Instance}
 		for _, address := range c.Addresses {
 			ip := net.ParseIP(address)
 			if ip == nil {
@@ -187,13 +187,14 @@ func browse(ctx context.Context, dir string) error {
 			if ip.IsLinkLocalUnicast() && ip.To4() == nil {
 				address += "%" + c.Interface
 			}
-			route := net.JoinHostPort(address, strconv.Itoa(int(c.Port)))
-			if k.Routes[route] == "" {
-				d.Addresses = append(d.Addresses, route)
+			endpoint := net.JoinHostPort(address, strconv.Itoa(int(c.Port)))
+			if !seen[endpoint] {
+				seen[endpoint] = true
+				candidate.Addresses = append(candidate.Addresses, endpoint)
 			}
 		}
-		if len(d.Addresses) > 0 {
-			devices = append(devices, d)
+		if len(candidate.Addresses) > 0 {
+			devices = append(devices, candidate)
 		}
 	}
 	return json.NewEncoder(os.Stdout).Encode(devices)

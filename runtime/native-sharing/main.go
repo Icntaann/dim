@@ -32,8 +32,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if err := run(ctx, os.Args[1:]); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() > 0 {
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() > 0 {
 			os.Exit(exit.ExitCode())
 		}
 		fmt.Fprintln(os.Stderr, err)
@@ -42,18 +41,25 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen)
+		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, terminalSessionRow, registrationRow)
 	}
 	if len(args) < 3 {
 		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|reset|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
 	}
-	dir := filepath.Join(args[1], "sharing")
-	op := args[2]
-	rest := args[3:]
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	dir, err := filepath.Abs(filepath.Join(args[1], "sharing"))
+	if err != nil {
 		return err
 	}
-	if err := secureDirectory(dir); err != nil {
+	op := args[2]
+	rest := args[3:]
+	if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+		return err
+	}
+	if err := mkdirPrivate(dir); errors.Is(err, os.ErrExist) {
+		if err := secureDirectory(dir); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
 	switch op {

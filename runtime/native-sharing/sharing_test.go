@@ -1,15 +1,25 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/arcships/rutis-network/link/tcp"
 )
 
 func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
@@ -27,35 +37,13 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dial := func(server identity, offered credential) error {
-		cert, err := server.certificate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		a, b := net.Pipe()
-		ctx := t.Context()
-		go func() {
-			defer b.Close()
-			admitted, err := authenticate(ctx, b, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}}, true, server.Secret)
-			if err == nil {
-				var end [1]byte
-				_, _ = admitted.Read(end[:])
-			}
-		}()
-		defer a.Close()
-		_, err = authenticate(ctx, a, &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: offered.verify}, false, offered.secret)
-		return err
-	}
-	if err = dial(before.Identity, proof); err != nil {
-		t.Fatal(err)
-	}
 	for _, route := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route, original, "Office", proof); err != nil {
+		if err = remember(client, route, "Office", lanPairing{Token: proof}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	saved, err := readKnown(client)
-	if err != nil || len(saved.Tokens) != 1 || len(saved.Routes) != 2 {
+	if err != nil || len(saved.Devices) != 1 || len(saved.Devices[encoding.EncodeToString(proof.pin)].Routes) != 2 {
 		t.Fatal("two verified routes must share one credential", err)
 	}
 	renamed, err := mutate(server, "rename", "Desk")
@@ -65,133 +53,78 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	if renamed.Identity.token() != original {
 		t.Fatal("renaming changed the credential")
 	}
-	replacement, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = dial(replacement, proof); err == nil || errors.Is(err, errCredential) {
-		t.Fatal("replacement at the same address must fail certificate verification")
-	}
 	reset, err := mutate(server, "reset", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = dial(reset.Identity, proof); !errors.Is(err, errCredential) {
-		t.Fatal("old secret must fail after reset", err)
-	}
-	current, err := parseCredential(reset.Identity.token())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = dial(reset.Identity, current); err != nil {
-		t.Fatal(err)
+	newCred, err := parseCredential(reset.Identity.token())
+	if err != nil || !bytes.Equal(proof.pin, newCred.pin) || bytes.Equal(proof.secret, newCred.secret) {
+		t.Fatal("reset must rotate the secret and retain the identity", err)
 	}
 }
 
-func TestSavedRoutesAuthenticateTheComputerBeforeSelectingAnAddress(t *testing.T) {
-	drive := func(id identity) string {
-		t.Helper()
-		cert, err := id.certificate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { listener.Close() })
-		go func() {
-			raw, err := listener.Accept()
-			if err != nil {
-				return
-			}
-			defer raw.Close()
-			conn, err := authenticate(t.Context(), raw, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}}, true, id.Secret)
-			if err == nil {
-				_ = (targetInfo{Name: "Fixture", WorkingDirectory: "/project"}).write(conn)
-			}
-		}()
-		return listener.Addr().String()
-	}
-	stranger, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved, err := newIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cred, err := parseCredential(saved.token())
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, second := drive(stranger), drive(saved)
-	conn, info, route, err := dialTarget(t.Context(), []string{first, second}, cred)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if route != second || info.Name != "Fixture" {
-		t.Fatal("the second route must serve the saved identity")
-	}
-}
-
-func TestSupervisorRevokesALiveLinkAndWithdrawsTheListener(t *testing.T) {
+func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 	dir := t.TempDir()
-	t.Setenv("DIMCODE_SHARING_LISTEN", "127.0.0.1:0")
-	ctx, stop := context.WithCancel(t.Context())
-	owner := make(chan error, 1)
-	go func() { owner <- sharing(ctx, dir, filepath.Join(dir, "daemon.sock")) }()
-	defer func() {
-		stop()
-		if err := <-owner; err != nil {
-			t.Error(err)
+	var current string
+	for range 2 {
+		id, err := newIdentity()
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-	s, err := mutate(dir, "enable", "")
+		token, err := parseCredential(id.token())
+		if err != nil {
+			t.Fatal(err)
+		}
+		current = encoding.EncodeToString(token.pin)
+		if err := remember(dir, "desk:7443", "Desk", lanPairing{Token: token}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k, err := readKnown(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	st, err := localStatus(dir, s, true)
+	pin, _, err := k.destinations("Desk")
+	if err != nil || pin != current || len(k.Devices) != 1 {
+		t.Fatalf("name must select the current address owner: %q, %v", pin, err)
+	}
+}
+
+func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *testing.T) {
+	id, err := newIdentity()
 	if err != nil {
 		t.Fatal(err)
 	}
-	endpoint := st.Addresses[0]
-	raw, err := net.Dial("tcp", endpoint)
+	c, err := parseCredential(id.token())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer raw.Close()
-	if _, err = raw.Write([]byte{22, 3}); err != nil {
-		t.Fatal(err)
-	}
-	s, err = mutate(dir, "reset", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = localStatus(dir, s, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = bufio.NewReader(raw).ReadByte(); err == nil {
-		t.Fatal("old connection stayed open")
-	}
-	s, err = mutate(dir, "disable", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	st, err = localStatus(dir, s, true)
-	if err != nil || len(st.Addresses) != 0 || st.Token != "" {
-		t.Fatal("disabled listener still visible", err)
-	}
-	if conn, err := net.Dial("tcp", endpoint); err == nil {
-		conn.Close()
-		t.Fatal("withdrawn listener accepted a connection")
-	}
-	if err = load(filepath.Join(dir, "sharing.json"), &s); err != nil {
-		t.Fatal(err)
-	}
-	if s.Enabled {
-		t.Fatal("disabled state must survive a restart")
+	for label, data := range map[string]string{
+		"repeated route":      fmt.Sprintf(`{"version":2,"devices":{%q:{"name":"Desk","token":%q,"routes":[{"type":"lan","endpoint":"desk:7443"},{"type":"lan","endpoint":"desk:7443"}]}}}`, encoding.EncodeToString(c.pin), c.token()),
+		"wrong stored pin":    fmt.Sprintf(`{"version":2,"devices":{"wrong":{"name":"Desk","token":%q}}}`, c.token()),
+		"unsupported version": `{"version":3,"devices":{}}`,
+	} {
+		t.Run(label, func(t *testing.T) {
+			home := t.TempDir()
+			dir := filepath.Join(home, "sharing")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "devices.json")
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
+				t.Fatal("invalid stored identities became available")
+			}
+			if err := remember(dir, "desk:7443", "Desk", lanPairing{Token: c}); err == nil {
+				t.Fatal("a new pairing overwrote an unreadable store")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != data {
+				t.Fatal("invalid stored identities were modified", err)
+			}
+		})
 	}
 }
 
@@ -218,9 +151,6 @@ func TestParseCredentialAcceptsTheGroupedTokenTheSettingsPageShows(t *testing.T)
 	}
 }
 
-// TestRememberedTokensStayInTheCompactFormat keeps a remembered computer
-// readable by versions that only split the token on hyphens: what the panel
-// shows may be grouped, what is stored may not.
 func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
 	created, err := newIdentity()
 	if err != nil {
@@ -237,23 +167,20 @@ func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", entered, err)
 		}
-		if err = remember(dir, "192.0.2.10:7443", cred.token(), "office-pc", cred); err != nil {
+		if err = remember(dir, "192.0.2.10:7443", "office-pc", lanPairing{Token: cred}); err != nil {
 			t.Fatal(err)
 		}
-		known, err := readKnown(dir)
-		if err != nil {
+		var disk struct {
+			Devices map[string]struct {
+				Token string `json:"token"`
+			} `json:"devices"`
+		}
+		if err := load(filepath.Join(dir, "devices.json"), &disk); err != nil {
 			t.Fatal(err)
 		}
-		saved := known.Tokens[encoding.EncodeToString(cred.pin)].Token
+		saved := disk.Devices[encoding.EncodeToString(cred.pin)].Token
 		if saved != compact {
 			t.Fatalf("entered %q, saved %q, want %q", entered, saved, compact)
-		}
-		previous, err := parseCompactCredential(saved)
-		if err != nil {
-			t.Fatalf("a previous version cannot reopen %q: %v", saved, err)
-		}
-		if !bytes.Equal(previous.pin, cred.pin) || !bytes.Equal(previous.secret, cred.secret) {
-			t.Fatal("the saved token must name the same credential")
 		}
 	}
 }
@@ -275,17 +202,165 @@ func groupToken(compact string) string {
 	return grouped.String()
 }
 
-// parseCompactCredential is the format a previous version reads: exactly three
-// hyphen-separated parts.
-func parseCompactCredential(text string) (credential, error) {
-	parts := strings.Split(text, "-")
-	if len(parts) != 3 || parts[0] != "DIM1" {
-		return credential{}, errCredential
+func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
+	server := t.TempDir()
+	s, err := mutate(server, "enable", "")
+	if err != nil {
+		t.Fatal(err)
 	}
-	pin, e1 := encoding.DecodeString(parts[1])
-	secret, e2 := encoding.DecodeString(parts[2])
-	if e1 != nil || e2 != nil || len(pin) != pinSize || len(secret) != secretSize {
-		return credential{}, errCredential
+	ca, err := s.Identity.lanIssuer()
+	if err != nil {
+		t.Fatal(err)
 	}
-	return credential{pin, secret}, nil
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := enrollmentRequest{Operation: "enroll", Secret: s.Identity.Secret, CSR: csr}
+	issue := func(r enrollmentRequest) enrollmentReply {
+		t.Helper()
+		reply, err := s.Identity.enroll(r, ca.cert.Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	reply := issue(request)
+	client := lanCertificate{Issuer: reply.Issuer, Leaf: reply.Certificate, Seed: key.Seed()}
+	if err := client.validate(); err != nil {
+		t.Fatal(err)
+	}
+	other := client
+	other.Seed = make([]byte, ed25519.SeedSize)
+	if other.validate() == nil {
+		t.Fatal("client accepted a certificate for another key")
+	}
+	damaged := request
+	damaged.CSR = bytes.Clone(csr)
+	damaged.CSR[len(csr)-1] ^= 1
+	if issue(damaged).Error != "admission-malformed" {
+		t.Fatal("invalid CSR was accepted")
+	}
+	s, err = mutate(server, "reset", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err = s.Identity.lanIssuer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if issue(request).Error != "admission-denied" {
+		t.Fatal("old credential could still enroll")
+	}
+	client.Issuer = ca.cert.Raw
+	if client.validate() == nil {
+		t.Fatal("new issuer accepted an old certificate")
+	}
+}
+
+func TestTerminalHandoffRejectsPublishedEndpointAfterExitOrDeadline(t *testing.T) {
+	dir := t.TempDir()
+	if err := save(filepath.Join(dir, "target.json"), terminalAdmission{Target: &targetInfo{"Desk", dir}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h := linkHost{dir: dir, done: make(chan struct{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := h.waitForTerminal(ctx, dir); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expired route accepted: %v", err)
+	}
+	close(h.done)
+	if _, err := h.waitForTerminal(t.Context(), dir); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("closed route accepted: %v", err)
+	}
+}
+
+type liveRegistrationRow struct {
+	context.Context
+	done chan struct{}
+}
+
+func (row liveRegistrationRow) Done() <-chan struct{} { return row.done }
+
+func TestRegistrationSessionsReleaseResourcesWhileTheRowRemainsLive(t *testing.T) {
+	dir := t.TempDir()
+	st, err := mutate(dir, "enable", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		row := liveRegistrationRow{context.Background(), make(chan struct{})}
+		s := registrationSessions{row: row, cfg: registrationConfig{SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}, pending: make(map[*registrationPeer]struct{})}
+		open := func() (net.Conn, <-chan error) {
+			t.Helper()
+			peer, listener := net.Pipe()
+			done, err := tcp.Open(row, listener, tcp.Sessions{Open: s.Open})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return peer, done
+		}
+		exchange := func(peer net.Conn, request enrollmentRequest) enrollmentReply {
+			t.Helper()
+			frame, err := json.Marshal(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = peer.Write(binary.BigEndian.AppendUint32(nil, uint32(len(frame)))); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = peer.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			var size uint32
+			if err := binary.Read(peer, binary.BigEndian, &size); err != nil {
+				t.Fatal(err)
+			}
+			reply := enrollmentReply{}
+			if err := json.NewDecoder(io.LimitReader(peer, int64(size))).Decode(&reply); err != nil {
+				t.Fatal(err)
+			}
+			return reply
+		}
+		idle, expired := open()
+		defer idle.Close()
+		left, ended := open()
+		left.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+		rejected, ended := open()
+		if reply := exchange(rejected, enrollmentRequest{Operation: "enroll"}); reply.Error != "admission-denied" || reply.Port != 0 {
+			t.Fatalf("unexpected enrollment refusal: %+v", reply)
+		}
+		rejected.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(9 * time.Second)
+		other, ended := open()
+		time.Sleep(2 * time.Second)
+		select {
+		case err := <-expired:
+			if err != nil {
+				t.Fatal(err)
+			}
+		default:
+			t.Fatal("idle enrollment stayed open after its deadline")
+		}
+		if reply := exchange(other, enrollmentRequest{Operation: "locate"}); reply.Error != "" || reply.Port != 7444 {
+			t.Fatalf("another enrollment was interrupted: %+v", reply)
+		}
+		other.Close()
+		if err := <-ended; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

@@ -5530,6 +5530,9 @@ async fn ocr_is_absent_when_the_build_starts_no_helper() {
         )),
         "the refusal carries the listing's reason: {message}"
     );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(_home).unwrap();
 }
 
 // ---------------------------------------------------------------------------
@@ -5921,6 +5924,9 @@ async fn ocr_lists_a_plugin_target_and_runs_its_helper() {
     }
     assert!(!work_of(&home, &task_id).exists(), "{done}");
     assert!(fixture.describes() >= 2, "submit and start each describe");
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -8,6 +8,8 @@ import (
 	"syscall"
 )
 
+func mkdirPrivate(path string) error { return os.Mkdir(path, 0700) }
+
 func secureDirectory(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
