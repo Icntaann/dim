@@ -429,7 +429,7 @@ fn judge_phase_budget(given_ms: Option<u64>) -> Duration {
     given_ms.map_or(JUDGE_PHASE_BUDGET, Duration::from_millis)
 }
 
-const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. The header's viewFormat names the view's folding format and reads as a name, not as session data. Any request event carrying data.request carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed. A field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. The header's viewFormat names the view's folding format and reads as a name, not as session data. Any request event carrying data.request carries its request: addedMessages are the messages added since that line's previous request when messageCount counts the previous request's messages and the added ones together, otherwise addedMessages and messageCount are the request's own data; and messages is the whole list when the history changed. A field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
 
 /// The format marker a view's header line carries: the folded-fields
 /// representation this renderer writes — a folded field absent from its
@@ -962,12 +962,14 @@ async fn rejudge(
     let outcome = rejudge_with(options, &source, &server, &scenarios, &plan, &cancel).await;
     server.shutdown();
     server.join().await?;
-    let (records, model, judge, limits) = outcome?;
+    let (records, ambiguous, model, judge, limits) = outcome?;
     let sources = Sources {
         directories: vec![(source.clone(), records.len())],
         given: false,
     };
-    write_report(options, &scenarios, &records, model, judge, limits, sources)
+    write_report(
+        options, &scenarios, &records, &ambiguous, model, judge, limits, sources,
+    )
 }
 
 /// `--pool`: reports over several finished evaluations' saved runs under the
@@ -1004,7 +1006,16 @@ async fn pooled(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
         directories,
         given: true,
     };
-    write_report(options, &scenarios, &records, model, judge, limits, sources)
+    write_report(
+        options,
+        &scenarios,
+        &records,
+        &[],
+        model,
+        judge,
+        limits,
+        sources,
+    )
 }
 
 /// The profile a re-judge or a pool resolves the judge in: the model
@@ -1033,6 +1044,7 @@ fn write_report(
     options: &Options,
     scenarios: &[Scenario],
     records: &[RunRecord],
+    ambiguous: &[FoldAmbiguity],
     model: ModelSelection,
     judge: ModelSelection,
     limits: JudgeWindow,
@@ -1071,7 +1083,30 @@ fn write_report(
     for record in records {
         instrument.merge(record, measured.clone());
     }
-    let report = report(&instrument, scenarios, records);
+    let mut report = report(&instrument, scenarios, records);
+    // A legacy view line the judge reads as a fold although the same line
+    // could be the raw request's own literal pair is named in the report
+    // with the file, the line and the request the line wrote: the judgement
+    // stands as judged, but the read behind it is the report's to show. The
+    // rows join the report's opening table.
+    if !ambiguous.is_empty() {
+        let mut rows = String::new();
+        for line in ambiguous {
+            let request = serde_json::to_string(&line.request).expect("a parsed line serializes");
+            rows += &format!(
+                "| ambiguous fold | `{}` line {}: the fold this line reads as could also be a literal addedMessages and messageCount pair; judged as the fold: `{}` |\n",
+                line.path.display(),
+                line.number,
+                request,
+            );
+        }
+        match report.find("\n\n") {
+            Some(at) => {
+                report.insert_str(at + 1, &rows);
+            }
+            None => report.push_str(&rows),
+        }
+    }
     std::fs::write(options.out.join("scenario.md"), &report)?;
     Ok(report)
 }
@@ -1305,7 +1340,13 @@ async fn rejudge_with(
     scenarios: &[Scenario],
     plan: &[(&SavedRun, usize)],
     cancel: &CancellationToken,
-) -> Result<(Vec<RunRecord>, ModelSelection, ModelSelection, JudgeWindow)> {
+) -> Result<(
+    Vec<RunRecord>,
+    Vec<FoldAmbiguity>,
+    ModelSelection,
+    ModelSelection,
+    JudgeWindow,
+)> {
     let (Some(host), Some(resolver)) = (
         server.service::<ModelHost>(),
         server.service::<ProviderConnectionResolver>(),
@@ -1317,7 +1358,8 @@ async fn rejudge_with(
     let limits = judge_window(&judge, options.model_config.as_deref(), cancel).await?;
     let (source, host, resolver, cancel) = (source, &host, &resolver, cancel);
     let judge = &judge;
-    let mut pending: Vec<Option<RunRecord>> = (0..plan.len()).map(|_| None).collect();
+    let mut pending: Vec<Option<(RunRecord, Vec<FoldAmbiguity>)>> =
+        (0..plan.len()).map(|_| None).collect();
     let planned = plan.iter().enumerate().map(|(index, (run, scenario))| {
         let scenario = &scenarios[*scenario];
         async move {
@@ -1333,10 +1375,13 @@ async fn rejudge_with(
     }
     drop(in_flight);
     let mut records = Vec::with_capacity(plan.len());
+    let mut ambiguous = Vec::new();
     for entry in pending {
-        records.push(entry.ok_or("a scheduled re-judge finished without a record")?);
+        let (record, findings) = entry.ok_or("a scheduled re-judge finished without a record")?;
+        ambiguous.extend(findings);
+        records.push(record);
     }
-    Ok((records, model, judge.clone(), limits))
+    Ok((records, ambiguous, model, judge.clone(), limits))
 }
 
 /// What one rendered request line tells the conversion about the raw
@@ -1349,6 +1394,16 @@ struct RenderedRequest {
     count_uncertain: bool,
     added_uncertain: bool,
     has_messages_array: bool,
+}
+
+/// One legacy view request line whose fold reading could also be a literal
+/// pair: the view file, its line number and the request as the line wrote
+/// it. The fold reading is how the judge reads the line either way, so the
+/// run is judged unchanged and the report says the read was uncertain.
+struct FoldAmbiguity {
+    path: PathBuf,
+    number: usize,
+    request: Value,
 }
 
 impl RenderedRequest {
@@ -1555,9 +1610,11 @@ fn legacy_request_upgraded(
 /// it under a guessed reading would report verdicts for the guess. Lines
 /// that are not JSON pass through as they stand, as the judge always read
 /// them.
-fn view_to_judge(view: &str, path: &Path) -> Result<String> {
+fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<FoldAmbiguity>)> {
     let mut upgraded = String::new();
     let mut previous: BTreeMap<String, RenderedRequest> = BTreeMap::new();
+    let mut lengths: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut ambiguous: Vec<FoldAmbiguity> = Vec::new();
     let mut nearest: Option<std::collections::BTreeSet<String>> = None;
     for (index, raw) in view.lines().enumerate() {
         let number = index + 1;
@@ -1581,7 +1638,7 @@ fn view_to_judge(view: &str, path: &Path) -> Result<String> {
                         .into());
                     };
                     if format == VIEW_FORMAT {
-                        return Ok(view.to_owned());
+                        return Ok((view.to_owned(), Vec::new()));
                     }
                     return Err(format!(
                         "{}: line {number}: unknown judge view format {format}; re-run the \
@@ -1596,6 +1653,14 @@ fn view_to_judge(view: &str, path: &Path) -> Result<String> {
             let object = line["event"]["data"]["request"].as_object().unwrap();
             let core = (line["event"]["type"] == "context" && line["event"]["name"] == "prepare")
                 || (line["event"]["type"] == "model" && line["event"]["name"] == "call");
+            let length = restored_messages_length(object, lengths.get(&branch).copied().flatten());
+            if fold_read_is_ambiguous(core, object, lengths.get(&branch).copied().flatten()) {
+                ambiguous.push(FoldAmbiguity {
+                    path: path.to_owned(),
+                    number,
+                    request: Value::Object(object.clone()),
+                });
+            }
             let rendered = RenderedRequest::read(core, object, previous.get(&branch));
             let object = legacy_request_upgraded(
                 object,
@@ -1607,6 +1672,7 @@ fn view_to_judge(view: &str, path: &Path) -> Result<String> {
                 path,
             )?;
             nearest = Some(rendered.keys.clone());
+            lengths.insert(branch.clone(), length);
             previous.insert(branch, rendered);
             line["event"]["data"]["request"] = Value::Object(object);
         } else if ((line["event"]["type"] == "prompt" && line["event"]["name"] == "changed")
@@ -1624,7 +1690,64 @@ fn view_to_judge(view: &str, path: &Path) -> Result<String> {
         upgraded.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
         upgraded.push('\n');
     }
-    Ok(upgraded)
+    Ok((upgraded, ambiguous))
+}
+
+/// The length of a request's messages as the judge restores them from a
+/// legacy view line: the fold reversed by the judge's instructions. A
+/// `messageCount` matching a messages array's length is the count the
+/// renderer synthesized, not data; an `addedMessages` array with a count of
+/// the same-branch previous restored length plus its own is the fold and
+/// expands into the previous messages. `previous` is the restored length of
+/// the line's previous request on this branch, `None` when it carried no
+/// messages array.
+fn restored_messages_length(
+    object: &serde_json::Map<String, Value>,
+    previous: Option<usize>,
+) -> Option<usize> {
+    let count = object.get("messageCount").and_then(Value::as_u64);
+    let array_len = || {
+        object
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+    };
+    let expanded = previous
+        .zip(object.get("addedMessages").and_then(Value::as_array))
+        .filter(|(previous, added)| count == Some((previous + added.len()) as u64))
+        .map(|(previous, added)| previous + added.len());
+    expanded.or_else(array_len)
+}
+
+/// Whether a legacy view request line's fold reading is ambiguous: the
+/// judge's restoration of the line — the fold reversed, the synthesized
+/// count dropped — loses or invents data the literal reading keeps, so the
+/// same line could equally be the raw request's own `addedMessages` and
+/// `messageCount` pair. Three shapes qualify: an array `addedMessages`
+/// whose count counts the previous restored messages and the added ones
+/// together, which the restore expands into `messages` a literal pair never
+/// carried; a non-array `messages` with the zero count the renderer
+/// synthesizes for that shape, which the restore drops; and a `messages`
+/// beside a counting pair, whose expansion overwrites the written messages. A core event's request cannot carry either name, so
+/// its fold is unambiguous. `previous` is the restored length of the line's
+/// previous request on this branch.
+fn fold_read_is_ambiguous(
+    core: bool,
+    object: &serde_json::Map<String, Value>,
+    previous: Option<usize>,
+) -> bool {
+    if core {
+        return false;
+    }
+    let count = object.get("messageCount").and_then(Value::as_u64);
+    let counting_pair = previous
+        .zip(object.get("addedMessages").and_then(Value::as_array))
+        .is_some_and(|(previous, added)| count == Some((previous + added.len()) as u64));
+    if object.contains_key("messages") && !object["messages"].is_array() {
+        count == Some(0)
+    } else {
+        counting_pair
+    }
 }
 
 /// One saved run judged again: a run that failed before judging keeps its
@@ -1644,7 +1767,8 @@ async fn rejudge_one(
     saved: &SavedRun,
     limits: JudgeWindow,
     cancel: &CancellationToken,
-) -> Result<RunRecord> {
+) -> Result<(RunRecord, Vec<FoldAmbiguity>)> {
+    let mut fold_ambiguity = Vec::new();
     let judging = if saved.incomplete.is_some() {
         Judging::unobserved(scenario)
     } else if saved.judge_outcome == JudgeOutcome::NotAsked {
@@ -1657,7 +1781,8 @@ async fn rejudge_one(
             .join(format!("run-{}.judge-view.jsonl", saved.run));
         let view = std::fs::read_to_string(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        let view = view_to_judge(&view, &path)?;
+        let (view, ambiguous) = view_to_judge(&view, &path)?;
+        fold_ambiguity = ambiguous;
         let mut fit = None;
         judge_export(
             host, resolver, judge, scenario, &view, limits, cancel, &mut fit,
@@ -1665,7 +1790,7 @@ async fn rejudge_one(
         .await
     };
     let stop = stop_name(&saved.stop)?;
-    Ok(RunRecord {
+    let record = RunRecord {
         arm: arm_name(&saved.arm)?,
         scenario: saved.scenario.clone(),
         run: saved.run,
@@ -1694,7 +1819,8 @@ async fn rejudge_one(
         events: saved.events.clone(),
         reply_calls: saved.reply_calls.clone(),
         probes: judging.probes,
-    })
+    };
+    Ok((record, fold_ambiguity))
 }
 
 /// One run of a finished evaluation's `runs.jsonl`, read back where a
@@ -16083,12 +16209,7 @@ mod tests {
                 }
                 request.insert(field.clone(), value.clone());
             }
-            if object.contains_key("messages")
-                && object.get("messageCount").and_then(Value::as_u64)
-                    == Some(object["messages"].as_array().map_or(0, Vec::len) as u64)
-            {
-                request.remove("messageCount");
-            } else if let Some(added) = object.get("addedMessages").and_then(Value::as_array) {
+            if let Some(added) = object.get("addedMessages").and_then(Value::as_array) {
                 let predecessor_messages = previous
                     .get(&branch)
                     .and_then(|predecessor| predecessor.get("messages"))
@@ -16103,6 +16224,11 @@ mod tests {
                     request.remove("messageCount");
                     request.remove("addedMessages");
                 }
+            } else if object.contains_key("messages")
+                && object.get("messageCount").and_then(Value::as_u64)
+                    == Some(object["messages"].as_array().map_or(0, Vec::len) as u64)
+            {
+                request.remove("messageCount");
             }
             let mut copied_any = false;
             if let Some(names) = object.get("unchangedFields").and_then(Value::as_array) {
@@ -16216,6 +16342,9 @@ mod tests {
         let p28b = json!({"note": "b", "addedMessages": [user("z")], "messageCount": 5});
         let pn = json!({"addedMessages": [user("delta")], "note": "naked"});
         let pnn = json!({"unchangedFields": ["messages"], "note": "roster"});
+        let f25a = json!({"providerId": "p", "modelId": "m", "messages": [user("one")]});
+        let f25b = json!({"addedMessages": {"unchanged": true}, "note": "z"});
+        let p26 = json!({"messages": {"unchanged": true}, "messageCount": 7, "note": "nz"});
         [
             r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
                 .to_owned(),
@@ -16258,6 +16387,9 @@ mod tests {
             legacy_export_line("q28", "xpkg", "did", json!({"request": p28b})),
             legacy_export_line("qn", "xpkg", "did", json!({"request": pn})),
             legacy_export_line("qn", "xpkg", "did", json!({"request": pnn})),
+            legacy_export_line("q20", "model", "call", json!({"request": f25a})),
+            legacy_export_line("q20", "xpkg", "did", json!({"request": f25b})),
+            legacy_export_line("q26", "xpkg", "did", json!({"request": p26})),
             r#"{"kind":"end","branches":2,"events":13}"#.to_owned(),
         ]
         .join("\n")
@@ -16306,6 +16438,249 @@ mod tests {
         legacy_export_matches(&legacy_corpus_export(), &asked[0]);
         let records = fixture.records(&out);
         assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        // The corpus entries whose fold reading is inherently ambiguous are
+        // still judged unchanged — the judge reads the fold either way — and
+        // the report names each one: the counting fold over the e-series
+        // extension requests (line 13, whose counting literal reading is
+        // indistinguishable) and the non-array messages carrying the
+        // renderer's synthesized zero count (lines 19 and 20). The readable
+        // shapes that carry no fold shape report nothing: a first request's
+        // literal pair (line 16), a count-mismatched pair (line 18), a
+        // countless pair (lines 14, 21 and 23), a pair whose predecessor
+        // never carried messages (line 22), the core request's marker-shaped
+        // addedMessages read as data (line 26) and the non-array messages
+        // whose count is data of its own (line 27).
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        let rows = report.matches("| ambiguous fold |").count();
+        assert_eq!(
+            rows, 3,
+            "exactly the three ambiguous shapes report: {report}"
+        );
+        for number in [13, 19, 20] {
+            assert!(
+                report.contains(&format!("line {number}: ")),
+                "the ambiguous fold on line {number} is named: {report}"
+            );
+        }
+        assert!(
+            report.contains("the fold this line reads as could also be a literal addedMessages and messageCount pair; judged as the fold:"),
+            "the report row says the read was uncertain and the judgement stood: {report}"
+        );
+        assert!(
+            report.contains("run-0.judge-view.jsonl"),
+            "the report names the view file: {report}"
+        );
+        assert!(
+            report.contains(r#"{"addedMessages":[{"role":"user","content":"y"}],"messageCount":2,"note":{"unchanged":true}}"#),
+            "line 13's row carries the request as the line wrote it: {report}"
+        );
+        assert!(
+            report.contains(r#"{"messages":{"unchanged":true},"messageCount":0,"note":"m"}"#),
+            "line 20's row carries the request as the line wrote it: {report}"
+        );
+        for number in (2..=28usize).filter(|number| ![13, 19, 20].contains(number)) {
+            assert!(
+                !report.contains(&format!("line {number}: ")),
+                "line {number} reports no ambiguous fold: {report}"
+            );
+        }
+    }
+
+    /// The three shapes a legacy view writes that the judge cannot read both
+    /// ways at once report before judging — the run is judged unchanged,
+    /// since the judge reads the fold either way, and the report names the
+    /// file, the line and the request the line wrote: a literal
+    /// `addedMessages` and `messageCount` pair whose count counts the
+    /// previous messages and the added ones together, which the restore
+    /// expands into a `messages` the raw request never carried; a non-array
+    /// `messages` beside the zero count the renderer synthesizes for that
+    /// shape, whose literal count the restore drops; and a `messages` beside
+    /// a counting pair, whose expansion overwrites the written messages.
+    /// Each restoration is verified against the fold reading the judge
+    /// applies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_reports_the_legacy_fold_shapes_it_cannot_read_both_ways() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let events = |entries: Vec<Value>| -> String {
+            [
+                vec![r#"{"kind":"header","export":1}"#.to_owned()],
+                entries
+                    .iter()
+                    .map(|request| {
+                        legacy_export_line(
+                            "main",
+                            "xpkg",
+                            "did",
+                            json!({"request": request.clone()}),
+                        )
+                    })
+                    .collect(),
+                vec![r#"{"kind":"end","branches":1,"events":3}"#.to_owned()],
+            ]
+            .concat()
+            .join("\n")
+        };
+        type Case = (&'static str, Vec<Value>, usize, Value);
+        let cases: Vec<Case> = vec![
+            (
+                "a counting literal pair expands into a messages the request never carried",
+                vec![
+                    json!({"messages": [user("a"), user("b")], "note": "0"}),
+                    json!({"note": "1", "addedMessages": [user("q")], "messageCount": 3}),
+                ],
+                3,
+                json!({"note": "1", "messages": [user("a"), user("b"), user("q")]}),
+            ),
+            (
+                "a non-array messages beside the synthesized zero count loses its literal count",
+                vec![json!({"messages": {"unchanged": true}, "messageCount": 0, "note": "m"})],
+                2,
+                json!({"messages": {"unchanged": true}, "note": "m"}),
+            ),
+            (
+                "a messages beside a counting pair is overwritten by the expansion",
+                vec![
+                    json!({"messages": [user("a")], "note": "0"}),
+                    json!({"messages": [user("a"), user("b")], "addedMessages": [user("q")], "messageCount": 2, "note": "1"}),
+                ],
+                3,
+                json!({"messages": [user("a"), user("q")], "note": "1"}),
+            ),
+        ];
+        for (index, (name, entries, number, restored)) in cases.iter().enumerate() {
+            let export = events(entries.clone());
+            let view = legacy_judge_view(&export);
+            let label = format!("legacy-report-{index}");
+            let (fixture, outcome, out) = legacy_rejudge(&label, &view).await;
+            outcome.unwrap();
+            let asked = fixture.judge();
+            assert_eq!(
+                asked.len(),
+                1,
+                "{name}: the view is judged unchanged, not refused"
+            );
+            let lines = legacy_judged_lines(&asked[0]);
+            let restored_requests = legacy_restored_requests(&lines);
+            assert_eq!(
+                &restored_requests[restored_requests.len() - 1],
+                restored,
+                "{name}: the judge's fold reading restores the expanded request"
+            );
+            let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+            assert_eq!(
+                report.matches("| ambiguous fold |").count(),
+                1,
+                "{name}: exactly one ambiguous fold reports: {report}"
+            );
+            assert!(
+                report.contains("run-0.judge-view.jsonl"),
+                "{name}: the report names the view file: {report}"
+            );
+            assert!(
+                report.contains(&format!("line {number}: ")),
+                "{name}: the report names the line: {report}"
+            );
+            assert!(
+                report.contains("the fold this line reads as could also be a literal addedMessages and messageCount pair; judged as the fold:"),
+                "{name}: the row says the read was uncertain and the judgement stood: {report}"
+            );
+        }
+        // A genuine fold reads the same as a counting literal pair, so it
+        // reports just the same: the view cannot tell the two apart, and
+        // the judge reads the fold either way. Two folds in a row report
+        // one line each, and the restored chain keeps every message.
+        let export = events(vec![
+            json!({"messages": [user("a")], "note": "g0"}),
+            json!({"messages": [user("a"), user("b")], "note": "g1"}),
+            json!({"messages": [user("a"), user("b"), user("c")], "note": "g2"}),
+        ]);
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""addedMessages":[{"role":"user","content":"b"}],"messageCount":2"#),
+            "the legacy writer folded the second request's messages: {view}"
+        );
+        let (fixture, outcome, out) = legacy_rejudge("legacy-report-genuine-fold", &view).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(
+            asked.len(),
+            1,
+            "genuine folds are judged unchanged, not refused"
+        );
+        let lines = legacy_judged_lines(&asked[0]);
+        let restored_requests = legacy_restored_requests(&lines);
+        assert_eq!(
+            restored_requests[restored_requests.len() - 1],
+            json!({"messages": [user("a"), user("b"), user("c")], "note": "g2"}),
+            "the judge's fold reading restores every message of the chain"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert_eq!(
+            report.matches("| ambiguous fold |").count(),
+            2,
+            "both steps of the genuine fold report, same-shape reads being indistinguishable: {report}"
+        );
+        for number in [3, 4] {
+            assert!(
+                report.contains(&format!("line {number}: ")),
+                "the genuine fold on line {number} is named: {report}"
+            );
+        }
+    }
+
+    /// A literal marker-shaped `addedMessages` on an extension request after
+    /// a core event's request is the request's own data, not a repetition:
+    /// a core request cannot carry `addedMessages`, so the renderer could
+    /// not have meant the marker as a repetition of it, and the marker
+    /// passes through to the judge unchanged. The line carries no fold shape
+    /// — no messages, no counting pair — so nothing reports either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_a_literal_marker_added_messages_after_a_core_request_as_data() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "model",
+                "call",
+                json!({"request": {"providerId": "p", "modelId": "m", "messages": [user("one")]}}),
+            ),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"addedMessages": {"unchanged": true}, "note": "z"}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""addedMessages":{"unchanged":true}"#),
+            "the legacy writer wrote the marker-shaped addedMessages as the request's own value: {view}"
+        );
+        let (fixture, outcome, out) = legacy_rejudge("legacy-core-marker-added", &view).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let lines = judge_timeline(&asked[0]);
+        assert_eq!(
+            lines[2]["event"]["data"]["request"]["addedMessages"],
+            json!({"unchanged": true}),
+            "the marker-shaped addedMessages passes through as the request's own data"
+        );
+        assert!(
+            lines[2]["event"]["data"]["request"]
+                .get("unchangedFields")
+                .is_none(),
+            "nothing is named a repetition the core request could not carry"
+        );
+        legacy_export_matches(&export, &asked[0]);
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous fold |"),
+            "a line without a fold shape reports no ambiguous fold: {report}"
+        );
     }
 
     /// An extension request's genuine repetition of its own messageCount
