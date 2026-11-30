@@ -210,11 +210,7 @@ pub(crate) fn thinking_body_rows(
 }
 
 fn split_streaming_diagram(split: &StreamingSplit) -> bool {
-    split
-        .open_fence_info
-        .as_deref()
-        .and_then(|info| info.split_whitespace().next())
-        .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+    crate::ui::transcript::split::is_diagram(split.open_fence_info.as_deref())
 }
 
 pub(crate) fn streamed_thinking(

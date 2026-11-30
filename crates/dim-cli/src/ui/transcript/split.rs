@@ -98,6 +98,13 @@ pub(crate) fn closes_fence(line: &str, fence: &str) -> bool {
     body.len() >= fence.len() && body.chars().all(|c| c == marker)
 }
 
+/// A fence the renderer draws from its whole source (a mermaid diagram)
+/// rather than line by line.
+pub(crate) fn is_diagram(info: Option<&str>) -> bool {
+    info.and_then(|info| info.split_whitespace().next())
+        .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
+}
+
 pub fn split_streaming_markdown(text: &str) -> StreamingSplit {
     let mut fence: Option<String> = None;
     let mut fence_info: Option<String> = None;

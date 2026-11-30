@@ -1381,15 +1381,6 @@ impl PendingSwitches {
     }
 }
 
-/// The fence machine factory of the answer planner: the machine shares the
-/// renderer's syntect, so feeding one line costs one line of highlighting.
-fn fence_factory(markdown: MarkdownRenderer) -> Box<crate::ui::render::markdown::FenceFactory> {
-    Box::new(move |opener: &str, width: usize| {
-        OpenFenceRows::new(&markdown, opener, width)
-            .map(|machine| Box::new(machine) as Box<dyn FenceMachine>)
-    })
-}
-
 struct App {
     devices: Option<Devices>,
     target: Option<Arc<Target>>,
@@ -1969,7 +1960,7 @@ impl App {
             failure_resumable: true,
             exit_code: None,
             failure_committed: false,
-            planner: StreamPlanner::with_fence_factory(fence_factory(markdown.clone())),
+            planner: StreamPlanner::new(),
             thoughts: HashMap::new(),
             excerpts: HashMap::new(),
             commits: CommitState::default(),
@@ -2100,7 +2091,6 @@ impl App {
         context.active = id.to_owned();
         self.markdown = MarkdownRenderer::new(&theme);
         self.palette = theme.palette;
-        self.planner = StreamPlanner::with_fence_factory(fence_factory(self.markdown.clone()));
         self.reflow_requested = true;
     }
 
@@ -8242,23 +8232,15 @@ impl App {
                             ),
                         ]
                     }
-                    Some(pending) => {
+                    Some(pending) if !pending.text.trim().is_empty() => {
                         let written = pending.written;
-                        let rows = match pending.tail_rows {
-                            // The planner laid the tail out once for this
-                            // frame already, the written rows skipped; a
-                            // machine-served fence's rows exist only there.
-                            Some(rows) => rows.to_vec(),
-                            None if !pending.text.trim().is_empty() => {
-                                let rows = render_open(pending.text, pending.open_fence, &|text| {
-                                    render(text, width)
-                                });
-                                rows.into_iter().skip(written).collect()
-                            }
-                            _ => Vec::new(),
-                        };
-                        if pending.written > 0 || !rows.is_empty() {
-                            tail.extend(rows.into_iter().map(|r| format!("{pad}{r}")));
+                        let rows = render_open(pending.text, pending.open_fence, &|text| {
+                            render(text, width)
+                        });
+                        if written > 0 {
+                            tail.extend(
+                                rows.into_iter().skip(written).map(|r| format!("{pad}{r}")),
+                            );
                             continue;
                         }
                         rows
@@ -19258,6 +19240,532 @@ mod tests {
         }
     }
 
+    /// An untagged fence settling unclosed at the end of the stream renders
+    /// its body as code: the synthesized closing marker closes the block for
+    /// the renderer and never shows up as a body row itself.
+    #[test]
+    fn an_untagged_fence_settles_as_code_without_a_literal_closer() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```\nalpha = 1;\nbeta = 2;\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("gamma = 3");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // Settlement lands inside the untagged fence; no closer ever arrives.
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["alpha = 1;", "beta = 2;", "gamma = 3"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+        assert!(
+            transcript.contains("    alpha = 1;"),
+            "the untagged fence body keeps its code indentation: {transcript}"
+        );
+        let markers = transcript
+            .lines()
+            .filter(|line| line.trim_end().ends_with("```"))
+            .count();
+        assert_eq!(markers, 0, "no literal fence marker row: {transcript}");
+    }
+
+    /// Body lines landing in the same frame as the closing fence are fed to
+    /// the machine exactly once: the scan consumes them before the closer
+    /// ends the window, so the finish must not highlight them a second time.
+    #[test]
+    fn a_closer_arriving_with_body_lines_commits_each_once() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\nfn first() {}\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str("fn second() {}\nfn third() {}\n```\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["fn first()", "fn second()", "fn third()"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+    }
+
+    /// A closing fence and the paragraph closing behind it in one frame:
+    /// the machine yields the fence's rows and the settled paragraph renders
+    /// behind them, in order, nothing swallowed.
+    #[test]
+    fn a_closer_and_the_following_block_in_one_frame_stay_in_order() {
+        let mut drawn = Drawn::new((60, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = "```rust\nfn only() {}\n".to_owned();
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        // The closer, the blank line ending the fence's block and the blank
+        // line closing the paragraph all arrive in this one frame.
+        text.push_str("```\n\nAfter the fence.\n\nTrailing block");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        text.push_str(" grows.");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        show(&mut drawn, vec![thinking_row(&text, false)]);
+        drawn.draw();
+        let transcript = drawn.transcript();
+        for needle in ["fn only()", "After the fence.", "Trailing block"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle} appears {} times: {transcript}",
+                transcript.matches(needle).count()
+            );
+        }
+        let fence_at = transcript.find("fn only()").unwrap();
+        let after_at = transcript.find("After the fence.").unwrap();
+        assert!(
+            fence_at < after_at,
+            "the fence body precedes the paragraph: {transcript}"
+        );
+        assert!(
+            !transcript.contains("    After the fence."),
+            "the paragraph must not render as fence body: {transcript}"
+        );
+    }
+
+    /// A resize in the middle of an open fence, then settlement at the end
+    /// of input with the fence still open: the replayed machine and the
+    /// settlement path share the lines exactly once, and the unfinished last
+    /// line survives the cut as code instead of dropping out.
+    #[test]
+    fn a_resized_open_fence_settles_at_eof_without_losing_rows() {
+        for sizes in [
+            [(70u16, 24u16), (40u16, 24u16)],
+            [(40u16, 24u16), (70u16, 24u16)],
+        ] {
+            let mut drawn = Drawn::new(sizes[0], Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            // Untagged on purpose: an info string would spare the EOF path
+            // the body-indentation loss this case pins.
+            let mut text = "```\nfn alpha() {}\nfn beta() {}\n".to_owned();
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            text.push_str("fn gamma() {}\n");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            for size in [sizes[1], sizes[0]] {
+                drawn.size = size;
+                drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+                drawn.screen = Screen::new(size, true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(size.0 as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+            }
+            text.push_str("fn delta() {}");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            // Settlement lands inside the still-open fence.
+            show(&mut drawn, vec![thinking_row(&text, false)]);
+            drawn.draw();
+            let transcript = drawn.transcript();
+            for needle in ["fn alpha()", "fn beta()", "fn gamma()", "fn delta()"] {
+                assert_eq!(
+                    transcript.matches(needle).count(),
+                    1,
+                    "{sizes:?}: {needle} appears {} times: {transcript}",
+                    transcript.matches(needle).count()
+                );
+            }
+            let markers = transcript
+                .lines()
+                .filter(|line| line.trim_end().ends_with("```"))
+                .count();
+            assert_eq!(markers, 0, "{sizes:?}: no literal fence marker row: {transcript}");
+        }
+    }
+
+    // -- answer-stream layout differential ----------------------------------
+    //
+    // The answer streamer's terminal output is pinned byte for byte against
+    // the layout 29a641088700 established: the bytes emitted for every
+    // streaming frame, resize and settlement of the scenarios below, hashed
+    // per emission. `DIFF_GOLDEN_PRINT=1` prints the golden table entries.
+
+    /// One chunked answer stream: the document, the width the terminal
+    /// starts at, the frames the document is shown in, and the resizes.
+    struct StreamCase {
+        name: &'static str,
+        doc: &'static str,
+        width: u16,
+        chunking: Chunking,
+        /// (frame count, width): before the frame with this index is shown,
+        /// the terminal resizes to the width and stays there.
+        resizes: &'static [(usize, u16)],
+    }
+
+    enum Chunking {
+        Chars,
+        Fixed(usize),
+        Lines,
+    }
+
+    /// The snapshots a streamed answer takes: one row growing through the
+    /// chunks, then settling. Each entry is `(text, streaming)`.
+    fn stream_frames(doc: &str, chunking: &Chunking) -> Vec<(String, bool)> {
+        let mut ends: Vec<usize> = Vec::new();
+        {
+            let mut push = |ends: &mut Vec<usize>, end: usize| {
+                let end = end.min(doc.len());
+                if ends.last().is_none_or(|last| *last < end) {
+                    ends.push(end);
+                }
+            };
+            match chunking {
+                Chunking::Chars => {
+                    for (at, _) in doc.char_indices().skip(1) {
+                        push(&mut ends, at);
+                    }
+                    push(&mut ends, doc.len());
+                }
+                Chunking::Fixed(n) => {
+                    let n = (*n).max(1);
+                    let mut end = 0;
+                    while end < doc.len() {
+                        end += n;
+                        while end < doc.len() && !doc.is_char_boundary(end) {
+                            end += 1;
+                        }
+                        push(&mut ends, end);
+                    }
+                    push(&mut ends, doc.len());
+                }
+                Chunking::Lines => {
+                    for (at, _) in doc.match_indices('\n') {
+                        push(&mut ends, at + 1);
+                    }
+                    push(&mut ends, doc.len());
+                }
+            }
+        }
+        ends.iter()
+            .map(|&end| (doc[..end].to_owned(), true))
+            .chain(std::iter::once((doc.to_owned(), false)))
+            .collect()
+    }
+
+    /// FNV-1a, printed as sixteen hex digits: short enough for a golden
+    /// table, collision-safe enough for a differential test.
+    fn frame_hash(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// The bytes one scenario's terminal receives, hashed per emission: the
+    /// first draw, then one entry per snapshot frame, resize and settlement,
+    /// in order.
+    fn stream_case_hashes(case: &StreamCase) -> Vec<u64> {
+        let mut drawn = Drawn::new((case.width, 24), Some(0), true);
+        let mut hashes = Vec::new();
+        {
+            let mut emit = |drawn: &mut Drawn, hashes: &mut Vec<u64>| {
+                let frame = drawn.app.frame(drawn.size);
+                let bytes = drawn.screen.render(&frame, drawn.size);
+                hashes.push(frame_hash(&bytes));
+                drawn.emu.feed(&bytes);
+            };
+            emit(&mut drawn, &mut hashes);
+            let frames = stream_frames(case.doc, &case.chunking);
+            for (index, (text, streaming)) in frames.iter().enumerate() {
+                for &(after, width) in case.resizes {
+                    if index == after {
+                        drawn.size = (width, 24);
+                        drawn.emu =
+                            crate::ui::render::testterm::Emu::new(width as usize, 24);
+                        drawn.screen = Screen::new((width, 24), true);
+                        drawn.app.reflow_requested = true;
+                        let _ = drawn.app.take_reflow_request();
+                        let rows = drawn.app.reflow_history(width as usize);
+                        let frame = drawn.app.frame(drawn.size);
+                        let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                        let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                        bytes.extend(drawn.screen.render(&frame, drawn.size));
+                        hashes.push(frame_hash(&bytes));
+                        drawn.emu.feed(&bytes);
+                    }
+                }
+                let mut row = (*message(false)).clone();
+                row.row_id = "answer".into();
+                row.kind = RowKind::StreamingAssistant;
+                row.streaming = *streaming;
+                row.text = text.clone().into();
+                drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                    session_id: "s1".into(),
+                    rows: vec![std::sync::Arc::new(row)],
+                    focus: "main".into(),
+                    history_complete: true,
+                    ..ViewSnapshot::default()
+                })));
+                // The reveal paces an answer onto the screen on wall-clock
+                // time, so the harness drains it before the frame: with the
+                // pace finished, `advance_reveal` keeps the drained end and
+                // every emission is time-independent, which a differential
+                // test needs. The drain is the same call the reveal itself
+                // would make, only moved ahead.
+                let mut pace = crate::ui::transcript::reveal::Reveal::new(Instant::now());
+                pace.advance(Instant::now(), text.len(), true);
+                let end = pace.advance(Instant::now() + Duration::from_secs(2), text.len(), true);
+                drawn.app.revealed.insert("answer".into(), (pace, end));
+                emit(&mut drawn, &mut hashes);
+            }
+        }
+        hashes
+    }
+
+    const DIFF_CASES: &[StreamCase] = &[
+        StreamCase {
+            name: "prose",
+            doc: "The quick brown fox jumps over the lazy dog.",
+            width: 30,
+            chunking: Chunking::Chars,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "headings-lists",
+            doc: "# Title\n\nIntro text.\n\n## Part one\n\n- alpha\n- beta\n- gamma\n\n## Part two\n\n1. first\n2. second\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "fences",
+            doc: "Before.\n\n```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\nAfter.\n",
+            width: 40,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "table",
+            doc: "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "blockquote",
+            doc: "> quoted words here\n> and more of them\n\nplain after\n",
+            width: 36,
+            chunking: Chunking::Fixed(5),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "mermaid",
+            doc: "Before.\n\n```mermaid\nflowchart LR\nA --> B\nB --> C\n```\n",
+            width: 44,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "links",
+            doc: "See [the docs](https://example.com/docs) and plain https://example.com links.\n",
+            width: 40,
+            chunking: Chunking::Fixed(6),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "inline-marks",
+            doc: "**bold** and *emphasis* with `inline code` and ~~strike~~ mixed in.\n",
+            width: 36,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "thematic-break",
+            doc: "First part.\n\n---\n\nSecond part.\n",
+            width: 36,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            name: "resize-mid-prose",
+            doc: "One two three four five six seven eight nine ten eleven twelve.\n",
+            width: 40,
+            chunking: Chunking::Fixed(5),
+            resizes: &[(5, 24)],
+        },
+        StreamCase {
+            name: "resize-mid-fence",
+            doc: "```rust\nfn alpha() {}\nfn beta() {}\nfn gamma() {}\n```\n",
+            width: 40,
+            chunking: Chunking::Fixed(4),
+            resizes: &[(7, 26)],
+        },
+        StreamCase {
+            name: "resize-mid-table",
+            doc: "| col | value |\n|-----|-------|\n| one | 1     |\n| two | 2     |\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[(2, 26)],
+        },
+        StreamCase {
+            name: "resize-at-settle-list",
+            doc: "- alpha\n- beta\n- gamma\n- delta\n",
+            width: 36,
+            chunking: Chunking::Fixed(5),
+            resizes: &[(7, 24)],
+        },
+        StreamCase {
+            name: "wide-chars",
+            doc: "Thinking in \u{601d}\u{8003} fragments \u{788e}\u{7247}.\n",
+            width: 40,
+            chunking: Chunking::Fixed(2),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "html-blocks",
+            doc: "Before.\n\n<div>\nblock\n</div>\n\nAfter.\n",
+            width: 40,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `untagged` scenario: a closing untagged fence,
+            // a character at a time.
+            name: "untagged-chars-30",
+            doc: "```\nplain text\nsecond line\n```\n",
+            width: 30,
+            chunking: Chunking::Chars,
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `unclosed-char-44` scenario: an unclosed rust
+            // fence, a character at a time, at 44 columns.
+            name: "unclosed-char-44",
+            doc: "Intro\n\n```rust\nfn alpha() {\n    let value = 1;\n    println!(\"{value}\");\n}\n\nfn beta() {\n",
+            width: 44,
+            chunking: Chunking::Chars,
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `two-fences-40` scenario: two fenced blocks in
+            // one answer at 40 columns.
+            name: "two-fences-40",
+            doc: "```rust\nfn one() {}\n```\n\nmiddle text\n\n```rust\nfn two() {}\n```\n",
+            width: 40,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's `list-indented` scenario: an untagged fence
+            // indented inside a list item.
+            name: "list-indented",
+            doc: "- item\n\n  ```\n  inside one\n  inside two\n",
+            width: 36,
+            chunking: Chunking::Fixed(4),
+            resizes: &[],
+        },
+        StreamCase {
+            // The reviewer's mixed-shape scenario: the closing fence and
+            // the prose behind it arrive in one chunk.
+            name: "closer-with-tail-44",
+            doc: "text before\n\n```rust\nfn beta() { let x = compute(x); }\n```\n\nAfter the fence.\n",
+            width: 44,
+            chunking: Chunking::Fixed(7),
+            resizes: &[],
+        },
+        StreamCase {
+            name: "blank-runs",
+            doc: "First.\n\n\n\nSecond after blanks.\n",
+            width: 36,
+            chunking: Chunking::Lines,
+            resizes: &[],
+        },
+    ];
+
+    /// (case index, per-emission hashes) as emitted by 29a641088700, whose
+    /// answer-stream layout the terminal keeps byte for byte. The table is
+    /// the capture of this same harness running on that revision.
+    const DIFF_GOLDEN: &[(usize, &str)] = &[
+        (0, "cbf29ce484222325,7e9a2dbc212fde19,fc702e47d0bc622c,e04d1f40a7bac269,cbf29ce484222325,c0cc0df19ddf02ea,307860e205207e13,220a534fcb05aed8,4adff8c2d92f002f,872a1c8edefad93e,cbf29ce484222325,19402d72b9ba81b4,f55d37a2b8ca4c1c,393b863563d4c3c7,fc2906cd89917232,57fda24db17336be,cbf29ce484222325,c8d2fca619d71fa8,83e43f4a0281e0b3,dbcaece40b7f3acf,cbf29ce484222325,9eb1a7681f2887e1,1b93f1a45da939f6,aee6a085a3dc0977,6d159b24d61e6403,87f2c86f775d5ed2,cbf29ce484222325,b563a8cb5fa8eab3,8cdf96499dd65bff,968a22b17f6e4bd4,a061a2196a338626,cbf29ce484222325,420777bbf765e45a,d933c6d51c1f8ada,7b1ae54f90612e1d,cbf29ce484222325,c3410ae17a844861,e767fb69851f94e4,b8f2934fa777090e,a2e4cfcebe6fe9a5,cbf29ce484222325,1c8663a8695877f1,b01837859faeb13e,a44587d1a55706bb,e80b0f1f1994617f,cbf29ce484222325"),
+        (1, "cbf29ce484222325,3d011d813f257e02,cbf29ce484222325,0cb290a2018107e3,cbf29ce484222325,182ac1e4038452d4,cbf29ce484222325,73eab831e5fd6efd,ff75928e5173bcab,7f205dfd146ffb10,cbf29ce484222325,504f52c534bb617c,cbf29ce484222325,8887143ae20ce31f,2ce7adf7fd04381a,cbf29ce484222325"),
+        (2, "cbf29ce484222325,9abff7922f27120d,874de4e4462df5ba,228ff9c01cabb745,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,af511b286cd32af3,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,52a3173acd1c4105,cbf29ce484222325,e2bb0f55053fb460,6989a40bb9c26154,cbf29ce484222325"),
+        (3, "cbf29ce484222325,0727b4a34817ebaa,63f568c43079fba3,40f2ac404272a8e9,5aee8adf3b60e1d2,cbf29ce484222325"),
+        (4, "cbf29ce484222325,a88a08d4ea4769de,0eb2ea27ed376b51,d35ff6d73c4e3939,1b1b0cbd5bca2dcf,e83529e1e05600e8,3392a0ee82f07a8a,b8b8fabb81d4eba7,346f358a6be59513,0e4f50aee26400a7,61a97381aad339ac,feee62545638154e,cbf29ce484222325"),
+        (5, "cbf29ce484222325,3ad6ee8a1506b167,cbf29ce484222325,010b66f527247489,c6d2e7d26095e1fb,70f5b1a11cbe17ca,bd943c743835b171,686bdc660c982a65,cbf29ce484222325"),
+        (6, "cbf29ce484222325,c36251b13a839b19,13b73f1f1278a2fc,cf2f4bd75b78ad58,86f8629fb92cd42c,e67bba459978c57e,7966d38a2708bc5e,138488b9c4f3e832,28409c07f6511987,c986aa05c92fbfd8,5f90568a4fabcbac,1ede13d087f8b212,4bbfdd6201bd73c8,9a406c5157cd6b21,cbf29ce484222325"),
+        (7, "cbf29ce484222325,4b1e445098fffe88,28d7ca5603fc5d9a,3717eb88297ce933,815274f07febecbb,8fe5b24fda2f1a67,6e09b2cebfec3902,76c09c77bdf21854,0c68d5711e1ac93f,cdfe5e6efc4f8ef5,1c24fe9c03367729,8c10bd7a9ada524c,509fb4e66e8417ec,1743b4865589665d,8bf22cdfaf45a86e,6a499eae3a969115,6e969cccd221998e,8238fcf36a085e1d,cbf29ce484222325"),
+        (8, "cbf29ce484222325,6f693b25dfd0c92a,cbf29ce484222325,fedecf6f7424d482,cbf29ce484222325,b8eb75b0c3cafbf4,cbf29ce484222325"),
+        (9, "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,192672332b4b34aa,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325"),
+        (10, "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,fffadb159b778871,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325"),
+        (11, "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,f567f6ffe8e31de4,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325"),
+        (12, "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,c256680ea0c417c4,cbf29ce484222325"),
+        (13, "cbf29ce484222325,edd484666287d493,633a4c547b94c70c,9fc2d3709c9ffe44,5bbab076e50b3857,8b92906ce071b1f0,f921188193c8b3fe,25e0816515d02dfb,ff0c03ea0f552df4,db2687da45a7753a,643baab57575604b,b1ced510f03cfcab,818d2d28ca9f2520,b85767eafeb58295,ae59d0e47864a4f0,d4c90d63be1de9c9,430f3112c665943d,cbf29ce484222325"),
+        (14, "cbf29ce484222325,9fb05aa19675c6bc,cbf29ce484222325,6a65ef8411beeff5,d0c8efea606db36b,e1e4b50194da5b0c,cbf29ce484222325,35df22ccba33bb68,cbf29ce484222325"),
+        (15, "cbf29ce484222325,41499eeef1f5eb85,6f16662b8ef6f3a0,43cb548d9d71c182,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,86d9b3339012d2f5,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,67758dc862687983,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325"),
+        (16, "cbf29ce484222325,274696642dc93cd7,ac7f516b82d5e6bc,3019fffd158ca756,1d3a51d0fda77e4e,642ba81863ba7d1d,cbf29ce484222325,cbf29ce484222325,8f7339a72e83ce13,457ae6ef2c1c7108,a25428a1668e1930,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,bc0ce4ff91e64422,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,c16e16a8453a94cd,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,64851647daa2b182,228ff9c01cabb745,cbf29ce484222325,0600bc28ade01f4f,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325"),
+        (17, "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,4626facb7aa0c32e,60e29d8cc1fb98ba,8f41c2135bcee28d,910a6fdbe74ee92a,aebcaf2bfdc3a576,8025d94b897e70a0,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,32ad70f9a2643c07,cbf29ce484222325,cbf29ce484222325"),
+        (18, "cbf29ce484222325,9876f7f08692d429,34c15f5a3eecf8b2,a1d38e0117c6a7ea,56b0b60e5445afdd,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,9bf9c50e8ca5bbe6,cbf29ce484222325,228ff9c01cabb745,cbf29ce484222325"),
+        (19, "cbf29ce484222325,ec0311967b87717a,a3d7c188530c6e0d,a25428a1668e1930,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,809298f5b86c95a2,0d08e8e090ee8dfa,616b61f8bf266d95,b8a5e5e978d55a92,cbf29ce484222325"),
+        (20, "cbf29ce484222325,d3bb708575145aa1,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,c93f63289954bb1a,cbf29ce484222325"),
+    ];
+
+    #[test]
+    fn answer_streams_emit_exactly_the_bytes_the_reference_layout_pinned() {
+        if std::env::var_os("DIFF_GOLDEN_PRINT").is_some() {
+            for (index, case) in DIFF_CASES.iter().enumerate() {
+                let hashes: Vec<String> = stream_case_hashes(case)
+                    .iter()
+                    .map(|hash| format!("{hash:016x}"))
+                    .collect();
+                println!("        ({index}, \"{}\"),", hashes.join(","));
+            }
+            return;
+        }
+        assert_eq!(
+            DIFF_GOLDEN.len(),
+            DIFF_CASES.len(),
+            "every case needs its golden"
+        );
+        for (index, case) in DIFF_CASES.iter().enumerate() {
+            let golden = DIFF_GOLDEN
+                .iter()
+                .find(|(at, _)| *at == index)
+                .unwrap_or_else(|| panic!("no golden for {}", case.name))
+                .1;
+            let want: Vec<u64> = golden
+                .split(',')
+                .map(|hex| u64::from_str_radix(hex, 16).expect("golden hex"))
+                .collect();
+            let got = stream_case_hashes(case);
+            assert_eq!(
+                got.len(),
+                want.len(),
+                "{}: emission count differs: got {} want {}",
+                case.name,
+                got.len(),
+                want.len()
+            );
+            for (frame, (got, want)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    got, want,
+                    "{}: emission {frame} differs: got {got:016x} want {want:016x}",
+                    case.name
+                );
+            }
+        }
+    }
+
+
     #[test]
     fn a_rewrapping_open_fence_neither_repeats_nor_reorders_rows() {
         let mut drawn = Drawn::new((40, 24), Some(0), true);
@@ -19470,7 +19978,9 @@ mod tests {
         let _ = shown;
         text.push_str("```\n");
         feed(&mut drawn, &text);
-        show(&mut drawn, vec![thinking_row(&text, false)]);
+        let mut settled_row = (*thinking_row(&text, false)).clone();
+        settled_row.elapsed_ms = Some(2_300);
+        show(&mut drawn, vec![std::sync::Arc::new(settled_row)]);
         drawn.draw();
         if timing == "at-settle" {
             for size in [sizes[1], sizes[0]] {
@@ -19509,8 +20019,8 @@ mod tests {
             .lines()
             .filter(|row| row.contains("Thought for") || row.contains("Thinking for"))
             .count();
-        assert!(
-            elapsed_rows <= 1,
+        assert_eq!(
+            elapsed_rows, 1,
             "{timing} {sizes:?}: the elapsed-time chrome shows {elapsed_rows} times: {transcript}"
         );
     }

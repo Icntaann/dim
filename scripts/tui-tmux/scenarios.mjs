@@ -616,7 +616,7 @@ const scenarios = [
       const terminal = await tui.launch(['--fullscreen'], {cols: 70, rows: 30, waitForComposer: true});
       terminal.send('stream styled reasoning please');
       terminal.key('Enter');
-      await terminal.waitFor(answer, {timeout: 30_000, describe: 'the answer after the reasoning'});
+      await terminal.waitFor(answer, {describe: 'the answer after the reasoning'});
 
       // Styling is escape sequences, which plain captures drop: read the
       // raw terminal output the tap recorded. SGR 1 (bold) must wrap the
