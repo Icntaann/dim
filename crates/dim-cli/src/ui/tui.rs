@@ -131,6 +131,10 @@ enum Placement {
         /// Rows of the thought's rendering this frame counts as written; the
         /// entry's watermark moves only when the commit carrying them goes out.
         written: usize,
+        /// Where the rows going out end in the stream's text: `Some` extends
+        /// the history block in place to it from the rolling input, `None`
+        /// replaces the block with the frame's transit source whole.
+        committed_end: Option<usize>,
     },
 }
 
@@ -1260,6 +1264,36 @@ struct ThoughtStream {
     planner: StreamPlanner,
     written: usize,
     block: Option<usize>,
+    /// The rolling input of the planner: the sanitized text from `base` on.
+    /// Only the uncommitted tail lives here — the committed prefix lives in
+    /// the scrollback history block alone, extended there as rows go out.
+    input: String,
+    /// Absolute position of `input[0]` in the stream's sanitized text.
+    base: usize,
+    /// The sanitizer and the raw length already fed through it: appends pass
+    /// only the new raw suffix, with the escape state carried across them.
+    sanitizer: crate::sanitize::Sanitizer,
+    raw_fed: usize,
+    /// The planner revision this input state belongs to. A bump restarts
+    /// both together, or positions of the old stream would index the new.
+    seed: u64,
+    /// How much of the sanitized text the history block already carries:
+    /// the assembly watermark input trimming never passes.
+    assembled: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes the thought assembly copied into history blocks in this thread:
+    /// the per-frame work tests count them. Extension copies exactly the rows
+    /// going out, so this must grow with what a frame commits, never with
+    /// what is already in scrollback.
+    static THOUGHT_ASSEMBLY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_thought_assembly_bytes() -> usize {
+    THOUGHT_ASSEMBLY_BYTES.with(|cell| cell.replace(0))
 }
 
 /// The fence machine factory of a thought planner: rows are the thinking
@@ -1339,6 +1373,10 @@ struct ThoughtFrame {
     commit: String,
     source: Block,
     tail: Vec<String>,
+    /// Where the rows this frame commits end in the stream's text. `Some`:
+    /// the history block extends in place to it; `None`: the frame's source
+    /// replaces the block whole (the collapsed and pre-settlement shapes).
+    committed_end: Option<usize>,
 }
 
 struct DisplayedExcerpt {
@@ -7162,7 +7200,7 @@ impl App {
         }
         self.refresh_messages();
         let (commits, sources, tail) = self.transcript(width);
-        for (text, (source, placement)) in commits.into_iter().zip(sources) {
+        for (text, (mut source, placement)) in commits.into_iter().zip(sources) {
             if let Block::ToolGroup(group) = &source
                 && !group.cards.is_empty()
                 && self.fullscreen
@@ -7185,18 +7223,15 @@ impl App {
                     id,
                     finished,
                     written,
+                    committed_end,
                 } => {
-                    let stream = self.thoughts.entry(id.clone()).or_default();
                     // The rows counted this frame went out with this commit;
                     // before they do (an answer ahead still revealing holds
                     // the whole tail), the watermark stays where it was.
-                    stream.written = written;
-                    if let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped)) {
-                        self.history[index] = source;
-                    } else {
-                        stream.block = Some(self.dropped + self.history.len());
-                        self.record(source);
+                    if let Some(stream) = self.thoughts.get_mut(&id) {
+                        stream.written = written;
                     }
+                    self.assemble_thought_source(&id, &source, committed_end);
                     if finished {
                         self.thoughts.remove(&id);
                     }
@@ -8234,7 +8269,6 @@ impl App {
             if row.streaming && !expanded {
                 continue;
             }
-            let text = crate::sanitize::safe(&row.text);
             let elapsed_ms = if row.streaming { None } else { row.elapsed_ms };
             if !expanded {
                 // A settled thought whose detail is collapsed commits in the
@@ -8250,13 +8284,13 @@ impl App {
                             planner: StreamPlanner::with_fence_factory(thought_fence_factory(
                                 markdown.clone(),
                                 p.clone(),
-                            )),
-                            written: 0,
-                            block: None,
+                            ))
+                            .without_batch_sources(),
+                            ..ThoughtStream::default()
                         });
                 let source = Block::Thinking {
                     source_id: row.row_id.clone(),
-                    text: text.clone(),
+                    text: crate::sanitize::safe(&row.text),
                     excerpt: row.display.clone().unwrap_or_default(),
                     elapsed_ms,
                     expanded: false,
@@ -8282,6 +8316,7 @@ impl App {
                         commit,
                         source,
                         tail: Vec::new(),
+                        committed_end: None,
                     },
                 );
                 continue;
@@ -8313,6 +8348,7 @@ impl App {
                         commit: String::new(),
                         source,
                         tail: Vec::new(),
+                        committed_end: None,
                     },
                 );
                 continue;
@@ -8324,13 +8360,33 @@ impl App {
                     planner: StreamPlanner::with_fence_factory(thought_fence_factory(
                         markdown.clone(),
                         p.clone(),
-                    )),
-                    written: 0,
-                    block: None,
+                    ))
+                    .without_batch_sources(),
+                    ..ThoughtStream::default()
                 });
+            // The rolling input: only the raw suffix not yet fed passes the
+            // sanitizer, appended to the uncommitted tail the buffer keeps.
+            // A planner restart (rewrite, reidentification) restarts the
+            // input with it, or positions of the old stream index the new.
+            if stream.seed != self.stream_seed {
+                stream.input.clear();
+                stream.base = 0;
+                stream.sanitizer = crate::sanitize::Sanitizer::default();
+                stream.raw_fed = 0;
+                stream.assembled = 0;
+                stream.seed = self.stream_seed;
+            }
+            if row.text.len() > stream.raw_fed {
+                stream
+                    .sanitizer
+                    .extend(&mut stream.input, &row.text[stream.raw_fed..]);
+                stream.raw_fed = row.text.len();
+            }
+            let input_len = stream.base + stream.input.len();
             let block = TextBlock {
                 id: row.row_id.as_str(),
-                text: text.as_str(),
+                text: stream.input.as_str(),
+                base: stream.base,
             };
             let plan = if row.streaming {
                 stream
@@ -8342,6 +8398,9 @@ impl App {
                     .plan(self.stream_seed, &[], &[block], width, &render)
             };
             let pending = stream.planner.pending(&row.row_id);
+            let trim_floor = pending
+                .as_ref()
+                .map_or(usize::MAX, |pending| pending.trim_floor);
             let (stable_len, pending_text, pending_written, tail_cache) = match pending {
                 Some(pending) => (
                     pending.stable_len,
@@ -8351,8 +8410,16 @@ impl App {
                 ),
                 // No active stream: the row settled and the planner gave the
                 // whole text to the settlement batch, so nothing is pending.
-                None => (text.len(), String::new(), 0, None),
+                None => (input_len, String::new(), 0, None),
             };
+            // The committed prefix out of the input: trimming never passes
+            // the assembly watermark (its bytes still owe the history block
+            // their text) nor the machine window's start.
+            let floor = trim_floor.min(stream.assembled);
+            if floor > stream.base {
+                stream.input.drain(..floor - stream.base);
+                stream.base = floor;
+            }
             let mut batches: Vec<&crate::ui::transcript::stream::Batch> =
                 plan.active.iter().collect();
             if !row.streaming
@@ -8368,8 +8435,10 @@ impl App {
                 // A thought whose stream never committed anything is not in
                 // the planner (unwritten streams are not parked), so the
                 // settlement carries no batch: the whole body goes out in one
-                // commit, in the same shape the block renderer gives it.
-                body = thinking_body_rows(&text, width, p, markdown);
+                // commit, in the same shape the block renderer gives it. The
+                // input trimmed nothing behind it, so the buffer is the whole
+                // sanitized text.
+                body = thinking_body_rows(&crate::sanitize::safe(&row.text), width, p, markdown);
             }
             // The first write of a thought opens with the title row and the
             // blank row under it, as the settled block's own layout does;
@@ -8399,14 +8468,13 @@ impl App {
             let written = stream.written
                 + lines.len()
                 + usize::from(stream.written == 0 && !lines.is_empty());
-            // The history block carries the source text of the rows already
-            // in scrollback: the closed blocks, plus the finished lines of a
-            // fence still open. A settled row carries its whole text. The
-            // rest re-renders live, so the rewrite never repeats a row.
-            let committed = text[..stable_len.min(text.len())].to_owned();
+            // The frame's transit block carries no text: `frame` extends the
+            // history block in place to `stable_len` — the source of the rows
+            // already in scrollback — out of the rolling input, so the
+            // committed prefix lives in exactly one copy.
             let source = Block::Thinking {
                 source_id: row.row_id.clone(),
-                text: committed,
+                text: String::new(),
                 excerpt: row.display.clone().unwrap_or_default(),
                 elapsed_ms,
                 expanded,
@@ -8436,6 +8504,7 @@ impl App {
                     commit,
                     source,
                     tail,
+                    committed_end: Some(stable_len),
                 },
             );
         }
@@ -8495,6 +8564,7 @@ impl App {
                     live_text.push(TextBlock {
                         id: &row.row_id,
                         text: &text[..shown.min(text.len())],
+                        base: 0,
                     });
                     live_items.push(LiveItem::Text(row.row_id.clone()));
                 }
@@ -8544,6 +8614,7 @@ impl App {
                         live_text.push(TextBlock {
                             id: &row.row_id,
                             text: &text[..shown],
+                            base: 0,
                         });
                         live_items.push(LiveItem::Text(row.row_id.clone()));
                         held = true;
@@ -8553,6 +8624,7 @@ impl App {
                         settled_assistant.push(TextBlock {
                             id: &row.row_id,
                             text,
+                            base: 0,
                         });
                         settled.push((index, row.row_id.clone()));
                     }
@@ -8637,6 +8709,7 @@ impl App {
                             id: rows_view[index].row_id.clone(),
                             finished: true,
                             written: thought.written,
+                            committed_end: thought.committed_end,
                         },
                     )),
                 );
@@ -8771,6 +8844,7 @@ impl App {
                                     id: row.row_id.clone(),
                                     finished: false,
                                     written: thought.written,
+                                    committed_end: thought.committed_end,
                                 },
                             ));
                         }
@@ -9776,6 +9850,104 @@ impl App {
         }
     }
 
+    /// Extends or replaces the history block of a thought with the row source
+    /// of one frame. `Some(end)`: the block grows in place to `end` out of the
+    /// stream's rolling input and the frame's source carries metadata only;
+    /// `None`: the frame's source replaces the block whole. Returns true when
+    /// a history entry was created.
+    fn assemble_thought_source(
+        &mut self,
+        id: &str,
+        source: &Block,
+        committed_end: Option<usize>,
+    ) -> bool {
+        if let Some(end) = committed_end {
+            let (index, delta, fresh) = {
+                let stream = self.thoughts.entry(id.to_owned()).or_default();
+                let index = stream
+                    .block
+                    .and_then(|block| block.checked_sub(self.dropped));
+                let start = stream.assembled.saturating_sub(stream.base);
+                let stop = end.saturating_sub(stream.base);
+                let delta = stream.input.get(start..stop).unwrap_or("").to_owned();
+                #[cfg(test)]
+                THOUGHT_ASSEMBLY_BYTES.with(|cell| cell.set(cell.get() + delta.len()));
+                (index, delta, stream.assembled == 0)
+            };
+            match index {
+                Some(index) => {
+                    if let (
+                        Block::Thinking {
+                            text,
+                            excerpt,
+                            elapsed_ms,
+                            expanded,
+                            ..
+                        },
+                        Block::Thinking {
+                            excerpt: e,
+                            elapsed_ms: ms,
+                            expanded: ex,
+                            ..
+                        },
+                    ) = (&mut self.history[index], source)
+                    {
+                        // A restarted stream reassembles from position zero:
+                        // the rows of the generation before it are rewritten,
+                        // not extended. A watermark behind the assembly — the
+                        // frame a fence closes leaves the machine's override
+                        // and falls back to the stale scan watermark — drops
+                        // the rows past it, the rows the wholesale replace
+                        // this reproduces never carried either.
+                        if fresh {
+                            text.clear();
+                        }
+                        if end < text.len() {
+                            text.truncate(end);
+                        }
+                        text.push_str(&delta);
+                        *excerpt = e.clone();
+                        *elapsed_ms = *ms;
+                        *expanded = *ex;
+                    }
+                    if let Some(stream) = self.thoughts.get_mut(id) {
+                        stream.assembled = end;
+                    }
+                    false
+                }
+                None => {
+                    let mut block = source.clone();
+                    if let Block::Thinking { text, .. } = &mut block {
+                        *text = delta;
+                    }
+                    self.record(block);
+                    let stream = self.thoughts.entry(id.to_owned()).or_default();
+                    stream.block = Some(self.dropped + self.history.len() - 1);
+                    stream.assembled = end;
+                    true
+                }
+            }
+        } else {
+            let index = self
+                .thoughts
+                .get(id)
+                .and_then(|stream| stream.block)
+                .and_then(|block| block.checked_sub(self.dropped));
+            match index {
+                Some(index) => {
+                    self.history[index] = source.clone();
+                    false
+                }
+                None => {
+                    self.record(source.clone());
+                    let stream = self.thoughts.entry(id.to_owned()).or_default();
+                    stream.block = Some(self.dropped + self.history.len() - 1);
+                    true
+                }
+            }
+        }
+    }
+
     fn rewrite_stream_block(&mut self, source: Block) {
         let index = self
             .stream_block
@@ -9831,15 +10003,29 @@ impl App {
         // entry is missing (the commits carrying them never went out) gains
         // the entry here, or the rewrite drops rows already written and the
         // next frame commits their title again.
+        // Assemble the history blocks before measuring: a frame whose rows
+        // commit extends its block in place out of the rolling input, the
+        // collapsed and pre-settlement shapes replace theirs whole — the same
+        // assembly `frame` runs when the commit goes out.
+        for (id, frame) in &frames {
+            self.assemble_thought_source(id, &frame.source, frame.committed_end);
+        }
         let frames: HashMap<String, (crate::ui::transcript::block::Block, bool, usize)> = frames
             .into_iter()
             .map(|(id, frame)| {
-                let committed =
-                    !matches!(&frame.source, Block::Thinking { text, .. } if text.is_empty());
-                let rows = if committed {
-                    raw_rows(&self.render_source(&frame.source, cols)).count()
-                } else {
-                    0
+                let assembled = self
+                    .thoughts
+                    .get(&id)
+                    .and_then(|stream| stream.block)
+                    .and_then(|block| block.checked_sub(self.dropped))
+                    .and_then(|index| self.history.get(index));
+                let committed = matches!(
+                    assembled,
+                    Some(Block::Thinking { text, .. }) if !text.is_empty()
+                );
+                let rows = match assembled {
+                    Some(source) if committed => raw_rows(&self.render_source(source, cols)).count(),
+                    _ => 0,
                 };
                 (id, (frame.source, committed, rows))
             })
@@ -9881,8 +10067,26 @@ impl App {
             if let Some((source, _, _)) = frames.get(&id)
                 && let Some(stream) = self.thoughts.get_mut(&id)
                 && let Some(index) = stream.block.and_then(|id| id.checked_sub(self.dropped))
+                && matches!(source, Block::Thinking { .. })
             {
-                self.history[index] = source.clone();
+                // The block is already assembled; only the frame metadata of
+                // the wholesale shapes (elapsed, collapse) can still be ahead.
+                if let (
+                    Block::Thinking {
+                        excerpt, elapsed_ms, expanded, ..
+                    },
+                    Block::Thinking {
+                        excerpt: e,
+                        elapsed_ms: ms,
+                        expanded: ex,
+                        ..
+                    },
+                ) = (&mut self.history[index], source)
+                {
+                    *excerpt = e.clone();
+                    *elapsed_ms = *ms;
+                    *expanded = *ex;
+                }
             }
             if let Some(stream) = self.thoughts.get_mut(&id) {
                 stream.written = written;
@@ -21861,6 +22065,91 @@ mod tests {
             !transcript.contains("    after the fence."),
             "the text after the fence must not render as fence body: {transcript}"
         );
+    }
+
+    /// The per-frame work of an expanded streaming thought stays with the
+    /// frame's new bytes, never with what is already committed: sanitizing,
+    /// scanning, hashing and assembly all cost the same behind a short
+    /// committed prefix as behind a long one — both for a redrawn frame with
+    /// nothing new and for a frame appending one finished fence line.
+    #[test]
+    fn streaming_thought_frames_cost_the_new_bytes_only() {
+        use crate::sanitize::take_sanitized_bytes;
+        use crate::ui::transcript::split::take_scanned_bytes;
+        use crate::ui::transcript::stream::{hashed_bytes, take_batch_source_bytes};
+
+        #[derive(Debug)]
+        struct Cost {
+            scan: usize,
+            sanitize: usize,
+            hash: usize,
+            source: usize,
+            assembly: usize,
+        }
+
+        /// Drives `frames` frames of an expanded streaming thought whose
+        /// committed prefix is `paras` paragraphs long, through the real
+        /// terminal pipeline. `append` grows one fence line per frame after
+        /// the warmup; without it the frames redraw unchanged. Returns the
+        /// bytes each stage of the pipeline consumed over the measured
+        /// frames.
+        fn measure(paras: usize, append: bool) -> Cost {
+            let mut drawn = Drawn::new((60, 24), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut text = String::new();
+            for n in 1..=paras {
+                text.push_str(&format!("committed paragraph {n}.\n\n"));
+            }
+            text.push_str("```rust\n");
+            // Warm up: the prose and the fence opener are committed.
+            for end in [text.len() / 2, text.len()] {
+                show(&mut drawn, vec![thinking_row(&text[..end], true)]);
+            }
+            drawn.draw();
+            take_scanned_bytes();
+            take_sanitized_bytes();
+            take_batch_source_bytes();
+            let _ = take_thought_assembly_bytes();
+            let before_hash = hashed_bytes();
+            for n in 0..10u32 {
+                if append {
+                    text.push_str(&format!("fn line_{n}() {{ step({n}); }}\n"));
+                }
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+                drawn.draw();
+            }
+            Cost {
+                scan: take_scanned_bytes(),
+                sanitize: take_sanitized_bytes(),
+                hash: hashed_bytes().saturating_sub(before_hash),
+                source: take_batch_source_bytes(),
+                assembly: take_thought_assembly_bytes(),
+            }
+        }
+
+        for (name, append) in [("redrawn", false), ("appended", true)] {
+            let short = measure(2, append);
+            let long = measure(120, append);
+            for (stage, a, b) in [
+                ("scan", short.scan, long.scan),
+                ("sanitize", short.sanitize, long.sanitize),
+                ("hash", short.hash, long.hash),
+                ("batch source", short.source, long.source),
+                ("assembly", short.assembly, long.assembly),
+            ] {
+                assert_eq!(
+                    a, b,
+                    "{name}: {stage} cost must not grow with the committed prefix: short={a} long={b}"
+                );
+            }
+            if !append {
+                assert_eq!(
+                    short.scan + short.sanitize + short.hash,
+                    0,
+                    "{name}: an unchanged frame must scan, sanitize and hash nothing: {short:?}"
+                );
+            }
+        }
     }
 
     /// A blank line inside a fence is a content row once another line

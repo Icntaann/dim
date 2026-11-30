@@ -105,49 +105,158 @@ pub(crate) fn is_diagram(info: Option<&str>) -> bool {
         .is_some_and(|lang| lang.eq_ignore_ascii_case("mermaid"))
 }
 
-pub fn split_streaming_markdown(text: &str) -> StreamingSplit {
-    let mut fence: Option<String> = None;
-    let mut fence_info: Option<String> = None;
-    let mut offset = 0usize;
-    let mut last_start = 0usize;
-    let mut previous_blank = true;
-    let mut context = Context::None;
+#[derive(Clone)]
+struct ScanState {
+    fence: Option<String>,
+    fence_info: Option<String>,
+    last_start: usize,
+    previous_blank: bool,
+    context: Context,
+}
 
+impl ScanState {
+    fn new() -> Self {
+        ScanState {
+            fence: None,
+            fence_info: None,
+            last_start: 0,
+            previous_blank: true,
+            context: Context::None,
+        }
+    }
+
+    /// The one-line transition of [`split_streaming_markdown`], over a line
+    /// without its newline, starting at `line_start`.
+    fn line(&mut self, line: &str, line_start: usize) {
+        if let Some(open) = &self.fence {
+            if closes_fence(line, open) {
+                self.fence = None;
+                self.fence_info = None;
+                self.previous_blank = false;
+                self.context = Context::None;
+            }
+            return;
+        }
+        if let Some((run, info)) = opening_fence(line) {
+            self.last_start = line_start;
+            self.fence = Some(run.to_owned());
+            self.fence_info = Some(info.to_owned());
+            self.previous_blank = false;
+            self.context = Context::None;
+            return;
+        }
+        if line.trim().is_empty() {
+            self.previous_blank = true;
+            return;
+        }
+        if self.previous_blank && !continues_block(line, self.context) {
+            self.last_start = line_start;
+        }
+        self.previous_blank = false;
+        self.context = block_context(line, self.context);
+    }
+
+    fn split(&self, end: usize) -> StreamingSplit {
+        StreamingSplit {
+            settled_len: self.last_start.min(end),
+            open_fence_info: self.fence_info.clone(),
+            open_fence: self.fence.clone(),
+        }
+    }
+}
+
+pub fn split_streaming_markdown(text: &str) -> StreamingSplit {
+    let mut state = ScanState::new();
+    let mut offset = 0usize;
     for line in text.split('\n') {
         let line_start = offset;
         offset += line.len() + 1;
-
-        if let Some(open) = &fence {
-            if closes_fence(line, open) {
-                fence = None;
-                fence_info = None;
-                previous_blank = false;
-                context = Context::None;
-            }
-            continue;
-        }
-        if let Some((run, info)) = opening_fence(line) {
-            last_start = line_start;
-            fence = Some(run.to_owned());
-            fence_info = Some(info.to_owned());
-            previous_blank = false;
-            context = Context::None;
-            continue;
-        }
-        if line.trim().is_empty() {
-            previous_blank = true;
-            continue;
-        }
-        if previous_blank && !continues_block(line, context) {
-            last_start = line_start;
-        }
-        previous_blank = false;
-        context = block_context(line, context);
+        state.line(line, line_start);
     }
-    StreamingSplit {
-        settled_len: last_start.min(text.len()),
-        open_fence_info: fence_info,
-        open_fence: fence,
+    state.split(text.len())
+}
+
+/// A streaming Markdown scanner that consumes one buffer line by line as the
+/// lines complete, keeping the fence context and the settlement watermark
+/// across appends.
+///
+/// Scanning a buffer through incremental `advance` calls is byte-for-byte
+/// the scan of the whole buffer: every transition is a pure function of one
+/// line and the state behind it, so folding the lines in pieces is folding
+/// them once. The trailing fragment — what `str::split('\n')` yields last,
+/// including the empty fragment after a trailing newline — is applied to a
+/// shadow of the state each time, exactly as a whole scan applies it without
+/// persisting it. Positions are absolute in the stream's own text, so the
+/// input may be a trimmed suffix of it.
+pub struct Scanner {
+    state: ScanState,
+    /// Absolute end of the completed lines already folded into `state`:
+    /// scanning resumes here, never re-reading them.
+    position: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes of complete lines folded into scanner states in the current
+    /// thread: the per-frame work tests count them. The shadow scan of the
+    /// trailing fragment does not count — it is the unfinished line itself,
+    /// never committed text.
+    static SCAN_FOLDED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn take_scanned_bytes() -> usize {
+    SCAN_FOLDED_BYTES.with(|cell| cell.replace(0))
+}
+
+impl Default for Scanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Scanner {
+    pub fn new() -> Self {
+        Scanner {
+            state: ScanState::new(),
+            position: 0,
+        }
+    }
+
+    /// Absolute position scanning resumes at: the end of the last complete
+    /// line folded in.
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    /// Folds every complete line of `input` (whose first byte sits at
+    /// absolute `base` in the stream's text) not yet scanned, and returns the
+    /// split of the whole text as it stands. `input` must still cover the
+    /// scan position: lines are folded exactly once, in order.
+    pub fn advance(&mut self, input: &str, base: usize) -> StreamingSplit {
+        let end = base + input.len();
+        debug_assert!(
+            base <= self.position && self.position <= end,
+            "the scanner's position must stay covered by the input"
+        );
+        while self.position < end {
+            let rest = &input[self.position - base..];
+            let Some(at) = rest.find('\n') else { break };
+            let line = &rest[..at];
+            #[cfg(test)]
+            SCAN_FOLDED_BYTES.with(|cell| cell.set(cell.get() + line.len() + 1));
+            let line_start = self.position;
+            self.state.line(line, line_start);
+            self.position += at + 1;
+        }
+        // The fragment after the last newline is a line in `str::split('\n')`
+        // terms — possibly empty — and a whole scan applies it once. It is
+        // applied to a shadow so the next append scans it again as part of
+        // the line it completes.
+        let mut shadow = self.state.clone();
+        let fragment = &input[self.position - base..];
+        shadow.line(fragment, self.position);
+        shadow.split(end)
     }
 }
 
@@ -219,5 +328,97 @@ mod tests {
         let text = "中文段落。\n\n第二段";
         assert!(text.is_char_boundary(split_streaming_markdown(text).settled_len));
         assert_eq!(settled(text), "中文段落。\n\n");
+    }
+
+    /// An incrementally scanned buffer splits exactly as the whole scan of
+    /// the same buffer, at every append step, however the input is chunked —
+    /// including a chunk boundary inside a fence, inside the closing marker
+    /// and after a trailing newline.
+    #[test]
+    fn incremental_scanning_matches_the_whole_scan_at_every_step() {
+        let texts = [
+            "First.\n\nSecond.\n\nThird",
+            "Intro.\n\n```rust\nfn main() {\n\n    println!();\n",
+            "```sh\nls\n```\n\nNext",
+            "1. one\n\n2. two\n\n3. thr",
+            "~~~\ncode\n~~~~\n\nafter",
+            "````\ncode\n```\nstill code",
+            "中文段落。\n\n第二段",
+            "```rust\nfn a() {}\n",
+            "text ending in a newline\n",
+            "text ending in a blank line\n\n",
+            "```\nopen fence at end\n",
+        ];
+        for text in texts {
+            for chunk in [1usize, 2, 3, 7, text.len().max(1)] {
+                let mut scanner = Scanner::new();
+                let mut fed = 0;
+                while fed < text.len() {
+                    let end = (fed + chunk).min(text.len());
+                    let mut end = end;
+                    while !text.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    let split = scanner.advance(&text[..end], 0);
+                    let whole = split_streaming_markdown(&text[..end]);
+                    assert_eq!(
+                        split, whole,
+                        "chunk {chunk} of {text:?} at {end}: incremental {split:?} != whole {whole:?}"
+                    );
+                    fed = end;
+                }
+            }
+        }
+    }
+
+    /// Scanning a trimmed suffix — the input rolling forward as the buffer is
+    /// trimmed behind the scan position — gives the same splits as scanning
+    /// the whole text: positions are absolute and nothing scanned is re-read.
+    #[test]
+    fn a_trimmed_input_scans_like_the_whole_text() {
+        let text = "Intro.\n\n```rust\nfn a() {}\nfn b() {}\nfn c";
+        let mut scanner = Scanner::new();
+        let mut base = 0usize;
+        let mut buffer = String::new();
+        let mut fed = 0usize;
+        for end in [8, 20, 30, 38, text.len()] {
+            buffer.push_str(&text[fed..end]);
+            fed = end;
+            let split = scanner.advance(&buffer, base);
+            let whole = split_streaming_markdown(&text[..end]);
+            assert_eq!(split, whole, "at {end}: {split:?} != {whole:?}");
+            // Trim the buffer the way the planner's watermark allows: never
+            // past the scan position.
+            let floor = split.settled_len.min(scanner.position());
+            if floor > base {
+                buffer.drain(..floor - base);
+                base = floor;
+            }
+        }
+    }
+
+    /// The scan position never moves backwards and never re-reads a completed
+    /// line: appending one line to a long scanned prefix folds only that line.
+    #[test]
+    fn scanning_costs_the_new_lines_only() {
+        let mut scanner = Scanner::new();
+        let mut text = String::new();
+        for n in 0..40 {
+            text.push_str(&format!("fn line_{n}() {{}}\n"));
+        }
+        scanner.advance(&text, 0);
+        let folded = take_scanned_bytes();
+        assert_eq!(folded, text.len(), "the first scan folds the whole input");
+        take_scanned_bytes();
+        let before = text.len();
+        text.push_str("fn one_more() {}\n");
+        scanner.advance(&text, 0);
+        assert_eq!(
+            take_scanned_bytes(),
+            text.len() - before,
+            "only the appended line is folded"
+        );
+        scanner.advance(&text, 0);
+        assert_eq!(take_scanned_bytes(), 0, "an unchanged frame folds nothing");
     }
 }
