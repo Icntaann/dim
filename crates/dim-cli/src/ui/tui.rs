@@ -3119,14 +3119,10 @@ impl App {
                 // history page prepends older text or the projection itself
                 // changes: the revision they plan against starts over, and
                 // the committed prefix is validated again instead of trusted.
-                if self
-                    .snapshot
-                    .as_ref()
-                    .is_none_or(|shown| {
-                        shown.projection_id != snapshot.projection_id
-                            || shown.stream_revision != snapshot.stream_revision
-                    })
-                {
+                if self.snapshot.as_ref().is_none_or(|shown| {
+                    shown.projection_id != snapshot.projection_id
+                        || shown.stream_revision != snapshot.stream_revision
+                }) {
                     self.stream_seed += 1;
                 }
                 let earlier = snapshot.earlier;
@@ -8171,12 +8167,7 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return 0;
         };
-        for (index, row) in snapshot
-            .rows
-            .iter()
-            .enumerate()
-            .skip(self.window_floor)
-        {
+        for (index, row) in snapshot.rows.iter().enumerate().skip(self.window_floor) {
             if row.kind == RowKind::AssistantMessage
                 && let Some(&(_, shown)) = self.revealed.get(&row.row_id)
                 && shown < row.text.len()
@@ -21696,128 +21687,130 @@ mod tests {
             [(70u16, 24u16), (40u16, 24u16)],
             [(40u16, 24u16), (70u16, 24u16)],
         ] {
-        for thought_settles_in_resize in [true, false] {
-            let mut drawn = Drawn::new(sizes[0], Some(0), true);
-            drawn.app.thinking_detail = Detail::Expanded;
-            // The fence body must be long enough to reach scrollback, or
-            // the assertions against it would pass on an empty scrollback.
-            // The streaming variant's trailing block start settles the fence
-            // for the streaming split, so its rows are committable the moment
-            // the hold lifts — without it a fence-only thought never commits
-            // a row while streaming, and the resize would have nothing to
-            // withhold.
-            let mut thought = "```rust\n".to_owned();
-            for n in 0..30u32 {
-                thought.push_str(&format!("fn behind_{n}() {{ work({n}); }}\n"));
-            }
-            thought.push_str("```\n");
-            if !thought_settles_in_resize {
-                thought.push_str("\nafter");
-            }
-            let mut answer = String::new();
-            for n in 0..12u32 {
-                answer.push_str(&format!("the answer reveals steadily step {n} of the way "));
-                let mut answering = (*message(false)).clone();
-                answering.row_id = "answer".into();
-                answering.kind = RowKind::StreamingAssistant;
-                answering.streaming = true;
-                answering.text = answer.clone();
-                let rows = if thought_settles_in_resize {
-                    vec![std::sync::Arc::new(answering), thinking_row(&thought, true)]
-                } else {
-                    vec![std::sync::Arc::new(answering)]
-                };
-                show(&mut drawn, rows);
-            }
-            // The answer settles while most of it is still revealing; the
-            // hold now covers the thought behind it.
-            let mut answering = (*message(false)).clone();
-            answering.row_id = "answer".into();
-            answering.kind = RowKind::AssistantMessage;
-            answering.streaming = false;
-            answering.text = answer.clone();
-            let rows = if thought_settles_in_resize {
-                vec![std::sync::Arc::new(answering.clone()), thinking_row(&thought, true)]
-            } else {
-                vec![std::sync::Arc::new(answering.clone())]
-            };
-            show(&mut drawn, rows);
-            assert!(
-                drawn.app.shown(&"answer".to_owned()) < answer.len(),
-                "{sizes:?}: the answer must still be revealing"
-            );
-            // In one variant the thought settles while the answer still
-            // reveals; in the other it appears streaming, behind the hold,
-            // so nothing of it is in scrollback yet. Either way its new
-            // snapshot is applied without a draw, and the first frame that
-            // sees it is the reflow frame.
-            let mut settled = (*thinking_row(&thought, !thought_settles_in_resize)).clone();
-            if thought_settles_in_resize {
-                settled.elapsed_ms = Some(1_900);
-            }
-            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-                session_id: "s1".into(),
-                rows: vec![std::sync::Arc::new(answering), std::sync::Arc::new(settled)],
-                focus: "main".into(),
-                history_complete: true,
-                ..ViewSnapshot::default()
-            })));
-            resize_once(&mut drawn, sizes[1]);
-            let scrollback: String = drawn.emu.scrollback.join("\n");
-            assert!(
-                !scrollback.contains("fn behind_0()")
-                    && !scrollback.contains("Thought for"),
-                "{sizes:?} settle={thought_settles_in_resize}: the resize published the held thought ahead of the revealing answer: {scrollback}"
-            );
-            let revealed = scrollback.matches("of the way").count();
-            assert!(
-                revealed < 12,
-                "{sizes:?} settle={thought_settles_in_resize}: the answer must not have finished revealing at the resize"
-            );
-            // Let the reveal finish, settle the thought when it was still
-            // streaming, and it publishes once, after the answer.
-            let (pace, shown) = drawn.app.revealed.get_mut("answer").unwrap();
-            *shown = pace.advance(Instant::now() + Duration::from_secs(1), answer.len(), true);
-            drawn.draw();
-            if !thought_settles_in_resize {
+            for thought_settles_in_resize in [true, false] {
+                let mut drawn = Drawn::new(sizes[0], Some(0), true);
+                drawn.app.thinking_detail = Detail::Expanded;
+                // The fence body must be long enough to reach scrollback, or
+                // the assertions against it would pass on an empty scrollback.
+                // The streaming variant's trailing block start settles the fence
+                // for the streaming split, so its rows are committable the moment
+                // the hold lifts — without it a fence-only thought never commits
+                // a row while streaming, and the resize would have nothing to
+                // withhold.
+                let mut thought = "```rust\n".to_owned();
+                for n in 0..30u32 {
+                    thought.push_str(&format!("fn behind_{n}() {{ work({n}); }}\n"));
+                }
+                thought.push_str("```\n");
+                if !thought_settles_in_resize {
+                    thought.push_str("\nafter");
+                }
+                let mut answer = String::new();
+                for n in 0..12u32 {
+                    answer.push_str(&format!("the answer reveals steadily step {n} of the way "));
+                    let mut answering = (*message(false)).clone();
+                    answering.row_id = "answer".into();
+                    answering.kind = RowKind::StreamingAssistant;
+                    answering.streaming = true;
+                    answering.text = answer.clone();
+                    let rows = if thought_settles_in_resize {
+                        vec![std::sync::Arc::new(answering), thinking_row(&thought, true)]
+                    } else {
+                        vec![std::sync::Arc::new(answering)]
+                    };
+                    show(&mut drawn, rows);
+                }
+                // The answer settles while most of it is still revealing; the
+                // hold now covers the thought behind it.
                 let mut answering = (*message(false)).clone();
                 answering.row_id = "answer".into();
                 answering.kind = RowKind::AssistantMessage;
                 answering.streaming = false;
                 answering.text = answer.clone();
-                let mut settled = (*thinking_row(&thought, false)).clone();
-                settled.elapsed_ms = Some(1_900);
-                show(
-                    &mut drawn,
-                    vec![std::sync::Arc::new(answering), std::sync::Arc::new(settled)],
+                let rows = if thought_settles_in_resize {
+                    vec![
+                        std::sync::Arc::new(answering.clone()),
+                        thinking_row(&thought, true),
+                    ]
+                } else {
+                    vec![std::sync::Arc::new(answering.clone())]
+                };
+                show(&mut drawn, rows);
+                assert!(
+                    drawn.app.shown("answer") < answer.len(),
+                    "{sizes:?}: the answer must still be revealing"
                 );
-            }
-            for _ in 0..40 {
+                // In one variant the thought settles while the answer still
+                // reveals; in the other it appears streaming, behind the hold,
+                // so nothing of it is in scrollback yet. Either way its new
+                // snapshot is applied without a draw, and the first frame that
+                // sees it is the reflow frame.
+                let mut settled = (*thinking_row(&thought, !thought_settles_in_resize)).clone();
+                if thought_settles_in_resize {
+                    settled.elapsed_ms = Some(1_900);
+                }
+                drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                    session_id: "s1".into(),
+                    rows: vec![std::sync::Arc::new(answering), std::sync::Arc::new(settled)],
+                    focus: "main".into(),
+                    history_complete: true,
+                    ..ViewSnapshot::default()
+                })));
+                resize_once(&mut drawn, sizes[1]);
+                let scrollback: String = drawn.emu.scrollback.join("\n");
+                assert!(
+                    !scrollback.contains("fn behind_0()") && !scrollback.contains("Thought for"),
+                    "{sizes:?} settle={thought_settles_in_resize}: the resize published the held thought ahead of the revealing answer: {scrollback}"
+                );
+                let revealed = scrollback.matches("of the way").count();
+                assert!(
+                    revealed < 12,
+                    "{sizes:?} settle={thought_settles_in_resize}: the answer must not have finished revealing at the resize"
+                );
+                // Let the reveal finish, settle the thought when it was still
+                // streaming, and it publishes once, after the answer.
+                let (pace, shown) = drawn.app.revealed.get_mut("answer").unwrap();
+                *shown = pace.advance(Instant::now() + Duration::from_secs(1), answer.len(), true);
                 drawn.draw();
-            }
-            let transcript = drawn.transcript();
-            assert_eq!(
-                transcript
-                    .lines()
-                    .filter(|row| row.contains("Thought for"))
-                    .count(),
-                1,
-                "{sizes:?} settle={thought_settles_in_resize}: the footer shows {} times: {transcript}",
-                transcript
-                    .lines()
-                    .filter(|row| row.contains("Thought for"))
-                    .count()
-            );
-            for n in 0..30u32 {
-                let needle = format!("fn behind_{n}()");
+                if !thought_settles_in_resize {
+                    let mut answering = (*message(false)).clone();
+                    answering.row_id = "answer".into();
+                    answering.kind = RowKind::AssistantMessage;
+                    answering.streaming = false;
+                    answering.text = answer.clone();
+                    let mut settled = (*thinking_row(&thought, false)).clone();
+                    settled.elapsed_ms = Some(1_900);
+                    show(
+                        &mut drawn,
+                        vec![std::sync::Arc::new(answering), std::sync::Arc::new(settled)],
+                    );
+                }
+                for _ in 0..40 {
+                    drawn.draw();
+                }
+                let transcript = drawn.transcript();
                 assert_eq!(
-                    transcript.matches(&needle).count(),
+                    transcript
+                        .lines()
+                        .filter(|row| row.contains("Thought for"))
+                        .count(),
                     1,
-                    "{sizes:?} settle={thought_settles_in_resize}: {needle} appears {} times: {transcript}",
-                    transcript.matches(&needle).count()
+                    "{sizes:?} settle={thought_settles_in_resize}: the footer shows {} times: {transcript}",
+                    transcript
+                        .lines()
+                        .filter(|row| row.contains("Thought for"))
+                        .count()
                 );
+                for n in 0..30u32 {
+                    let needle = format!("fn behind_{n}()");
+                    assert_eq!(
+                        transcript.matches(&needle).count(),
+                        1,
+                        "{sizes:?} settle={thought_settles_in_resize}: {needle} appears {} times: {transcript}",
+                        transcript.matches(&needle).count()
+                    );
+                }
             }
-        }
         }
     }
 
