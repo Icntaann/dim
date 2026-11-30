@@ -1307,11 +1307,12 @@ mod tests {
     }
 
     /// A re-identified stream whose rewrite sits in the consumed but not yet
-    /// committed region — the lines of an open fence already fed to its
-    /// machine ahead of the rows they drain — starts over exactly like a
-    /// rewrite of the committed prefix: the new generation re-commits the
-    /// settled block because its rows no longer belong to the text the old
-    /// generation wrote.
+    /// committed region — the youngest finished fence line, fed to the
+    /// machine but held back from the rows it drains — starts over exactly
+    /// like a rewrite of the committed prefix. Validation that stops at the
+    /// committed watermark adopts the stream, and adoption feeds only the
+    /// lines past the consumed watermark to the machine: the rewritten line
+    /// never enters it, and the rewrite is silently dropped from scrollback.
     #[test]
     fn a_reidentification_rewritten_inside_the_consumed_tail_starts_over() {
         use crate::ui::render::markdown::{MarkdownRenderer, OpenFenceRows};
@@ -1338,35 +1339,32 @@ mod tests {
             }
         }
 
+        // The fence ends at item_2: it is the youngest finished line, fed to
+        // the machine but held back from draining — inside the consumed tail
+        // and past the committed watermark exactly where validation used to
+        // stop looking.
         let stream_text = |tail: &str| {
             let mut text = String::from("intro paragraph.\n\n```rust\n");
-            for n in 0..6 {
+            for n in 0..3 {
                 text.push_str(&format!("let item_{n} = compute(item_{n});\n"));
             }
             text.push_str(tail);
             text
         };
-        let rewritten_text = |tail: &str| stream_text(tail).replace("let item_3", "let other_3");
+        let rewritten_text = |tail: &str| stream_text(tail).replace("item_2", "other_2");
 
         let mut p = planner();
         let mut written: Vec<String> = Vec::new();
-        // The fence's finished lines are fed to the machine ahead of the
-        // rows they drain: consumption is past item_5 while the committed
-        // watermark is not, exactly the region the old validation skipped.
         frame(&mut p, &mut written, "old", &stream_text("partial"));
         frame(&mut p, &mut written, "old", &stream_text("partial"));
-        let before = written.len();
-        // The rewrite keeps the committed prefix byte for byte and rewrites
-        // a line past the committed watermark but inside the consumed one:
-        // validation that stops at the committed watermark cannot see it,
-        // and an adopted stream would continue as if nothing changed.
         frame(&mut p, &mut written, "new", &rewritten_text("partial"));
         frame(&mut p, &mut written, "new", &rewritten_text("partial"));
+        // The youngest line drains once another line completes behind it:
+        // the rewrite must surface with it.
+        frame(&mut p, &mut written, "new", &rewritten_text("partial\nlet item_3 = compute(item_3);\n"));
         assert!(
-            written[before..]
-                .iter()
-                .any(|l| l.contains("intro paragraph.")),
-            "a rewrite inside the consumed tail must restart the stream and re-commit its settled block: {written:?}"
+            written.iter().any(|l| l.contains("other_2")),
+            "the rewrite inside the consumed tail must reach scrollback — adoption feeds only lines past the consumed watermark, so the rewrite is silently dropped: {written:?}"
         );
 
         // The control: the same re-identification without the rewrite adopts
