@@ -10024,7 +10024,9 @@ impl App {
                     Some(Block::Thinking { text, .. }) if !text.is_empty()
                 );
                 let rows = match assembled {
-                    Some(source) if committed => raw_rows(&self.render_source(source, cols)).count(),
+                    Some(source) if committed => {
+                        raw_rows(&self.render_source(source, cols)).count()
+                    }
                     _ => 0,
                 };
                 (id, (frame.source, committed, rows))
@@ -10073,7 +10075,10 @@ impl App {
                 // the wholesale shapes (elapsed, collapse) can still be ahead.
                 if let (
                     Block::Thinking {
-                        excerpt, elapsed_ms, expanded, ..
+                        excerpt,
+                        elapsed_ms,
+                        expanded,
+                        ..
                     },
                     Block::Thinking {
                         excerpt: e,

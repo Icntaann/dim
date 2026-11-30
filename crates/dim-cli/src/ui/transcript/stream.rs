@@ -522,9 +522,11 @@ impl StreamPlanner {
             } else {
                 stream.stable_len
             },
-            trim_floor: stream.committed_len.min(stream.stable_len).min(
-                if machine { stream.window_start } else { usize::MAX },
-            ),
+            trim_floor: stream.committed_len.min(stream.stable_len).min(if machine {
+                stream.window_start
+            } else {
+                usize::MAX
+            }),
         })
     }
 
@@ -608,12 +610,13 @@ fn plan_blocks(
     let split = stream.scanner.advance(input.text, input.base);
     if !finalize {
         stream.open_diagram = is_diagram(split.open_fence_info.as_deref());
-        stream.open_fence = split
-            .open_fence
-            .clone()
-            .filter(|_| !stream.open_diagram);
+        stream.open_fence = split.open_fence.clone().filter(|_| !stream.open_diagram);
     }
-    let mut end = if finalize { input.end() } else { split.settled_len };
+    let mut end = if finalize {
+        input.end()
+    } else {
+        split.settled_len
+    };
     if end > stream.committed_len && stream.fence.is_some() {
         // The fence settles at its closing line first: the machine's window
         // ends there, and the blocks behind the closer commit through the
@@ -757,9 +760,7 @@ fn commit_block(
         // sliced out of the input: the lines already fed are the machine's,
         // wherever the input begins.
         let fed = stream.fed_through.max(stream.window_start);
-        let mut remainder = input
-            .slice(fed.min(end), end)
-            .to_owned();
+        let mut remainder = input.slice(fed.min(end), end).to_owned();
         // `finish` scans newline-terminated lines only, and a fence's last
         // line is a finished line even at the end of the input: the closing
         // marker `close_open_fence` appends (or the document's own final
@@ -1361,7 +1362,12 @@ mod tests {
         frame(&mut p, &mut written, "new", &rewritten_text("partial"));
         // The youngest line drains once another line completes behind it:
         // the rewrite must surface with it.
-        frame(&mut p, &mut written, "new", &rewritten_text("partial\nlet item_3 = compute(item_3);\n"));
+        frame(
+            &mut p,
+            &mut written,
+            "new",
+            &rewritten_text("partial\nlet item_3 = compute(item_3);\n"),
+        );
         assert!(
             written.iter().any(|l| l.contains("other_2")),
             "the rewrite inside the consumed tail must reach scrollback — adoption feeds only lines past the consumed watermark, so the rewrite is silently dropped: {written:?}"
@@ -1494,10 +1500,7 @@ mod tests {
             }
             frames
         };
-        assert_rolling_matches_full(
-            &prose.iter().map(String::as_str).collect::<Vec<_>>(),
-            W,
-        );
+        assert_rolling_matches_full(&prose.iter().map(String::as_str).collect::<Vec<_>>(), W);
 
         let fence: Vec<String> = {
             let mut text = String::from("intro\n\n");
@@ -1516,10 +1519,7 @@ mod tests {
             frames.push(text);
             frames
         };
-        assert_rolling_matches_full(
-            &fence.iter().map(String::as_str).collect::<Vec<_>>(),
-            W,
-        );
+        assert_rolling_matches_full(&fence.iter().map(String::as_str).collect::<Vec<_>>(), W);
     }
 
     /// A rolling input resized in the middle of an open fence rebuilds the
@@ -1588,7 +1588,11 @@ mod tests {
                 .flat_map(|b| b.lines.iter().cloned())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(lines_of(&full_plan), lines_of(&rolling_plan), "resize frame");
+        assert_eq!(
+            lines_of(&full_plan),
+            lines_of(&rolling_plan),
+            "resize frame"
+        );
         text.push_str("```\n\ndone.\n\nfinal");
         buffer.push_str("```\n\ndone.\n\nfinal");
         let full_plan = full.plan(1, &[block("s", &text)], &[], 30, &render_marked);
@@ -1603,7 +1607,11 @@ mod tests {
             30,
             &render_marked,
         );
-        assert_eq!(lines_of(&full_plan), lines_of(&rolling_plan), "closing frame");
+        assert_eq!(
+            lines_of(&full_plan),
+            lines_of(&rolling_plan),
+            "closing frame"
+        );
     }
 
     /// Per-frame validation and rendering work stays with the new input, not
