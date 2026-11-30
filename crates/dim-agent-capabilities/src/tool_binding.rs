@@ -70,8 +70,11 @@ const MAX_SUGGESTIONS: usize = 3;
 
 /// `Unknown tool: <name>`, plus the closest names of the set the call may use,
 /// matched on the trailing `_`-delimited segments of the missed name — the
-/// part a model reproduces most reliably when it mis-transcribes a long name.
-/// Purely advisory: it shapes the error text and never selects a tool.
+/// part a model reproduces most reliably when it mis-transcribes a long name —
+/// and, as a final pass, on everything before the missed name's last segment:
+/// a miss that copies the readable part and garbles only the suffix matches
+/// the name it started from. Purely advisory: it shapes the error text and
+/// never selects a tool.
 fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
     let mut segments: Vec<&str> = Vec::new();
     for boundary in ["__", "_"] {
@@ -93,6 +96,21 @@ fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
                 *candidate != name
                     && !matches.contains(candidate)
                     && (*candidate == segment || candidate.ends_with(&format!("_{segment}")))
+            })
+            .collect();
+        hits.sort_unstable();
+        matches.extend(hits);
+    }
+    if let Some((prefix, _)) = name.rsplit_once('_') {
+        let mut hits: Vec<&str> = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| {
+                *candidate != name
+                    && !matches.contains(candidate)
+                    && candidate
+                        .rsplit_once('_')
+                        .is_some_and(|(head, _)| !head.is_empty() && head == prefix)
             })
             .collect();
         hits.sort_unstable();

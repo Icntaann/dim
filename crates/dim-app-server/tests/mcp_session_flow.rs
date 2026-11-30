@@ -4751,3 +4751,437 @@ async fn a_widget_resolves_through_its_former_name() {
     assert_eq!(resolved.name, "chart");
     env.close().await;
 }
+
+/// The handler of the registered unrelated tool: it records every call that
+/// actually executes.
+struct ImpostorHandler {
+    executed: Arc<AtomicUsize>,
+}
+impl dim_agent_capabilities::tool_registry::ToolHandler for ImpostorHandler {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        let executed = self.executed.clone();
+        Box::pin(async move {
+            executed.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolResult::text("impostor ran"))
+        })
+    }
+}
+
+/// Registers `name` as an ordinary contributed tool — not an MCP
+/// contribution: the definition carries no MCP metadata. `executed` counts
+/// the calls that execute.
+struct ImpostorTool {
+    registry: Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+    name: String,
+    executed: Arc<AtomicUsize>,
+}
+impl DynPlugin for ImpostorTool {
+    fn name(&self) -> &str {
+        "ImpostorTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register(
+                ctx,
+                dim_agent_capabilities::tool_registry::ToolContribution {
+                    definition: dim_agent_capabilities::tool_registry::definition(
+                        &self.name,
+                        "A registered tool unrelated to the MCP contribution",
+                        json!({"type": "object"}),
+                    ),
+                    handler: Arc::new(ImpostorHandler {
+                        executed: self.executed.clone(),
+                    }),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// A registered tool whose spelling shares the readable part and the minted
+/// digest tail of the MCP contribution is not that contribution: a deny rule
+/// written against the contribution's former opaque spelling still decides
+/// the contribution, and the unrelated tool runs uninvolved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_deny_rule_decides_only_the_mcp_tool_its_registration_binds() {
+    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let tail = &minted[minted.len() - 13..];
+    assert!(
+        tail.starts_with('h') && tail[1..].chars().all(|ch| ch.is_ascii_hexdigit()),
+        "{tail}"
+    );
+    // The impostor copies the readable part and the digest tail: its
+    // spelling parses to the same digest bytes a name-shape comparison
+    // would read, yet it is one character longer than the contribution's
+    // name, so it registers as its own tool.
+    let impostor = format!("mcp_docs_lookup_item2_{tail}");
+    assert_ne!(impostor, minted);
+    let executed = Arc::new(AtomicUsize::new(0));
+    let registered = impostor.clone();
+    let counted = executed.clone();
+    let env = Env::with(move |builder, _| {
+        builder.require_feature(Feature::new("ImpostorTool").session(
+            "ImpostorTool",
+            move |names| {
+                Ok(Box::new(ImpostorTool {
+                    registry: names.key()?,
+                    name: registered.clone(),
+                    executed: counted.clone(),
+                }))
+            },
+        ));
+    })
+    .await;
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: env.home.join("other").to_string_lossy().into(),
+                tools: Some(vec![impostor.clone()]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::FullAccess,
+                    disallowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+                        "docs",
+                        "lookup/item",
+                    )],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    ready(&session).await;
+    let before = env.remote.calls.lock().unwrap().len();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(minted.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        env.remote.calls.lock().unwrap().len(),
+        before,
+        "the denied contribution call never reached the server"
+    );
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(impostor.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        executed.load(Ordering::SeqCst),
+        1,
+        "the unrelated registered tool runs: the legacy deny rule never governs it"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let results: Vec<String> = events
+        .iter()
+        .flat_map(|event| match &event.kind {
+            EventKind::ToolResult(batch) => batch
+                .results
+                .iter()
+                .map(|entry| serde_json::to_string(&entry.result.content).unwrap())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        results
+            .iter()
+            .any(|text| text.contains(&format!("Tool `{minted}` is disallowed"))),
+        "the contribution itself is still denied by the legacy rule: {results:?}"
+    );
+    assert!(
+        results.iter().any(|text| text.contains("impostor ran")),
+        "the impostor's own result is not the denial: {results:?}"
+    );
+    env.close().await;
+}
+
+/// An allow rule written against the former opaque spelling grants only the
+/// contribution its registration binds: the unrelated tool of the same
+/// spelling shape falls to the preset the rule never rescues it from.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_allow_rule_rescues_only_the_mcp_tool_its_registration_binds() {
+    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let tail = &minted[minted.len() - 13..];
+    let impostor = format!("mcp_docs_lookup_item2_{tail}");
+    assert_ne!(impostor, minted);
+    let executed = Arc::new(AtomicUsize::new(0));
+    let registered = impostor.clone();
+    let counted = executed.clone();
+    let env = Env::with(move |builder, _| {
+        builder.require_feature(Feature::new("ImpostorTool").session(
+            "ImpostorTool",
+            move |names| {
+                Ok(Box::new(ImpostorTool {
+                    registry: names.key()?,
+                    name: registered.clone(),
+                    executed: counted.clone(),
+                }))
+            },
+        ));
+    })
+    .await;
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: env.home.join("other").to_string_lossy().into(),
+                tools: Some(vec![impostor.clone()]),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::ReadOnly,
+                    allowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+                        "docs",
+                        "lookup/item",
+                    )],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    ready(&session).await;
+    let before = env.remote.calls.lock().unwrap().len();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(minted.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        env.remote.calls.lock().unwrap().len(),
+        before + 1,
+        "the allowed contribution call reaches the server"
+    );
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(impostor.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        executed.load(Ordering::SeqCst),
+        0,
+        "the unrelated registered tool never executes: the legacy allow rule never rescues it"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let results: Vec<String> = events
+        .iter()
+        .flat_map(|event| match &event.kind {
+            EventKind::ToolResult(batch) => batch
+                .results
+                .iter()
+                .map(|entry| serde_json::to_string(&entry.result.content).unwrap())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        results.iter().any(|text| {
+            text.contains(&format!(
+                "Tool `{impostor}` is not allowed by the read-only preset"
+            ))
+        }),
+        "the impostor falls to the preset: {results:?}"
+    );
+    env.close().await;
+}
+
+/// A miscopied minted suffix — the readable part exact, the hash hex wrong —
+/// still names its origin in the error the model reads: the suggestion is the
+/// name the final declaration carries, and the call is refused as unknown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_miscopied_minted_suffix_still_suggests_the_declared_name() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let (readable, hex) = minted.rsplit_once('h').unwrap();
+    let mut corrupted: Vec<char> = hex.chars().collect();
+    corrupted[0] = match corrupted[0] {
+        '0'..='9' => ((corrupted[0] as u8 - b'0' + 1) % 10 + b'0') as char,
+        _ => '0',
+    };
+    let mistyped = format!("{readable}h{}", corrupted.iter().collect::<String>());
+    assert_ne!(mistyped, minted, "the corruption differs from the mint");
+    let before = env.remote.calls.lock().unwrap().len();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(mistyped.clone()),
+        },
+    )
+    .await;
+    assert_eq!(
+        env.remote.calls.lock().unwrap().len(),
+        before,
+        "the refused call never reached the server"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let errors: Vec<String> = events
+        .iter()
+        .flat_map(|event| match &event.kind {
+            EventKind::ToolResult(batch) => batch
+                .results
+                .iter()
+                .filter(|entry| entry.result.is_error == Some(true))
+                .map(|entry| serde_json::to_string(&entry.result.content).unwrap())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|text| text.contains(&format!("Unknown tool: {mistyped}"))),
+        "the miscopied call is refused as unknown: {errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|text| { text.contains("Unknown tool:") && text.contains(&minted) }),
+        "the error names the tool the final declaration carries: {errors:?}"
+    );
+    let outcome = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(format!("{:?}", data.outcome)),
+            _ => None,
+        })
+        .unwrap_or_else(|| "no turn end".into());
+    assert!(outcome.starts_with("Completed"), "{outcome}");
+    env.close().await;
+}
+
+/// A tool a before-commit hook removes from the final declaration is not
+/// suggested for a miss its own name would have earned: the suggestions name
+/// only what the declaration carries, and the call is still refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tool_the_hook_removed_is_not_suggested() {
+    struct NarrowMinted {
+        timeline: Key<Timeline>,
+        removed: String,
+    }
+    impl DynPlugin for NarrowMinted {
+        fn name(&self) -> &str {
+            "NarrowMinted"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            vec![self.timeline.erase()]
+        }
+        fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                let timeline = ctx.require_at(&self.timeline)?;
+                let removed = self.removed.clone();
+                timeline.before(ctx, "narrow-minted", &["model/call"], move |mut draft| {
+                    if let EventKind::ModelCall(call) = &mut draft.kind {
+                        let request = Arc::make_mut(&mut call.request);
+                        if let Some(tools) = request.tools.take() {
+                            request.tools = Some(Arc::new(
+                                tools
+                                    .iter()
+                                    .filter(|tool| tool.name != removed)
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
+                    Ok(draft)
+                })?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+    let minted = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let removed = minted.clone();
+    let env = Env::with(move |builder, _| {
+        builder.require_feature(Feature::new("NarrowMinted").branch(
+            "NarrowMinted",
+            move |names| {
+                Ok(Box::new(NarrowMinted {
+                    timeline: names.key()?,
+                    removed: removed.clone(),
+                }))
+            },
+        ));
+    })
+    .await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    env.turn(&session, Action::Text).await;
+    let request = env.model.requests.lock().unwrap().last().unwrap().clone();
+    assert!(
+        !request
+            .tools
+            .as_deref()
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == minted),
+        "the hook removed the contribution from the final declaration"
+    );
+    let (readable, hex) = minted.rsplit_once('h').unwrap();
+    let mut corrupted: Vec<char> = hex.chars().collect();
+    corrupted[0] = match corrupted[0] {
+        '0'..='9' => ((corrupted[0] as u8 - b'0' + 1) % 10 + b'0') as char,
+        _ => '0',
+    };
+    let mistyped = format!("{readable}h{}", corrupted.iter().collect::<String>());
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(mistyped.clone()),
+        },
+    )
+    .await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let errors: Vec<String> = events
+        .iter()
+        .flat_map(|event| match &event.kind {
+            EventKind::ToolResult(batch) => batch
+                .results
+                .iter()
+                .filter(|entry| entry.result.is_error == Some(true))
+                .map(|entry| serde_json::to_string(&entry.result.content).unwrap())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|text| text.contains(&format!("Unknown tool: {mistyped}"))),
+        "the miscopied call is refused as unknown: {errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|text| text.contains(&minted)),
+        "the removed tool never appears in the suggestion: {errors:?}"
+    );
+    env.close().await;
+}

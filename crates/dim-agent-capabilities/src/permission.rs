@@ -15,6 +15,7 @@ use crate::{
     file_access::FileAccessFacts,
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
     host_platform::HostPlatform,
+    tool_registry::ToolRegistry,
     workspace_tools::files::{Access, canonical_prefix, resolve_path},
 };
 use dim_agent_runtime::{
@@ -25,7 +26,7 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, BranchSource, COMMAND_SEPARATORS, CommandMatch, CommandRule,
     CommandRuleDecision, EventKind, FileAccess, PermissionChangedData, PermissionPolicy,
-    PermissionPreset, grant::GrantMode, same_tool,
+    PermissionPreset, grant::GrantMode,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -205,10 +206,38 @@ pub struct Permission {
     ctx: Ctx,
     facts: Key<FileAccessFacts>,
     platform: Key<HostPlatform>,
+    registry: Key<ToolRegistry>,
     session_id: String,
     cwd: PathBuf,
     inner: Mutex<Inner>,
     advisors: Arc<Registrations<Arc<dyn AdviseTool>>>,
+}
+
+/// The former opaque spelling the tool registered under `name` answers to,
+/// when that registration is bound to an MCP server and original tool. The
+/// alias comes from the contribution's own metadata, never from the name's
+/// shape, so a rule written before the readable minting governs only the
+/// tool it was written for. `None` is no alias: a name nothing registered,
+/// a tool that is not an MCP contribution, or a composition without a
+/// registry, and none of those can answer a legacy rule.
+fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> Option<String> {
+    let registry = registry?;
+    let metadata = registry
+        .fixed(name)
+        .or_else(|| registry.contributed(name))
+        .or_else(|| {
+            registry
+                .sources()
+                .iter()
+                .flat_map(|set| set.tools.iter().cloned())
+                .find(|tool| tool.definition.name == name)
+        })?
+        .definition
+        .metadata
+        .clone()?;
+    let server = metadata.mcp_server_id?;
+    let original = metadata.mcp_original_tool_name?;
+    Some(crate::mcp_names::legacy(&server, &original))
 }
 #[rutis::service]
 impl Permission {
@@ -363,19 +392,24 @@ impl Permission {
             },
             None => None,
         };
+        let legacy = legacy_alias(self.ctx.get_at(&self.registry).as_ref(), &call.name);
         let dispatched = self.state.get();
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
         let name = &call.name;
-        // Rules written against the former opaque minting still govern the
-        // same tool: both spellings name one minted MCP tool.
-        let matches_rule = |item: &String| same_tool(item, name);
-        if policy.disallowed_tools.iter().any(matches_rule) {
+        // A rule written against the tool's exact name or the former opaque
+        // spelling its registration is bound to governs the call; nothing
+        // else does, however close its spelling.
+        let aliases = legacy.as_deref();
+        let matches_rule = |item: &String| item == name || Some(item.as_str()) == aliases;
+        if policy.disallowed_tools.iter().any(&matches_rule) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
-        if write && let decision @ Decision::Deny { .. } = decide(&policy, name, risk) {
+        if write
+            && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &matches_rule)
+        {
             return Ok(decision);
         }
         if write && access == FileAccess::ReadOnly {
@@ -430,7 +464,7 @@ impl Permission {
                 }
                 if access == FileAccess::WorkspaceReadWrite {
                     if facts.workspace || facts.grant {
-                        return Ok(decide(&policy, name, risk));
+                        return Ok(decide(&policy, name, risk, &matches_rule));
                     }
                     return Ok(Decision::Ask {
                         reason: format!(
@@ -447,7 +481,7 @@ impl Permission {
             } else if access == FileAccess::WorkspaceReadWrite {
                 return Ok(match target {
                     Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
-                        decide(&policy, name, risk)
+                        decide(&policy, name, risk, &matches_rule)
                     }
                     Some(Ok((_, target))) => Decision::Ask {
                         reason: format!(
@@ -522,7 +556,7 @@ impl Permission {
             }
         }
         let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok(decide(&policy, name, risk));
+            return Ok(decide(&policy, name, risk, &matches_rule));
         };
         let rules = match rules {
             Ok(rules) => rules,
@@ -549,7 +583,7 @@ impl Permission {
                 ),
             });
         }
-        Ok(match decide(&policy, name, risk) {
+        Ok(match decide(&policy, name, risk, &matches_rule) {
             Decision::Ask { .. }
                 if !command.contains(COMMAND_SEPARATORS)
                     && rules.iter().any(|rule| {
@@ -805,14 +839,15 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-/// Rules written against either spelling of one minted MCP tool govern it,
-/// so a rule saved before the readable minting still applies.
-fn decide(policy: &PermissionPolicy, name: &str, risk: Option<&str>) -> Decision {
-    if policy
-        .allowed_tools
-        .iter()
-        .any(|item| same_tool(item, name))
-    {
+/// `matches_rule` is the caller's policy-rule match: the exact call name and
+/// the legacy spelling the tool's registration is bound to, nothing else.
+fn decide(
+    policy: &PermissionPolicy,
+    name: &str,
+    risk: Option<&str>,
+    matches_rule: &dyn Fn(&String) -> bool,
+) -> Decision {
+    if policy.allowed_tools.iter().any(matches_rule) {
         return Decision::Allow;
     }
     let risk = Risk::of(risk);
@@ -853,6 +888,7 @@ pub struct PermissionPlugin {
     facts: Key<FileAccessFacts>,
     identity: Key<SessionScope>,
     platform: Key<HostPlatform>,
+    registry: Key<ToolRegistry>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
 }
@@ -866,6 +902,7 @@ impl PermissionPlugin {
             facts: names.key()?,
             identity: names.key()?,
             platform: names.key()?,
+            registry: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
         })
@@ -908,6 +945,7 @@ impl DynPlugin for PermissionPlugin {
                 ctx: ctx.clone(),
                 facts: self.facts.clone(),
                 platform: self.platform.clone(),
+                registry: self.registry.clone(),
                 session_id: identity.session_id().clone(),
                 cwd: PathBuf::from(&config.cwd),
                 inner: Mutex::new(Inner::default()),

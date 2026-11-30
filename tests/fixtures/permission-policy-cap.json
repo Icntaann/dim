@@ -244,7 +244,7 @@
       "usage": "job-save-and-launch"
     },
     {
-      "name": "minted spellings of one tool intersect",
+      "name": "cross-spelling minted entries do not intersect",
       "requested": {
         "preset": "read-only",
         "allowedTools": [
@@ -261,13 +261,11 @@
       },
       "capped": {
         "preset": "read-only",
-        "allowedTools": [
-          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs"
-        ],
+        "allowedTools": [],
         "disallowedTools": []
       },
       "presetWithin": true,
-      "within": true,
+      "within": false,
       "usage": "job-save-and-launch"
     },
     {
@@ -296,7 +294,7 @@
       "usage": "job-save-and-launch"
     },
     {
-      "name": "minted spellings union in denials",
+      "name": "cross-spelling minted denials stay distinct",
       "requested": {
         "preset": "read-only",
         "allowedTools": [],
@@ -315,11 +313,12 @@
         "preset": "read-only",
         "allowedTools": [],
         "disallowedTools": [
-          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs"
+          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs",
+          "mcp_docs_lookup_item_h4f10f9cccfa6"
         ]
       },
       "presetWithin": true,
-      "within": true,
+      "within": false,
       "usage": "job-save-and-launch"
     }
   ],
