@@ -147,7 +147,7 @@ impl ScriptedModel {
 impl ModelDriver for ScriptedModel {
     fn invoke(
         &self,
-        request: Arc<ModelRequest>,
+        _: Arc<ModelRequest>,
         _: ModelConnection,
         _: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {

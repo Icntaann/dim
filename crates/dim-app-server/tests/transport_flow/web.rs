@@ -505,8 +505,6 @@ async fn await_search_declared(session: &dim_agent_runtime::Session, present: bo
     }
 }
 
-/// The newest turn's outcome on the main branch.
-
 /// Every committed tool result on the main branch, oldest first.
 async fn tool_results(session: &dim_agent_runtime::Session) -> Vec<ToolResult> {
     chain_events(session, "main", ..)
