@@ -1158,7 +1158,9 @@ mod tests {
         plan(&mut p, &[block("old", "Done.\n\nMore")], &[]);
         let out = plan(&mut p, &[block("new", "DIFFERENT.\n\nMore")], &[]);
         assert!(
-            text_of(&out.active).iter().any(|l| l.contains("DIFFERENT.")),
+            text_of(&out.active)
+                .iter()
+                .any(|l| l.contains("DIFFERENT.")),
             "the rewritten text must start over: {:?}",
             out.active
         );
