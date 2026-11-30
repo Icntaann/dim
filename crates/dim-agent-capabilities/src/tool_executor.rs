@@ -712,12 +712,6 @@ async fn admit(
     } else {
         call
     };
-    let legacy_name = tool.definition.metadata.as_ref().and_then(|metadata| {
-        match (&metadata.mcp_server_id, &metadata.mcp_original_tool_name) {
-            (Some(server), Some(original)) => Some(crate::mcp_names::legacy(server, original)),
-            _ => None,
-        }
-    });
     approval
         .admit(
             AdmitCall {
@@ -729,7 +723,6 @@ async fn admit(
                 call: ApprovalCallData {
                     name: call.name.clone(),
                     input: call.input.clone(),
-                    legacy_name,
                 },
             },
             risk,

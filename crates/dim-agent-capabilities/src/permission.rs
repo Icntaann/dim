@@ -25,7 +25,7 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     AgentEvent, ApprovalCallData, BranchSource, COMMAND_SEPARATORS, CommandMatch, CommandRule,
     CommandRuleDecision, EventKind, FileAccess, PermissionChangedData, PermissionPolicy,
-    PermissionPreset, grant::GrantMode,
+    PermissionPreset, grant::GrantMode, same_tool,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -369,22 +369,13 @@ impl Permission {
         let name = &call.name;
         // Rules written against the former opaque minting still govern the
         // same tool: both spellings name one minted MCP tool.
-        let matches_rule = |item: &String| {
-            item == name
-                || call
-                    .legacy_name
-                    .as_ref()
-                    .is_some_and(|legacy| item == legacy)
-        };
+        let matches_rule = |item: &String| same_tool(item, name);
         if policy.disallowed_tools.iter().any(matches_rule) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
-        if write
-            && let decision @ Decision::Deny { .. } =
-                decide(&policy, name, call.legacy_name.as_deref(), risk)
-        {
+        if write && let decision @ Decision::Deny { .. } = decide(&policy, name, risk) {
             return Ok(decision);
         }
         if write && access == FileAccess::ReadOnly {
@@ -439,7 +430,7 @@ impl Permission {
                 }
                 if access == FileAccess::WorkspaceReadWrite {
                     if facts.workspace || facts.grant {
-                        return Ok(decide(&policy, name, call.legacy_name.as_deref(), risk));
+                        return Ok(decide(&policy, name, risk));
                     }
                     return Ok(Decision::Ask {
                         reason: format!(
@@ -456,7 +447,7 @@ impl Permission {
             } else if access == FileAccess::WorkspaceReadWrite {
                 return Ok(match target {
                     Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
-                        decide(&policy, name, call.legacy_name.as_deref(), risk)
+                        decide(&policy, name, risk)
                     }
                     Some(Ok((_, target))) => Decision::Ask {
                         reason: format!(
@@ -531,7 +522,7 @@ impl Permission {
             }
         }
         let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok(decide(&policy, name, call.legacy_name.as_deref(), risk));
+            return Ok(decide(&policy, name, risk));
         };
         let rules = match rules {
             Ok(rules) => rules,
@@ -558,19 +549,17 @@ impl Permission {
                 ),
             });
         }
-        Ok(
-            match decide(&policy, name, call.legacy_name.as_deref(), risk) {
-                Decision::Ask { .. }
-                    if !command.contains(COMMAND_SEPARATORS)
-                        && rules.iter().any(|rule| {
-                            rule.decision == CommandRuleDecision::Allow && matches(rule, command)
-                        }) =>
-                {
-                    Decision::Allow
-                }
-                decision => decision,
-            },
-        )
+        Ok(match decide(&policy, name, risk) {
+            Decision::Ask { .. }
+                if !command.contains(COMMAND_SEPARATORS)
+                    && rules.iter().any(|rule| {
+                        rule.decision == CommandRuleDecision::Allow && matches(rule, command)
+                    }) =>
+            {
+                Decision::Allow
+            }
+            decision => decision,
+        })
     }
 
     /// Resolves the call's file target before admission, like the tool owner
@@ -816,18 +805,13 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-/// `legacy` is the former internal spelling of one minted MCP tool; rules
-/// written against it govern the same tool under either spelling.
-fn decide(
-    policy: &PermissionPolicy,
-    name: &str,
-    legacy: Option<&str>,
-    risk: Option<&str>,
-) -> Decision {
+/// Rules written against either spelling of one minted MCP tool govern it,
+/// so a rule saved before the readable minting still applies.
+fn decide(policy: &PermissionPolicy, name: &str, risk: Option<&str>) -> Decision {
     if policy
         .allowed_tools
         .iter()
-        .any(|item| item == name || legacy.is_some_and(|legacy| item == legacy))
+        .any(|item| same_tool(item, name))
     {
         return Decision::Allow;
     }

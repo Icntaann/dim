@@ -242,6 +242,85 @@
       "presetWithin": true,
       "within": false,
       "usage": "job-save-and-launch"
+    },
+    {
+      "name": "minted spellings of one tool intersect",
+      "requested": {
+        "preset": "read-only",
+        "allowedTools": [
+          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs"
+        ],
+        "disallowedTools": []
+      },
+      "bound": {
+        "preset": "read-only",
+        "allowedTools": [
+          "mcp_docs_lookup_item_h4f10f9cccfa6"
+        ],
+        "disallowedTools": []
+      },
+      "capped": {
+        "preset": "read-only",
+        "allowedTools": [
+          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs"
+        ],
+        "disallowedTools": []
+      },
+      "presetWithin": true,
+      "within": true,
+      "usage": "job-save-and-launch"
+    },
+    {
+      "name": "unrelated tool rules do not intersect",
+      "requested": {
+        "preset": "read-only",
+        "allowedTools": [
+          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs"
+        ],
+        "disallowedTools": []
+      },
+      "bound": {
+        "preset": "read-only",
+        "allowedTools": [
+          "unrelated"
+        ],
+        "disallowedTools": []
+      },
+      "capped": {
+        "preset": "read-only",
+        "allowedTools": [],
+        "disallowedTools": []
+      },
+      "presetWithin": true,
+      "within": false,
+      "usage": "job-save-and-launch"
+    },
+    {
+      "name": "minted spellings union in denials",
+      "requested": {
+        "preset": "read-only",
+        "allowedTools": [],
+        "disallowedTools": [
+          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs"
+        ]
+      },
+      "bound": {
+        "preset": "read-only",
+        "allowedTools": [],
+        "disallowedTools": [
+          "mcp_docs_lookup_item_h4f10f9cccfa6"
+        ]
+      },
+      "capped": {
+        "preset": "read-only",
+        "allowedTools": [],
+        "disallowedTools": [
+          "mcp_docs_lookup_ite_TxD5zM-mh8yKPw4VKTzcjV18DJJOFWbZU1_I13IkSDs"
+        ]
+      },
+      "presetWithin": true,
+      "within": true,
+      "usage": "job-save-and-launch"
     }
   ],
   "reuse": [

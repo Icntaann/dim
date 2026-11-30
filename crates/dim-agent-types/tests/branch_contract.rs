@@ -81,7 +81,6 @@ fn every_internal_control_is_excluded_by_the_shared_v1_boundary() {
             call: ApprovalCallData {
                 name: "echo".into(),
                 input: JsonObject::new(),
-                legacy_name: None,
             },
             reason: "approval".into(),
         }),

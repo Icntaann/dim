@@ -910,7 +910,6 @@ async fn automatic_admission_waits_for_its_terminal_to_be_stored() {
                         call: dim_agent_types::ApprovalCallData {
                             name: "exec".into(),
                             input: serde_json::from_value(json!({"command":"git push"})).unwrap(),
-                            legacy_name: None,
                         },
                     },
                     Some("execute_process"),

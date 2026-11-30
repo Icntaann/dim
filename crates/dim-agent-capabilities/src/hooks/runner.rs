@@ -2733,7 +2733,6 @@ mod tests {
             call: ApprovalCallData {
                 name: "exec".into(),
                 input: JsonObject::new(),
-                legacy_name: None,
             },
             reason: "needs permission".into(),
         }
