@@ -430,8 +430,6 @@ impl StreamPlanner {
     }
 }
 
-
-
 /// `text` with the marker run of a non-diagram fence still open at its end
 /// appended, so it renders as the code block it is. A settled stream has no
 /// more input coming: without the closer the unfinished tail renders as plain
@@ -520,8 +518,9 @@ fn refresh_window(stream: &mut ActiveStream, text: &str, width: usize, render: &
     // The finished lines of a fence still open are written already, so the
     // committed source of a resize reaches past the block watermark.
     stream.stable_len = if stream.open_fence.is_some() {
-        text.rfind('\n')
-            .map_or(stream.committed_len, |at| (at + 1).max(stream.committed_len))
+        text.rfind('\n').map_or(stream.committed_len, |at| {
+            (at + 1).max(stream.committed_len)
+        })
     } else {
         stream.committed_len
     };
