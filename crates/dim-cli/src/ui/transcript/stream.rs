@@ -33,13 +33,6 @@ pub struct TextBlock<'a> {
     pub base: usize,
 }
 
-impl<'a> TextBlock<'a> {
-    /// A block carrying the stream's whole text.
-    pub fn full(id: &'a str, text: &'a str) -> Self {
-        TextBlock { id, text, base: 0 }
-    }
-}
-
 /// One block's input inside the planner: the text and the absolute position
 /// it starts at. Every slice inside the pipeline is by absolute position;
 /// the input must cover what is sliced.
@@ -1075,14 +1068,6 @@ mod tests {
 
     /// A block whose text is the input's tail starting at absolute `base`:
     /// the rolling-input shape the caller's trimmed buffer takes.
-    fn tail_block<'a>(id: &'a str, text: &'a str, base: usize) -> TextBlock<'a> {
-        TextBlock {
-            id,
-            text: &text[base..],
-            base,
-        }
-    }
-
     fn plan(planner: &mut StreamPlanner, live: &[TextBlock], settled: &[TextBlock]) -> Plan {
         planner.plan(1, live, settled, W, &render_marked)
     }

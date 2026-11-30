@@ -7200,7 +7200,7 @@ impl App {
         }
         self.refresh_messages();
         let (commits, sources, tail) = self.transcript(width);
-        for (text, (mut source, placement)) in commits.into_iter().zip(sources) {
+        for (text, (source, placement)) in commits.into_iter().zip(sources) {
             if let Block::ToolGroup(group) = &source
                 && !group.cards.is_empty()
                 && self.fullscreen
