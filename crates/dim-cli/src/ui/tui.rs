@@ -22360,8 +22360,8 @@ mod tests {
         characters: &mut u64,
     ) {
         use serde_json::json;
-        let mut sequence = 1u64;
-        for delta in deltas {
+        for (index, delta) in deltas.iter().enumerate() {
+            let sequence = index as u64 + 1;
             projection.apply(
                 "main",
                 &serde_json::from_value(json!({
@@ -22371,7 +22371,6 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            sequence += 1;
             *characters += delta.chars().count() as u64;
         }
         if let Some(tail) = tail {
