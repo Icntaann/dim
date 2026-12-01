@@ -48,6 +48,12 @@ process/network/unclassified risks, `workspace-write` allows workspace writes an
 asking for the rest, and `full-access` runs every call without asking. Tool lists refine that,
 one name at a time; they never lift an explicit deny, a file check or process isolation.
 
+A rule matches the call's exact tool name, or the legacy minted spelling the registration of that tool is bound
+to: when the registration carries MCP identity metadata, the former opaque spelling is derived from that identity,
+so a rule written before the readable minting governs the same tool. Derivation reads the registration, never the
+name's shape: a lookalike that merely shares the digest answers only to its own rules, and in a composition
+without a registry, or for a name nothing registered, only the exact spelling matches.
+
 The type ignores keys it does not name. Policies written while ADR 017's `fileAccess` and
 `toolApproval` existed still load, with those keys dropped: nothing compares or migrates them, and
 a record that ran under a stricter override admits by its preset. Session configuration and
@@ -69,6 +75,10 @@ App Server facts part decides a write by the workspace alone and keeps a read's
 file-scope fallback, and one without HostPlatform keeps the fallback for relative
 targets. Neither is an injected dependency, so their absence does not gate the
 part.
+
+`S:ToolRegistry` is looked up the same way, when a call is decided: it binds the call's name to the MCP identity
+whose legacy minted spelling a rule may carry (above). Without it the exact spelling alone matches, as it does
+for a name nothing registered.
 
 ### Tool advice
 

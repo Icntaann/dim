@@ -42,9 +42,11 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   part, which never reloads, provides it and looks up the Agents index on each call. Consumers therefore never reload
   with the index (#35).
 - **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request capped by the
-  starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. Without a
-  starter, the cap is the host's Session defaults. Agents applies the cap before creation, through
-  `SessionConfig.permission_policy`.
+  starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. With a
+  starter, both sides first have their legacy minted tool spellings rewritten to the registered tools the starter's
+  tool registry binds them to, so a rule written before the readable minting still meets the spelling the tool
+  carries now. Without a starter, the cap is the host's Session defaults and matches exact spellings. Agents applies
+  the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
   ([#2027](https://github.com/arcships/dim/issues/2027)). It commits `input/message` and replies
   `InputWrite {event, written}` at commit, before publication; a caller that reads history next waits with
@@ -208,6 +210,15 @@ removed override keys are ignored when the policy object is read.
                 allowed     the names both sides allow unconditionally (listed in their
                             allowedTools, or that side is full-access), minus disallowed
 ```
+
+With a starter, both lists pass through the starter's session tool registry before `cap`: a spelling the registry
+claims — one it derives as the legacy minted spelling of a registered MCP contribution — is rewritten to that
+tool's registered name, so a rule saved before the readable minting still meets the current name of the tool it
+was written for. The mapping reads the registration's own identity, never the spelling's shape: a lookalike that
+merely shares the digest is not an alias, a spelling nothing registered claims stays as written, and a registered
+name is never rewritten. `cap` itself is unchanged — exact names — and without a starter there is no session registry, so the
+composition matches spellings exactly. The effective policy carries the registered names, never a bare legacy
+spelling.
 
 The host bound today: workspace-write in the product and API-key profiles; read-only with `echo` and `wait`
 allowed on the development host ([main.rs](../../../crates/dim-app-server/src/main.rs)). The cap is never wider
