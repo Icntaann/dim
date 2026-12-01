@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 #[path = "storage_flow/recall.rs"]
 mod recall;
 #[path = "storage_flow/state_indexes.rs"]
@@ -16,8 +17,8 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
-    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineQueryScope, TimelineStore,
-    TimelineTrace, TimelineTreeControl, TraceStep, testing::MinimalHost,
+    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle, TimelineQueryScope,
+    TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
 };
 use dim_agent_types::{
     grant::{GrantKind, GrantMode, SessionGrant},
@@ -2310,10 +2311,11 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             let retry = session
                 .service::<InputQueue>("main")
                 .unwrap()
-                .withdraw_checked(withdraw(id, Some(checked(text))))
+                .withdraw(withdraw(id, Some(checked(text))))
                 .await
                 .unwrap();
-            assert_eq!(retry, (Withdrawal::NotHeld, None));
+            assert_eq!(retry.withdrawal, Withdrawal::NotHeld);
+            assert!(retry.replacement.is_none());
         }
         assert!(
             replacements
@@ -2708,15 +2710,16 @@ async fn each_tree_generation_resolves_its_own_reporting_identity() {
 /// captures belongs to the generation that just applied.
 struct CaptureTree {
     tree: rutis::host::Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
-    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
 }
 impl CaptureTree {
     fn new(
         names: &dim_agent_runtime::Names<'_>,
-        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
     ) -> rutis::Result<Self> {
         Ok(Self {
-            tree: names.key()?,
+            tree: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
             captured,
         })
     }

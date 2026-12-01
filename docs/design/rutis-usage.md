@@ -595,7 +595,7 @@ async def apply_branch(ctx, config):
     identity = await ctx.use("timelineContext").identity()
     ...
 
-branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "treeCommands"])
+branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "timelineTree"])
 
 inject = ["partRegistry"]
 provides = {}

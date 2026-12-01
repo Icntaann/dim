@@ -314,7 +314,11 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         wire,
         "neither call writes for an input the queue does not hold"
     );
-    assert_eq!(wire, json!({"status": "notHeld"}));
+    assert_eq!(
+        wire,
+        json!({"status": "notHeld"}),
+        "a withdrawal the queue does not hold answers its decision at the top level: {wire}"
+    );
     for submission_id in ["faces-unknown", "rejected-steer"] {
         let mut replacement = InputMessageData::text("unchecked", Some(InputMode::Steer));
         replacement.submission_id = Some(submission_id.into());
@@ -322,9 +326,13 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
             steer: Some(replacement),
             ..missing.clone()
         };
+        // A Steer candidate runs the Session's checks through the same
+        // entrance: with no check registered it proceeds, and an input the
+        // queue does not hold answers `notHeld`.
+        let accepted = queue.withdraw(command.clone()).await.unwrap();
         assert!(matches!(
-            queue.withdraw(command.clone()).await,
-            Err(AgentError::InvalidInput(_))
+            accepted.withdrawal,
+            dim_agent_capabilities::input_queue::Withdrawal::NotHeld
         ));
         let dispatch = branch_ctx
             .get_at::<dyn HostDispatch>(&host_key("inputQueue").instance(branch_instance))
@@ -332,10 +340,10 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
         let reply = dispatch
             .invoke("withdraw", BridgeValue::List(vec![json!(command).into()]))
             .unwrap();
-        assert!(
-            settle(reply).await.is_err(),
-            "unchecked Steer must be rejected by the wire face"
-        );
+        let wire: serde_json::Value =
+            decode_value(settle(reply).await.expect("the wire face answers"))
+                .expect("the reply is data");
+        assert_eq!(wire["status"], "notHeld", "{wire}");
     }
     assert!(
         session
@@ -414,57 +422,28 @@ async fn wait_returns_the_typed_result() {
     host.close().await.unwrap();
 }
 
-/// `treeCommands.inputIfHead` over the wire appends only while the last
+/// `timelineContext.inputIfHead` over the wire appends only while the last
 /// assigned sequence is still its `head`, and answers the committed event the
 /// native binding answers (principles §7.2; #1989).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
-    use dim_agent_capabilities::timeline_tree::TreeCommands;
-    async fn try_call(
-        face: &Arc<dyn HostDispatch>,
-        method: &str,
-        args: Vec<BridgeValue>,
-    ) -> std::result::Result<Value, String> {
-        let reply = face
-            .invoke(method, BridgeValue::List(args))
-            .map_err(|error| error.to_string())?;
-        let value = settle(reply).await.map_err(|error| error.to_string())?;
-        decode_value(value).map_err(|error| error.to_string())
-    }
+async fn a_line_takes_input_only_while_its_head_stands() {
     fn input(id: &str, text: &str) -> InputMessageData {
         InputMessageData {
             submission_id: Some(id.into()),
             ..InputMessageData::text(text, Some(InputMode::Queue))
         }
     }
-    let Fixture {
-        host,
-        session,
-        session_ctx,
-        session_instance,
-        ..
-    } = fixture(Arc::new(MockTools)).await;
-    let face = session_ctx
-        .get_at::<dyn HostDispatch>(&host_key("treeCommands").instance(session_instance))
-        .expect("treeCommands is a Session data face");
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let Fixture { host, session, .. } = fixture(Arc::new(MockTools)).await;
     let head = session.sequence("main").unwrap();
 
-    let written = try_call(
-        &face,
-        "inputIfHead",
-        vec![
-            json!("main").into(),
-            json!(input("test:head", "one")).into(),
-            json!(head).into(),
-        ],
-    )
-    .await;
-    assert!(
-        written.is_ok(),
-        "treeCommands serves inputIfHead from another language: {written:?}"
-    );
-    let written = written.unwrap();
+    let written = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:head", "one"), head)
+        .await
+        .expect("the line's face takes inputIfHead");
+    let written = serde_json::to_value(&*written.expect("a standing head commits")).unwrap();
     assert!(
         written["sequence"].is_u64(),
         "a standing head commits the input: {written}"
@@ -474,30 +453,29 @@ async fn tree_commands_input_if_head_appends_only_while_its_head_stands() {
         sequence > head,
         "the input commits behind the head the caller named: head {head}, event {written}"
     );
-    let native = tree
-        .input("main".into(), input("test:head", "one"))
+    let native = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input(input("test:head", "one"))
         .await
-        .unwrap();
+        .unwrap()
+        .event;
     assert_eq!(
         written,
         serde_json::to_value(&*native).unwrap(),
         "the face answers the event the binding answers"
     );
 
-    let moved = try_call(
-        &face,
-        "inputIfHead",
-        vec![
-            json!("main").into(),
-            json!(input("test:moved", "two")).into(),
-            json!(head).into(),
-        ],
-    )
-    .await
-    .expect("the face answers");
-    assert_eq!(
-        moved,
-        Value::Null,
+    let moved = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:moved", "two"), head)
+        .await
+        .expect("the face answers");
+    assert!(
+        moved.is_none(),
         "a fact behind the expected head writes nothing"
     );
     assert!(

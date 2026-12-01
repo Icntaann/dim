@@ -142,6 +142,9 @@ pub struct Prompt {
     snapshot: Arc<StateCell<PromptSnapshot>>,
     projection: Mutex<recovery::Projection>,
     adoption: tokio::sync::mpsc::UnboundedSender<Adoption>,
+    /// This line's own Prompt, for the operations that adopt through it: a
+    /// caller that reaches the line by id calls the same instance.
+    this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
 impl Prompt {
@@ -388,7 +391,7 @@ impl Prompt {
     /// the same serial queue as configure and prompt adoptions. Returns once
     /// `context/configured` is committed, without waiting for its dispatch:
     /// ToolBinding adopts while its branch applies, before dispatch starts.
-    pub(crate) async fn adopt_tools(
+    async fn adopt_tools_inner(
         &self,
         tools: ToolSetAdoption,
         cancel: CancellationToken,
@@ -666,7 +669,7 @@ impl Prompt {
 
     /// Adopts frozen source values and an optional model through the existing
     /// configure command. Each entry has its target's source and scope.
-    pub async fn configure_loaded(
+    async fn configure_loaded_inner(
         self: Arc<Self>,
         model: Option<ModelSelection>,
         sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
@@ -785,6 +788,7 @@ impl DynPlugin for PromptPlugin {
             let (adoption, mut adoptions) = tokio::sync::mpsc::unbounded_channel();
             let state = Arc::new(StateCell::new(PromptSnapshot::default()));
             let service = Arc::new(Prompt {
+                this: std::sync::OnceLock::new(),
                 host,
                 initial,
                 publisher,
@@ -803,6 +807,7 @@ impl DynPlugin for PromptPlugin {
                 adoption,
             });
 
+            let _ = service.this.set(std::sync::Arc::downgrade(&service));
             let owner = service.clone();
             ctx.effect(move || async move {
                 {
@@ -1061,12 +1066,61 @@ impl DynPlugin for PromptPlugin {
             });
 
             ctx.provide_at(self.state.clone(), state)?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<Prompt>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                service.clone(),
+            )?;
             ctx.provide_at::<Prompt>(self.prompt.clone(), service.clone())?;
             ctx.provide_at::<dyn ConfigureControl>(self.configure.clone(), service)?;
             Ok(Effect::Done)
         })
     }
 }
+/// One adoption a caller asks a line's Prompt for: the model it adopts and the
+/// sources it delivers, by target.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptAdoption {
+    #[serde(default)]
+    pub model: Option<ModelSelection>,
+    #[serde(default)]
+    pub sources: Vec<PromptSourceAdoption>,
+}
+
+/// One source an adoption delivers, and the entry it delivers or retires.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptSourceAdoption {
+    pub target: PromptSourceTarget,
+    #[serde(default)]
+    pub entry: Option<PromptEntry>,
+}
+
+#[rutis::service]
+impl Prompt {
+    /// Adopts `adoption` on this line: the same operation the `configure`
+    /// control performs, as data, for a caller that reaches the line by id.
+    pub async fn adopt_sources(
+        &self,
+        adoption: PromptAdoption,
+    ) -> std::result::Result<ConfigureOutcome, AgentError> {
+        let this = self
+            .this
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| AgentError::Closed("Prompt".into()))?;
+        let sources = adoption
+            .sources
+            .into_iter()
+            .map(|source| (source.target, source.entry))
+            .collect();
+        this.configure_loaded_inner(adoption.model, sources).await
+    }
+}
+
 impl Prompt {
     /// The configuration this line adopted, with the cutoff it is read at.
     /// The read waits for the Dispatcher to reach the committed sequence
@@ -1080,7 +1134,13 @@ impl Prompt {
     /// and the caller answers the line from the tree at its published cutoff
     /// instead of letting this read replay sources or wait for a write the
     /// close may hold back.
-    pub async fn adopted_configuration(&self) -> Result<(Option<ModelConfiguration>, u64)> {
+    /// The configuration this line runs with as its own Prompt fold holds
+    /// it: the one a profile read reports, without a history read.
+    fn snapshot_inner(&self) -> crate::prompt_state::PromptSnapshot {
+        self.snapshot.get()
+    }
+
+    async fn adopted_configuration_inner(&self) -> Result<(Option<ModelConfiguration>, u64)> {
         let captured = self.timeline.committed();
         #[cfg(feature = "testing")]
         testing::read_captured(
@@ -1106,7 +1166,7 @@ impl Prompt {
         Ok((configuration, projection.source_through.max(through)))
     }
 
-    pub(crate) async fn initial_completion(&self) -> Result<()> {
+    async fn initial_completion_inner(&self) -> Result<()> {
         let mut opened = self.opened.subscribe();
         loop {
             if let Some(result) = opened.borrow_and_update().clone() {
@@ -1338,4 +1398,38 @@ fn scope_text(scope: &PromptScope) -> String {
         PromptScope::Turn { id, .. } => format!("turn {id}"),
         PromptScope::Task { id, .. } => format!("task {id}"),
     }
+}
+
+/// [`Prompt`]'s tool-set adoption, for the part that adopts tools while its
+/// branch applies.
+pub(crate) fn adopt_tools<'a>(
+    prompt: &'a Prompt,
+    tools: ToolSetAdoption,
+    cancel: CancellationToken,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ToolAdoptOutcome>> + Send + 'a>> {
+    Box::pin(prompt.adopt_tools_inner(tools, cancel))
+}
+
+/// [`Prompt`]'s configured adoption, by value: the binding other parts call.
+pub async fn configure_loaded(
+    prompt: std::sync::Arc<Prompt>,
+    model: Option<ModelSelection>,
+    sources: Vec<(PromptSourceTarget, Option<PromptEntry>)>,
+) -> Result<ConfigureOutcome> {
+    prompt.configure_loaded_inner(model, sources).await
+}
+
+/// The line's first context, once its Prompt finished opening.
+pub async fn initial_completion(prompt: &Prompt) -> Result<()> {
+    prompt.initial_completion_inner().await
+}
+
+/// The configuration the line runs with, as its own Prompt fold holds it.
+pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
+    prompt.snapshot_inner()
+}
+
+/// The configuration the line adopted and the cutoff it is read at.
+pub async fn adopted_configuration(prompt: &Prompt) -> Result<(Option<ModelConfiguration>, u64)> {
+    prompt.adopted_configuration_inner().await
 }

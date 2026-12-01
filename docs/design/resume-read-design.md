@@ -37,7 +37,7 @@ CLI / ACP / Web
 
 需要事实的业务 owner / App Server
   -> 活分支：Session/Branch 门面或本部件的 timeline
-     结束分支：TreeCommands.query
+     结束分支：TimelineTree.query
   -> Timeline 建立固定范围与祖先截止
   -> Store.query 按索引执行，返回选定字段
 
@@ -50,7 +50,7 @@ CLI / ACP / Web
 | 层 | 负责 |
 | --- | --- |
 | 业务 owner | 定义当前状态、源事实、字段、转移、保存及恢复；拥有自己的任务。 |
-| Timeline / TreeCommands | 固定分支、祖先、through、发布尾部、权限及取消范围。TreeCommands 仍只支持 branch。 |
+| Timeline / TimelineTree | 固定分支、祖先、through、发布尾部、权限及取消范围。TimelineTree 仍只支持 branch。 |
 | Store | 用既有 query 执行索引定位、字段投影和通用关联；维护存储格式。 |
 | 客户端 | 窗口、展开视图、请求调度；采用 owner inventories，不从显示历史重建控制状态。 |
 

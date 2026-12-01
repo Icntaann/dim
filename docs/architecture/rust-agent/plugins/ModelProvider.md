@@ -62,7 +62,7 @@ Waiting is cancellable and owner shutdown releases the waiters.
 
 | Service | Purpose |
 | --- | --- |
-| `B:ContextPreparation` | Validate budget and access prepared context. |
+| `B:ContextPreparationOwner` | Validate budget and access prepared context. |
 | `B:ToolBinding` | Narrow each request's visible set to the tool list its committed `model/call` declares, before the output starts: a before hook may have narrowed or replaced the declaration after the binding snapshot was taken, so only what the model was finally offered may execute at the top level. |
 | `P:ModelHost` | The process model driver; scripted in this local graph. |
 | `P:sessionFiles` (optional) | Resolve durable images through the [SessionStore data face](../../../design/appserver/session-files.md#9-interface) before request adaptation. Read at load without a gate; standalone hosts need no file service for text or inline-image requests. |

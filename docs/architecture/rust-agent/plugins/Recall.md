@@ -34,7 +34,7 @@ this is not a constant-time search guarantee.
 
 | Service | Purpose |
 | --- | --- |
-| `S:TreeCommands` | Resolve the calling branch and read its pinned history per call. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `S:ToolRegistry` | Register `recall`, until this part unloads. |
 
 ### Events and lifetime

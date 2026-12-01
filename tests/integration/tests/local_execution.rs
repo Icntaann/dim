@@ -3,6 +3,7 @@
 use crate::compaction_support;
 use crate::process_support;
 use crate::task_store;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
@@ -16,7 +17,7 @@ use dim_agent_capabilities::{
         ShellEdition, ShellSource, ShellStatus, resolve_shell, testing as platform_testing,
         truncate_preview,
     },
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     wait,
     workspace_tools::{
         self, WorkspaceToolsConfig,
@@ -186,7 +187,7 @@ type Probed = Vec<(String, Arc<Timeline>, Ctx)>;
 #[derive(Clone, Default)]
 struct Seen {
     timelines: Arc<Mutex<Probed>>,
-    tree: Arc<Mutex<Option<Arc<TreeCommands>>>>,
+    tree: Arc<Mutex<Option<Arc<TimelineTree>>>>,
 }
 impl Seen {
     fn timeline(&self, branch: &str) -> Arc<Timeline> {
@@ -203,12 +204,9 @@ impl Seen {
     fn restart_background(
         &self,
         branch: &str,
+        diagnostics: rutis::host::diagnostics::RuntimeDiagnostics,
     ) -> BoxFuture<'static, std::result::Result<(), Arc<ErrorKind>>> {
-        let id = self
-            .tree()
-            .get(branch)
-            .unwrap()
-            .diagnostics()
+        let id = diagnostics
             .plugins
             .into_iter()
             .find(|plugin| plugin.name == "BackgroundExec")
@@ -218,7 +216,11 @@ impl Seen {
         let (.., ctx) = timelines.iter().rfind(|(id, ..)| id == branch).unwrap();
         ctx.view(id).unwrap().restart()
     }
-    fn tree(&self) -> Arc<TreeCommands> {
+    #[allow(
+        dead_code,
+        reason = "the probe keeps its tree for the flows that read it"
+    )]
+    fn tree(&self) -> Arc<TimelineTree> {
         self.tree.lock().unwrap().clone().expect("probed tree")
     }
     /// The probed branch's own context, which reads the services of its
@@ -238,7 +240,7 @@ struct Probe {
     seen: Seen,
     timeline: Key<Timeline>,
     identity: Key<BranchLifecycle>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
 }
 impl Probe {
     fn new(names: &Names<'_>, hook: Hook, seen: Seen) -> rutis::Result<Self> {
@@ -1857,14 +1859,8 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     let pid = pid_in(&child_pid).await;
     session.idle(&child).await.unwrap();
     let timeline = harness.seen.timeline(&child);
-    harness
-        .seen
-        .tree()
-        .get(&child)
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
+    // The holder closes the line: this case is the close, not an end.
+    session.line_of(&child).unwrap().close().await.unwrap();
     assert!(!alive(&pid));
     let child_events = timeline_events(&timeline, TimelineQueryScope::Branch, ..)
         .await
@@ -2286,7 +2282,11 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
         .await;
     held.arrived().await;
     let late = pid_in(&late_file).await;
-    harness.seen.restart_background("main").await.unwrap();
+    harness
+        .seen
+        .restart_background("main", session.line_of("main").unwrap().diagnostics())
+        .await
+        .unwrap();
     assert!(!alive(&running));
     drop(held);
     let events = until(&session, "refused start", |events| {

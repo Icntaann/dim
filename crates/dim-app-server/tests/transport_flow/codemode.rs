@@ -174,21 +174,21 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
-    loaded
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(dim_agent_types::ModelSelection {
-                provider_id: "mock".into(),
-                model_id: "echo".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        loaded
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(dim_agent_types::ModelSelection {
+            provider_id: "mock".into(),
+            model_id: "echo".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     assert_ok(
         &client
             .rpc("session.attach", json!({"sessionId":session}))

@@ -15,7 +15,7 @@ its `ToolResult`, so Questions writes no events. Design:
 | `S:SessionScope` | `describe()`: identify the Session when a waiter changes the [attention summary](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches), and `interactive`, read on each call: a non-interactive Session gets an error result at once. |
 | `S:ToolRegistry` | Register `ask_user`, until this part unloads. |
 | `S:SessionMethods` | Register the `session.question` namespace, until this part unloads. |
-| `S:TreeCommands` | Resolve the branch facade for pending-question queries. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 
 The Session part provides the [`questions` data face](../../../design/plugins/Questions.md#2-data-and-state).
 Its pending summary reads the same registrations used to accept responses and checks each batch against the published sequence of its branch.
@@ -119,7 +119,7 @@ reuses its id.
 
 ## Pending reads
 
-`session.question.pending` resolves the branch through `TreeCommands` and queries
+`session.question.pending` resolves the branch through `TimelineTree` and queries
 unsettled `step/tool-call` identities at a fixed published cutoff. It reads the
 arguments of only the selected `ask_user` array elements and returns up to 128
 batches plus a continuation. The result is independent of the transcript window
@@ -166,7 +166,7 @@ Rules: [principles](../principles.md) §1 and §4,
 
 | Rule | Answer |
 | --- | --- |
-| §1 Bounded Capability | One Session Capability in its own crate, registered by its feature and required by `install` (`require_feature`). Dependencies are `SessionIdentity`, `SessionConfig`, `ToolRegistry`, `SessionMethods` and `TreeCommands`, keyed by name for each Session (`names.part`); `apply` registers the unload disposer with `ctx.effect` before it registers the tool and the method, and starts no background work at load. A question claim owns its wait for publication and releases it on drop. Rpc and ToolExecutor hold no Questions logic. |
+| §1 Bounded Capability | One Session Capability in its own crate, registered by its feature and required by `install` (`require_feature`). Dependencies are `SessionIdentity`, `SessionConfig`, `ToolRegistry`, `SessionMethods` and `TimelineTree`, keyed by name for each Session (`names.part`); `apply` registers the unload disposer with `ctx.effect` before it registers the tool and the method, and starts no background work at load. A question claim owns its wait for publication and releases it on drop. Rpc and ToolExecutor hold no Questions logic. |
 | §4.1 Command events for others' state | Not applicable: Questions changes no other module's state. The answer is the output of its own tool; ToolExecutor writes the call's terminal fact. A `respond` that finds nothing writes nothing; its reply says why. |
 | §4.2 No recall after handoff | The answer is handed to the waiting handler once, under the lock, and is never withdrawn; a later cancel does not replace it. |
 | §4.3 Before callbacks | Not applicable: no before callback. Rpc checks shape and `sessionId`; Questions checks the answer as the feature owner. |

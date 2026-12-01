@@ -2,6 +2,7 @@
 //! disposable native stores.
 use super::deletion::{Store, eventually, session, turn};
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::Session;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -1815,11 +1816,13 @@ async fn a_fork_of_a_branch_awaiting_prompt_migration_answers_its_instruction() 
             order: 0,
         };
         assert_eq!(
-            prompt
-                .clone()
-                .configure_loaded(None, vec![(target.clone(), Some(entry))])
-                .await
-                .unwrap(),
+            dim_agent_capabilities::prompt::configure_loaded(
+                prompt.clone(),
+                None,
+                vec![(target.clone(), Some(entry))]
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
     }

@@ -1188,6 +1188,14 @@ impl DynPlugin for BackgroundExecPlugin {
                     Arc::new(move |event| consumer.consume(Arc::new(event))),
                 )
                 .await?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<BackgroundExec>::of()
+                    .instance(rutis::host::CtxHost::instance(ctx)),
+                service.clone(),
+            )?;
             ctx.provide_at(self.exec.clone(), service)?;
             Ok(Effect::Done)
         })

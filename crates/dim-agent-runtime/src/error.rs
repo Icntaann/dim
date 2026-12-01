@@ -10,6 +10,9 @@ pub enum AgentError {
     Closed(String),
     #[error("unknown branch: {0}")]
     UnknownBranch(String),
+    /// A submit check refused the input: the message is the caller's answer.
+    #[error("{0}")]
+    InputBlocked(String),
     /// The line has ended: it accepts no input and no new operation.
     #[error("branch has ended: {0}")]
     BranchEnded(String),
@@ -54,6 +57,8 @@ pub enum AgentError {
 #[serde(rename_all = "camelCase")]
 pub enum SessionFault {
     InvalidInput(String),
+    /// A submit check refused the input.
+    InputBlocked(String),
     Closed(String),
     UnknownBranch(String),
     BranchEnded(String),
@@ -82,6 +87,7 @@ impl From<AgentError> for SessionFault {
             AgentError::Closed(value) => Self::Closed(value),
             AgentError::UnknownBranch(value) => Self::UnknownBranch(value),
             AgentError::BranchEnded(value) => Self::BranchEnded(value),
+            AgentError::InputBlocked(value) => Self::InputBlocked(value),
             AgentError::BranchRefused { refusal, message } => {
                 Self::BranchRefused { refusal, message }
             }
@@ -107,6 +113,7 @@ impl From<SessionFault> for AgentError {
             SessionFault::Closed(value) => Self::Closed(value),
             SessionFault::UnknownBranch(value) => Self::UnknownBranch(value),
             SessionFault::BranchEnded(value) => Self::BranchEnded(value),
+            SessionFault::InputBlocked(value) => Self::InputBlocked(value),
             SessionFault::BranchRefused { refusal, message } => {
                 Self::BranchRefused { refusal, message }
             }

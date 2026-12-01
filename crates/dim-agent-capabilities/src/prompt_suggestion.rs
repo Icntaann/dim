@@ -10,7 +10,6 @@
 //! The `prompt-suggestion` Settings source belongs to the App Server
 //! ([`PromptSuggestionSettingsHost`]); the part reads it at each decision and
 //! stays idle while it is off.
-use crate::context_preparation::ContextPreparation;
 use crate::history::fold_output_parts;
 use crate::host::{
     HostError, ModelChunk, ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver,
@@ -23,9 +22,9 @@ use crate::session_broadcast::{
     SessionBroadcast, SessionBroadcastEvent, SessionNotice, notify, session_channel,
 };
 use crate::settings::{SettingsChanged, settings_changes};
-use crate::timeline_tree::TreeCommands;
+use crate::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
-    AgentBuilder, CollaborationRole, Feature, Names, SessionLifecycle, SessionScope,
+    AgentBuilder, CollaborationRole, Feature, LineCall, Names, SessionLifecycle, SessionScope,
 };
 use dim_agent_types::{
     EventKind, Message, MessageContent, MessagePart, ModelRequest, Role, TurnOutcome,
@@ -491,7 +490,8 @@ struct Hosts {
     model: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
     settings: Option<Arc<PromptSuggestionSettingsHost>>,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
+    scope: Arc<SessionScope>,
 }
 
 struct PromptSuggestionPlugin {
@@ -499,7 +499,7 @@ struct PromptSuggestionPlugin {
     config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     methods: Key<SessionMethods>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     model: Key<ModelHost>,
     resolver: Option<Key<ProviderConnectionResolver>>,
     settings: Option<Key<PromptSuggestionSettingsHost>>,
@@ -578,6 +578,7 @@ impl DynPlugin for PromptSuggestionPlugin {
                     resolver,
                     settings,
                     tree,
+                    scope: identity,
                 },
                 ctx: ctx.clone(),
                 stopping: ctx.cancellation_token().child_token(),
@@ -829,10 +830,7 @@ impl Part {
         if state.line.is_none() {
             // The first event names the line through the tree, not through
             // itself: a line opened beside the conversation also broadcasts.
-            let Ok(default) = self.hosts.tree.default_branch() else {
-                return;
-            };
-            state.line = Some(default);
+            state.line = Some(self.hosts.tree.directory().default);
         }
         let line = state.line.clone().expect("the line is set");
         if branch_id != &line {
@@ -920,10 +918,7 @@ impl Part {
         // The line this request continues, read once: admission, the
         // compaction precheck and the publication all check this line
         // (design §9, §15).
-        let line = match self.hosts.tree.default_branch() {
-            Ok(line) => line,
-            Err(error) => return Err(RpcError::service("failed", error.to_string())),
-        };
+        let line = self.hosts.tree.directory().default;
         // The state lock leaves the request either registered as this
         // turn's owner, or holding the flight it shares and waits on.
         let mut registered = None;
@@ -1103,7 +1098,7 @@ impl Part {
     /// and the settings as they are now.
     async fn shared_refusal(&self, turn_id: &str, invocation: u64) -> Result<Value, RpcError> {
         let settings = self.read_settings(self.stopping.child_token()).await?;
-        let line = self.hosts.tree.default_branch().unwrap_or_default();
+        let line = self.hosts.tree.directory().default;
         let state = self.state.lock().unwrap();
         Ok(refused(self.cancelled_reason(
             &state, turn_id, &settings, invocation, &line,
@@ -1184,13 +1179,20 @@ impl Part {
     /// admission read, never a default re-read that a move could have
     /// changed (design §9, §15).
     async fn compaction_due(&self, max_chars: u32, line: &str, cancel: CancellationToken) -> bool {
-        let Ok(branch) = self.hosts.tree.get(line) else {
+        let reply = tokio::select! {
+            reply = self.hosts.scope.line_call(LineCall::new(
+                line,
+                "contextPreparation",
+                "usageNow",
+                vec![],
+            )) => reply,
+            _ = cancel.cancelled() => return false,
+        };
+        let Ok(Some(reply)) = reply else {
             return false;
         };
-        let Ok(preparation) = branch.service::<ContextPreparation>() else {
-            return false;
-        };
-        let Ok(usage) = preparation.usage(cancel).await else {
+        let Ok(usage) = serde_json::from_value::<crate::context_preparation::ContextUsage>(reply)
+        else {
             return false;
         };
         compaction_due(
@@ -1264,7 +1266,7 @@ impl Part {
         // The publication rechecks the line the request was admitted on: a
         // move that committed while the generation ran withdraws this
         // generation instead of offering it on the new line (design §9, §15).
-        let line = self.hosts.tree.default_branch().ok();
+        let line = Some(self.hosts.tree.directory().default);
         let moved = line.as_deref() != Some(flight_line.as_str());
         state.in_flight = None;
         if moved {

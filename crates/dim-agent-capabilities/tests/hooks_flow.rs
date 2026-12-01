@@ -14,6 +14,7 @@ use dim_agent_capabilities::{
         ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
         ShellStatus, testing,
     },
+    input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, ReadCommandRules},
@@ -2813,19 +2814,23 @@ async fn withdraw(
     session: &Session,
     params: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, RpcError> {
+    withdraw_in(session.clone(), params, CancellationToken::new()).await
+}
+
+/// As [`withdraw`], with the Rpc load's own token: cancelling it interrupts
+/// the entry's call, as the load's unload does.
+async fn withdraw_in(
+    session: Session,
+    params: serde_json::Value,
+    entry: CancellationToken,
+) -> std::result::Result<serde_json::Value, RpcError> {
     let methods = session
         .session_service::<SessionMethods>()
         .unwrap()
         .provider("session.input.withdraw")
         .unwrap();
     let accepted = methods
-        .accept(
-            "session.input.withdraw".into(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
+        .accept("session.input.withdraw".into(), params, None, entry, |_| {})
         .unwrap();
     accepted.reply.await.unwrap()
 }
@@ -2918,6 +2923,408 @@ async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
         last_request(&env.model).contains("old"),
         "the model did not see the old input"
     );
+    env.close().await;
+}
+
+/// A.6.2: an interruption of the entry's own call ends the check it asked
+/// for, so the hook stops and neither the withdrawal nor the replacement is
+/// written. A caller's disconnect cancels nothing and is covered by the
+/// transport flow (`a_client_that_disconnects_during_a_check_still_gets_its_input_written`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let entered = env.path("entered");
+    let gate = env.path("gate");
+    let hook = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+        entered.display(),
+        gate.display()
+    );
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": hook}))],
+    })));
+
+    let stop = CancellationToken::new();
+    let caller = tokio::spawn(withdraw_in(
+        session.clone(),
+        serde_json::json!({"sessionId": session.id(), "branchId": "main",
+            "inputId": old.id, "steer": {"content": [{"type": "text", "text": "checked replacement"}]}}),
+        stop.clone(),
+    ));
+    wait_file(&entered, "the check started").await;
+    stop.cancel();
+    let interrupted = caller
+        .await
+        .unwrap()
+        .expect_err("an interrupted entry answers interrupted");
+    assert_eq!(app_error(&interrupted), "operation_interrupted");
+
+    // A hook still running would finish now and write its withdrawal.
+    std::fs::write(&gate, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let local = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == old.id
+        )),
+        "an interrupted entry wrote the withdrawal"
+    );
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputDeleted(data) if data.input_id == old.id
+        )),
+        "an interrupted entry deleted the old input"
+    );
+    assert!(
+        local.iter().all(|event| !matches!(&event.kind,
+            EventKind::InputMessage(data)
+                if data.user.as_ref().is_some_and(|user| user.content
+                    == vec![ContentBlock::Text { text: "checked replacement".into() }]))),
+        "an interrupted entry wrote the replacement input"
+    );
+
+    let _ = release.send(());
+    let mut applied = false;
+    for _ in 0..500 {
+        applied = branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| {
+                matches!(&event.kind,
+                EventKind::InputApplied(data) if data.input_id == old.id)
+            });
+        if applied {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        applied,
+        "the interrupted entry left the old input held and unapplied"
+    );
+    env.close().await;
+}
+
+/// A reloaded `InputMethods` serves the check table its own generation owns:
+/// the branch's `submitChecksFace` is not the unloaded generation's, so a
+/// check the Session registered since the reload still decides a Steer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reloaded_entry_serves_the_current_check_table() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": "exit 2"}))],
+    })));
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let request = serde_json::json!({"entry": "steer", "branchId": "main",
+        "user": {"content": [{"type": "text", "text": "checked replacement"}]},
+        "mode": "steer"});
+    let decision = |request: serde_json::Value| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .call(SessionCall::new("submitChecksFace", "check", vec![request]))
+                .await
+        }
+    };
+    let blocked = |reply: &Option<serde_json::Value>| {
+        reply
+            .as_ref()
+            .is_some_and(|decision| decision["kind"] == "block")
+    };
+    let before = decision(request.clone()).await.expect("the check runs");
+    assert!(
+        blocked(&before),
+        "the check blocks before the reload: {before:?}"
+    );
+
+    let diagnostics = session.diagnostics().expect("the Session scope");
+    let hooks = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "HooksSession")
+        .expect("the part that registers the check")
+        .id;
+    let before_generation = env
+        .agent
+        .root()
+        .view(hooks)
+        .expect("its view")
+        .state()
+        .generation;
+    let id = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "InputMethods")
+        .expect("the InputMethods part")
+        .id;
+    env.agent
+        .root()
+        .view(id)
+        .expect("the part's view")
+        .restart()
+        .await
+        .expect("the part restarts");
+
+    // The parts that register checks reload behind the entry; once they are
+    // back, the face the branch resolves must see them.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after = loop {
+        if let Ok(Some(decision)) = decision(request.clone()).await
+            && blocked(&Some(decision.clone()))
+        {
+            break decision;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reloaded entry never served the current check table"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(blocked(&Some(after.clone())), "{after:?}");
+    // The part that registered the check reloaded behind the entry, so the
+    // answer above can only come from the table this generation provides.
+    let after_generation = env
+        .agent
+        .root()
+        .view(hooks)
+        .expect("its view")
+        .state()
+        .generation;
+    assert_ne!(
+        before_generation, after_generation,
+        "the checks did not re-register, so this case proves nothing"
+    );
+
+    let refused = withdraw(
+        &session,
+        serde_json::json!({"sessionId": session.id(), "branchId": "main",
+            "inputId": old.id, "steer": {"content": [{"type": "text", "text": "checked replacement"}]}}),
+    )
+    .await
+    .expect_err("the current checks refuse the candidate");
+    assert_eq!(app_error(&refused), "input_blocked");
+    let local = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == old.id
+        )),
+        "a refused candidate after the reload wrote the withdrawal"
+    );
+    let _ = release.send(());
+    env.close().await;
+}
+
+/// A part that reaches the queue's operation directly meets the Session's
+/// submit checks: a blocked Steer candidate answers `input_blocked` and writes
+/// nothing, and one the checks pass writes its replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routed_steer_withdrawal_runs_the_session_checks() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let withdrawal = |input_id: &str| InputWithdrawData {
+        input_id: input_id.into(),
+        reason: None,
+        steer: Some(InputMessageData {
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "checked replacement".into(),
+                }],
+            }),
+            mode: Some(InputMode::Steer),
+            ..Default::default()
+        }),
+    };
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![
+                        serde_json::to_value(withdrawal(&input_id)).expect("a withdrawal is data"),
+                    ],
+                ))
+                .await
+        }
+    };
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({
+            "type": "command", "command": "exit 2",
+        }))],
+    })));
+    let refused = call(old.id.clone()).await;
+    assert!(
+        matches!(&refused, Err(RouteError::Owner { code: Some(code), .. }) if code == "InputBlocked"),
+        "a blocked Steer candidate is refused by the checks: {refused:?}"
+    );
+    assert!(
+        !events(&session)
+            .await
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::InputWithdraw(_))),
+        "a refused candidate writes no withdrawal"
+    );
+    env.sources.set(document(serde_json::json!({})));
+    let reply = call(old.id.clone())
+        .await
+        .expect("the checks pass")
+        .unwrap_or_default();
+    assert_eq!(reply["status"], "deleted", "{reply}");
+    assert!(
+        reply.get("withdrawal").is_none(),
+        "the withdrawal's own fields stay at the top level: {reply}"
+    );
+    assert!(reply.get("replacement").is_some(), "{reply}");
+    let accepted: WithdrawalOutcome =
+        serde_json::from_value(reply).expect("the owner answers a withdrawal outcome");
+    assert!(
+        matches!(accepted.withdrawal, Withdrawal::Deleted { .. }),
+        "an accepted candidate deletes the held input: {accepted:?}"
+    );
+    assert!(accepted.replacement.is_some(), "and writes its replacement");
+    drop(release);
+    env.close().await;
+}
+
+/// A routed plain withdrawal answers the base shape: `status` at the top
+/// level and nothing a checked Steer added, so a caller built against the
+/// base `Withdrawal` reply reads the same field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_routed_withdrawal_answers_the_base_shape() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![serde_json::json!({"input_id": input_id})],
+                ))
+                .await
+        }
+    };
+    let deleted = call(old.id.clone())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(deleted["status"], "deleted", "{deleted}");
+    assert!(deleted["sequence"].is_u64(), "{deleted}");
+    let keys: std::collections::BTreeSet<&str> = deleted
+        .as_object()
+        .expect("a withdrawal is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["sequence", "status"].into_iter().collect(),
+        "a plain withdrawal answers exactly the base fields: {deleted}"
+    );
+    let not_held = call(old.id.clone())
+        .await
+        .expect("the answer")
+        .unwrap_or_default();
+    assert_eq!(
+        not_held,
+        serde_json::json!({"status": "notHeld"}),
+        "{not_held}"
+    );
+    let _ = release.send(());
+    env.close().await;
+}
+
+/// A.6.2 and A.4: warnings describe the replacement the call wrote. A Steer
+/// candidate for an input the queue does not hold answers `notHeld` and
+/// carries neither the replacement nor a warning a check raised for it, while
+/// the same check's warning rides with a candidate the queue did hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_held_steer_withdrawal_carries_no_warnings() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({
+            "type": "command", "onFailure": "continue", "command": "exit 1",
+        }))],
+    })));
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![serde_json::json!({
+                        "input_id": input_id,
+                        "steer": {
+                            "user": {"content": [{"type": "text", "text": "checked replacement"}]},
+                            "mode": "steer",
+                        },
+                    })],
+                ))
+                .await
+        }
+    };
+    let not_held = call("not-held".into())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(
+        not_held,
+        serde_json::json!({"status": "notHeld"}),
+        "a withdrawal that wrote no replacement carries no warnings: {not_held}"
+    );
+    let held = call(old.id.clone())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(held["status"], "deleted", "{held}");
+    assert!(
+        held["warnings"]
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty()),
+        "the same check's warning rides with the replacement it wrote: {held}"
+    );
+    let _ = release.send(());
     env.close().await;
 }
 

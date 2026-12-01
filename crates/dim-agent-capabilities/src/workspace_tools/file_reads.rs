@@ -262,7 +262,15 @@ impl DynPlugin for FileReadsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            ctx.provide_at(self.reads.clone(), Arc::new(FileReads::new(timeline)))?;
+            let reads = Arc::new(FileReads::new(timeline));
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<FileReads>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                reads.clone(),
+            )?;
+            ctx.provide_at(self.reads.clone(), reads)?;
             Ok(Effect::Done)
         })
     }

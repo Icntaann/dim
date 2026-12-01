@@ -302,6 +302,9 @@ pub struct BranchLifecycle {
     phases: Phases<BranchPhase>,
     session_id: String,
     branch_id: String,
+    /// This line's committed `branch/end`, shared with the runtime that
+    /// records it: a part reads the end without taking any lock.
+    ended: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// One branch opening's receipt collection and budget, a private key of the
@@ -372,12 +375,32 @@ impl BranchOpening {
 
 #[service]
 impl BranchLifecycle {
-    pub(crate) fn new(session_id: String, branch_id: String) -> Self {
+    pub(crate) fn new(
+        session_id: String,
+        branch_id: String,
+        ended: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         Self {
             phases: Phases::new(),
             session_id,
             branch_id,
+            ended,
         }
+    }
+    /// The committed `branch/end` sequence, `None` before it.
+    pub fn ended_committed(&self) -> Option<u64> {
+        match self.ended.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            sequence => Some(sequence),
+        }
+    }
+    /// Whether `branch/end` committed.
+    pub fn is_ended(&self) -> bool {
+        self.ended_committed().is_some()
+    }
+    /// The counter this lifecycle and the branch's runtime share.
+    pub(crate) fn ended_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.ended.clone()
     }
     /// The Session this branch belongs to. Rust-only: a part that needs the
     /// ids reads them here instead of taking a `TimelineContext`, which the

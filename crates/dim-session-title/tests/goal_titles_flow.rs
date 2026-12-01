@@ -4,9 +4,9 @@
 use crate::support;
 
 use axum::{Router, http::StatusCode, routing::post};
-use dim_agent_capabilities::{adapters::MockTools, defaults, timeline_tree::TreeCommands};
-use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature};
-use dim_agent_types::{InputBlock, InputMessageData, InputMode};
+use dim_agent_capabilities::{adapters::MockTools, defaults};
+use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Timeline};
+use dim_agent_types::{EventKind, InputBlock, InputMessageData, InputMode};
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_client::Client;
 use rutis::host::CtxHost;
@@ -19,20 +19,21 @@ use tokio::sync::mpsc;
 
 const PROVIDER: &str = "018ec73f-0000-7000-8000-00000000000a";
 
-/// The Session's branch tree, captured at mount: the facade Goal writes its
-/// records with, so a test can write the record shape Goal owns without Goal
-/// having to produce it.
+/// The root line's Timeline, captured at mount: a test writes the record shape
+/// Goal owns without Goal having to produce it.
 #[derive(Clone, Default)]
-struct Probe(Arc<Mutex<Option<Arc<TreeCommands>>>>);
+struct Probe(Arc<Mutex<Option<Arc<Timeline>>>>);
 struct RecordPlugin {
     probe: Probe,
-    tree: rutis::host::Key<TreeCommands>,
+    timeline: rutis::host::Key<Timeline>,
+    lifecycle: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
 }
 impl RecordPlugin {
     fn new(names: &dim_agent_runtime::Names<'_>, probe: Probe) -> rutis::Result<Self> {
         Ok(Self {
             probe,
-            tree: names.key()?,
+            timeline: names.key()?,
+            lifecycle: names.key()?,
         })
     }
 }
@@ -41,15 +42,18 @@ impl rutis::host::DynPlugin for RecordPlugin {
         "test.goal-record"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.tree.erase()]
+        vec![self.timeline.erase(), self.lifecycle.erase()]
     }
     fn apply<'a>(
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let tree = ctx.require_at(&self.tree)?;
-            *self.probe.0.lock().unwrap() = Some(tree);
+            let timeline = ctx.require_at(&self.timeline)?;
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
+            if lifecycle.branch_id() == "main" {
+                *self.probe.0.lock().unwrap() = Some(timeline);
+            }
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -65,7 +69,7 @@ fn builder(probe: &Probe) -> AgentBuilder {
     dim_app_server::collaboration::install(&mut builder);
     let slot = probe.clone();
     builder.require_feature(
-        Feature::new("test.goal-record").session("test.goal-record", move |names| {
+        Feature::new("test.goal-record").branch("test.goal-record", move |names| {
             Ok(Box::new(RecordPlugin::new(names, slot.clone())?))
         }),
     );
@@ -209,9 +213,8 @@ impl Flow {
             .unwrap()
             .clone()
             .expect("the record fixture mounts in the Session");
-        tree.inputs(
-            "main".into(),
-            vec![InputMessageData {
+        tree.append(
+            EventKind::InputMessage(InputMessageData {
                 submission_id: Some(format!("goal-record-{}", uuid::Uuid::new_v4())),
                 user: None,
                 blocks: vec![InputBlock::Raw {
@@ -221,9 +224,9 @@ impl Flow {
                 }],
                 mode: Some(InputMode::Append),
                 handover: None,
-            }],
+            })
+            .into(),
         )
-        .await
         .unwrap();
     }
 

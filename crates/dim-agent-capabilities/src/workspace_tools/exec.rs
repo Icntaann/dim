@@ -16,10 +16,10 @@ use crate::{
     },
     tool_registry::definition,
 };
-use dim_agent_runtime::Branch;
 use dim_agent_types::*;
 use rutis::host::CtxHost;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::{
     path::{Component, Path, PathBuf},
     time::Duration,
@@ -83,7 +83,7 @@ pub(super) fn stop_definition() -> ToolDefinition {
 }
 
 pub(super) async fn stop(
-    branch: &Branch,
+    background: &Arc<BackgroundExec>,
     call: &ToolCall,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
@@ -108,9 +108,7 @@ pub(super) async fn stop(
         ));
     }
     crate::context_policy::check_cancel(cancel)?;
-    let owner = branch
-        .service::<BackgroundExec>()
-        .map_err(HostError::from_agent)?;
+    let owner = background.clone();
     match owner.stop(input.task_id).await {
         Ok(ended) => Ok(ToolResult {
             is_error: (ended.status == ExecStatus::Failed).then_some(true),
@@ -1881,7 +1879,7 @@ impl Call<'_> {
 /// call and the unloading of WorkspaceTools.
 pub(super) async fn execute(
     tools: &WorkspaceTools,
-    branch: &Branch,
+    background: &Arc<BackgroundExec>,
     call: &ToolCall,
     context: &ToolExecutionContext,
     cancel: CancellationToken,
@@ -1926,8 +1924,9 @@ pub(super) async fn execute(
         return Ok(refused);
     }
     let host_task_id = format!("exec-{}", uuid::Uuid::new_v4());
-    let background = input.run_in_background && !tools.member;
-    let effective_timeout = (!(input.disable_timeout && background)).then_some(input.timeout_ms);
+    let run_in_background = input.run_in_background && !tools.member;
+    let effective_timeout =
+        (!(input.disable_timeout && run_in_background)).then_some(input.timeout_ms);
     let request = Call {
         task_id: host_task_id.clone(),
         command: &input.command,
@@ -1969,7 +1968,14 @@ pub(super) async fn execute(
         Err(error) => return Ok(spawn_failed(error)),
     };
     let (result, exit) = run_process(
-        tools, branch, call, context, &request, spawn, background, cancel,
+        tools,
+        background,
+        call,
+        context,
+        &request,
+        spawn,
+        run_in_background,
+        cancel,
     )
     .await?;
     Ok(ran(result, request.command, exit))
@@ -1985,21 +1991,21 @@ pub(super) async fn execute(
 )]
 async fn run_process(
     tools: &WorkspaceTools,
-    branch: &Branch,
+    background: &Arc<BackgroundExec>,
     call: &ToolCall,
     context: &ToolExecutionContext,
     request: &Call<'_>,
     spawn: SpawnReply,
-    background: bool,
+    run_in_background: bool,
     cancel: CancellationToken,
 ) -> Result<(ToolResult, Option<CommandExit>), HostError> {
     let platform = &tools.platform;
     let host_task_id = spawn.task_id;
     let output_path = spawn.output_path.expect("a captured stdout names its path");
-    if background {
+    if run_in_background {
         return hand_off(
             platform,
-            branch,
+            background,
             call,
             context,
             request,
@@ -2025,7 +2031,7 @@ async fn run_process(
         Ok(reply) if reply.status == WaitStatus::Running => {
             return hand_off(
                 platform,
-                branch,
+                background,
                 call,
                 context,
                 request,
@@ -2183,7 +2189,7 @@ async fn cancel_foreground(
 )]
 async fn hand_off(
     platform: &HostPlatform,
-    branch: &Branch,
+    background: &Arc<BackgroundExec>,
     call: &ToolCall,
     context: &ToolExecutionContext,
     request: &Call<'_>,
@@ -2209,13 +2215,6 @@ async fn hand_off(
         stop_and_settle(platform, host_task_id).await;
         return Ok((cancelled_result(), None));
     }
-    let background = match branch.service::<BackgroundExec>() {
-        Ok(background) => background,
-        Err(error) => {
-            stop_and_settle(platform, host_task_id).await;
-            return Ok((start_failed(&error.to_string()), None));
-        }
-    };
     let started = background
         .start(StartRequest {
             turn_id: context.turn_id.clone(),

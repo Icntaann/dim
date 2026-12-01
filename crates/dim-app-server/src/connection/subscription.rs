@@ -2,6 +2,8 @@
 //! broadcast channel, pending approval replay, branch states, owners' notices
 //! and the end.
 use super::*;
+use crate::session_tree::ended_head;
+use crate::session_tree::lines;
 use crate::tree_protocol as wire;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
 use dim_agent_capabilities::session_broadcast::{
@@ -797,7 +799,7 @@ impl Connection {
     ) -> Result<dim_agent_runtime::Line, RpcError> {
         match self.line(session, branch) {
             Ok(line) => Ok(line),
-            Err(_) if session.ended_head(branch).is_some() => Err(RpcError::from(
+            Err(_) if ended_head(session, branch).unwrap_or(None).is_some() => Err(RpcError::from(
                 dim_agent_runtime::AgentError::BranchEnded(branch.to_owned()),
             )),
             Err(error) => Err(error),
@@ -851,7 +853,7 @@ impl Connection {
                             reported: &mut HashMap<String, BranchStatus>,
                             progress: &mut Option<Progress>| {
             let Ok(line) = self.line(&session, &branch) else {
-                if session.ended_head(&branch).is_some() {
+                if ended_head(&session, &branch).unwrap_or(None).is_some() {
                     let closed = BranchStatus {
                         closed: true,
                         ..Default::default()
@@ -894,7 +896,11 @@ impl Connection {
         let branches: Vec<_> = if version == 1 {
             vec![ROOT_BRANCH_ID.to_owned()]
         } else {
-            session.branches().into_iter().map(|info| info.id).collect()
+            lines(&session)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|info| info.id)
+                .collect()
         };
         for branch in branches {
             if !watch_branch(branch, &mut watches, &mut reported, &mut progress) {
@@ -1015,7 +1021,11 @@ impl Connection {
         let branches: Vec<_> = if version == 1 {
             vec![ROOT_BRANCH_ID.to_owned()]
         } else {
-            session.branches().into_iter().map(|info| info.id).collect()
+            lines(&session)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|info| info.id)
+                .collect()
         };
         for branch in branches {
             // A line that went with the Session reads closed: the client still

@@ -14,7 +14,7 @@ Requirement ([feature list](../../feature-list.md), Agent behavior): keep workin
 | P2 | The judge is chosen per goal by `set`, recorded on the `set` block | It is the user's intent for that goal, a Timeline fact |
 | P3 | Evaluate when the worker's completion report stops Goal | That is the only point where the worker decides the goal is done. A worker's `blocked` stands (it needs the user); a limit, or the user's own interrupt or pause, is not a completion and starts nothing |
 | P4 | Under the evaluator judge the worker's `completed` is a request; the status stays `active` | Only the evaluator completes the goal. The current execution records a completion request without changing the business status; see [Goal A16](Goal.md#appendix-e-assumptions) |
-| P5 | The evaluator is a child branch cut at that `turn/end` | It sees what was done and why, runs under the same policy, and is an ordinary branch created with `treeCommands.create` |
+| P5 | The evaluator is a child branch cut at that `turn/end` | It sees what was done and why, runs under the same policy, and is an ordinary branch created with `timelineTree.create` |
 | P6 | The evaluator writes its conclusion to the working branch as input; Goal there decides | A branch folds only its own events; cross-branch communication is input by id ([plugin contract §5.2](../plugin-contract.md#52-consuming-facts)), and a line reads the line it was cut from through a tool result ([Timeline branches](../timeline-branches.md) §6). Callers write, owners decide |
 
 ## 2. User flow
@@ -53,7 +53,7 @@ Every decision is taken as Goal takes its own: by the Dispatcher handler from co
 
 | Consumed event | Condition | Action |
 | --- | --- | --- |
-| `turn/end` N | Goal's C1–C4 hold (active goal, not interrupted, turn `completed`, latest and undecided), the judge is `evaluator`, the execution holds a worker `completed` request that no later goal change superseded and for which no evaluation has been started, and no driving input is pending | Instead of Goal's continuation decision: `treeCommands.create(B, N, {prompt, source: {kind: "host", operation_id: "goal:evaluate:N"}}, cancelled)`. Goal's `decided` counts that `branch/create` as `N`'s decision (§3), within this execution; reload pauses the goal and never creates the old evaluator again |
+| `turn/end` N | Goal's C1–C4 hold (active goal, not interrupted, turn `completed`, latest and undecided), the judge is `evaluator`, the execution holds a worker `completed` request that no later goal change superseded and for which no evaluation has been started, and no driving input is pending | Instead of Goal's continuation decision: `timelineTree.create({parent: B, at: N, options: {prompt, source: {kind: "host", operation_id: "goal:evaluate:N"}}}, cancelled)`. Goal's `decided` counts that `branch/create` as `N`'s decision (§3), within this execution; reload pauses the goal and never creates the old evaluator again |
 | `branch/create-failed` for `goal:evaluate:N`, or `create` throws before any `branch/create` for `N` committed | `N` is still current | Pause (`evaluation_failed`), marked `after="N"` as Goal's pauses are; the first of the two to write it supersedes `N` for the other. A creation that committed records its own outcome (a child or `branch/create-failed`), so that fact decides it, and a throw because the task was cancelled writes nothing |
 | Conclusion input for evaluation `N` | The first conclusion for `N`, from the branch named by the `branch/create` for `goal:evaluate:N`, and `N` is still current — no newer change follows `N`: a `set`, `edit`, `clear`, `pause` or `resume` trigger, a new worker `completed`, or an old keyed block. The turn end `N` is still the branch's latest, no newer turn has opened, and no turn-scope interrupt follows `N`. A model-facing `goal:state` input is not another completion request. The current business state and in-memory evaluation identity determine whether the conclusion is still eligible; paused stops it | `done`: `completed` by the evaluator. `blocked`: `blocked` by the evaluator. `continue`: Goal's continuation decision ([Goal A.4](Goal.md#a4-continuation-decision) C1, C5 and C6, C6 only when `maxContinuations` is set, and the background wait), then a continuation with the Pursuit text, or pause (`limit`); as at any turn end, a pending driving input means no continuation (C5), and a background task still open means no decision yet: the current execution keeps the conclusion in memory, and the cancelled end that closes the last open task may take it while that execution remains running. `failed`: pause (`evaluation_failed`) |
 
@@ -65,7 +65,7 @@ The evaluator identity comes from the line source and parent ([§13](#13-ending-
 
 | Consumed event | Condition | Action |
 | --- | --- | --- |
-| `turn/end` M, status `completed` | The reply has a conclusion | Write it to `B` with `treeCommands.input` (Append), marked `evaluation="N" evaluator="E"` |
+| `turn/end` M, status `completed` | The reply has a conclusion | Write it to `B` with `timelineContext.input` (Append), marked `evaluation="N" evaluator="E"` |
 | `turn/end` M, status `completed` | No conclusion, and `M` is the evaluator's first turn end | Write a follow-up (Queue, `after="M"`) on the evaluator branch asking it to end with one of the three conclusions |
 | `turn/end` M, status `completed` | No conclusion, and `M` is not its first turn end (it was already asked once) | Write `continue` to `B` with the whole reply, truncated to 4000 characters, as the feedback |
 | `turn/end` M, status `failed` or `cancelled` | — | Write `failed` to `B` |
@@ -174,15 +174,15 @@ Evaluator identity and branch ending use the existing [Timeline branches](../tim
 
 | # | Change |
 | --- | --- |
-| E1 | **Recognition from the line's source.** Goal on a line takes the evaluator role when `treeCommands.info(own id)` has `source = {kind: "host", operation_id: "goal:evaluate:N"}` and `parent = B`. It no longer reads the prompt's first line. The prompt keeps its `<dim-goal kind="evaluate" …>` first line, for the model only (§5) |
-| E2 | **Goal ends its evaluator.** Evaluation `N` is settled on `B` once its conclusion or failure is decided (§4.1), once a later goal change supersedes `N`, or once the goal stops running. When it is settled, Goal on `B` ends `E` with `treeCommands.end(E, {kind: "host", operation_id: "goal:evaluate:N"})`, through an owned task that rechecks first. If the current execution has consumed the terminal fact for E, Goal does nothing. This is cleanup of work owned by the current execution, not a requirement to load historical evaluator relations or replay old decisions |
+| E1 | **Recognition from the line's source.** Goal on a line takes the evaluator role when `timelineTree.line(own id)` has `source = {kind: "host", operation_id: "goal:evaluate:N"}` and `parent = B`. It no longer reads the prompt's first line. The prompt keeps its `<dim-goal kind="evaluate" …>` first line, for the model only (§5) |
+| E2 | **Goal ends its evaluator.** Evaluation `N` is settled on `B` once its conclusion or failure is decided (§4.1), once a later goal change supersedes `N`, or once the goal stops running. When it is settled, Goal on `B` ends `E` with `timelineTree.end(E, {kind: "host", operation_id: "goal:evaluate:N"}, null)`, through an owned task that rechecks first. If the current execution has consumed the terminal fact for E, Goal does nothing. This is cleanup of work owned by the current execution, not a requirement to load historical evaluator relations or replay old decisions |
 | E3 | **An outside end before the conclusion is `failed`.** A `branch/ended` for `E` on `B` that comes before `E`'s conclusion, while `N` is current, is decided as `failed`: pause (`evaluation_failed`), as in §4.1 |
 
 Interfaces:
 
 - Goal's branch part adds the Dispatcher key `branch/ended`.
 - Goal's branch part uses sessionLifecycle and branchLifecycle: new work waits for publication, and current owned work is cancelled/settled before closing. Loading does not start historical evaluator work.
-- Goal's branch part uses `TreeCommands`'s `create`, `input`, `end` and `info` through their Rust exports, and reads `TimelineInfo.source` to recognize an evaluator line.
+- Goal's branch part uses `TimelineTree`'s `create`, `input`, `end` and `info` through their Rust exports, and reads `TimelineInfo.source` to recognize an evaluator line.
 
 Acceptance, with a fake model, in the crate's flow tests under `crates/dim-goal/tests`:
 

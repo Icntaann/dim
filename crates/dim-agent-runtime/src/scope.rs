@@ -22,9 +22,9 @@ use rutis::host::{CtxHost, InstanceId, Key};
 /// ```
 ///
 /// ```compile_fail
-/// use dim_agent_runtime::{Session, TimelineTreeControl};
+/// use dim_agent_runtime::{Session, TimelineLifecycle};
 /// fn invalid(session: &Session) {
-///     let _ = session.session_service::<dyn TimelineTreeControl>();
+///     let _ = session.session_service::<dyn TimelineLifecycle>();
 /// }
 /// ```
 ///
