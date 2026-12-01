@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { buildPlatform } from './native-binary.mjs';
 
@@ -20,6 +20,11 @@ const modules = execFileSync('go', ['list', '-mod=readonly', '-deps', '-f',
 const notices = [readFileSync(path.join(goroot, 'LICENSE'), 'utf8')];
 for (const line of [...new Set(modules.trim().split(/\r?\n/).filter(Boolean))].sort()) {
   const [, name, version, directory] = /^(\S+) (\S+) (.+)$/.exec(line);
-  notices.push(`${name} ${version}\n\n${readFileSync(path.join(directory, 'LICENSE'), 'utf8')}`);
+  const licenses = readdirSync(directory, { withFileTypes: true })
+    .filter(entry => entry.isFile() && /^(?:licen[cs]e|copying|notice)(?:[.-]|$)/i.test(entry.name))
+    .map(entry => entry.name).sort();
+  assert(licenses.length, `Missing license for ${name} ${version}`);
+  const texts = licenses.map(file => readFileSync(path.join(directory, file), 'utf8'));
+  notices.push(`${name} ${version}\n\n${texts.join('\n\n')}`);
 }
 writeFileSync(path.join(dir, 'GO-THIRD-PARTY-NOTICES.txt'), notices.join('\n\n'));

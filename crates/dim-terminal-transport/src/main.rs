@@ -41,7 +41,7 @@ async fn run() -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or("missing terminal transport role")?;
     let target = PathBuf::from(args.next().ok_or("missing endpoint")?);
-    if mode == "discover" || mode == "announce" || mode == "link" {
+    if mode == "discover" || mode == "announce" || mode == "link" || mode == "tailnet" {
         return run_rows(&target, &mode, args).await;
     }
     let root = Ctx::root()?;
@@ -109,6 +109,27 @@ async fn run_rows(
         host.start_rows(config.rows()).await?;
         if mode == "link" {
             report_link(&host).await?;
+        } else if mode == "tailnet" {
+            #[derive(serde::Serialize)]
+            #[serde(tag = "phase", rename_all = "lowercase")]
+            enum Status {
+                Mounted,
+                Failed {
+                    #[serde(rename = "lastError")]
+                    error: String,
+                },
+            }
+            let ready = wait_for_tailnet_rows(&host).await;
+            let status = match &ready {
+                Ok(()) => Status::Mounted,
+                Err(e) => Status::Failed {
+                    error: e.to_string(),
+                },
+            };
+            println!("{}", serde_json::to_string(&status)?);
+            ready?;
+            rutis_bridge::session::call_service::<()>(&host.root(), "tailnetSession", "wait", ())
+                .await?;
         } else if mode == "announce" {
             std::future::pending::<()>().await;
         } else {
@@ -151,6 +172,35 @@ async fn run_rows(
     };
     host.root().shutdown().await?;
     result
+}
+
+async fn wait_for_tailnet_rows(host: &rutis_host::host::Host) -> Result<(), Error> {
+    loop {
+        let rows = host.loader.entries();
+        let mut active = !rows.is_empty();
+        for row in rows {
+            use rutis::host::FiberState;
+            use rutis_loader::report::EntryStatus;
+            match &row.status {
+                EntryStatus::Running(s) if s.state == FiberState::Active => {}
+                EntryStatus::Running(s)
+                    if matches!(s.state, FiberState::Loading | FiberState::Pending) =>
+                {
+                    active = false
+                }
+                other => {
+                    return Err(
+                        format!("{}: {}", row.id, rutis_host::status::describe(other)).into(),
+                    );
+                }
+            }
+        }
+        if active {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Ok(())
 }
 
 async fn report_link(host: &rutis_host::host::Host) -> Result<(), Error> {

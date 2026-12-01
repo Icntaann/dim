@@ -1,5 +1,7 @@
+use crate::devices::{Device, display_ip, link_label};
 use serde::Deserialize;
 use std::{
+    io::{IsTerminal, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -9,9 +11,24 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 pub(crate) struct Status {
     pub name: String,
     pub enabled: bool,
-    pub token: Option<String>,
-    pub addresses: Vec<String>,
+    pub types: Vec<LinkStatus>,
     pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LinkStatus {
+    pub id: String,
+    pub state: String,
+    pub routes: Vec<String>,
+    pub error: Option<String>,
+    pub config: LinkConfig,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkConfig {
+    pub allow: Option<String>,
+    pub node: Option<String>,
 }
 
 pub(crate) fn installed() -> bool {
@@ -32,17 +49,86 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
     if args.is_empty()
         || !matches!(
             args[0].as_str(),
-            "status" | "enable" | "disable" | "reset" | "rename" | "discover" | "connect"
+            "status"
+                | "enable"
+                | "disable"
+                | "pair-code"
+                | "reset"
+                | "rename"
+                | "forget"
+                | "discover"
+                | "connect"
+                | "tailscale"
         )
     {
         return Err(
-            "Use share status, enable, disable, rename NAME, reset, discover or connect ADDRESS"
+            "Use share status, enable, disable, rename NAME, pair-code, reset, tailscale, forget TARGET, discover or connect ADDRESS"
                 .into(),
         );
     }
+    let op = args[0].as_str();
+    if std::io::stdout().is_terminal()
+        && matches!(
+            op,
+            "discover" | "status" | "enable" | "disable" | "reset" | "rename" | "tailscale"
+        )
+        && !(matches!(op, "status" | "discover") && args.get(1).is_some_and(|arg| arg == "--json"))
+    {
+        let out = command(home)?
+            .args(args)
+            .stderr(std::process::Stdio::inherit())
+            .output()?;
+        if !out.status.success() {
+            return Ok(out.status.code().unwrap_or(1));
+        }
+        let mut stdout = std::io::stdout().lock();
+        if op == "discover" {
+            let devices: Vec<Device> = serde_json::from_slice(&out.stdout)?;
+            if devices.is_empty() {
+                writeln!(stdout, "No computers")?;
+            }
+            for d in devices {
+                let ip = d
+                    .routes
+                    .iter()
+                    .find_map(|r| display_ip(&r.endpoint))
+                    .unwrap_or("");
+                writeln!(stdout, "{}  {ip}", d.label)?;
+            }
+        } else {
+            let status: Status = serde_json::from_slice(&out.stdout)?;
+            writeln!(
+                stdout,
+                "{}  {}",
+                status.name,
+                if status.enabled { "on" } else { "off" }
+            )?;
+            for link in status.types {
+                let ips = link
+                    .routes
+                    .iter()
+                    .filter_map(|r| display_ip(r))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(
+                    stdout,
+                    "{}  {}  {ips}",
+                    link_label(&link.id),
+                    link.error.as_deref().unwrap_or(&link.state)
+                )?;
+            }
+            if let Some(error) = status.error {
+                writeln!(stdout, "{error}")?;
+            }
+        }
+        return Ok(0);
+    }
     Ok(command(home)?.args(args).status()?.code().unwrap_or(1))
 }
-pub(crate) fn setting(home: &Path, args: &[String]) -> crate::Result<Status> {
+pub(crate) fn setting<T: serde::de::DeserializeOwned>(
+    home: &Path,
+    args: &[String],
+) -> crate::Result<T> {
     let mut owner = Command::new(std::env::current_exe()?);
     let result = owner
         .env_remove("DIMCODE_TERMINAL_PROXY")

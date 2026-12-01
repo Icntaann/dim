@@ -476,6 +476,72 @@ async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
     std::fs::remove_dir_all(stored.directory).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_creation_waits_for_its_scope_dependency_before_publication() {
+    struct ScopeDependency;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut builder = builder();
+    builder
+        .catalog_mut()
+        .register::<ScopeDependency>("scopeDependency");
+    let server = crate::serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.path().to_owned()),
+            target_home: Some(home.path().join("native")),
+            session_execution: false,
+            startup_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let loader = &server.processes.loader;
+    let mut layers = loader.layers();
+    layers.push(rutis_loader::Layer::new(
+        "scope-dependency",
+        vec![rutis_loader::Patch {
+            id: Some("AgentScope".into()),
+            overrides: serde_json::Map::from_iter([("inject".into(), json!(["scopeDependency"]))]),
+            ..Default::default()
+        }],
+    ));
+    loader.reconcile(layers, None).await.unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let expired = uuid::Uuid::new_v4();
+    let error = index
+        .create(expired, None, None)
+        .await
+        .err()
+        .expect("missing dependency must time out");
+    assert!(
+        error.to_string().contains("initialization timed out"),
+        "{error}"
+    );
+    let next = uuid::Uuid::new_v4();
+    let (created, ()) = tokio::join!(index.create(next, None, None), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !loader
+                .entries()
+                .iter()
+                .any(|entry| entry.id == "AgentScope" && entry.view.is_some())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the second Agent scope is waiting for its dependency");
+        assert!(index.host(Some(&next.to_string())).is_none());
+        server.root.provide(ScopeDependency).unwrap();
+    });
+    assert_eq!(created.unwrap().agent_id, next.to_string());
+    assert!(index.host(Some(&expired.to_string())).is_none());
+    assert!(index.host(Some(&next.to_string())).is_some());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// A dependency-driven Agents reload initializes owners as a restart does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dependency_reload_records_a_creation_timeout_and_continues() {

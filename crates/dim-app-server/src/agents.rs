@@ -21,7 +21,7 @@ use rutis::host::{
 use rutis::{Ctx, Error, Event, Plugin};
 use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
-use rutis_loader::edit::InstanceResult;
+use rutis_loader::edit::{Instance, InstanceResult};
 use rutis_loader::resolve::Build;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -2633,8 +2633,8 @@ impl AgentIndex {
         let (loader, root) = self
             .loader
             .get()
-            .expect("AgentsPlugin apply sets the loader")
-            .clone();
+            .expect("AgentsPlugin apply sets the loader");
+        let root = root.clone();
         let spec = AgentSpec {
             builder: self.builder.clone(),
             agent_id: agent_id.clone(),
@@ -2643,13 +2643,19 @@ impl AgentIndex {
             owner,
         };
         let creating = activity.clone();
+        let deadline = tokio::time::Instant::now() + self.startup_timeout;
+        let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
+        let creating_loader = loader.clone();
         let mut creation = tokio::spawn(async move {
             let _activity = creating;
             #[cfg(test)]
             tests::creation_held(&spec.agent_id, &root).await;
-            loader.create_instance(&root, AGENT_GROUP).with(spec).await
+            creating_loader
+                .create_instance(&root, AGENT_GROUP)
+                .with(spec)
+                .await
         });
-        let instance = match tokio::time::timeout(self.startup_timeout, &mut creation).await {
+        let instance = match tokio::time::timeout_at(deadline, &mut creation).await {
             Ok(Ok(Ok(instance))) => instance,
             Ok(Ok(Err(error))) => {
                 self.forget(&agent_id);
@@ -2670,49 +2676,33 @@ impl AgentIndex {
                         let _ = instance.view.shutdown().await;
                     }
                 });
-                return Err(AgentOpError::Build(AgentError::Build(format!(
-                    "agent {agent_id} initialization timed out"
-                ))));
+                return Err(timed_out().into());
             }
         };
+        let ready = tokio::time::timeout_at(
+            deadline,
+            wait_for_agent_rows(loader, &instance, &self.stopping),
+        )
+        .await
+        .unwrap_or_else(|_| Err(timed_out()));
         let view = instance.view;
-        self.directory
-            .inner
-            .lock()
-            .expect("agent index")
-            .instances
-            .insert(agent_id.clone(), view.clone());
-        let failed = instance
-            .report
-            .into_iter()
-            .find_map(|(row, result)| match result {
-                InstanceResult::Active => None,
-                InstanceResult::Failed(error) => Some(match error {
-                    rutis_loader::LoaderError::Rejected { error, .. } => AgentError::from(error),
-                    error => AgentError::Build(error.to_string()),
-                }),
-                result => Some(AgentError::Build(format!("{row}: {result:?}"))),
-            });
-        if let Some(error) = failed {
-            self.forget(&agent_id);
-            let _ = view.shutdown().await;
-            self.directory
-                .inner
-                .lock()
-                .expect("agent index")
-                .instances
-                .remove(&agent_id);
-            return Err(error.into());
-        }
-        let host = {
+        let host = ready.and_then(|()| {
             let mut inner = self.directory.inner.lock().expect("agent index");
-            inner.pending.remove(&agent_id)
-        }
-        .ok_or_else(|| {
-            AgentOpError::Build(AgentError::Build(format!(
-                "agent {agent_id} did not register"
-            )))
-        })?;
+            let host = inner
+                .pending
+                .remove(&agent_id)
+                .ok_or_else(|| AgentError::Build(format!("agent {agent_id} did not register")))?;
+            inner.instances.insert(agent_id.clone(), view.clone());
+            Ok(host)
+        });
+        let host = match host {
+            Ok(host) => host,
+            Err(error) => {
+                self.forget(&agent_id);
+                let _ = view.shutdown().await;
+                return Err(error.into());
+            }
+        };
         if let Some(records) = &self.records
             && let Err(error) = records
                 .save(&agent_id, &host.profile, default, host.owner.as_deref())
@@ -2974,6 +2964,39 @@ pub(crate) fn group_row(
         serde_json::json!({ "id": "AgentScope", "name": "AgentScope" }),
         session_row,
     ])
+}
+
+async fn wait_for_agent_rows(
+    loader: &Loader,
+    instance: &Instance,
+    stopping: &CancellationToken,
+) -> Result<(), AgentError> {
+    let mut waiting = Vec::new();
+    for (name, result) in &instance.report {
+        match result {
+            InstanceResult::Active => {}
+            InstanceResult::Waiting => waiting.push(name),
+            InstanceResult::Failed(rutis_loader::LoaderError::Rejected { error, .. }) => {
+                return Err(error.clone().into());
+            }
+            InstanceResult::Failed(error) => return Err(AgentError::Build(error.to_string())),
+            InstanceResult::Skipped => return Err(AgentError::Build(format!("{name}: Skipped"))),
+        }
+    }
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    dim_agent_runtime::active_rows(std::slice::from_ref(&instance.view), stopping).await?;
+    let rows = loader.instance_rows(instance.view.instance());
+    let mut views = Vec::with_capacity(waiting.len());
+    for name in waiting {
+        let (_, view) = rows
+            .iter()
+            .find(|(id, _)| id == name)
+            .ok_or_else(|| AgentError::Build(format!("{name} did not start")))?;
+        views.push(view.clone());
+    }
+    dim_agent_runtime::active_rows(&views, stopping).await
 }
 
 /// What an Agent instance is created with.

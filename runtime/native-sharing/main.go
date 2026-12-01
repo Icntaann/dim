@@ -14,6 +14,7 @@ import (
 	"syscall"
 
 	"github.com/arcships/rutis-network/discovery/mdns"
+	"github.com/arcships/rutis-network/link/tailscale"
 	"github.com/arcships/rutis-network/link/tcp"
 	"github.com/arcships/rutis/go/rutis/advanced"
 )
@@ -36,15 +37,18 @@ func main() {
 			os.Exit(exit.ExitCode())
 		}
 		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, errPinMismatch) {
+			fmt.Fprintln(os.Stderr, "The computer has a different identity. If you replaced it, use share forget with its saved address, then pair again.")
+		}
 		os.Exit(1)
 	}
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, terminalSessionRow, registrationRow)
+		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, tailscale.Plugin, tailnetSessionRow, terminalSessionRow, registrationRow)
 	}
 	if len(args) < 3 {
-		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|reset|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
+		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|pair-code|reset|forget TARGET|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
 	}
 	dir, err := filepath.Abs(filepath.Join(args[1], "sharing"))
 	if err != nil {
@@ -71,14 +75,13 @@ func run(ctx context.Context, args []string) error {
 		defer stop()
 		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
 		return sharing(ctx, dir, rest[0])
-	case "known":
-		k, err := readKnown(dir)
-		if err != nil {
-			return err
+	case "known", "discover":
+		return listDevices(ctx, dir, op == "discover", len(rest) == 1 && rest[0] == "--picker")
+	case "forget":
+		if len(rest) != 1 || rest[0] == "" {
+			return errors.New("use share forget TARGET with a remembered address or computer name")
 		}
-		return json.NewEncoder(os.Stdout).Encode(savedDevices(k))
-	case "discover":
-		return browse(ctx, dir)
+		return forget(dir, rest[0])
 	case "tunnel":
 		if len(rest) != 1 {
 			return errors.New("tunnel needs an address")
@@ -113,11 +116,25 @@ func run(ctx context.Context, args []string) error {
 			os.Setenv("DIMCODE_TERMINAL_PICK", "1")
 		}
 		return connect(ctx, dir, address, remember, fresh, append([]string{"--home", filepath.Dir(filepath.Dir(dir))}, args...), nil)
-	case "status", "enable", "disable", "rename", "reset":
+	case "pair-code":
+		if len(rest) != 0 {
+			return errors.New("use share pair-code")
+		}
+		code, err := issuePairingCode(dir)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(code)
+	case "status", "enable", "disable", "rename", "reset", "tailscale":
 		var s settings
 		var err error
 		if op == "status" {
 			s, err = readSettings(dir)
+		} else if op == "tailscale" {
+			if len(rest) != 2 || (rest[0] != "allow" && rest[0] != "backend") {
+				return errors.New("use share tailscale allow NODE|tag:TAG or share tailscale backend system|HOSTNAME")
+			}
+			s, err = mutate(dir, "tailscale-"+rest[0], rest[1])
 		} else {
 			name := ""
 			if op == "rename" {
