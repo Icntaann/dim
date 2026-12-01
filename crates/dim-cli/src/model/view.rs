@@ -68,6 +68,10 @@ pub struct ViewRow {
     /// Display-only message text or a bounded original thinking excerpt.
     pub display: Option<String>,
     pub text: String,
+    /// The revision of `text`: zero at creation, bumped by the projection
+    /// whenever a write is not a pure append, so a consumer feeding the
+    /// streaming renderers incrementally can tell a retraction from growth.
+    pub text_revision: u64,
     pub streaming: bool,
     /// A settled thought: how long it ran, in milliseconds.
     pub elapsed_ms: Option<u64>,

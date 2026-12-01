@@ -36,6 +36,12 @@ pub struct FenceLines {
     parse_state: ParseState,
     /// syntect highlight state after the last newline-terminated line fed.
     highlight_state: HighlightState,
+    /// The states as they stood before the youngest line fed: the point a
+    /// [`rewind`](Self::rewind) returns to. Width-independent, so a consumer
+    /// rebuilding its layout never needs the source of the lines whose rows
+    /// already committed; it re-feeds only what the watermark does not
+    /// cover, in exactly the state their predecessors left.
+    checkpoint: Option<(ParseState, HighlightState)>,
     /// Highlight spans of finished lines not yet taken, oldest first.
     /// Each entry carries the segments of one source line.
     highlighted: std::collections::VecDeque<HlLine>,
@@ -72,12 +78,14 @@ impl FenceLines {
             Some(syntax) => Self {
                 parse_state: ParseState::new(syntax),
                 highlight_state: HighlightState::new(&highlighter, ScopeStack::new()),
+                checkpoint: None,
                 highlighted: std::collections::VecDeque::new(),
                 plain: false,
             },
             None => Self {
                 parse_state: ParseState::new(syntect.syntax_set.find_syntax_plain_text()),
                 highlight_state: HighlightState::new(&highlighter, ScopeStack::new()),
+                checkpoint: None,
                 highlighted: std::collections::VecDeque::new(),
                 plain: true,
             },
@@ -132,6 +140,7 @@ impl FenceLines {
     /// [`take_line`](Self::take_line).
     pub fn feed_line(&mut self, syntect: &Syntect, line: &str) {
         debug_assert!(line.ends_with('\n'), "finished lines end with a newline");
+        self.checkpoint = Some((self.parse_state.clone(), self.highlight_state.clone()));
         if self.plain {
             self.highlighted.push_back(Self::unstyled(line));
             return;
@@ -184,6 +193,22 @@ impl FenceLines {
             }
         }
         Line::from(spans).style(code_bg)
+    }
+
+    /// Returns the states to where they stood before the youngest line fed
+    /// and drops that line's buffered output, so the line — and anything
+    /// after it — can be fed again from scratch. Nothing before the youngest
+    /// line changes, so the highlight of a line is always the one its
+    /// predecessors fixed, however the caller's layout width moves. Feeding
+    /// after a rewind refreshes the checkpoint; rewinding twice without a
+    /// feed in between is a no-op.
+    pub fn rewind(&mut self) {
+        let Some((parse_state, highlight_state)) = self.checkpoint.take() else {
+            return;
+        };
+        self.parse_state = parse_state;
+        self.highlight_state = highlight_state;
+        self.highlighted.pop_back();
     }
 
     /// The assembled `Line` of the oldest finished line fed, if any.

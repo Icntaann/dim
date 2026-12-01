@@ -155,7 +155,40 @@ as tall as it ran: a non-diagram fence still open at the end renders as closed,
 so it keeps the shape its committed lines already had, and the settled thought
 appends its duration below the body without ever printing the body again. A
 terminal resize re-lays retained history from source text at the new width,
-for thoughts the same as for every other block.
+thoughts the same as for every other block. Lines already written are never
+rewritten, so a resize never replays them from a copy held for the renderer:
+committed source lives in the retained history block, and a resize rebuilds
+the renderer state from width-independent state plus the lines not yet
+committed.
+
+A turn that ends before its thinking is written to the Timeline — an interrupt,
+a failure — settles the thought with the written text only. Progress ahead of
+it was live content, never written; its rows are retracted: rows already in
+scrollback stay (terminal history is append-only), and the tail never reaches
+scrollback, so no second copy of it is kept anywhere in anticipation. The
+footer prints exactly once.
+
+```text
+before interruption            after settlement
+
+scrollback                     scrollback
+ ▎ para one       committed     ▎ para one       committed (kept)
+live region                     ▎ para two       now committed
+ ▎ para two       unfinished    footer           exactly once
+ ▎ partial tail  live only
+```
+
+```text
+an open fence, mid-stream        scrollback     live region
+                                  ▎ line one    (committed, append-only)
+scrollback                        ▎ line two    (committed)
+ ▎ line one    committed          ▎ line three  (drained this frame)
+ ▎ line two    committed   ──▶
+live region                       live region
+ ▎ line three  draining            ▎ line four   (held back: youngest)
+ ▎ line four   youngest            ▎ partial…    (unfinished line)
+ ▎ partial…    unfinished
+```
 
 Known boundary: a reference link whose definition arrives after the reference
 itself renders as literal text in scrollback, and nothing retroactively links

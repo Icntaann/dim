@@ -223,6 +223,27 @@ impl Scanner {
         }
     }
 
+    /// A scanner whose position rewound to `position`: the lines before it
+    /// are folded away as if they were block-final, and scanning resumes
+    /// from there. `fence` is the marker run of the fence the position sits
+    /// inside, if any; without it the caller can only say the point is clear
+    /// of a fence, so the scanner starts the next block at the first
+    /// non-blank line. A position mid-line or inside a fence `fence` does
+    /// not name is an approximation the caller accepts when it rewinds into
+    /// text it cannot re-read.
+    pub(crate) fn rewound(position: usize, fence: Option<String>) -> Self {
+        Scanner {
+            state: ScanState {
+                fence,
+                fence_info: None,
+                last_start: position,
+                previous_blank: true,
+                context: Context::None,
+            },
+            position,
+        }
+    }
+
     /// Absolute position scanning resumes at: the end of the last complete
     /// line folded in.
     pub fn position(&self) -> usize {

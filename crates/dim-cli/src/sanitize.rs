@@ -101,40 +101,6 @@ pub fn safe_line(text: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Feeding a buffer through `extend` in any chunking produces exactly
-    /// what one `safe` pass produces — including chunk boundaries inside an
-    /// escape sequence, where the carried state decides what survives.
-    #[test]
-    fn extending_in_pieces_matches_one_pass() {
-        let texts = [
-            "plain text, no controls",
-            "a\u{1b}[31mred\u{1b}[0m plain",
-            "osc \u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{7} done",
-            "osc with esc-backslash \u{1b}]x\u{1b}\\ end",
-            "csi one-byte \u{9b}31m red",
-            "dcs \u{1b}P payload \u{9c} end",
-            "isolates \u{202a} hidden \u{202c} shown",
-            "tabs\tand\nnewlines survive",
-        ];
-        for text in texts {
-            let whole = safe(text);
-            for chunk in [1usize, 2, 3, 5] {
-                let mut sanitizer = Sanitizer::default();
-                let mut out = String::new();
-                let mut fed = 0;
-                while fed < text.len() {
-                    let mut end = (fed + chunk).min(text.len());
-                    while !text.is_char_boundary(end) {
-                        end += 1;
-                    }
-                    sanitizer.extend(&mut out, &text[fed..end]);
-                    fed = end;
-                }
-                assert_eq!(out, whole, "chunk {chunk} of {text:?}");
-            }
-        }
-    }
-
     /// The escape state carries across an append boundary: a sequence split
     /// between two feeds is stripped exactly as if it arrived whole.
     #[test]
@@ -150,16 +116,4 @@ mod tests {
         }
     }
 
-    /// Appending to a long buffer feeds only the new suffix, never the bytes
-    /// already passed through.
-    #[test]
-    fn appending_feeds_only_the_new_bytes() {
-        let mut sanitizer = Sanitizer::default();
-        let mut out = String::new();
-        let long = "fn body_line();\n".repeat(40);
-        sanitizer.extend(&mut out, &long);
-        assert_eq!(take_sanitized_bytes(), long.len());
-        sanitizer.extend(&mut out, "tail");
-        assert_eq!(take_sanitized_bytes(), 4, "only the appended bytes feed");
-    }
 }

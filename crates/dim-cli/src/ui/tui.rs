@@ -1280,6 +1280,11 @@ struct ThoughtStream {
     /// How much of the sanitized text the history block already carries:
     /// the assembly watermark input trimming never passes.
     assembled: usize,
+    /// The text revision of the row last fed through the sanitizer: a bump
+    /// means the projection rewrote the text in place — the settlement
+    /// retracting progress the written text never carried, for one — and the
+    /// input rebuilds from the new text instead of trusting its tail.
+    seen_revision: u64,
 }
 
 #[cfg(test)]
@@ -1329,8 +1334,16 @@ impl FenceMachine for ThoughtRows {
         self.inner.feed_line(line);
     }
 
-    fn feed_line_dropping_rows(&mut self, line: &str) {
-        self.inner.feed_line_dropping_rows(line);
+    fn rewind(&mut self) {
+        self.inner.rewind();
+    }
+
+    fn resized(&mut self, width: usize) {
+        self.width = width;
+        let content = width
+            .saturating_sub(crate::ui::text::gutter_width(width))
+            .max(1);
+        self.inner.resized(content);
     }
 
     fn drain_committed(&mut self) -> (Vec<String>, usize) {
@@ -8386,7 +8399,33 @@ impl App {
                 stream.sanitizer = crate::sanitize::Sanitizer::default();
                 stream.raw_fed = 0;
                 stream.assembled = 0;
+                stream.seen_revision = 0;
                 stream.seed = self.stream_seed;
+            }
+
+            if row.text_revision != stream.seen_revision {
+                // The projection rewrote the text in place: the escape
+                // state fed so far indexes text that no longer exists, so
+                // the whole new text passes a fresh sanitizer once — a
+                // retraction settles a thought only, never a streaming
+                // frame — and the input keeps the tail the new text covers.
+                let mut clean = String::new();
+                let mut sanitizer = crate::sanitize::Sanitizer::default();
+                sanitizer.extend(&mut clean, &row.text);
+                let base = stream.base.min(clean.len());
+                stream.input = clean.split_off(base);
+                stream.base = base;
+                stream.sanitizer = sanitizer;
+                stream.raw_fed = row.text.len();
+                stream.seen_revision = row.text_revision;
+            } else {
+                debug_assert!(
+                    row.text.len() >= stream.raw_fed,
+                    "row {} shrank without a revision bump: {} < {}",
+                    row.row_id,
+                    row.text.len(),
+                    stream.raw_fed,
+                );
             }
             if row.text.len() > stream.raw_fed {
                 stream
@@ -8399,6 +8438,9 @@ impl App {
                 id: row.row_id.as_str(),
                 text: stream.input.as_str(),
                 base: stream.base,
+                // The planner's revision tracks the input after the last
+                // restart: a seed bump passes zero, a rewrite the row's bump.
+                revision: stream.seen_revision,
             };
             let plan = if row.streaming {
                 stream
@@ -8427,7 +8469,10 @@ impl App {
             // The committed prefix out of the input: trimming never passes
             // the assembly watermark (its bytes still owe the history block
             // their text) nor the machine window's start.
-            let floor = trim_floor.min(stream.assembled);
+            let floor = trim_floor
+                .min(stream.assembled)
+                .min(input_len)
+                .min(row.text.len());
             if floor > stream.base {
                 stream.input.drain(..floor - stream.base);
                 stream.base = floor;
@@ -8577,6 +8622,7 @@ impl App {
                         id: &row.row_id,
                         text: &text[..shown.min(text.len())],
                         base: 0,
+                        revision: 0,
                     });
                     live_items.push(LiveItem::Text(row.row_id.clone()));
                 }
@@ -8627,7 +8673,8 @@ impl App {
                             id: &row.row_id,
                             text: &text[..shown],
                             base: 0,
-                        });
+                            revision: 0,
+                            });
                         live_items.push(LiveItem::Text(row.row_id.clone()));
                         held = true;
                         hold_index = hold_index.min(index + 1);
@@ -8637,7 +8684,8 @@ impl App {
                             id: &row.row_id,
                             text,
                             base: 0,
-                        });
+                            revision: 0,
+                            });
                         settled.push((index, row.row_id.clone()));
                     }
                 },
@@ -9882,6 +9930,7 @@ impl App {
                 let start = stream.assembled.saturating_sub(stream.base);
                 let stop = end.saturating_sub(stream.base);
                 let delta = stream.input.get(start..stop).unwrap_or("").to_owned();
+
                 #[cfg(test)]
                 THOUGHT_ASSEMBLY_BYTES.with(|cell| cell.set(cell.get() + delta.len()));
                 (index, delta, stream.assembled == 0)
@@ -17522,6 +17571,7 @@ mod tests {
                 provisional_id: None,
                 kind,
                 text: text.into(),
+                text_revision: 0,
                 display: None,
                 streaming: false,
                 elapsed_ms: None,
@@ -17914,6 +17964,7 @@ mod tests {
                         provisional_id: None,
                         kind: RowKind::AssistantMessage,
                         text: (*text).into(),
+                        text_revision: 0,
                         display: None,
                         streaming: false,
                         elapsed_ms: None,
@@ -18720,6 +18771,7 @@ mod tests {
                 provisional_id: None,
                 kind: RowKind::UserMessage,
                 text: "line work".into(),
+                text_revision: 0,
                 display: None,
                 streaming: false,
                 elapsed_ms: None,
@@ -18960,6 +19012,7 @@ mod tests {
                     provisional_id: None,
                     kind: RowKind::UserMessage,
                     text: format!("ask {n}"),
+                    text_revision: 0,
                     display: None,
                     streaming: false,
                     elapsed_ms: None,
@@ -19005,6 +19058,7 @@ mod tests {
             provisional_id: None,
             kind: RowKind::UserMessage,
             text: "find the leak".into(),
+            text_revision: 0,
             streaming: false,
             elapsed_ms: None,
             tone: None,
@@ -19038,6 +19092,7 @@ mod tests {
             provisional_id: None,
             kind: RowKind::Status,
             text: "stopped".into(),
+            text_revision: 0,
             streaming: false,
             elapsed_ms: None,
             tone: None,
@@ -22294,6 +22349,244 @@ mod tests {
             let second = transcript.find("fn second()").unwrap();
             assert!(first < second, "order broken: {transcript}");
         }
+    }
+
+    /// A thought row fed through the real projection: durable deltas plus a
+    /// progress tail, then the end of the model output.
+    fn project_thinking(
+        projection: &mut crate::projection::Projection,
+        deltas: &[&str],
+        tail: Option<&str>,
+        characters: &mut u64,
+    ) {
+        use serde_json::json;
+        let mut sequence = 1u64;
+        for delta in deltas {
+            projection.apply(
+                "main",
+                &serde_json::from_value(json!({
+                    "id": format!("thought-{sequence}"), "sequence": sequence, "create_at": 100,
+                    "type": "step", "name": "thinking",
+                    "data": {"turn_id": "t1", "request_id": "r1", "delta": delta},
+                }))
+                .unwrap(),
+            );
+            sequence += 1;
+            *characters += delta.chars().count() as u64;
+        }
+        if let Some(tail) = tail {
+            projection.progress(
+                &serde_json::from_value(json!({
+                    "sessionId": "s1", "branchId": "main", "requestId": "r1",
+                    "text": "", "textOffset": 0,
+                    "thinking": tail, "thinkingOffset": characters,
+                }))
+                .unwrap(),
+            );
+        }
+    }
+
+    /// `project_thinking`'s closing event: the model output ends, settling
+    /// the thought the way an interrupted turn does.
+    fn settle_thinking(projection: &mut crate::projection::Projection) {
+        use serde_json::json;
+        projection.apply(
+            "main",
+            &serde_json::from_value(json!({
+                "sequence": 9, "create_at": 1600, "type": "step", "name": "model-output-end",
+                "data": {"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                    "reason": "cancelled"},
+            }))
+            .unwrap(),
+        );
+    }
+
+    /// Progress ahead of the written deltas belongs to the live region only:
+    /// when the model output ends before the tail lands in the Timeline, the
+    /// settlement must not write the retracted tail into native history.
+    /// Driven through the real projection (`#2301`).
+    #[test]
+    fn settling_a_thought_drops_progress_the_written_text_never_carried() {
+        use crate::projection::Projection;
+
+        for tail in ["丙", "丙\n\n丁"] {
+            let mut drawn = Drawn::new((72, 20), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut projection = Projection::default();
+            let mut characters = 0u64;
+            project_thinking(&mut projection, &["甲\n\n乙\n\n"], None, &mut characters);
+            show(&mut drawn, projection.snapshot().rows);
+            project_thinking(&mut projection, &[], Some(tail), &mut characters);
+            show(&mut drawn, projection.snapshot().rows);
+            // Before the interruption: the first durable paragraph is in
+            // native history, and the progress tail shows in the live region.
+            let transcript = drawn.transcript();
+            assert!(transcript.contains('甲'), "{tail:?}: {transcript}");
+            assert!(transcript.contains('丙'), "{tail:?}: {transcript}");
+            assert!(transcript.contains('乙'), "{tail:?}: {transcript}");
+            settle_thinking(&mut projection);
+            show(&mut drawn, projection.snapshot().rows);
+            for _ in 0..2 {
+                drawn.draw();
+            }
+            let transcript = drawn.transcript();
+            for needle in ['甲', '乙'] {
+                assert_eq!(
+                    transcript.matches(needle).count(),
+                    1,
+                    "{tail:?}: {needle} must be written exactly once: {transcript}"
+                );
+            }
+            assert_eq!(
+                transcript.matches("Thought for").count(),
+                1,
+                "{tail:?}: one footer: {transcript}"
+            );
+            // The paragraph whose blank line arrived before the interruption
+            // commits while it streams, by the unchanged commit boundary:
+            // it stays in native history, exactly once. Nothing incomplete
+            // ever commits, and nothing retracted is written again.
+            if tail == "丙" {
+                assert!(
+                    !transcript.contains('丙'),
+                    "{tail:?}: retracted progress must not reach scrollback: {transcript}"
+                );
+            } else {
+                assert_eq!(
+                    transcript.matches('丙').count(),
+                    1,
+                    "{tail:?}: the committed copy survives the settlement: {transcript}"
+                );
+            }
+            assert!(
+                !transcript.contains('丁'),
+                "{tail:?}: retracted progress must not reach scrollback: {transcript}"
+            );
+        }
+    }
+
+    /// The rolling input of a thought keeps only the uncommitted tail: an
+    /// open fence with four committed body lines retains exactly what one
+    /// with thousands does, because a resize rebuilds the fence machine from
+    /// width-independent state plus the uncommitted lines, never by replaying
+    /// the committed source the history block already carries (`#2301`).
+    #[test]
+    fn an_open_fence_keeps_only_the_uncommitted_tail_in_the_rolling_input() {
+        fn retained(committed_lines: usize) -> usize {
+            let mut drawn = Drawn::new((60, 24), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let line = "fn committed_line_body() { step(); }\n";
+            let mut text = String::from("```rust\n");
+            let mut lines = 0usize;
+            while lines < committed_lines {
+                // Fifty finished lines per frame: the machine commits every
+                // line but the youngest without needing one frame per line.
+                for _ in 0..50.min(committed_lines - lines) {
+                    text.push_str(line);
+                    lines += 1;
+                }
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+            }
+            text.push_str("fn trailing_partial() { grow");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            for _ in 0..8 {
+                drawn.draw();
+            }
+            drawn
+                .app
+                .thoughts
+                .get("thought")
+                .expect("thought stream")
+                .input
+                .len()
+        }
+        let small = retained(4);
+        let large = retained(4000);
+        assert_eq!(
+            small, large,
+            "the retained input must not grow with the committed fence body: 4 lines={small} 4000 lines={large}",
+        );
+        assert!(
+            small > 0,
+            "the uncommitted tail must be retained: {small}"
+        );
+    }
+
+    /// The rolling input trusts the producer's signal: text that shrinks
+    /// without a revision bump is a contract violation the debug build
+    /// rejects instead of silently re-scanning. Release builds restart the
+    /// stream, accepting the duplication a broken producer already risks.
+    #[test]
+    #[should_panic(expected = "shrank without a revision bump")]
+    fn shrinking_text_without_a_revision_signal_is_a_contract_violation() {
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        show(&mut drawn, vec![thinking_row("first paragraph\n\nsecond", true)]);
+        show(&mut drawn, vec![thinking_row("first", true)]);
+    }
+
+    /// A fence open across a resize: after the rewrite every line of the
+    /// fence and the footer appear exactly once, in order (`#2301`).
+    #[test]
+    fn an_open_fence_resized_while_streaming_prints_every_line_once() {
+        let mut drawn = Drawn::new((70, 24), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut text = String::from("```rust\n");
+        for n in 0..20 {
+            text.push_str(&format!("fn fence_line_{n:02}() {{ step({n}); }}\n"));
+        }
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        for _ in 0..8 {
+            drawn.draw();
+        }
+        text.push_str("fn after_resize() { tail");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        for size in [(38u16, 24u16), (70, 24)] {
+            drawn.size = size;
+            drawn.emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+            drawn.screen = Screen::new(size, true);
+            drawn.app.reflow_requested = true;
+            let _ = drawn.app.take_reflow_request();
+            let rows = drawn.app.reflow_history(size.0 as usize);
+            let frame = drawn.app.frame(drawn.size);
+            let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+            let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+            bytes.extend(drawn.screen.render(&frame, drawn.size));
+            drawn.emu.feed(&bytes);
+            drawn.draw();
+        }
+        text = text.trim_end().to_owned();
+        text.push_str("\n```\n");
+        show(&mut drawn, vec![thinking_row(&text, true)]);
+        let mut settled = (*thinking_row(&text, false)).clone();
+        settled.elapsed_ms = Some(1500);
+        show(&mut drawn, vec![std::sync::Arc::new(settled)]);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        let mut previous = 0;
+        for n in 0..20 {
+            let needle = format!("fn fence_line_{n:02}()");
+            assert_eq!(
+                transcript.matches(&needle).count(),
+                1,
+                "{needle} must appear exactly once: {transcript}"
+            );
+            let at = transcript.find(&needle).unwrap();
+            assert!(at >= previous, "order broken at {needle}: {transcript}");
+            previous = at;
+        }
+        assert_eq!(
+            transcript.matches("fn after_resize()").count(),
+            1,
+            "the tail line must appear exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
     }
 
     #[test]
@@ -27910,6 +28203,7 @@ mod tests {
                     kind: RowKind::UserMessage,
                     display: None,
                     text: format!("ask {n}"),
+                    text_revision: 0,
                     streaming: false,
                     elapsed_ms: None,
                     tone: None,

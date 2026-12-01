@@ -24,7 +24,34 @@ live 尾部按已写出的程度渲染 Markdown：未写完的围栏开始记号
 未闭合的强调记号按字面字符显示，因为 Markdown 渲染器就是这样渲染它们的。流结束时剩余文本一次渲染，
 思考结束时的行数与运行中一致：结束时仍未闭合的非图表围栏按已闭合渲染，保持它已提交行已有的形态；
 已结束的思考把用时加在正文下方，正文不再重印。终端 resize 时，保留的历史按新宽度从源文本重排，
-思考与其他块类型相同。
+思考与其他块类型相同。已写入的行永不再改写，所以 resize 不从渲染器持有的副本重放它们：已提交源文本
+只存在保留的历史块里，resize 用与宽度无关的状态加上尚未提交的行重建渲染器状态。
+
+一个回合在它的思考写入 Timeline 之前结束——中断、失败——思考按已写入的文本定稿。领先于它的 progress
+只是 live 内容，从未写入；它的行被收回：已经在 scrollback 里的行保留（终端历史只增不改），收回的尾部
+不再写入 scrollback，任何地方都不为它保留第二份拷贝。footer 恰好打印一次。ASCII 图与英文版同图。
+
+```text
+before interruption            after settlement
+
+scrollback                     scrollback
+ ▎ para one       committed     ▎ para one       committed (kept)
+live region                     ▎ para two       now committed
+ ▎ para two       unfinished    footer           exactly once
+ ▎ partial tail  live only
+```
+
+```text
+an open fence, mid-stream        scrollback     live region
+                                  ▎ line one    (committed, append-only)
+scrollback                        ▎ line two    (committed)
+ ▎ line one    committed          ▎ line three  (drained this frame)
+ ▎ line two    committed   ──▶
+live region                       live region
+ ▎ line three  draining            ▎ line four   (held back: youngest)
+ ▎ line four   youngest            ▎ partial…    (unfinished line)
+ ▎ partial…    unfinished
+```
 
 已知边界：引用定义晚于引用本身到达的引用链接，在 scrollback 里按字面文本渲染，不回补链接
 ——整块重新渲染（resize、历史重建、fullscreen）时链接正常出现。两种渲染的行数和可见文本逐字相同，

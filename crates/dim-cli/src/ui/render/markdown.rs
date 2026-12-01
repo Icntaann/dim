@@ -359,10 +359,17 @@ pub trait FenceMachine {
     /// Feed one finished (newline-terminated) line of the fence window.
     /// The first line fed is the opener.
     fn feed_line(&mut self, line: &str);
-    /// Feed a line whose rows are already in scrollback: the highlighter
-    /// state advances, the rows drop. Resize replays use this for the lines
-    /// before the committed watermark.
-    fn feed_line_dropping_rows(&mut self, line: &str);
+    /// Returns the machine to where it stood before the youngest body line
+    /// fed: the width-independent highlight state rewinds, the line's rows
+    /// drop, and the line can be fed again. Everything older stays — the
+    /// machine never re-reads the source of lines whose rows already
+    /// committed, and a width change or a retracted tail re-feeds only the
+    /// lines the committed watermark does not cover.
+    fn rewind(&mut self);
+    /// Lays future rows out at `width` instead: the source state is
+    /// width-independent, so after a rewind the same lines feed again and
+    /// wrap for the new width without re-reading committed source.
+    fn resized(&mut self, width: usize);
     /// Rows stable enough for scrollback, in order, each exactly once, and
     /// how many of the fed lines they cover. Rows release whole lines at a
     /// time so the caller can advance the committed-source watermark in
@@ -419,6 +426,10 @@ pub struct OpenFenceRows {
     /// Destinations of the rows' OSC 8 links, deduplicated in encounter
     /// order the way `render`'s per-call table is.
     urls: Vec<String>,
+    /// How many link destinations the lines before the youngest fed one
+    /// registered: rewinding truncates `urls` back here, so a line fed again
+    /// does not register its links twice.
+    urls_before_youngest: usize,
     /// Rows assembled but not yet committed or drained, in order.
     pending: std::collections::VecDeque<String>,
     /// How many rows of `pending` each fed line produced, oldest first. The
@@ -460,6 +471,7 @@ impl OpenFenceRows {
                 Some(renderer.style.code_untagged),
             ]),
             urls: Vec::new(),
+            urls_before_youngest: 0,
             pending: std::collections::VecDeque::new(),
             line_rows: std::collections::VecDeque::new(),
             opened: false,
@@ -552,6 +564,7 @@ impl OpenFenceRows {
         let without_newline = line.strip_suffix('\n').unwrap_or(line);
         let expanded = crate::ui::text::expand_tabs(without_newline);
         let stripped = self.deindent(&expanded);
+        self.urls_before_youngest = self.urls.len();
         self.lines
             .feed_line(&self.syntect, &format!("{stripped}\n"));
         loop {
@@ -566,17 +579,6 @@ impl OpenFenceRows {
             self.line_rows.push_back(rows.len());
             self.pending.extend(rows);
         }
-    }
-
-    /// Feeds a line without keeping its rows: rebuilds replay the lines
-    /// whose rows are already in scrollback so the highlighter state matches,
-    /// and their rows must not emit a second time.
-    fn feed_body_line_dropping(&mut self, line: &str) {
-        let before = self.pending.len();
-        self.feed_body_line(line);
-        let produced = self.pending.len() - before;
-        self.pending.drain(..produced);
-        self.line_rows.pop_back();
     }
 
     /// Feeds one finished line of the window. The opener produces no rows.
@@ -594,13 +596,21 @@ impl FenceMachine for OpenFenceRows {
         self.feed_window_line(line);
     }
 
-    fn feed_line_dropping_rows(&mut self, line: &str) {
-        if !self.opened {
-            // The opener produces no rows either way.
-            self.opened = true;
-            return;
+    /// Rewinds the highlight state, the link table and the rows of the
+    /// youngest body line fed, so it and anything after it can be fed again.
+    /// Lines whose rows already committed are never re-read: the rewind
+    /// stops at the youngest fed line, which the drain always holds back.
+    fn rewind(&mut self) {
+        self.lines.rewind();
+        self.urls.truncate(self.urls_before_youngest);
+        if let Some(count) = self.line_rows.pop_back() {
+            let drop = count.min(self.pending.len());
+            self.pending.truncate(self.pending.len() - drop);
         }
-        self.feed_body_line_dropping(line);
+    }
+
+    fn resized(&mut self, width: usize) {
+        self.width = width.max(1);
     }
 
     /// The rows of every finished line but the youngest. Rows release

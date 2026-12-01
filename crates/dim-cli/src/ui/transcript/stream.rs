@@ -31,6 +31,13 @@ pub struct TextBlock<'a> {
     pub id: &'a str,
     pub text: &'a str,
     pub base: usize,
+    /// The revision of the row's text the producer reports: zero while the
+    /// text only ever grows by appending, bumped when a write was not a pure
+    /// append. A change the planner already consumed is unreadable to it, so
+    /// a bump retracts the rows not yet written and rebuilds the stream's
+    /// live state on the new text instead of building on rows other text
+    /// wrote.
+    pub revision: u64,
 }
 
 /// One block's input inside the planner: the text and the absolute position
@@ -40,6 +47,7 @@ pub struct TextBlock<'a> {
 struct Input<'a> {
     text: &'a str,
     base: usize,
+    revision: u64,
 }
 
 impl<'a> Input<'a> {
@@ -196,6 +204,10 @@ struct ActiveStream {
     /// released lines drop out of `line_ends`, so the watermark alone cannot
     /// say how much of the window the machine already holds.
     fed_through: usize,
+    /// End offset of the opener line: where the first body line starts.
+    /// A rewind re-feeds from here at the earliest, so the opener never
+    /// passes through the machine twice.
+    fence_body_start: usize,
     /// The marker run of the fence open at the end of the text.
     open_fence: Option<String>,
     /// The fence open at the end of the text is a diagram (mermaid).
@@ -218,6 +230,10 @@ struct ActiveStream {
     /// the watermark — folded from every completed line exactly once. All
     /// positions in it are absolute in the stream's own text.
     scanner: Scanner,
+    /// The text revision this stream's state was built on: a different
+    /// revision in the input means the producer rewrote the text in place,
+    /// and the watermarks retract before any further planning.
+    revision: u64,
     /// Whether this stream's batches carry their committed source.
     batch_sources: bool,
 }
@@ -241,9 +257,12 @@ impl ActiveStream {
         self.consumed = end;
     }
 
-    /// Marks the blocks up to `end` committed into scrollback.
+    /// Marks the blocks up to `end` committed into scrollback. The
+    /// scrollback coverage watermark moves with it: rows of everything up to
+    /// `end` are written, so the input may trim up to here.
     fn commit_to(&mut self, end: usize) {
         self.committed_len = end;
+        self.stable_len = end;
     }
 
     /// The input still is the same stream's text. A full input validates the
@@ -286,9 +305,9 @@ pub struct Pending<'a> {
     /// How much of the stream's text the rows in scrollback cover.
     pub stable_len: usize,
     /// The absolute position the caller may trim the input to: the committed
-    /// watermark, except while a fence machine is alive its window start —
-    /// a resize rebuilds the machine from the window's lines. Everything
-    /// before this position is in scrollback rows or in the machine.
+    /// watermark. Everything before it is in scrollback rows or in the
+    /// machine, which a resize rebuilds from width-independent state instead
+    /// of the window's source.
     pub trim_floor: usize,
 }
 
@@ -415,6 +434,7 @@ impl StreamPlanner {
                 Input {
                     text: b.text,
                     base: b.base,
+                    revision: b.revision,
                 }
             }
             let twin = settled
@@ -448,6 +468,7 @@ impl StreamPlanner {
             let input = Input {
                 text: block.text,
                 base: block.base,
+                revision: block.revision,
             };
             let existing = self.take_active(block.id);
             let mut stream = match existing {
@@ -470,6 +491,7 @@ impl StreamPlanner {
                             self.parked.clear();
                             ActiveStream {
                                 id: block.id.to_owned(),
+                                revision: block.revision,
                                 batch_sources: self.batch_sources,
                                 ..ActiveStream::default()
                             }
@@ -484,6 +506,19 @@ impl StreamPlanner {
                 false,
                 render,
                 self.fence.as_deref(),
+            );
+            debug_assert!(
+                stream.committed_len <= stream.consumed
+                    && stream.consumed <= input.end()
+                    && input.base <= stream.scanner.position()
+                    && stream.scanner.position() <= input.end(),
+                "stream {}: base={} committed={} consumed={} scan={} end={}",
+                stream.id,
+                input.base,
+                stream.committed_len,
+                stream.consumed,
+                stream.scanner.position(),
+                input.end(),
             );
             if !batch.lines.is_empty() {
                 plan.active.push(batch);
@@ -522,11 +557,7 @@ impl StreamPlanner {
             } else {
                 stream.stable_len
             },
-            trim_floor: stream.committed_len.min(stream.stable_len).min(if machine {
-                stream.window_start
-            } else {
-                usize::MAX
-            }),
+            trim_floor: stream.committed_len.min(stream.stable_len),
         })
     }
 
@@ -557,6 +588,7 @@ impl StreamPlanner {
             let input = Input {
                 text: block.text,
                 base: block.base,
+                revision: block.revision,
             };
             let candidate = self
                 .active
@@ -594,6 +626,72 @@ pub fn close_open_fence(text: &str) -> String {
     format!("{text}{newline}{run}")
 }
 
+/// The producer rewrote the stream's text in place (its revision bumped):
+/// everything the watermarks held past the text's new end retracts, and the
+/// live state rebuilds on the new text. Rows already written to scrollback
+/// stay — terminal history is append-only — and nothing they came from is
+/// fed or emitted a second time: the committed watermark never moves back
+/// over a line whose rows went out, the machine rewinds only the youngest
+/// body line it holds, and scanning resumes at the retracted watermark, so
+/// the frame emits nothing and the next growth feeds exactly the tail the
+/// watermark does not cover. Positions inside a fence the machine serves
+/// stay exact — its watermark always ends a finished line; a retraction into
+/// the middle of a line is an approximation the scanner rewinds to the line
+/// boundary behind it, and blocks the rewrite cut through re-scan from
+/// there.
+fn roll_back(stream: &mut ActiveStream, input: Input) {
+    let end = input.end();
+    let machine = stream.fence.is_some()
+        && stream.window_start < end
+        && end >= stream.committed_len;
+    if machine {
+        // The machine rewinds to before its youngest body line: the state
+        // that line's predecessors fixed, without re-reading the committed
+        // source. The uncommitted lines feed again through the ordinary
+        // scan — never before the opener — so `line_ends` and the watermarks
+        // rebuild exactly, and rows the drain already released are not
+        // emitted again.
+        stream.fence.as_mut().expect("fence machine").rewind();
+        let scan_pos = stream.committed_len.max(stream.fence_body_start).min(end);
+        stream.consumed = scan_pos;
+        stream.fed_through = scan_pos;
+        stream.line_ends.clear();
+        stream.scanner = Scanner::rewound(scan_pos, Some(stream.marker.clone()));
+    } else {
+        if stream.fence.is_some() {
+            // The retraction reached into rows the machine already released
+            // (or removed the window whole): its checkpoint cannot serve
+            // past them, so the machine goes. Rows already written stay in
+            // scrollback by the append-only contract, and the window's
+            // remainder renders through the fence-less tail, an
+            // approximation this contradictory input accepts.
+            stream.fence = None;
+        }
+        // Rows already in scrollback stay: the watermarks never move before
+        // them. Only the uncommitted tail rewinds — the scanner resumes at
+        // the last line boundary `end` covers, so a mid-line retraction loses
+        // no fragment before it.
+        let scan_pos = input
+            .slice(input.base.min(end), end)
+            .rfind('\n')
+            .map_or(input.base.min(end), |at| input.base.min(end) + at + 1);
+        stream.consumed = scan_pos;
+        stream.fed_through = stream.fed_through.min(end);
+        stream.line_ends.clear();
+        stream.scanner = Scanner::rewound(scan_pos, None);
+    }
+    // Every watermark clamps to the retracted end: the rows past it that
+    // already reached scrollback stay physically, but the stream carries no
+    // state over them — the settlement's assembly truncates the history
+    // block to the new text, and the planner never re-emits what the
+    // retraction left behind.
+    stream.committed_len = stream.committed_len.min(end);
+    stream.open_rows = 0;
+    stream.stable_len = stream.stable_len.min(end);
+    stream.tail_cache = None;
+    stream.revision = input.revision;
+}
+
 fn plan_blocks(
     stream: &mut ActiveStream,
     input: Input,
@@ -602,6 +700,9 @@ fn plan_blocks(
     render: &RenderFn<'_>,
     factory: Option<&FenceFactory>,
 ) -> Batch {
+    if input.revision != stream.revision {
+        roll_back(stream, input);
+    }
     // The scan folds the input's newly completed lines into the stream's
     // scanner and reports the settlement of the whole text; folding the same
     // lines once is byte-for-byte the scan of the whole buffer. A finalizing
@@ -738,7 +839,18 @@ fn commit_block(
         stream.committed_len
     };
     let source_owned;
-    let mut source = input.slice(start.min(input.end()), end.min(input.end()));
+    // The machine serves its rows itself: the window-spanning slice exists
+    // only for the source a batch carries, and for the window's own render
+    // in the fence-less path. A machine batch is the whole window once —
+    // when the closer arrives — and a trimmed input no longer holds the
+    // window's committed prefix, whose single copy the history block owns,
+    // so that batch's source stays empty and resize re-highlights from the
+    // history block's source instead.
+    let mut source = if machine && finalize {
+        ""
+    } else {
+        input.slice(start.min(input.end()).max(input.base), end.min(input.end()))
+    };
     if finalize {
         source_owned = close_open_fence(source);
         source = &source_owned;
@@ -821,6 +933,7 @@ fn feed_open_fence(
             machine.feed_line(input.slice(stream.committed_len, opener_end + 1));
             stream.advance(input, opener_end + 1);
             stream.fed_through = opener_end + 1;
+            stream.fence_body_start = opener_end + 1;
             stream.fence = Some(machine);
             stream.fence_width = width;
             stream.window_start = stream.committed_len;
@@ -832,11 +945,8 @@ fn feed_open_fence(
                 .collect::<String>();
         }
     }
-    if let Some(factory) = factory
-        && stream.fence.is_some()
-        && stream.fence_width != width
-    {
-        rebuild_machine(stream, input, width, factory);
+    if stream.fence.is_some() && stream.fence_width != width {
+        rebuild_machine(stream, width);
     }
     if stream.fence.is_none() {
         return legacy_open_fence(stream, input, width, render);
@@ -886,6 +996,8 @@ fn feed_open_fence(
     stream.advance(input, stable);
     let partial = input.tail_from(stable).to_owned();
     let machine = stream.fence.as_mut().expect("fence machine");
+    // The drain releases every finished line but the youngest: the rows it
+    // emits commit then.
     let (rows, lines) = machine.drain_committed();
     let tail_rows = machine.tail(&partial);
     stream.window = partial.clone();
@@ -964,49 +1076,21 @@ fn finish_fence(stream: &mut ActiveStream, input: Input, end: usize) -> Batch {
     }
 }
 
-/// A resize replays the window's finished lines into a fresh machine at
-/// the new width. Lines whose rows already committed are fed without their
-/// rows (the highlighter state needs them, scrollback already has them), so
-/// the machine's pending rows cover exactly the lines after the watermark —
-/// the same split the drain before the resize produced.
-fn rebuild_machine(stream: &mut ActiveStream, input: Input, width: usize, factory: &FenceFactory) {
-    // The window's lines come out of the input, which the caller keeps down
-    // to the window start exactly for this rebuild.
-    if stream.consumed <= stream.window_start || input.base > stream.window_start {
-        stream.fence = None;
-        return;
-    }
-    let fed = input.slice(stream.window_start, stream.consumed);
-    let Some(at) = fed.find('\n') else {
-        stream.fence = None;
-        return;
-    };
-    let Some(mut machine) = factory(&fed[..at], width) else {
-        stream.fence = None;
-        return;
-    };
-    let committed = stream.committed_len;
+/// A resize rewinds the machine's youngest body line and re-wraps it in
+/// place: the width-independent highlight state carries over, the lines the
+/// committed watermark does not cover feed again through the ordinary scan,
+/// and the rows of the lines already in scrollback are never re-read or
+/// re-emitted — a resize replays them from the history blocks instead.
+fn rebuild_machine(stream: &mut ActiveStream, width: usize) {
+    stream.fence.as_mut().expect("fence machine").rewind();
+    stream.fence.as_mut().expect("fence machine").resized(width);
+    let scan_pos = stream
+        .committed_len
+        .max(stream.fence_body_start)
+        .min(stream.consumed);
+    stream.consumed = scan_pos;
+    stream.fed_through = scan_pos;
     stream.line_ends.clear();
-    let mut rest = fed;
-    let mut at_line = stream.window_start;
-    while let Some(at) = rest.find('\n') {
-        let (line, tail) = rest.split_at(at + 1);
-        let line_start = at_line;
-        at_line += line.len();
-        if at_line <= committed {
-            machine.feed_line_dropping_rows(line);
-        } else {
-            machine.feed_line(line);
-            // The opener yields no rows, so it is no entry in the drain
-            // count `line_ends` tracks the machine's releases against.
-            if line_start != stream.window_start {
-                stream.line_ends.push_back(at_line);
-            }
-        }
-        rest = tail;
-    }
-    stream.fed_through = at_line;
-    stream.fence = Some(machine);
     stream.fence_width = width;
     stream.tail_cache = None;
 }
@@ -1064,7 +1148,12 @@ mod tests {
     const W: usize = 40;
 
     fn block<'a>(id: &'a str, text: &'a str) -> TextBlock<'a> {
-        TextBlock { id, text, base: 0 }
+        TextBlock {
+            id,
+            text,
+            base: 0,
+            revision: 0,
+        }
     }
 
     /// A block whose text is the input's tail starting at absolute `base`:
@@ -1426,7 +1515,8 @@ mod tests {
                     id: "s",
                     text: &buffer,
                     base,
-                }],
+                revision: 0,
+                    }],
                 &[],
                 width,
                 &render_marked,
@@ -1555,6 +1645,7 @@ mod tests {
                 id: "s",
                 text: &buffer,
                 base,
+            revision: 0,
             }],
             &[],
             60,
@@ -1577,6 +1668,7 @@ mod tests {
                 id: "s",
                 text: &buffer,
                 base,
+            revision: 0,
             }],
             &[],
             30,
@@ -1602,6 +1694,7 @@ mod tests {
                 id: "s",
                 text: &buffer,
                 base,
+            revision: 0,
             }],
             &[],
             30,
