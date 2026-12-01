@@ -115,6 +115,29 @@ pub struct RunSettings {
     /// A test hook: the judge phase's budget in milliseconds, in place of the
     /// runner's own phase budget. The product and the evaluations set it off.
     pub judge_budget_ms: Option<u64>,
+    /// Where one scenario run reports the reads of its view the judge's
+    /// instructions leave uncertain, and which view file the report rows
+    /// name: the rows go in before the run's first judge call, so a parallel
+    /// evaluation's runs append to the shared report file. A server that is
+    /// not one scenario run's own — the product path, a re-judge's or a
+    /// pool's resolution server, a prompt evaluation's — leaves it empty,
+    /// and no report rows go out.
+    pub judge_report: Option<JudgeReport>,
+    /// A test hook: the write of the report rows fails, to check that a run
+    /// whose report write fails never asks the judge. The product and the
+    /// evaluations set it off.
+    pub fail_report_write: bool,
+}
+
+/// The files one scenario run's ambiguity report touches: the shared report
+/// file the run's rows append to, and the view file the rows name — the one
+/// the run's parent saves after the child returns, at the path the rows
+/// already carry.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgeReport {
+    pub report: PathBuf,
+    pub view: PathBuf,
 }
 
 impl Default for RunSettings {
@@ -132,6 +155,8 @@ impl Default for RunSettings {
             cleanup_budget_ms: None,
             stall_export: None,
             judge_budget_ms: None,
+            judge_report: None,
+            fail_report_write: false,
         }
     }
 }

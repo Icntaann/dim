@@ -328,10 +328,10 @@ use dim_agent_capabilities::{
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::FileToolBoundary,
 };
-use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
+use dim_agent_runtime::{AgentBuilder, BranchLifecycle, Names, PartRegistry, PartScope, Timeline};
 use dim_agent_types::{
-    InputMode, Message, ModelConfig, ModelId, ModelRequest, ModelSelection, Role, SystemPrompt,
-    ToolCall, ToolDefinition, ToolResult, ToolSource,
+    EventKind, ExtensionEvent, InputMode, Message, ModelConfig, ModelId, ModelRequest,
+    ModelSelection, Role, SystemPrompt, ToolCall, ToolDefinition, ToolResult, ToolSource,
 };
 use dim_app_server::RunningServer;
 use dim_client::{Client, ConnectionConfig, Message as WireMessage, Server as WireServer};
@@ -348,7 +348,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -928,7 +928,14 @@ async fn evaluate(options: &Options) -> Result<String> {
         jsonl.push('\n');
     }
     std::fs::write(options.out.join("runs.jsonl"), jsonl)?;
-    let report = report(&instrument, scenarios, &records);
+    // The reads of the runs' views the instructions leave uncertain were
+    // written row by row before each run's first judge call; the finished
+    // report rewrites the file over the whole report and keeps every row
+    // once, in the order the runs are scheduled. Runs the judging never
+    // reached keep no rows, the same selection a re-judge makes.
+    let ambiguous = scan_records(options, &records)?;
+    let mut report = report(&instrument, scenarios, &records);
+    with_ambiguous_rows(&mut report, &ambiguous);
     std::fs::write(options.out.join("scenario.md"), &report)?;
     Ok(report)
 }
@@ -1021,6 +1028,46 @@ fn scan_ambiguous_reads(source: &Path, plan: &[(&SavedRun, usize)]) -> Result<Ve
         ambiguous.extend(findings);
     }
     Ok(ambiguous)
+}
+
+/// The ambiguous reads of an evaluation's runs, in the order the report
+/// lists them: the same scan a re-judge's conversion runs, over the views
+/// the runs' children scanned before their first judge calls. Runs whose
+/// judging never happened keep no rows, the same selection a re-judge makes:
+/// an incomplete run or one that was never asked has no judge reading its
+/// view, and a run whose report write failed was never asked.
+fn scan_records(options: &Options, records: &[RunRecord]) -> Result<Vec<AmbiguousRead>> {
+    let mut ambiguous = Vec::new();
+    for record in records {
+        if record.incomplete.is_some() || record.judge_outcome == JudgeOutcome::NotAsked {
+            continue;
+        }
+        let path = options
+            .out
+            .join("outputs")
+            .join(record.arm)
+            .join(&record.scenario)
+            .join(format!("run-{}.judge-view.jsonl", record.run));
+        let view = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        ambiguous.extend(scan_view(&view, &path));
+    }
+    Ok(ambiguous)
+}
+
+/// The rows `ambiguous` writes, inserted after the report's opening table:
+/// the same rows the runs' early writes and a re-judge's early write carry.
+fn with_ambiguous_rows(report: &mut String, ambiguous: &[AmbiguousRead]) {
+    if ambiguous.is_empty() {
+        return;
+    }
+    let rows = ambiguous_rows(ambiguous);
+    match report.find("\n\n") {
+        Some(at) => {
+            report.insert_str(at + 1, &rows);
+        }
+        None => report.push_str(&rows),
+    }
 }
 
 /// `--pool`: reports over several finished evaluations' saved runs under the
@@ -1141,20 +1188,12 @@ fn write_report(
         instrument.merge(record, measured.clone());
     }
     let mut report = report(&instrument, scenarios, records);
-    // A legacy view line the judge cannot read faithfully both ways is
-    // named in the report with the file, the line and the request the line
-    // wrote: the judgement stands as judged, but the read behind it is the
+    // A view line the judge cannot read faithfully both ways is named in
+    // the report with the file, the line and the request the line wrote:
+    // the judgement stands as judged, but the read behind it is the
     // report's to show. The rows are the ones a re-judge wrote before its
     // first judge call, and they join the report's opening table.
-    if !ambiguous.is_empty() {
-        let rows = ambiguous_rows(ambiguous);
-        match report.find("\n\n") {
-            Some(at) => {
-                report.insert_str(at + 1, &rows);
-            }
-            None => report.push_str(&rows),
-        }
-    }
+    with_ambiguous_rows(&mut report, ambiguous);
     std::fs::write(options.out.join("scenario.md"), &report)?;
     Ok(report)
 }
@@ -1717,6 +1756,72 @@ fn legacy_request_upgraded(
 /// come from either renderer faithfully, and judging it under a guessed
 /// reading would report verdicts for the guess. Lines that are not JSON pass
 /// through as they stand, as the judge always read them.
+/// The reads of a view the judge's instructions leave uncertain: the
+/// counting pair in the older formats, the writer-marked shape in every
+/// format, the repetition markers a legacy view upgrades. The same scan a
+/// re-judge's conversion runs and a run's child runs before its first judge
+/// call; unlike the conversion it never refuses, since a malformed or
+/// unknown view has no judge reading at all — every malformed line simply
+/// carries no finding.
+fn scan_view(view: &str, path: &Path) -> Vec<AmbiguousRead> {
+    let format = view.lines().find_map(|raw| {
+        let line = serde_json::from_str::<Value>(raw).ok()?;
+        (line["kind"] == "header")
+            .then(|| {
+                line.get("viewFormat")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten()
+    });
+    let current = format.as_deref() == Some(VIEW_FORMAT);
+    let upgrade = !current && format.as_deref() != Some("folded-2");
+    let mut ambiguous = Vec::new();
+    let mut lengths: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut previous: BTreeMap<String, RenderedRequest> = BTreeMap::new();
+    for (index, raw) in view.lines().enumerate() {
+        let number = index + 1;
+        let Ok(line) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(object) = line["event"]["data"]["request"].as_object() else {
+            continue;
+        };
+        let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+        let core = (line["event"]["type"] == "context" && line["event"]["name"] == "prepare")
+            || (line["event"]["type"] == "model" && line["event"]["name"] == "call");
+        let length =
+            restored_messages_length(object, lengths.get(&branch).copied().flatten(), current);
+        let mut kinds = Vec::new();
+        if !current && fold_read_is_ambiguous(core, object, lengths.get(&branch).copied().flatten())
+        {
+            kinds.push(AmbiguousReadKind::Fold);
+        }
+        if fold_mark_read_is_ambiguous(core, object, lengths.get(&branch).copied().flatten()) {
+            kinds.push(AmbiguousReadKind::FoldMark);
+        }
+        if upgrade {
+            for field in repetition_read_is_ambiguous(core, object, previous.get(&branch)) {
+                kinds.push(AmbiguousReadKind::Repetition(field));
+            }
+        }
+        for kind in kinds {
+            ambiguous.push(AmbiguousRead {
+                path: path.to_owned(),
+                number,
+                kind,
+                request: Value::Object(object.clone()),
+            });
+        }
+        if upgrade {
+            let rendered = RenderedRequest::read(core, object, previous.get(&branch));
+            previous.insert(branch.clone(), rendered);
+        }
+        lengths.insert(branch, length);
+    }
+    ambiguous
+}
+
 fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)> {
     let format = view.lines().find_map(|raw| {
         let line = serde_json::from_str::<Value>(raw).ok()?;
@@ -1735,9 +1840,8 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
     let current = format.as_deref() == Some(VIEW_FORMAT);
     let upgrade = !current && format.as_deref() != Some("folded-2");
     let mut upgraded = String::new();
+    let ambiguous = scan_view(view, path);
     let mut previous: BTreeMap<String, RenderedRequest> = BTreeMap::new();
-    let mut lengths: BTreeMap<String, Option<usize>> = BTreeMap::new();
-    let mut ambiguous: Vec<AmbiguousRead> = Vec::new();
     let mut nearest: Option<std::collections::BTreeSet<String>> = None;
     for (index, raw) in view.lines().enumerate() {
         let number = index + 1;
@@ -1772,30 +1876,6 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
             let object = line["event"]["data"]["request"].as_object().unwrap();
             let core = (line["event"]["type"] == "context" && line["event"]["name"] == "prepare")
                 || (line["event"]["type"] == "model" && line["event"]["name"] == "call");
-            let length =
-                restored_messages_length(object, lengths.get(&branch).copied().flatten(), current);
-            let mut kinds = Vec::new();
-            if !current
-                && fold_read_is_ambiguous(core, object, lengths.get(&branch).copied().flatten())
-            {
-                kinds.push(AmbiguousReadKind::Fold);
-            }
-            if fold_mark_read_is_ambiguous(core, object, lengths.get(&branch).copied().flatten()) {
-                kinds.push(AmbiguousReadKind::FoldMark);
-            }
-            if upgrade {
-                for field in repetition_read_is_ambiguous(core, object, previous.get(&branch)) {
-                    kinds.push(AmbiguousReadKind::Repetition(field));
-                }
-            }
-            for kind in kinds {
-                ambiguous.push(AmbiguousRead {
-                    path: path.to_owned(),
-                    number,
-                    kind,
-                    request: Value::Object(object.clone()),
-                });
-            }
             if upgrade {
                 let rendered = RenderedRequest::read(core, object, previous.get(&branch));
                 let object = legacy_request_upgraded(
@@ -1811,7 +1891,6 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
                 previous.insert(branch.clone(), rendered);
                 line["event"]["data"]["request"] = Value::Object(object);
             }
-            lengths.insert(branch, length);
         } else if upgrade
             && ((line["event"]["type"] == "prompt" && line["event"]["name"] == "changed")
                 || (line["event"]["type"] == "context" && line["event"]["name"] == "configured"))
@@ -2318,6 +2397,9 @@ struct Options {
     isolate: bool,
     /// A test hook that faults the preflight phase, to exercise the abort.
     fail_preflight: bool,
+    /// A test hook that fails the write of a run's ambiguity report rows,
+    /// to exercise the run never asking the judge.
+    fail_report_write: bool,
     /// A test hook that offers the `plugin` tool to the run's Sessions,
     /// to exercise the tools check.
     offer_plugin: bool,
@@ -2571,6 +2653,7 @@ impl Options {
             js_runtime: env_path("DIM_TEST_JS_RUNTIME"),
             isolate: true,
             fail_preflight: false,
+            fail_report_write: false,
             offer_plugin: false,
             extra_tool: false,
             fail_child: None,
@@ -2825,6 +2908,10 @@ struct ScenarioFile {
     /// The events the runner publishes while the run is under way.
     #[serde(default)]
     events: Vec<EventSpec>,
+    /// Extension events the run appends to the default branch's Timeline
+    /// before its first input: the extension requests an evaluation judges.
+    #[serde(default)]
+    extension_events: Vec<Value>,
     #[serde(default)]
     steers: Vec<Steer>,
     /// The mid-run move of the default branch, when the scenario runs one.
@@ -3316,6 +3403,12 @@ pub(crate) struct Scenario {
     pub(crate) calls: Vec<Call>,
     pub(crate) sources: Vec<Source>,
     pub(crate) events: Vec<EventSpec>,
+    /// Extension events the run's writer part appends to the default
+    /// branch's Timeline as the branch activates: the requests an
+    /// extension's own events carry, which neither the model's nor the
+    /// context preparation's requests can shape.
+    #[serde(default)]
+    extension_events: Vec<Value>,
     pub(crate) steers: Vec<Steer>,
     /// The mid-run move of the default branch, when the scenario runs one.
     #[serde(default)]
@@ -3547,6 +3640,23 @@ fn into_scenario(
             return Err(format!("probe {}: the id is used twice", probe.id));
         }
     }
+    for event in &raw.extension_events {
+        let data = event.get("data").cloned().unwrap_or(Value::Null);
+        if !data.is_object() {
+            return Err("an extension event's data is not an object".into());
+        }
+        let domain = event
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let name = event
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Err(error) = ExtensionEvent::new(domain, name, data) {
+            return Err(format!("an extension event is invalid: {error}"));
+        }
+    }
     if !directory.join("workspace").is_dir() {
         return Err("the scenario needs a workspace/ directory".into());
     }
@@ -3558,6 +3668,7 @@ fn into_scenario(
         calls: raw.calls,
         sources: raw.sources,
         events: raw.events,
+        extension_events: raw.extension_events,
         steers: raw.steers,
         switch: raw.switch,
         moves: raw.moves,
@@ -3894,6 +4005,21 @@ struct ChildParams {
     /// [`JUDGE_PHASE_BUDGET`].
     #[serde(default)]
     judge_budget_ms: Option<u64>,
+    /// Where the run reports the reads of its view the instructions leave
+    /// uncertain, written before its first judge call: the evaluation's
+    /// report file the parallel runs append to, and the view file the rows
+    /// name — saved under the outputs root after this child returns.
+    #[serde(default)]
+    judge_report: Option<app_server::JudgeReport>,
+    /// A test hook: the write of the report rows fails, to exercise a run
+    /// whose report write fails never asking the judge.
+    #[serde(default)]
+    fail_report_write: bool,
+    /// A test hook: extension events the run's writer part appends to the
+    /// default branch's Timeline when the branch activates, each the
+    /// `domain`, `name` and `data` of one extension event.
+    #[serde(default)]
+    extension_events: Vec<Value>,
     /// The native probe's declared set: the assembly served without the
     /// plugin defaults. Each run's `tools-product` check reads its own
     /// declared set against it.
@@ -4180,6 +4306,8 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Child
         cleanup_budget_ms: params.cleanup_budget_ms,
         stall_export: params.stall_export.clone(),
         judge_budget_ms: params.judge_budget_ms,
+        judge_report: params.judge_report.clone(),
+        fail_report_write: params.fail_report_write,
     };
     // The scenario's event producers run in the child, whose process
     // publishes what the run's Session subscribes to (EventHub design A.1).
@@ -4195,6 +4323,9 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Child
             }
             if params.extra_tool {
                 install_extra_tool(builder);
+            }
+            if !params.extension_events.is_empty() {
+                install_extension_writer(builder, params.extension_events.clone());
             }
         },
     )
@@ -4323,6 +4454,8 @@ fn native_probe_settings(
         cleanup_budget_ms: None,
         stall_export: None,
         judge_budget_ms: None,
+        judge_report: None,
+        fail_report_write: false,
     }
 }
 
@@ -5536,6 +5669,12 @@ async fn isolate_run(
         stall,
         broken,
         judge_budget_ms: options.judge_budget_ms,
+        judge_report: Some(app_server::JudgeReport {
+            report: options.out.join("scenario.md"),
+            view: outputs_root(options, arm, scenario).join(format!("run-{run}.judge-view.jsonl")),
+        }),
+        fail_report_write: options.fail_report_write,
+        extension_events: scenario.extension_events.clone(),
         native_tools: native.to_vec(),
         probe_only: false,
     };
@@ -5658,6 +5797,9 @@ async fn native_probe(
         broken: None,
         judge_budget_ms: None,
         native_tools: Vec::new(),
+        judge_report: None,
+        fail_report_write: false,
+        extension_events: Vec::new(),
         probe_only: true,
     };
     let params_path = root.join("params.json");
@@ -6670,6 +6812,38 @@ impl Judging {
     }
 }
 
+/// One run's report of the reads of its view the judge's instructions
+/// leave uncertain: the same scan a re-judge's conversion runs, the same
+/// rows, appended to the evaluation's report file before the run's first
+/// judge call. The write appends because the parallel runs share the one
+/// file, and the rows name the view file the parent saves after this child
+/// returns — the path the finished report's rows carry. `fail` is the test
+/// hook that faults the write: a run whose rows cannot be written never
+/// asks the judge.
+fn report_rows_write(
+    view: &str,
+    paths: &app_server::JudgeReport,
+    fail: bool,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    if fail {
+        return Err(std::io::Error::other(
+            "the report rows write fails by the test hook",
+        ));
+    }
+    let findings = scan_view(view, &paths.view);
+    if findings.is_empty() {
+        return Ok(());
+    }
+    let mut report = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.report)?;
+    report.write_all(ambiguous_rows(&findings).as_bytes())?;
+    report.flush()
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per part of a driven run's state"
@@ -6886,6 +7060,19 @@ async fn drive_once(
         });
     };
     let view = judge_view(&export);
+    // The reads of the view the judge's instructions leave uncertain go
+    // into the evaluation's report before this run's first judge call: the
+    // same scan and rows a re-judge writes, appended — never overwritten,
+    // since the parallel runs share the one report file — and named with
+    // the view file the parent saves after this child returns. A run whose
+    // rows cannot be written never asks the judge: the report it judged
+    // under would not say which reads it stood on.
+    let report_error = match &settings.judge_report {
+        Some(paths) => report_rows_write(&view, paths, settings.fail_report_write)
+            .err()
+            .map(|error| error.to_string()),
+        None => None,
+    };
     // A run that stopped on its wall clock gives its judge the time left of
     // the one cleanup deadline: the judge reads the view of a failed run,
     // which enters no probe rate (model-prompts §8.1), so a judge that has not
@@ -6893,7 +7080,9 @@ async fn drive_once(
     // holding the child — and the worker that runs it — open. A run that did
     // not stop on its wall clock judges as before.
     let mut fit = None;
-    let judging = if let Some(deadline) = driven.cleanup_deadline {
+    let judging = if let Some(error) = report_error {
+        Judging::not_asked(scenario, Some(error))
+    } else if let Some(deadline) = driven.cleanup_deadline {
         match tokio::time::timeout_at(
             deadline,
             judge_export(
@@ -8624,6 +8813,124 @@ pub(crate) fn install_producer(
 /// A test hook: a Session part that contributes one tool `RUN_TOOLS` does
 /// not name, from a part no default plugin names, so a test can watch the
 /// tools-product check refuse it.
+/// The test hook that writes a scenario's extension events: one branch
+/// part on the default branch, whose task appends the events to the
+/// branch's Timeline in one batch as the branch activates — ahead of the
+/// run's first model turn, so the export the judge view is rendered from
+/// carries them before every request the model answers.
+fn install_extension_writer(builder: &mut AgentBuilder, events: Vec<Value>) {
+    builder.plugin(move |names| {
+        Ok(Box::new(ExtensionWriterProducer::new(names, events.clone())?) as Box<dyn DynPlugin>)
+    });
+}
+
+struct ExtensionWriterProducer {
+    parts: Key<PartRegistry>,
+    events: Vec<Value>,
+}
+
+impl ExtensionWriterProducer {
+    fn new(names: &Names<'_>, events: Vec<Value>) -> rutis::Result<Self> {
+        Ok(Self {
+            parts: names.key()?,
+            events,
+        })
+    }
+}
+
+impl DynPlugin for ExtensionWriterProducer {
+    fn name(&self) -> &str {
+        "ExtensionWriterProducer"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.parts.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let events = self.events.clone();
+            ctx.require_at(&self.parts)?.register(
+                ctx,
+                PartScope::Branch,
+                "ExtensionWriterBranch",
+                move |mount| {
+                    Ok(Some(
+                        Box::new(ExtensionWriterBranch::new(mount.names, events.clone())?)
+                            as Box<dyn DynPlugin>,
+                    ))
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+struct ExtensionWriterBranch {
+    lifecycle: Key<BranchLifecycle>,
+    timeline: Key<Timeline>,
+    events: Vec<Value>,
+}
+
+impl ExtensionWriterBranch {
+    fn new(names: &Names<'_>, events: Vec<Value>) -> rutis::Result<Self> {
+        Ok(Self {
+            lifecycle: names.key()?,
+            timeline: names.key()?,
+            events,
+        })
+    }
+}
+
+impl DynPlugin for ExtensionWriterBranch {
+    fn name(&self) -> &str {
+        "ExtensionWriterBranch"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.lifecycle.erase(), self.timeline.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let timeline = ctx.require_at(&self.timeline)?;
+            let events = self.events.clone();
+            let stop = CancellationToken::new();
+            let tasks = TaskTracker::new();
+            let cleanup_stop = stop.clone();
+            let cleanup_tasks = tasks.clone();
+            ctx.effect(move || async move {
+                cleanup_stop.cancel();
+                cleanup_tasks.close();
+                cleanup_tasks.wait().await;
+                Ok(())
+            })?;
+            tasks.spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    _ = async move {
+                        if !lifecycle.activated().await || lifecycle.branch_id() != "main" {
+                            return;
+                        }
+                        let drafts = events
+                            .iter()
+                            .map(|event| {
+                                let domain = event["domain"].as_str().unwrap_or_default();
+                                let name = event["name"].as_str().unwrap_or_default();
+                                let data = event["data"].clone();
+                                EventKind::Extension(
+                                    ExtensionEvent::new(domain, name, data)
+                                        .expect("the scenario validated the extension event"),
+                                )
+                                .into()
+                            })
+                            .collect();
+                        let _ = timeline.append_batch_registered(drafts, |_| Ok(()));
+                    } => {},
+                }
+            });
+            Ok(Effect::Done)
+        })
+    }
+}
+
 fn install_extra_tool(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(ExtraToolProducer::new(names)?) as Box<dyn DynPlugin>));
 }
@@ -10915,6 +11222,7 @@ mod tests {
             calls: Vec::new(),
             sources: Vec::new(),
             events: Vec::new(),
+            extension_events: Vec::new(),
             steers: Vec::new(),
             switch: None,
             moves: Vec::new(),
@@ -17260,6 +17568,10 @@ mod tests {
             "folded-literal" => {
                 json!({"foldedMessages": {"addedMessages": [q], "messageCount": 2}})
             }
+            "folded-added-only" => json!({"foldedMessages": {"addedMessages": [q]}}),
+            "folded-count-off" => {
+                json!({"foldedMessages": {"addedMessages": [q], "messageCount": 3}})
+            }
             other => panic!("unknown compare pair {other}"),
         };
         [
@@ -17683,6 +17995,40 @@ mod tests {
         }
     }
 
+    /// A literal `foldedMessages` the writer's rule does not read as the
+    /// fold — one missing the count, one whose count is not the previous
+    /// messages and the added ones together — is the request's own data in a
+    /// folded-3 view: it passes through byte for byte, the scan reports no
+    /// uncertain read for it, and the restoration the judge's rule reads is
+    /// the request exactly as the export carried it (decision Q1 ③④).
+    #[test]
+    fn a_non_counting_folded_messages_reads_back_verbatim() {
+        for variant in ["folded-added-only", "folded-count-off"] {
+            let view = judge_view(&compare_pair_export(variant));
+            assert!(
+                view.contains(r#""foldedMessages":{"#),
+                "the literal object passes through byte for byte: {view}"
+            );
+            let (_, findings) =
+                view_to_judge(&view, Path::new("verbatim.judge-view.jsonl")).unwrap();
+            assert_eq!(
+                findings.len(),
+                0,
+                "the scan reports nothing for a shape the rule cannot read as the fold"
+            );
+            let rebuilt = rebuilt_requests(&view);
+            let export = compare_pair_export(variant);
+            for (index, request) in rebuilt {
+                let original: Value =
+                    serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+                assert_eq!(
+                    request, original["event"]["data"]["request"],
+                    "line {index}: the request reads back field for field as the export wrote it"
+                );
+            }
+        }
+    }
+
     /// A request's own literal `foldedMessages` object in the writer's mark's
     /// shape reports before the first judge call in re-judging, the way the
     /// older formats' ambiguous reads do (review 6112070896): the report
@@ -17750,6 +18096,166 @@ mod tests {
         assert!(
             before.contains("| ambiguous fold |") && before.contains("line 3: "),
             "the row was already written when the judge was first called: {before}"
+        );
+    }
+
+    /// An evaluation's own first judging reports the ambiguous reads of
+    /// each run's view before that run's first judge call, the way a
+    /// re-judge reports them (decision Q1 a′): two scenarios run in
+    /// parallel, each carrying an extension event whose literal
+    /// `foldedMessages` the judge's rule reads as the fold, and the reply
+    /// that answers every judge call reads the report file the moment the
+    /// request arrives. The finished report keeps every run's row once, in
+    /// the order the runs are scheduled — never interleaved or overwritten
+    /// by the parallel writes, and never lost to the final rewrite.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_evaluation_reports_ambiguous_reads_before_the_first_judge_call() {
+        let out = std::env::temp_dir().join(format!("dim-eval-report-{}", std::process::id()));
+        let probe = out.join("scenario.md").display().to_string();
+        let extension_events = |user: &str| {
+            json!([
+                {
+                    "domain": "xpkg",
+                    "name": "did",
+                    "data": {"request": {"messages": [{"role": "user", "content": format!("{user}p")}]}}
+                },
+                {
+                    "domain": "xpkg",
+                    "name": "did",
+                    "data": {
+                        "probe": probe,
+                        "request": {"foldedMessages": {
+                            "addedMessages": [{"role": "user", "content": format!("{user}q")}],
+                            "messageCount": 2
+                        }}
+                    }
+                }
+            ])
+        };
+        let scenario = json!({
+            "message": "Say hello.",
+            "budget": {"turns": 4, "seconds": 120, "window": 24000},
+            "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}],
+            "extensionEvents": extension_events("auser")
+        });
+        let fixture = Fixture::start("report-timing", judged_report_timing, scenario, &[]).await;
+        // The second scenario: the same shape with its own messages, so its
+        // judge requests are told apart from the first scenario's.
+        let case_b = fixture.scenarios.join("case-b");
+        std::fs::create_dir_all(case_b.join("workspace")).unwrap();
+        let scenario_b = json!({
+            "message": "Say hello.",
+            "budget": {"turns": 4, "seconds": 120, "window": 24000},
+            "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}],
+            "extensionEvents": extension_events("buser")
+        });
+        std::fs::write(
+            case_b.join("scenario.json"),
+            serde_json::to_string_pretty(&scenario_b).unwrap(),
+        )
+        .unwrap();
+        let mut options = fixture.options(out.clone());
+        options.jobs = 4;
+        fixture.evaluate(&options).await.unwrap();
+
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        // The finished report carries each run's row once, in the order the
+        // runs are scheduled: current and candidate over the first scenario,
+        // then both over the second.
+        let paths = [
+            "outputs/current/case/run-0.judge-view.jsonl",
+            "outputs/candidate/case/run-0.judge-view.jsonl",
+            "outputs/current/case-b/run-0.judge-view.jsonl",
+            "outputs/candidate/case-b/run-0.judge-view.jsonl",
+        ];
+        let mut at = 0;
+        for path in paths {
+            let positions: Vec<usize> =
+                report.match_indices(path).map(|(index, _)| index).collect();
+            assert_eq!(
+                positions.len(),
+                1,
+                "{path} reports exactly once in the finished report: {report}"
+            );
+            assert!(
+                positions[0] > at,
+                "{path} reports in the runs' scheduling order: {report}"
+            );
+            at = positions[0];
+        }
+        assert_eq!(
+            report.matches("| ambiguous fold |").count(),
+            4,
+            "the four runs' rows are the report's whole ambiguous set: {report}"
+        );
+        // Each judge request arrived with its own scenario's rows already in
+        // the report: the observation the reply took of the file before
+        // answering carries a row of the scenario whose view the judge was
+        // reading — never an empty or missing report.
+        let reads = report_reads(&out);
+        assert_eq!(reads.len(), 4, "one judge call per run");
+        for (request, observed) in &reads {
+            let observed = observed
+                .as_ref()
+                .expect("the report existed when the judge was first called");
+            if request.contains("auserq") {
+                assert!(
+                    observed.contains("case/run-0.judge-view.jsonl"),
+                    "the first scenario's run read its rows already written"
+                );
+            } else if request.contains("buserq") {
+                assert!(
+                    observed.contains("case-b/run-0.judge-view.jsonl"),
+                    "the second scenario's run read its rows already written"
+                );
+            } else {
+                panic!("every judge request reads one of the two scenarios");
+            }
+        }
+    }
+
+    /// A run whose report rows cannot be written never asks the judge
+    /// (decision Q1 a′): the judgement would stand on reads the report does
+    /// not name. The run still finishes and the evaluation writes its
+    /// report, which carries no rows for the never-asked runs — the same
+    /// selection a re-judge makes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_run_never_judged_when_its_report_rows_cannot_be_written() {
+        let scenario = json!({
+            "message": "Say hello.",
+            "budget": {"turns": 4, "seconds": 120, "window": 24000},
+            "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}],
+            "extensionEvents": [
+                {
+                    "domain": "xpkg",
+                    "name": "did",
+                    "data": {"request": {"messages": [{"role": "user", "content": "auserp"}]}}
+                },
+                {
+                    "domain": "xpkg",
+                    "name": "did",
+                    "data": {"request": {"foldedMessages": {
+                        "addedMessages": [{"role": "user", "content": "auserq"}],
+                        "messageCount": 2
+                    }}}
+                }
+            ]
+        });
+        let fixture =
+            Fixture::start("report-write-fails", judged_report_timing, scenario, &[]).await;
+        let out = fixture.directory.join("write-fails");
+        let mut options = fixture.options(out.clone());
+        options.fail_report_write = true;
+        fixture.evaluate(&options).await.unwrap();
+        assert!(
+            fixture.judge().is_empty(),
+            "no judge request left any run: {:?}",
+            fixture.judge()
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous fold |"),
+            "the report carries no rows for runs the judge never read: {report}"
         );
     }
 
@@ -17836,11 +18342,12 @@ mod tests {
     }
 
     /// The folded-2 writer as the renderer wrote it before the message fold
-    /// carried the writer's mark: the driver is [`judge_view`]'s own logic
-    /// copied unchanged but for the format it declares, and the request
-    /// renderer writes the fold into the bare `addedMessages` and
-    /// `messageCount` keys, so a fixture's output is byte for byte what a
-    /// saved run of that era carried.
+    /// carried the writer's mark: the driver walks the export lines the way
+    /// [`judge_view`] does but writes neither the prompt and context
+    /// rendering nor the thinking coalescing of that era — the era's fold
+    /// is what the scans read — and the request renderer writes the fold
+    /// into the bare `addedMessages` and `messageCount` keys, so a
+    /// fixture's output is what a saved run of that era carried.
     fn folded2_judge_view(export: &str) -> String {
         let mut view = String::new();
         let mut previous: BTreeMap<String, Value> = BTreeMap::new();
@@ -18811,18 +19318,39 @@ mod tests {
             for (field, value) in rendered {
                 match field.as_str() {
                     "foldedMessages" if current => {
-                        let fold = value;
-                        let added = fold["addedMessages"]
-                            .as_array()
-                            .cloned()
-                            .unwrap_or_default();
-                        counted = fold["messageCount"].as_u64();
-                        let mut all = earlier
-                            .as_ref()
-                            .and_then(|earlier| earlier["messages"].as_array().cloned())
-                            .unwrap_or_default();
-                        all.extend(added);
-                        messages = Some(Value::Array(all));
+                        // The judge's own reading rule decides whether the
+                        // object is the writer's fold or the request's own
+                        // data: exactly the two keys, a restorable messages
+                        // array on the branch's previous request, and the
+                        // count of the previous messages and the added ones
+                        // together. Anything else is copied verbatim.
+                        let keys = value.as_object().map(serde_json::Map::len) == Some(2);
+                        let expansion = keys
+                            .then(|| {
+                                let added = value["addedMessages"].as_array()?;
+                                let count = value["messageCount"].as_u64()?;
+                                let before = earlier
+                                    .as_ref()
+                                    .and_then(|earlier| earlier["messages"].as_array())?;
+                                (count == (before.len() + added.len()) as u64)
+                                    .then(|| (before.clone(), added.clone(), count))
+                            })
+                            .flatten();
+                        if let Some((before, added, count)) = expansion {
+                            let mut all = before;
+                            all.extend(added);
+                            counted = Some(count);
+                            // The restoration the judge reads by that rule
+                            // is the previous messages and the added ones.
+                            assert_eq!(
+                                all.len() as u64,
+                                counted.expect("a fold the rule reads carries its count"),
+                                "the fold's count is the rebuilt request's length"
+                            );
+                            messages = Some(Value::Array(all));
+                        } else {
+                            request.insert(field.clone(), value.clone());
+                        }
                     }
                     "messageCount" if !current => counted = value.as_u64(),
                     "addedMessages" if !current => {
@@ -18866,18 +19394,7 @@ mod tests {
                         .unwrap_or(Value::Null),
                 );
             }
-            if current {
-                if let Some(counted) = counted {
-                    assert_eq!(
-                        request
-                            .get("messages")
-                            .and_then(Value::as_array)
-                            .map_or(0, Vec::len) as u64,
-                        counted,
-                        "the fold's count is the rebuilt request's length"
-                    );
-                }
-            } else {
+            if !current {
                 assert_eq!(
                     request
                         .get("messages")
@@ -21278,6 +21795,62 @@ mod tests {
             .clone()
             .expect("the probe path reads without error")
     }
+    /// Every reading of the evaluation report a report-probe reply took,
+    /// keyed by the probe path embedded in the extension event's data: one
+    /// entry per judge request the reply observed the probe in, each the
+    /// request's text and what reading the report gave. Unlike the re-judge
+    /// probe line, an evaluation's own report rows never embed the probe
+    /// path at a line's top level — the scan would read it as a request —
+    /// so it travels beside the extension event's `request`.
+    type ReportReads = BTreeMap<String, Vec<(String, Option<String>)>>;
+    static REPORT_READS: Mutex<ReportReads> = Mutex::new(BTreeMap::new());
+
+    /// A judge reply that answers like `judged` and, for every extension
+    /// event in the judged view whose data carries a probe path, records
+    /// what reading the report at that path gives at the moment the reply
+    /// sees the request — before the completion is answered, so the
+    /// observation is no later than the run's first judge call.
+    fn judged_report_timing(text: &str) -> Option<Value> {
+        if !text.contains("<timeline>") {
+            return judged(text);
+        }
+        let timeline = judge_content(text);
+        let mut seen = BTreeSet::new();
+        for line in timeline.lines() {
+            let Some(path) = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|line| line["event"]["data"]["probe"].as_str().map(str::to_owned))
+            else {
+                continue;
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let observed = std::fs::read_to_string(&path).ok();
+            REPORT_READS
+                .lock()
+                .expect("REPORT_READS")
+                .entry(path)
+                .or_default()
+                .push((text.to_owned(), observed));
+        }
+        judged(text)
+    }
+
+    /// The observations one report-probe reply took of an evaluation's
+    /// `scenario.md`: each the file's content at one judge request's
+    /// arrival, `None` when the file was not written yet. Panics unless
+    /// some judge request carried the probe.
+    fn report_reads(out: &Path) -> Vec<(String, Option<String>)> {
+        let key = out.join("scenario.md").display().to_string();
+        REPORT_READS
+            .lock()
+            .expect("REPORT_READS")
+            .get(&key)
+            .unwrap_or_else(|| panic!("the judge reply observed the probe {key}"))
+            .clone()
+    }
+
     /// Every distinct subscription id a request carries, first seen first:
     /// the `events` tool's subscribe answers, in the order they arrived.
     fn subscription_ids(text: &str) -> Vec<String> {
@@ -21510,6 +22083,7 @@ mod tests {
                 model_config: Some(self.models.clone()),
                 isolate: true,
                 fail_preflight: false,
+                fail_report_write: false,
                 offer_plugin: false,
                 extra_tool: false,
                 fail_child: None,
@@ -24022,6 +24596,8 @@ mod tests {
             cleanup_budget_ms: None,
             stall_export: None,
             judge_budget_ms: None,
+            judge_report: None,
+            fail_report_write: false,
         };
         let mut scenario = scenario(Vec::new());
         scenario.budget.seconds = 0.5;
@@ -25607,6 +26183,7 @@ mod tests {
             model_config: None,
             isolate: true,
             fail_preflight: false,
+            fail_report_write: false,
             offer_plugin: false,
             extra_tool: false,
             fail_child: None,
@@ -25917,6 +26494,7 @@ mod tests {
             operator_home: None,
             isolate: false,
             fail_preflight: false,
+            fail_report_write: false,
             offer_plugin: false,
             extra_tool: false,
             fail_child: None,
@@ -25928,6 +26506,8 @@ mod tests {
             stall: None,
             broken: None,
             judge_budget_ms: None,
+            judge_report: None,
+            extension_events: Vec::new(),
             native_tools: native
                 .iter()
                 .map(|name| ((*name).to_owned(), ToolSource::Builtin))
