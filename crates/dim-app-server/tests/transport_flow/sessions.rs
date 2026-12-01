@@ -675,18 +675,14 @@ async fn serve_with(setup: Setup) -> Served {
 }
 /// A client Session; creating it also gives the test its consumer part.
 async fn client_session(client: &mut Client, agent: &Agent, policy: Value) -> Session {
-    client_session_at(client, agent, policy, std::env::temp_dir()).await
-}
-
-/// A client Session created under `cwd`, for the impostor fixture whose
-/// registration follows the Session's canonicalized directory.
-async fn client_session_at(
-    client: &mut Client,
-    agent: &Agent,
-    policy: Value,
-    cwd: std::path::PathBuf,
-) -> Session {
-    client_session_with(client, agent, policy, cwd, vec![json!("confirm")]).await
+    client_session_with(
+        client,
+        agent,
+        policy,
+        std::env::temp_dir(),
+        vec![json!("confirm")],
+    )
+    .await
 }
 
 /// A client Session whose creation names `cwd` and mounts `tools` — a
