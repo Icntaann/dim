@@ -1636,7 +1636,8 @@ async fn web_settings_permission_cancellation_and_restore() {
     };
     let mut saved = None;
     for restoring in [false, true] {
-        let (server, _model_requests, _) = super::session_typescript::start(config.clone()).await;
+        let (server, mut model_requests, _) =
+            super::session_typescript::start(config.clone()).await;
         let mut client = Client::new_version(&server, false, 3).await;
         if !restoring {
             assert_ok(&client.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000011","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},"models":[{"modelId":"fixture","displayName":"fixture","status":"active",
@@ -1663,6 +1664,7 @@ async fn web_settings_permission_cancellation_and_restore() {
         } else {
             let id = create_web(&mut client, "full-access", false).await;
             let session = server.agent().unwrap().get_session(&id).unwrap();
+            while model_requests.try_recv().is_ok() {}
             let before = requests.load(Ordering::SeqCst);
             submit(&mut client, &id, "web_search", json!({"query":"initial"})).await;
             idle(&mut client, &id).await;
@@ -1678,6 +1680,14 @@ async fn web_settings_permission_cancellation_and_restore() {
             assert!(
                 requests.load(Ordering::SeqCst) == before,
                 "the refused call never reached the server"
+            );
+            let mut turn_requests = 0;
+            while model_requests.try_recv().is_ok() {
+                turn_requests += 1;
+            }
+            assert_eq!(
+                turn_requests, 2,
+                "the error result goes back to the model and the same turn asks it again"
             );
             transition.send_replace(Some(true));
             await_search_declared(&session, true).await;
@@ -1752,6 +1762,7 @@ async fn web_settings_permission_cancellation_and_restore() {
             transition.send_replace(Some(false));
             configure(&mut client, json!({"allowPrivateHosts":["127.0.0.1"]})).await;
             await_search_declared(&session, false).await;
+            while model_requests.try_recv().is_ok() {}
             let before = requests.load(Ordering::SeqCst);
             submit(&mut client, &id, "web_search", json!({"query":"removed"})).await;
             idle(&mut client, &id).await;
@@ -1768,6 +1779,14 @@ async fn web_settings_permission_cancellation_and_restore() {
                 requests.load(Ordering::SeqCst),
                 before,
                 "the refused call never reached the server"
+            );
+            let mut turn_requests = 0;
+            while model_requests.try_recv().is_ok() {
+                turn_requests += 1;
+            }
+            assert_eq!(
+                turn_requests, 2,
+                "the error result goes back to the model and the same turn asks it again"
             );
 
             let denied = create_web(&mut client, "read-only", true).await;
