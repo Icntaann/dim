@@ -344,6 +344,58 @@ async fn published(publication: &Publication, sequence: u64) -> Result<(), Sessi
     Ok(())
 }
 
+/// Rewrites the legacy minted spellings in `policy`'s allow list to the
+/// current names of the registrations they belong to, so a launch cap of the
+/// two spellings intersects. A spelling nothing in `registry` claims, one
+/// that is itself a registered name, every denial and the preset stay as
+/// written: registration is the only evidence a string is an alias, never
+/// its shape. The emit is the registration's own name, which its identity
+/// holds against any lookalike: a tool squatting on the legacy spelling does
+/// not answer it, and where the registration is absent the name matches
+/// nothing at all.
+fn resolve_legacy_spellings(
+    mut policy: PermissionPolicy,
+    registry: &dim_agent_capabilities::tool_registry::ToolRegistry,
+) -> PermissionPolicy {
+    let tools: Vec<_> = registry
+        .snapshot()
+        .1
+        .iter()
+        .flat_map(|set| set.tools.iter().cloned())
+        .collect();
+    let names: std::collections::HashSet<_> = tools
+        .iter()
+        .map(|tool| tool.definition.name.as_str())
+        .collect();
+    let mut aliases = std::collections::HashMap::new();
+    for tool in &tools {
+        if let Some(metadata) = &tool.definition.metadata
+            && let (Some(server), Some(original)) = (
+                metadata.mcp_server_id.as_deref(),
+                metadata.mcp_original_tool_name.as_deref(),
+            )
+        {
+            let legacy = dim_agent_capabilities::mcp_names::legacy(server, original);
+            aliases
+                .entry(legacy)
+                .or_insert_with(|| tool.definition.name.clone());
+        }
+    }
+    for entry in &mut policy.allowed_tools {
+        if names.contains(entry.as_str()) {
+            continue;
+        }
+        if let Some(current) = aliases.get(entry) {
+            *entry = current.clone();
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    policy
+        .allowed_tools
+        .retain(|entry| seen.insert(entry.clone()));
+    policy
+}
+
 /// A failed wait for branch dispatch: apart from a closed
 /// Session, an unknown branch or a reloading capability, it is the branch's
 /// dispatch failure.
@@ -407,21 +459,34 @@ impl AgentIndex {
                 let cwd = session_cwd(&request.cwd)
                     .await
                     .map_err(|error| SessionsError::rejected(error.message))?;
-                let bound = match &request.starter {
+                let (bound, registry) = match &request.starter {
                     Some(starter) => {
                         let lease = self.acquire(&starter.session_id).await?;
-                        lease
+                        let policy = lease
                             .session
                             .get::<PermissionState>(&starter.branch_id)?
                             .ok_or_else(|| SessionsError::reloading("the starter's Permission"))?
-                            .policy
+                            .policy;
+                        let registry = lease
+                            .session
+                            .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>(
+                            )
+                            .ok();
+                        (policy, registry)
                     }
-                    None => self.session_defaults.permission_policy.clone(),
+                    None => (self.session_defaults.permission_policy.clone(), None),
                 };
                 let requested = match request.policy {
                     Some(policy) => policy,
                     None if request.starter.is_some() => bound.clone(),
                     None => PermissionPolicy::default(),
+                };
+                let (requested, bound) = match registry.as_ref() {
+                    Some(registry) => (
+                        resolve_legacy_spellings(requested, registry),
+                        resolve_legacy_spellings(bound, registry),
+                    ),
+                    None => (requested, bound),
                 };
                 let policy = requested.cap(&bound);
                 let mut config = super::session_config(&host.profile, &self.session_defaults);

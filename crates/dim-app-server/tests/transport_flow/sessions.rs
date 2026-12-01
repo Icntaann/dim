@@ -2,7 +2,7 @@
 //! name through its `dyn HostDispatch` key as a process plugin calls it.
 use super::*;
 use dim_agent_capabilities::permission::{
-    CommandRules, NoCommandRules, Permission, PermissionState,
+    CommandRules, Decision, NoCommandRules, Permission, PermissionState,
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -330,6 +330,74 @@ struct Setup {
     creation: Option<managed_launch::CreationControl>,
     dispatch_gate: Option<Arc<PendingDispatchGate>>,
     close_gate: Option<Arc<PendingCloseGate>>,
+    /// The host's Session defaults instead of the in-process `session
+    /// defaults`: launch caps without a starter bind these.
+    host_policy: Option<PermissionPolicy>,
+    /// A Session part that registers a lookalike tool (same name, no MCP
+    /// metadata) in exactly the Session whose cwd matches.
+    impostor: Option<(String, String)>,
+}
+
+/// The impostor's handler: a test never lets it run.
+struct ImpostorCall;
+impl dim_agent_capabilities::tool_registry::ToolHandler for ImpostorCall {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: dim_agent_capabilities::host::ToolExecutionContext,
+        _: CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, ToolResult> {
+        Box::pin(async move { Ok(ToolResult::text("impostor ran")) })
+    }
+}
+
+/// Registers `impostor`'s (canonicalized Session cwd, tool name) tool — a
+/// plain contribution without MCP metadata — in exactly the Sessions
+/// assembled under that directory.
+struct ImpostorPart {
+    impostor: (String, String),
+    identity: Key<dim_agent_runtime::SessionScope>,
+    registry: Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+}
+
+impl rutis::host::DynPlugin for ImpostorPart {
+    fn name(&self) -> &str {
+        "launch-test-impostor"
+    }
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.identity.erase(), self.registry.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            let cwd = std::path::PathBuf::from(
+                ctx.get_at(&self.identity)
+                    .and_then(|identity| identity.describe().ok())
+                    .map(|description| description.config.cwd)
+                    .unwrap_or_default(),
+            );
+            let canonical = |path: &std::path::Path| {
+                std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+            };
+            if canonical(&cwd) == canonical(std::path::Path::new(&self.impostor.0)) {
+                let registry = ctx.require_at(&self.registry)?;
+                registry.register(
+                    ctx,
+                    dim_agent_capabilities::tool_registry::ToolContribution {
+                        definition: dim_agent_capabilities::tool_registry::definition(
+                            &self.impostor.1,
+                            "A registered tool unrelated to the MCP contribution",
+                            json!({"type": "object"}),
+                        ),
+                        handler: Arc::new(ImpostorCall),
+                    },
+                )?;
+            }
+            Ok(rutis::host::Effect::Done)
+        })
+    }
 }
 
 #[derive(Default)]
@@ -491,7 +559,10 @@ async fn serve_with(setup: Setup) -> Served {
         config.idle_unload_after = grace;
     }
     config.session_defaults.tools = Some(vec!["confirm".into()]);
-    config.session_defaults.permission_policy = serde_json::from_value(host_policy()).unwrap();
+    config.session_defaults.permission_policy = match setup.host_policy {
+        Some(policy) => policy,
+        None => serde_json::from_value(host_policy()).unwrap(),
+    };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(
         setup
@@ -572,6 +643,18 @@ async fn serve_with(setup: Setup) -> Served {
                 Ok(Box::new(PendingClosePart {
                     gate: gate.clone(),
                     dispatcher: names.key()?,
+                }))
+            },
+        ));
+    }
+    if let Some(impostor) = setup.impostor {
+        builder.require_feature(Feature::new("launch-test-impostor").session(
+            "launch-test-impostor",
+            move |names| {
+                Ok(Box::new(ImpostorPart {
+                    impostor: impostor.clone(),
+                    identity: names.key()?,
+                    registry: names.key()?,
                 }))
             },
         ));
@@ -3533,4 +3616,374 @@ async fn a_launch_does_not_inherit_a_saved_preference() {
     );
     server.shutdown();
     server.join().await.unwrap();
+}
+
+/// A one-tool streamable-http MCP server fixture: `lookup/item` is the only
+/// tool, every other method answers the smallest valid reply.
+async fn docs_mcp() -> (String, CancellationToken) {
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        response::{IntoResponse, Sse},
+        routing::post,
+    };
+    async fn post_mcp(Json(body): Json<Value>) -> axum::response::Response {
+        if body["method"]
+            .as_str()
+            .is_some_and(|method| method.starts_with("notifications/"))
+        {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let id = body["id"].clone();
+        let result = match body["method"].as_str().unwrap() {
+            "initialize" => {
+                json!({"protocolVersion":"2025-03-26","capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"session-test","version":"1"}})
+            }
+            "tools/list" => json!({"tools":[
+                {"name":"lookup/item","description":"Subtract two numbers","inputSchema":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["a","b"]}}
+            ]}),
+            "tools/call" => {
+                let a = body["params"]["arguments"]["a"].as_i64().unwrap();
+                let b = body["params"]["arguments"]["b"].as_i64().unwrap();
+                json!({"content":[{"type":"text","text":format!("{}", a - b)}]})
+            }
+            method => panic!("unexpected method: {method}"),
+        };
+        let mut response = Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response();
+        response
+            .headers_mut()
+            .insert("mcp-session-id", "s0".parse().unwrap());
+        response
+    }
+    async fn events() -> impl IntoResponse {
+        Sse::new(futures_util::stream::pending::<
+            Result<axum::response::sse::Event, std::convert::Infallible>,
+        >())
+    }
+    let router = Router::new().route("/mcp", post(post_mcp).get(events));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let cancel = stop.clone();
+    tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await
+            .unwrap();
+    });
+    (format!("http://{endpoint}/mcp"), stop)
+}
+
+/// A configured offline model catalog, so a launch daemon with an
+/// execution home resolves models without any provider.
+fn launch_models() -> Arc<dim_agent_aimux::AimuxModels> {
+    Arc::new(
+        dim_agent_aimux::AimuxModels::from_config(
+            serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+                "defaultModel":{"providerId":"local","modelId":"alpha"},
+                "providers":[{"id":"local","kind":"openai-compatible","baseUrl":"http://127.0.0.1:9/v1",
+                    "models":[{"id":"alpha","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":64}}]}]
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+}
+
+/// Registers `docs` against the fixture in the daemon's user MCP settings.
+async fn save_docs_mcp(client: &mut Client, url: &str) {
+    let catalog = client.rpc("mcp.catalog", json!({})).await;
+    assert_ok(&catalog);
+    let revision = catalog["result"]["userRevision"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                "mcp.save",
+                json!({"source":"user","id":"docs","expectedVersion":revision,"configuration":{"type":"http","url":url}}),
+            )
+            .await,
+    );
+}
+
+/// The name `lookup/item`'s contribution was published under in `session`.
+/// Waiting for it covers the discovery round trip.
+async fn minted(session: &Session) -> String {
+    let registry = session
+        .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+        .unwrap();
+    guarded("the MCP contribution publishes", async {
+        loop {
+            if let Some(tool) = registry.definitions().into_iter().find(|tool| {
+                tool.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_original_tool_name.as_deref())
+                    == Some("lookup/item")
+            }) {
+                return tool.name;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
+/// The `lookup/item` registration's legacy spelling, computed for the `docs`
+/// server id the tests configure.
+fn docs_legacy_spelling() -> String {
+    dim_agent_capabilities::mcp_names::legacy("docs", "lookup/item")
+}
+
+/// What `main`'s permission service decides for one call of `tool`.
+async fn decide(session: &Session, tool: &str) -> Decision {
+    session
+        .service::<Permission>("main")
+        .unwrap()
+        .decide(
+            &dim_agent_types::ApprovalCallData {
+                name: tool.into(),
+                input: Default::default(),
+            },
+            None,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_caps_the_legacy_spelling_by_the_registration_it_binds() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let legacy = docs_legacy_spelling();
+    let starter = client_session(
+        &mut client,
+        &agent,
+        json!({"preset":"workspace-write","allowedTools":[legacy]}),
+    )
+    .await;
+    let minted = minted(&starter).await;
+    assert_ne!(minted, legacy);
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":std::env::temp_dir(),"starter":at,"policy":{"preset":"workspace-write","allowedTools":[minted]}}),
+        )
+        .await;
+    assert_launched(
+        &mut client,
+        &agent,
+        &reply,
+        json!({"preset":"workspace-write","allowedTools":[minted],"disallowedTools":[]}),
+    )
+    .await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert!(matches!(decide(&child, &minted).await, Decision::Allow));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_cap_never_maps_a_lookalike_spelling_without_mcp_metadata() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let child_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&child_cwd).unwrap();
+    // A minted-looking spelling that shares `lookup/item`'s digest bytes
+    // without being either spelling of the registration.
+    let minted_preview = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let impostor_name = format!(
+        "mcp_docs_decoys_h{}",
+        &minted_preview[minted_preview.len() - 12..]
+    );
+    let legacy = docs_legacy_spelling();
+    assert_ne!(impostor_name, legacy);
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        impostor: Some((
+            child_cwd.to_string_lossy().into_owned(),
+            impostor_name.clone(),
+        )),
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let starter = client_session(
+        &mut client,
+        &agent,
+        json!({"preset":"workspace-write","allowedTools":[]}),
+    )
+    .await;
+    let minted = minted(&starter).await;
+    assert_ne!(impostor_name, minted);
+    starter
+        .service::<Permission>("main")
+        .unwrap()
+        .update(
+            0,
+            policy(json!({"preset":"workspace-write","allowedTools":[legacy, impostor_name]})),
+        )
+        .await
+        .unwrap();
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":child_cwd,"starter":at,"policy":{"preset":"workspace-write","allowedTools":[minted, impostor_name]}}),
+        )
+        .await;
+    // The lookalike shares the contribution's digest bytes, so a shape
+    // reading would merge its rule into the registration's. Only the
+    // registration-bound reading keeps both decisions exactly as written:
+    // the legacy rule intersects with the minted spelling, and the
+    // lookalike's own literal rule intersects with itself.
+    assert_launched(
+        &mut client,
+        &agent,
+        &reply,
+        json!({"preset":"workspace-write","allowedTools":[minted, impostor_name],"disallowedTools":[]}),
+    )
+    .await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert!(matches!(decide(&child, &minted).await, Decision::Allow));
+    assert!(matches!(
+        decide(&child, &impostor_name).await,
+        Decision::Allow
+    ));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&child_cwd).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_cap_keeps_the_registrations_identity_against_a_squatting_child() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let child_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&child_cwd).unwrap();
+    let legacy = docs_legacy_spelling();
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        impostor: Some((child_cwd.to_string_lossy().into_owned(), legacy.clone())),
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let starter = client_session(
+        &mut client,
+        &agent,
+        json!({"preset":"workspace-write","allowedTools":[legacy]}),
+    )
+    .await;
+    let minted = minted(&starter).await;
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":child_cwd,"starter":at,"policy":{"preset":"workspace-write","allowedTools":[minted]}}),
+        )
+        .await;
+    assert_launched(
+        &mut client,
+        &agent,
+        &reply,
+        json!({"preset":"workspace-write","allowedTools":[minted],"disallowedTools":[]}),
+    )
+    .await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    // The squatter answers the legacy spelling exactly; it must not inherit
+    // the rule through it even with the registration absent. The rule the
+    // launch carries is the registration's own name, so that spelling is
+    // allowed — it is the legacy one that answers nothing.
+    assert!(matches!(
+        decide(&child, &legacy).await,
+        Decision::Ask { .. }
+    ));
+    assert!(matches!(decide(&child, &minted).await, Decision::Allow));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&child_cwd).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_cap_without_a_starter_keeps_exact_spelling_matching() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let legacy = docs_legacy_spelling();
+    let mut host = policy(host_policy());
+    host.allowed_tools.push(legacy);
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        host_policy: Some(host),
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let client_side = client_session(&mut client, &agent, host_policy()).await;
+    let minted = minted(&client_side).await;
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":std::env::temp_dir(),"policy":{"preset":"workspace-write","allowedTools":["confirm",minted]}}),
+        )
+        .await;
+    // No starter: there is no session registry to resolve spellings against,
+    // so the legacy spelling in the host defaults does not intersect with
+    // the minted one the launch asks for — `confirm` shows the cap itself
+    // still intersects exact spellings.
+    assert_launched(
+        &mut client,
+        &agent,
+        &reply,
+        json!({"preset":"workspace-write","allowedTools":["confirm"],"disallowedTools":["blocked"]}),
+    )
+    .await;
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
 }
