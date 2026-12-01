@@ -878,6 +878,8 @@ export const useChatStore = defineStore("chat", () => {
         branch.projection = loaded.projection
         branch.before = loaded.window.before
         branch.through = through
+        branch.loadingEarlier = false
+        branch.historyError = ""
         const facts: WindowFacts = { turnEnded: loaded.projection.lastTurnEnd !== undefined, active: loaded.projection.activeRequestId(), seen: seenRequests(loaded.events) }
         const started = startedRequests(branch, channel, branchId, through)
         if (branch.progress !== undefined && staleProgress(branch.progress, facts, started)) branch.progress = undefined
@@ -927,12 +929,12 @@ export const useChatStore = defineStore("chat", () => {
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
     } catch (error) {
-      branch.historyError = {
+      if (branch.projection === projection) branch.historyError = {
         message: error instanceof Error ? error.message : String(error), at: Date.now(),
         code: error instanceof RpcError ? error.appError : undefined,
       }
     } finally {
-      branch.loadingEarlier = false
+      if (branch.projection === projection) branch.loadingEarlier = false
       publish(channel)
     }
   }
