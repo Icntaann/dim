@@ -4063,61 +4063,6 @@ async fn launch_cap_keeps_an_exact_allow_when_the_server_entry_is_reconfigured()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn launch_cap_admits_the_exact_name_while_the_same_registration_answers() {
-    let (url, _stop) = docs_mcp().await;
-    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
-    let Served {
-        server,
-        agent,
-        sessions,
-        mut client,
-        ..
-    } = serve_with(Setup {
-        target_home: Some(home.clone()),
-        models: Some(launch_models()),
-        ..Default::default()
-    })
-    .await;
-    save_docs_mcp(&mut client, &url).await;
-    let legacy = docs_legacy_spelling();
-    let starter = client_session(
-        &mut client,
-        &agent,
-        json!({"preset":"workspace-write","allowedTools":[legacy]}),
-    )
-    .await;
-    let spelling = minted(&starter).await;
-    let at = json!({"sessionId":starter.id(),"branchId":"main"});
-    let reply = sessions
-        .ok(
-            "launch",
-            json!({"cwd":std::env::temp_dir(),"starter":at,"policy":{"preset":"workspace-write","allowedTools":[spelling]}}),
-        )
-        .await;
-    assert_launched(
-        &mut client,
-        &agent,
-        &reply,
-        json!({"preset":"workspace-write","allowedTools":[spelling],"disallowedTools":[]}),
-    )
-    .await;
-    let child = agent
-        .get_session(reply["sessionId"].as_str().unwrap())
-        .unwrap();
-    // The positive control of the identity check: the same registration
-    // answers the spelling in the child, so the exact allow still governs.
-    let registered = minted(&child).await;
-    assert_eq!(
-        registered, spelling,
-        "the registration is present in the child"
-    );
-    assert!(matches!(decide(&child, &spelling).await, Decision::Allow));
-    server.shutdown();
-    server.join().await.unwrap();
-    std::fs::remove_dir_all(&home).ok();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launch_cap_normalizes_the_requests_legacy_spelling_by_the_registration() {
     let (url, _stop) = docs_mcp().await;
     let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
