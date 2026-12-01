@@ -120,7 +120,8 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
 
 ```text
 // LaunchRequest
-{ "agent?": "string",                                  // Agent id；缺省：默认 Agent
+{ "launchId?": "string",                               // 稳定重试键；缺省：每次都创建
+  "agent?": "string",                                  // Agent id；缺省：默认 Agent
   "cwd": "string",                                     // 绝对路径
   "model?": { "providerId": "string", "modelId": "string" },
   "policy?": { /* PermissionPolicy */ },
@@ -176,7 +177,7 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
 
 错误：`rejected`（结构、`cwd`、`policy` 中的空工具名、`automation` 以外的 `origin`、不是字符串的 `title`）、`agent_unknown`、`session_closed` 或 `branch_missing`（启动方）、`reloading`（启动方的 Permission 重载期间也是）、`failed`（模型解析、项目授权、存储、已存储但不可用的 Agent、无法恢复的启动方、Session 构建或托管 worktree 创建）。托管 worktree 错误的信息保留所有者的 `worktree_*` 代号；清理不替换原始错误。
 
-启动不是幂等的。回复丢失时，可能留下一个没有调用方知道的空 Session。它是非交互的，并像其他 Session 一样被列出：`session.summaries` 列出它，`session.catalog` 在它创建时所属类别的过滤器下也列出它。不为这种无害情况增加启动查找。
+**幂等。** 调用方提供 `launchId` 时，每个键只得到一个 Session。首次成功创建在 Session store 中持久化 `{launchId, fingerprint, sessionId, policy, worktree?}`；之后同键同指纹的调用直接回复该记录，不创建新 Session，跨进程重启仍有效。已发布且 Session 已删除的键回复 `session_closed`，且不会被复用；用户删除会在 Session 行消失前把映射标为 published，因此即使创建尚未完成发布，键也回答 `session_closed`；只有创建回滚才丢弃未发布映射。键被不同请求（`agent`、`cwd`、`model`、`policy`、`starter`、`origin`、`title` 或 `worktree`）复用时回复 `rejected`。创建从未提交的 reservation 由下一次同键调用回收后重试；仍在进行的 reservation 回复 `reloading`。不提供 `launchId` 时，launch 仍不幂等，回复丢失可能留下空 Session。
 
 ### 6.2 input
 
@@ -549,7 +550,7 @@ S1 的撤回合同（A.4）、输入约定（A.2）与 `interactive`（A.3）不
 - **策略读取。** `sessions` 没有读取策略的方法。启动会取上限并回复生效策略(D6)。保存时记录的上限或 Workflow 启动时的检查，需要从调用方 Session 自己的部分取得启动方策略，或在它们的评审中提出一个读取方法。Scheduler 不读策略：它的保存只存一个预设，启动时由 S2 收拢。
 - **历史。** `sessions.history` 用 `after` 与 `limit` 分页。
 - **重载。** `inject: ['sessions']` 不随 Agents 索引重载（D1），因此 Agents 重载时运行不必以 `interrupted` 结束；进行中的调用以 `reloading` 失败，已受理的 `launch` 与 `delete` 除外，它们回复自己的结果（§8.3）。
-- **已装载的 Session。** 运行用的 Session 在宽限期内没有被任何租约持有时，Agents 卸载它，下一次调用恢复它（§8.6，[#126](https://github.com/arcships/dim/issues/126)）。`launch` 不是幂等的（§6.1）。
+- **已装载的 Session。** 运行用的 Session 在宽限期内没有被任何租约持有时，Agents 卸载它，下一次调用恢复它（§8.6，[#126](https://github.com/arcships/dim/issues/126)）。提供 `launchId` 时 `launch` 幂等；不提供时回复丢失可能留下空 Session（§6.1）。
 - **删除运行用的 Session。** 这是对两份设计的需求（§8.7）：Scheduler 与 Workflow 在删掉最后一条指向某个自己启动的 Session 的记录时删除它（Scheduler：一条投递移出该任务最近 100 次，或任务被删除，且绝不早于 launch 目标的停止时刻；Workflow：一次运行移出最近 100 次），先删 Session 再删记录，经由 `sessions.delete`。用户通过 fork 保留某次运行，并用 CLI 的清理删除 `launch` 回复丢失时留下的 Session。
 - **再次等待。** “尚未消费，再等一次”不能在 `idle` 上循环：分支空闲时它立即返回。截止点时两种结果都没有的输入处于被持有状态（§6.4 第 2 项）。
 

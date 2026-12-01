@@ -2,7 +2,10 @@ use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
-    storage::{PreparedWorktree, SessionMetadataService, SessionStore, SqliteStorage, Store},
+    storage::{
+        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
+        SqliteStorage, Store,
+    },
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
 use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
@@ -21,7 +24,7 @@ use rutis::host::{
 use rutis::{Ctx, Error, Event, Plugin};
 use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
-use rutis_loader::edit::InstanceResult;
+use rutis_loader::edit::{Instance, InstanceResult};
 use rutis_loader::resolve::Build;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -1849,6 +1852,10 @@ impl AgentIndex {
             .expect("event creation timestamp is unsigned")
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn prepare_session(
         &self,
         host: &AgentHost,
@@ -1857,6 +1864,7 @@ impl AgentIndex {
         leader: Option<&str>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
     ) -> Option<(String, CreateSessionOptions, Option<ProjectOwnership>)> {
         let store = self.session_store.clone()?;
         let stored = config.clone();
@@ -1866,7 +1874,7 @@ impl AgentIndex {
             self.prepared(config.cwd.clone(), &host.agent_id, move |id| {
                 Box::pin(async move {
                     store
-                        .create_owned_session(
+                        .create_owned_session_with_launch(
                             &id,
                             &stored,
                             &agent_id,
@@ -1874,6 +1882,7 @@ impl AgentIndex {
                             leader.as_deref(),
                             origin,
                             worktree,
+                            launch,
                         )
                         .await
                 })
@@ -1917,6 +1926,10 @@ impl AgentIndex {
         (id, options, ownership)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn create_with_worktree(
         &self,
         host: &AgentHost,
@@ -1925,6 +1938,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
         cancel: &CancellationToken,
+        mut launch: Option<LaunchKeyInput>,
     ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
         let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
         let worktree = match (request, &managed) {
@@ -1949,14 +1963,20 @@ impl AgentIndex {
         if let Some(created) = &worktree {
             config.cwd = created.prepared.subtree.to_string_lossy().into_owned();
         }
+        if let Some(launch) = &mut launch {
+            launch.worktree = worktree
+                .as_ref()
+                .and_then(|created| serde_json::to_string(&created.reply()).ok());
+        }
         match self
-            .create_session(
+            .create_session_with_launch(
                 host,
                 config,
                 version,
                 None,
                 origin,
                 worktree.as_ref().map(|created| created.prepared.clone()),
+                launch,
             )
             .await
         {
@@ -1970,6 +1990,100 @@ impl AgentIndex {
         }
     }
 
+    pub(crate) async fn reclaim_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        expected_created_at_ms: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reclaim_launch_key(
+                launch_id,
+                fingerprint,
+                expected_created_at_ms,
+                now_ms,
+                lease_ms,
+            )
+            .await
+    }
+
+    pub(crate) fn launch_flights(&self) -> Option<Arc<Mutex<HashMap<String, u64>>>> {
+        self.records
+            .as_ref()
+            .map(|records| records.launch_flights())
+    }
+
+    pub(crate) async fn launch_key(
+        &self,
+        launch_id: String,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.launch_key(launch_id).await
+    }
+
+    pub(crate) async fn reserve_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        now_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reserve_launch_key(launch_id, fingerprint, now_ms)
+            .await
+    }
+
+    pub(crate) async fn delete_launch_key(
+        &self,
+        launch_id: String,
+        session_id: String,
+        created_at_ms: i64,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .delete_launch_key(launch_id, session_id, created_at_ms)
+            .await
+    }
+
+    pub(crate) async fn set_launch_published(
+        &self,
+        launch_id: String,
+        session_id: String,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.set_launch_published(launch_id, session_id).await
+    }
+
+    pub(crate) async fn release_launch_key(
+        &self,
+        launch_id: String,
+        reserved_at_ms: i64,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.release_launch_key(launch_id, reserved_at_ms).await
+    }
+
     /// A new Session of `host` under protocol `version`, recorded for it.
     pub(crate) async fn create_session(
         &self,
@@ -1980,6 +2094,24 @@ impl AgentIndex {
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> dim_agent_runtime::Result<Session> {
+        self.create_session_with_launch(host, config, version, leader, origin, worktree, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    pub(crate) async fn create_session_with_launch(
+        &self,
+        host: &AgentHost,
+        config: SessionConfig,
+        version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+    ) -> dim_agent_runtime::Result<Session> {
         let _activity = self
             .activity
             .take_hold()
@@ -1987,7 +2119,7 @@ impl AgentIndex {
         let mut config = config;
         config.exclude_codemode_below(version);
         match self
-            .prepare_session(host, &config, version, leader, origin, worktree)
+            .prepare_session(host, &config, version, leader, origin, worktree, launch)
             .await
         {
             Some((id, options, ownership)) => {
@@ -2633,8 +2765,8 @@ impl AgentIndex {
         let (loader, root) = self
             .loader
             .get()
-            .expect("AgentsPlugin apply sets the loader")
-            .clone();
+            .expect("AgentsPlugin apply sets the loader");
+        let root = root.clone();
         let spec = AgentSpec {
             builder: self.builder.clone(),
             agent_id: agent_id.clone(),
@@ -2643,13 +2775,19 @@ impl AgentIndex {
             owner,
         };
         let creating = activity.clone();
+        let deadline = tokio::time::Instant::now() + self.startup_timeout;
+        let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
+        let creating_loader = loader.clone();
         let mut creation = tokio::spawn(async move {
             let _activity = creating;
             #[cfg(test)]
             tests::creation_held(&spec.agent_id, &root).await;
-            loader.create_instance(&root, AGENT_GROUP).with(spec).await
+            creating_loader
+                .create_instance(&root, AGENT_GROUP)
+                .with(spec)
+                .await
         });
-        let instance = match tokio::time::timeout(self.startup_timeout, &mut creation).await {
+        let instance = match tokio::time::timeout_at(deadline, &mut creation).await {
             Ok(Ok(Ok(instance))) => instance,
             Ok(Ok(Err(error))) => {
                 self.forget(&agent_id);
@@ -2670,49 +2808,33 @@ impl AgentIndex {
                         let _ = instance.view.shutdown().await;
                     }
                 });
-                return Err(AgentOpError::Build(AgentError::Build(format!(
-                    "agent {agent_id} initialization timed out"
-                ))));
+                return Err(timed_out().into());
             }
         };
+        let ready = tokio::time::timeout_at(
+            deadline,
+            wait_for_agent_rows(loader, &instance, &self.stopping),
+        )
+        .await
+        .unwrap_or_else(|_| Err(timed_out()));
         let view = instance.view;
-        self.directory
-            .inner
-            .lock()
-            .expect("agent index")
-            .instances
-            .insert(agent_id.clone(), view.clone());
-        let failed = instance
-            .report
-            .into_iter()
-            .find_map(|(row, result)| match result {
-                InstanceResult::Active => None,
-                InstanceResult::Failed(error) => Some(match error {
-                    rutis_loader::LoaderError::Rejected { error, .. } => AgentError::from(error),
-                    error => AgentError::Build(error.to_string()),
-                }),
-                result => Some(AgentError::Build(format!("{row}: {result:?}"))),
-            });
-        if let Some(error) = failed {
-            self.forget(&agent_id);
-            let _ = view.shutdown().await;
-            self.directory
-                .inner
-                .lock()
-                .expect("agent index")
-                .instances
-                .remove(&agent_id);
-            return Err(error.into());
-        }
-        let host = {
+        let host = ready.and_then(|()| {
             let mut inner = self.directory.inner.lock().expect("agent index");
-            inner.pending.remove(&agent_id)
-        }
-        .ok_or_else(|| {
-            AgentOpError::Build(AgentError::Build(format!(
-                "agent {agent_id} did not register"
-            )))
-        })?;
+            let host = inner
+                .pending
+                .remove(&agent_id)
+                .ok_or_else(|| AgentError::Build(format!("agent {agent_id} did not register")))?;
+            inner.instances.insert(agent_id.clone(), view.clone());
+            Ok(host)
+        });
+        let host = match host {
+            Ok(host) => host,
+            Err(error) => {
+                self.forget(&agent_id);
+                let _ = view.shutdown().await;
+                return Err(error.into());
+            }
+        };
         if let Some(records) = &self.records
             && let Err(error) = records
                 .save(&agent_id, &host.profile, default, host.owner.as_deref())
@@ -2974,6 +3096,39 @@ pub(crate) fn group_row(
         serde_json::json!({ "id": "AgentScope", "name": "AgentScope" }),
         session_row,
     ])
+}
+
+async fn wait_for_agent_rows(
+    loader: &Loader,
+    instance: &Instance,
+    stopping: &CancellationToken,
+) -> Result<(), AgentError> {
+    let mut waiting = Vec::new();
+    for (name, result) in &instance.report {
+        match result {
+            InstanceResult::Active => {}
+            InstanceResult::Waiting => waiting.push(name),
+            InstanceResult::Failed(rutis_loader::LoaderError::Rejected { error, .. }) => {
+                return Err(error.clone().into());
+            }
+            InstanceResult::Failed(error) => return Err(AgentError::Build(error.to_string())),
+            InstanceResult::Skipped => return Err(AgentError::Build(format!("{name}: Skipped"))),
+        }
+    }
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    dim_agent_runtime::active_rows(std::slice::from_ref(&instance.view), stopping).await?;
+    let rows = loader.instance_rows(instance.view.instance());
+    let mut views = Vec::with_capacity(waiting.len());
+    for name in waiting {
+        let (_, view) = rows
+            .iter()
+            .find(|(id, _)| id == name)
+            .ok_or_else(|| AgentError::Build(format!("{name} did not start")))?;
+        views.push(view.clone());
+    }
+    dim_agent_runtime::active_rows(&views, stopping).await
 }
 
 /// What an Agent instance is created with.

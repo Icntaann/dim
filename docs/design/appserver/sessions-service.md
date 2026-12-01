@@ -172,7 +172,8 @@ are the contract's ([A.1](../contracts/session-access.md#a1-the-sessions-service
 
 ```text
 // LaunchRequest
-{ "agent?": "string",                                  // Agent id; absent: the default Agent
+{ "launchId?": "string",                               // stable retry key; absent: create every time
+  "agent?": "string",                                  // Agent id; absent: the default Agent
   "cwd": "string",                                     // absolute
   "model?": { "providerId": "string", "modelId": "string" },
   "policy?": { /* PermissionPolicy */ },
@@ -238,9 +239,13 @@ is not a string), `agent_unknown`, `session_closed` or `branch_missing` (the sta
 starter's Permission reloads), `failed` (model resolution, project authorization, storage, an unavailable stored
 Agent, a starter that cannot be restored, Session build, or managed-worktree creation). A managed-worktree failure includes the owner's `worktree_*` code in its message; cleanup never replaces the original failure.
 
-A launch is not idempotent. If the reply is lost, the result can be an empty Session that no caller knows about. It
-is non-interactive and listed like any other Session — by `session.summaries`, and by `session.catalog` under the
-filter of the class it was created in. No launch lookup is added for this harmless case.
+**Idempotency.** A caller that supplies `launchId` gets one Session per key. The first successful creation
+persists `{launchId, fingerprint, sessionId, policy, worktree?}` in the Session store; a later call with the same
+key and fingerprint replies that record without creating another Session, across process restarts. A published key whose Session was deleted replies `session_closed` and is never reused. A user delete marks the mapping published before the Session rows go, so the key answers `session_closed` even if creation had not finished publication; only a creation rollback discards an unpublished mapping. A key reused with a different request
+(`agent`, `cwd`, `model`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. A reservation
+whose creation never committed is recovered by the next call with the same key: it removes the stale reservation
+and retries creation; a live reservation replies `reloading`. Without `launchId`, launch is non-idempotent as before
+and a lost reply can leave an empty Session.
 
 ### 6.2 input
 
@@ -800,7 +805,8 @@ For the Scheduler and Workflow design reviews (zerob13); S2 does not edit those 
   `interrupted` on an Agents reload; an in-flight call fails `reloading`, except an admitted `launch` and a `delete`,
   which reply their own outcome (§8.3).
 - **Loaded Sessions.** Agents unloads a run Session that no lease has held for the grace period, and the next call
-  restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is not idempotent (§6.1).
+  restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is idempotent when the caller supplies
+  `launchId`; without it, a lost reply can leave an empty Session (§6.1).
 - **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler and Workflow delete each Session they launched when they drop the last record that names it (Scheduler: a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time; Workflow: a run leaving the last 100), Session first and record after, through `sessions.delete`. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
 - **Waiting again.** "Not consumed yet, wait again" must not loop on `idle`: on an idle branch it returns at once.
   An input with neither result at the cutoff is held (§6.4, item 2).
@@ -928,9 +934,11 @@ During `serve` and `RunningServer::restart`, process assembly follows the scoped
 inactivity policy in [How Dim uses rutis](../rutis-usage.md#appendix-a-rust-binding).
 Continuous row activation can keep initialization alive beyond one interval.
 A stalled process opening fails and cleans up; no partially initialized index
-is published. An individual stored Agent retains its existing creation timeout:
-when it expires while process initialization can still proceed, the Agent is
-recorded unavailable and other owners continue loading. Dependency-driven Agents
+is published. Agent creation waits for the instance and its required rows to
+become active within one deadline. The directory publishes the Agent after its
+scope registers. When that deadline expires for a stored Agent while process
+initialization can still proceed, the Agent is recorded unavailable and other
+owners continue loading. Dependency-driven Agents
 reload uses the same per-Agent policy. Returned initialization errors remain
 errors. No fixed total startup or restart budget is added.
 

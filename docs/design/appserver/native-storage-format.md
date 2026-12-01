@@ -1,5 +1,9 @@
 # Rust 会话存储格式
 
+## #2417 v57：sessions.launch 幂等键
+
+v57 是格式决定 `(56, &["session_launch_keys"])`：新增 `session_launch_keys` 表，保存 `launchId`、请求指纹、Session id、生效 policy、worktree 回复、`published` 标记与 reservation 时间。创建 Session 的事务同时写入该行；用户删除 Session 会先把映射标为已发布再删除 Session 行，因此键回答 `session_closed`；回滚的创建删除未发布行。旧 v56 库原样升级，不扫描或重写业务行。
+
 ## #2245 v56：工作区聚合索引
 
 v56 是格式决定 `(55, &["session_catalog_by_workspace"])`：只新增一个索引

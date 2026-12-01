@@ -196,8 +196,10 @@ identity, truncation, completion fading and fullscreen clicks follow the
 There is no leading task count, horizontal concatenation or hidden-task summary:
 
 ```text
- ◐ Build the workspace                            1m12s
- ◐ Inspect member code · Reviewer                   34s
+ | Background tasks
+ | ◐ Build the workspace                          1m12s
+ | ◐ Inspect member code · Reviewer                 34s
+
  ╭─ · working…  3s ──────────────── provider / model ─╮
  │ › Ask anything... · Ctrl+J newline                  │
  ╰─────────────────────────────────────────────────────╯

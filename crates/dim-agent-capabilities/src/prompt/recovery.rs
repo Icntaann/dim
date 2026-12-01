@@ -1289,6 +1289,7 @@ impl Projection {
                 .publisher
                 .await_published(state.written_result)
                 .await?;
+            state.published_result = state.written_result;
         }
         Ok(state)
     }

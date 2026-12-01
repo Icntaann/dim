@@ -2108,7 +2108,9 @@ pub async fn wait_active(
         .unwrap_or_else(|| Err(timed_out(ctx, views, None)))
 }
 
-async fn active_rows(views: &[FiberView], cancel: &CancellationToken) -> Result<()> {
+/// Waits for all rows to become active, or returns the first failure, disposal or cancellation.
+/// The caller owns the opening deadline.
+pub async fn active_rows(views: &[FiberView], cancel: &CancellationToken) -> Result<()> {
     let mut waiting: Vec<_> = views.iter().map(|view| (view, view.watch())).collect();
     loop {
         let mut index = 0;
