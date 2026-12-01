@@ -8,8 +8,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Volver a conectar con {name}",
         "Resume this view" => "Recuperar esta vista",
         "Current" => "Actual",
+        "Ctrl+X forget pairing" => "Ctrl+X olvidar vinculación",
+        "Forget the saved pairing for {name}?" => "¿Olvidar la vinculación guardada con {name}?",
         "Remembered" => "Guardado",
-        "Token required" => "Se necesita un token",
+        "Pairing required" => "Se requiere emparejamiento",
+        "New pairing code" => "Nuevo código de emparejamiento",
+        "Pairing code" => "Código de emparejamiento",
+        "Revoke all pairings" => "Revocar todos los emparejamientos",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "¿Desconectar todos los terminales compartidos y volver a emparejar los equipos?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Válido durante cinco minutos para un solo equipo."
+        }
+        "Pairing code expired." => "El código de emparejamiento ha caducado.",
+        "Enter the pairing code shown on the other computer" => {
+            "Introduce el código de emparejamiento que aparece en el otro equipo"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "El código no es válido o ha caducado. Genera uno nuevo en el otro equipo."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Se ha restablecido el emparejamiento. Genera un código nuevo en el otro equipo."
+        }
         "Add by address…" => "Añadir por dirección…",
         "Connection method" => "Método de conexión",
         "Backend" => "Backend",
@@ -42,12 +63,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Acceso remoto",
         "Allow connections to this computer" => "Permitir conexiones a este equipo",
         "Computer name" => "Nombre del equipo",
-        "Sharing token" => "Token de acceso",
         "Addresses" => "Direcciones",
-        "Reset sharing token" => "Restablecer token de acceso",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "¿Desconectar todos los terminales remotos y generar un nuevo token?"
-        }
         "y confirm · Esc cancel" => "y confirmar · Esc cancelar",
         "Enter save · Esc cancel" => "Enter guardar · Esc cancelar",
         "Loading…" => "Cargando…",

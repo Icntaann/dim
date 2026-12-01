@@ -6,7 +6,10 @@ use super::{
     terminal::{KeyCode, KeyEvent},
     theme::Palette,
 };
-use crate::{devices::LinkKind, sharing::Status};
+use crate::{
+    devices::{display_ip, link_label},
+    sharing::Status,
+};
 use std::{
     path::PathBuf,
     sync::mpsc::{Receiver, channel},
@@ -16,11 +19,23 @@ enum Page {
     Settings,
     Name(String),
     Reset,
-    Token,
-    Addresses(LinkKind),
+    Code(PairingCode),
+    Expired,
+    Addresses(String),
     Tailnet,
     Edit(&'static str, String),
 }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairingCode {
+    code: String,
+    expires_at: jiff::Timestamp,
+}
+enum Reply {
+    Status(Status),
+    Code(PairingCode),
+}
+
 pub struct RemoteAccess {
     home: PathBuf,
     list: ListPanel,
@@ -28,7 +43,7 @@ pub struct RemoteAccess {
     error: Option<String>,
     page: Page,
     refresh_after: std::time::Instant,
-    loading: Option<(Receiver<Result<Status, String>>, bool)>,
+    loading: Option<(Receiver<Result<Reply, String>>, bool)>,
 }
 impl RemoteAccess {
     pub fn new(home: PathBuf) -> Self {
@@ -60,13 +75,22 @@ impl RemoteAccess {
         let home = self.home.clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let result = crate::sharing::setting(&home, &args).map_err(|error| error.to_string());
+            let result = if args[0] == "pair-code" {
+                crate::sharing::setting(&home, &args).map(Reply::Code)
+            } else {
+                crate::sharing::setting(&home, &args).map(Reply::Status)
+            }
+            .map_err(|error| error.to_string());
             let _ = tx.send(result);
         });
         self.loading = Some((rx, writing));
         self.settings();
     }
     pub fn tick(&mut self) -> bool {
+        if matches!(&self.page, Page::Code(code) if jiff::Timestamp::now() >= code.expires_at) {
+            self.page = Page::Expired;
+            return true;
+        }
         let Some((rx, _)) = &self.loading else {
             if matches!(self.page, Page::Settings)
                 && self.status.as_ref().is_some_and(|s| s.enabled)
@@ -81,7 +105,11 @@ impl RemoteAccess {
         };
         self.loading = None;
         match result {
-            Ok(status) => {
+            Ok(Reply::Code(result)) => {
+                self.error = None;
+                self.page = Page::Code(result);
+            }
+            Ok(Reply::Status(status)) => {
                 self.error = status.error.clone();
                 self.status = Some(status)
             }
@@ -116,15 +144,15 @@ impl RemoteAccess {
                     other => other,
                 };
                 items.push(Item::new(
-                    link.id.label(),
-                    link.id.label(),
+                    format!("link:{}", link.id),
+                    link_label(&link.id),
                     crate::sanitize::safe_line(state),
                 ));
             }
-            if s.token.is_some() {
-                items.push(Item::new("token", t("Sharing token"), "›"));
+            if s.enabled {
+                items.push(Item::new("code", t("New pairing code"), "›"));
             }
-            items.push(Item::new("reset", t("Reset sharing token"), "›"));
+            items.push(Item::new("reset", t("Revoke all pairings"), "›"));
         }
         if let Some(message) = &self.error {
             notes.push(message.clone());
@@ -137,7 +165,7 @@ impl RemoteAccess {
         let Some(link) = self
             .status
             .as_ref()
-            .and_then(|s| s.types.iter().find(|l| l.id == LinkKind::Tailscale))
+            .and_then(|s| s.types.iter().find(|l| l.id == "tailscale"))
         else {
             self.settings();
             return;
@@ -156,7 +184,7 @@ impl RemoteAccess {
                 link.config.allow.as_deref().unwrap_or("—"),
             ),
         ];
-        if !link.routes.is_empty() {
+        if link.routes.iter().any(|r| display_ip(r).is_some()) {
             items.push(Item::new(
                 "addresses",
                 t("Addresses"),
@@ -195,7 +223,7 @@ impl RemoteAccess {
                     if let Some(link) = self
                         .status
                         .as_ref()
-                        .and_then(|s| s.types.iter().find(|l| l.id == LinkKind::Tailscale))
+                        .and_then(|s| s.types.iter().find(|l| l.id == "tailscale"))
                     {
                         self.page = match id.as_str() {
                             "backend" => Page::Edit(
@@ -205,7 +233,7 @@ impl RemoteAccess {
                             "allow" => {
                                 Page::Edit("allow", link.config.allow.clone().unwrap_or_default())
                             }
-                            _ => Page::Addresses(LinkKind::Tailscale),
+                            _ => Page::Addresses("tailscale".into()),
                         }
                     }
                 }
@@ -228,14 +256,14 @@ impl RemoteAccess {
                 KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => self.settings(),
                 _ => {}
             },
-            Page::Token => {
+            Page::Code(_) | Page::Expired => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
                     self.settings()
                 }
             }
             Page::Addresses(kind) => {
                 if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                    if *kind == LinkKind::Tailscale {
+                    if *kind == "tailscale" {
                         self.tailnet()
                     } else {
                         self.settings()
@@ -258,9 +286,11 @@ impl RemoteAccess {
                             }
                         }
                         "reset" => self.page = Page::Reset,
-                        "token" => self.page = Page::Token,
-                        "LAN" => self.page = Page::Addresses(LinkKind::Lan),
-                        "Tailscale" => self.tailnet(),
+                        "code" => self.request(vec!["pair-code".into()]),
+                        "link:tailscale" => self.tailnet(),
+                        method if method.starts_with("link:") => {
+                            self.page = Page::Addresses(method["link:".len()..].into())
+                        }
                         "reload" => self.request(vec!["status".into()]),
                         _ => {}
                     }
@@ -297,24 +327,25 @@ impl RemoteAccess {
                 t("Enter save · Esc cancel"),
             ),
             Page::Reset => (
-                t("Reset sharing token"),
+                t("Revoke all pairings"),
                 wrap(
-                    t("Disconnect all shared terminals and issue a new token?"),
+                    t("Disconnect all shared terminals and require pairing again?"),
                     wrap_width,
                 ),
                 t("y confirm · Esc cancel"),
             ),
-            Page::Token => (
-                t("Sharing token"),
-                wrap(
-                    &grouped(
-                        self.status
-                            .as_ref()
-                            .and_then(|s| s.token.as_deref())
-                            .unwrap_or(""),
-                    ),
-                    wrap_width,
-                ),
+            Page::Code(code) => (
+                t("Pairing code"),
+                [
+                    wrap(&code.code, wrap_width),
+                    wrap(t("Valid for five minutes and one computer."), wrap_width),
+                ]
+                .concat(),
+                t("Esc back"),
+            ),
+            Page::Expired => (
+                t("Pairing code"),
+                wrap(t("Pairing code expired."), wrap_width),
                 t("Esc back"),
             ),
             Page::Addresses(kind) => {
@@ -324,34 +355,15 @@ impl RemoteAccess {
                     .as_ref()
                     .and_then(|s| s.types.iter().find(|l| l.id == *kind))
                 {
-                    for addr in &link.routes {
-                        body.extend(wrap(&crate::sanitize::safe_line(addr), wrap_width));
-                    }
-                    if let (Some(entry), Some(terminal)) =
-                        (link.config.port, link.config.terminal_port)
-                    {
-                        body.push(format!(
-                            "{} / {}: {entry} / {terminal}",
-                            t("Pairing"),
-                            t("Terminal")
-                        ));
+                    for ip in link.routes.iter().filter_map(|addr| display_ip(addr)) {
+                        body.extend(wrap(ip, wrap_width));
                     }
                 }
-                (kind.label(), body, t("Esc back"))
+                (link_label(kind), body, t("Esc back"))
             }
         };
         confirm_panel(title, &body, &[], 0, hint, width, p)
     }
-}
-
-/// The token in blocks of four, so it can be read out and typed back.
-fn grouped(token: &str) -> String {
-    token
-        .split('-')
-        .flat_map(|part| part.as_bytes().chunks(4))
-        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 #[cfg(test)]
@@ -383,9 +395,8 @@ mod tests {
         Status {
             name: "office-pc".into(),
             enabled: true,
-            token: Some("DIM1-ABCDEFGH-12345678".into()),
             types: vec![crate::sharing::LinkStatus {
-                id: LinkKind::Lan,
+                id: "lan".into(),
                 state: "ready".into(),
                 routes: vec!["192.168.1.42:7443".into(), "192.168.2.42:7443".into()],
                 config: Default::default(),
@@ -427,8 +438,7 @@ mod tests {
         let mut disabled = status();
         disabled.enabled = false;
         disabled.types.clear();
-        disabled.token = None;
-        tx.send(Ok(disabled)).unwrap();
+        assert!(tx.send(Ok(Reply::Status(disabled))).is_ok());
         assert!(panel.tick());
         assert!(drawn(&panel, 80).contains("Enter save"));
         panel.handle_key(key(KeyCode::Esc));
@@ -440,20 +450,20 @@ mod tests {
                     && line.contains("off")),
             "{screen}"
         );
-        assert!(!screen.contains("Sharing token"), "{screen}");
+        assert!(!screen.contains("New pairing code"), "{screen}");
     }
 
     #[test]
     fn a_status_reply_keeps_the_open_tailscale_menu_and_its_keyboard_actions() {
         let mut initial = status();
-        initial.types[0].id = LinkKind::Tailscale;
+        initial.types[0].id = "tailscale".into();
         let mut panel = RemoteAccess::fixture(initial);
         let (tx, rx) = channel();
         panel.loading = Some((rx, false));
         panel.tailnet();
         let mut latest = status();
-        latest.types[0].id = LinkKind::Tailscale;
-        tx.send(Ok(latest)).unwrap();
+        latest.types[0].id = "tailscale".into();
+        assert!(tx.send(Ok(Reply::Status(latest))).is_ok());
         assert!(panel.tick());
         assert!(drawn(&panel, 80).contains("Allowed node or tag"));
         panel.handle_key(KeyEvent::new(
@@ -464,36 +474,50 @@ mod tests {
     }
 
     #[test]
-    fn the_token_page_shows_the_token_in_blocks_of_four() {
+    fn the_code_page_shows_the_code_and_its_limits() {
         let mut panel = RemoteAccess::fixture(status());
-        panel.page = Page::Token;
-        let drawn = drawn(&panel, 80);
-        assert!(drawn.contains("DIM1-ABCD-EFGH-1234-5678"), "{drawn}");
+        panel.page = Page::Code(PairingCode {
+            code: "9K7M-4F82-YRTH".into(),
+            expires_at: jiff::Timestamp::MAX,
+        });
+        let screen = drawn(&panel, 80);
+        assert!(screen.contains("9K7M-4F82-YRTH"), "{screen}");
+        assert!(screen.contains("five minutes"), "{screen}");
+        if let Page::Code(code) = &mut panel.page {
+            code.expires_at = jiff::Timestamp::MIN;
+        }
+        assert!(panel.tick());
+        let screen = drawn(&panel, 80);
+        assert!(screen.contains("Pairing code expired."), "{screen}");
+        assert!(!screen.contains("9K7M-4F82-YRTH"));
     }
 
     #[test]
     fn the_addresses_page_lists_every_address_on_its_own_row() {
         let mut panel = RemoteAccess::fixture(status());
-        panel.page = Page::Addresses(LinkKind::Lan);
+        panel.page = Page::Addresses("lan".into());
         let drawn = drawn(&panel, 80);
-        assert!(drawn.contains("192.168.1.42:7443"), "{drawn}");
-        assert!(drawn.contains("192.168.2.42:7443"), "{drawn}");
+        assert!(!drawn.contains(":7443"), "{drawn}");
+        assert!(drawn.contains("192.168.1.42"), "{drawn}");
+        assert!(drawn.contains("192.168.2.42"), "{drawn}");
     }
 
-    /// A bracketed IPv6 endpoint is wider than a narrow panel, so the page
-    /// wraps it instead of clipping the port away.
     #[test]
-    fn a_narrow_panel_keeps_the_whole_endpoint_readable() {
+    fn a_narrow_panel_keeps_the_ipv6_address_readable() {
         let endpoint = "[fd7a:115c:a1e0:ab12:4843:cd96:6260:1]:7443";
         let mut status = status();
         status.types[0].routes = vec![endpoint.into()];
         let mut panel = RemoteAccess::fixture(status);
-        panel.page = Page::Addresses(LinkKind::Lan);
+        panel.page = Page::Addresses("lan".into());
         let drawn = drawn(&panel, 40);
         let recoverable: String = drawn
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '[' | ']'))
             .collect();
-        assert!(recoverable.contains(endpoint), "{drawn}");
+        assert!(!drawn.contains("7443"), "{drawn}");
+        assert!(
+            recoverable.contains("fd7a:115c:a1e0:ab12:4843:cd96:6260:1"),
+            "{drawn}"
+        );
     }
 }

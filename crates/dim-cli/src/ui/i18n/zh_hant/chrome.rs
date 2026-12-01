@@ -8,8 +8,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "重新連線至 {name}",
         "Resume this view" => "恢復目前畫面",
         "Current" => "目前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘記配對",
+        "Forget the saved pairing for {name}?" => "忘記與 {name} 的本機配對記錄？",
         "Remembered" => "已記住",
-        "Token required" => "需要權杖",
+        "Pairing required" => "需要配對",
+        "New pairing code" => "產生配對碼",
+        "Pairing code" => "配對碼",
+        "Revoke all pairings" => "撤銷所有配對",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "中斷所有共享終端機並要求重新配對？"
+        }
+        "Valid for five minutes and one computer." => "五分鐘內有效，僅供一台電腦使用。",
+        "Pairing code expired." => "配對碼已過期。",
+        "Enter the pairing code shown on the other computer" => "請輸入另一台電腦上顯示的配對碼",
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "配對碼無效或已過期，請在另一台電腦上產生新碼。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "配對已重設，請在另一台電腦上產生新碼。"
+        }
         "Add by address…" => "依位址新增…",
         "Connection method" => "連線方式",
         "Backend" => "後端",
@@ -42,12 +59,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "遠端存取",
         "Allow connections to this computer" => "允許其他電腦連線到本機",
         "Computer name" => "電腦名稱",
-        "Sharing token" => "共享 Token",
         "Addresses" => "位址",
-        "Reset sharing token" => "重設共享 Token",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "中斷所有遠端終端的連線並產生新 Token？"
-        }
         "y confirm · Esc cancel" => "y 確認 · Esc 取消",
         "Enter save · Esc cancel" => "Enter 儲存 · Esc 取消",
         "Loading…" => "載入中…",

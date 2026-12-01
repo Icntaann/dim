@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 )
 
 type tailnetSessionConfig struct {
+	Pair     *pairInput            `json:"pair,omitempty"`
 	Terminal terminalSessionConfig `json:"terminal"`
 	Token    *credential           `json:"token,omitempty"`
 }
@@ -24,6 +26,7 @@ type tailnetSessionConfig struct {
 type tailnetSessions struct {
 	terminal terminalSessions
 	tls      *tls.Config
+	pair     *pairInput
 	token    *credential
 	dialed   atomic.Bool
 	ended    chan struct{}
@@ -44,8 +47,8 @@ var tailnetSessionRow = rutis.Define(rutis.Plugin[tailnetSessionConfig]{
 	Name:     "dim-tailnet-sessions",
 	Provides: rutis.Provides{"rutis/sessions": rutis.MethodsOf[*tailnetSessions](), "tailnetSession": rutis.MethodsOf[*tailnetSessionEnd]()},
 	Apply: func(row *rutis.Ctx, cfg tailnetSessionConfig) error {
-		s := &tailnetSessions{terminal: terminalSessions{row, cfg.Terminal}, token: cfg.Token, ended: make(chan struct{}), tls: &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"dim-tailnet/1"}, SessionTicketsDisabled: true}}
-		if cfg.Token == nil {
+		s := &tailnetSessions{terminal: terminalSessions{row, cfg.Terminal}, token: cfg.Token, pair: cfg.Pair, ended: make(chan struct{}), tls: &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"dim-tailnet/1"}, SessionTicketsDisabled: true}}
+		if cfg.Token == nil && cfg.Pair == nil {
 			st, err := readSettings(cfg.Terminal.SettingsDir)
 			if err != nil {
 				return err
@@ -55,17 +58,28 @@ var tailnetSessionRow = rutis.Define(rutis.Plugin[tailnetSessionConfig]{
 				return err
 			}
 			s.tls.Certificates = []tls.Certificate{cert}
+			s.tls.NextProtos = append(s.tls.NextProtos, "dim-tailnet-pair/1")
 		} else {
+			if cfg.Pair != nil {
+				s.token = &credential{}
+				s.tls.NextProtos = []string{"dim-tailnet-pair/1"}
+			}
 			s.tls.InsecureSkipVerify = true
 			s.tls.VerifyConnection = func(state tls.ConnectionState) error {
 				if len(state.PeerCertificates) != 1 {
 					return errPinMismatch
 				}
-				key, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey)
-				if !ok || subtle.ConstantTimeCompare(fingerprint(key), cfg.Token.pin) != 1 {
-					return errPinMismatch
+				public := state.PeerCertificates[0].PublicKey
+				if cfg.Pair != nil {
+					if len(cfg.Pair.Expected) == 0 {
+						if _, ok := public.(ed25519.PublicKey); !ok {
+							return errPinMismatch
+						}
+						return nil
+					}
+					return verifyInstanceKey(public, cfg.Pair.Expected)
 				}
-				return nil
+				return verifyInstanceKey(public, cfg.Token.Pin)
 			}
 		}
 		row.Provide("tailnetSession", &tailnetSessionEnd{s.ended})
@@ -106,6 +120,9 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 		if err != nil {
 			if s.token != nil {
 				reason := err.Error()
+				if errors.Is(err, errPairingCode) || errors.Is(err, errCredential) {
+					reason = pairingErrorCode(err)
+				}
 				if errors.Is(err, errPinMismatch) {
 					reason = "pin-mismatch"
 				}
@@ -137,7 +154,16 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 	if err := conn.HandshakeContext(ctx); err != nil {
 		return nil, err
 	}
-	if conn.ConnectionState().NegotiatedProtocol != "dim-tailnet/1" {
+	switch conn.ConnectionState().NegotiatedProtocol {
+	case "dim-tailnet-pair/1":
+		if err := s.pairOverTLS(conn); err != nil {
+			return nil, err
+		}
+	case "dim-tailnet/1":
+		if s.pair != nil {
+			return nil, errors.New("pairing protocol is unavailable")
+		}
+	default:
 		return nil, errors.New("incompatible tailnet terminal")
 	}
 	if s.token == nil {
@@ -165,7 +191,7 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 			return nil, errCredential
 		}
 	} else {
-		if _, err := conn.Write(s.token.secret); err != nil {
+		if _, err := conn.Write(s.token.Secret); err != nil {
 			return nil, err
 		}
 		var ack [1]byte
@@ -185,4 +211,63 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 		}
 	}
 	return conn, raw.SetDeadline(time.Time{})
+}
+
+func (s *tailnetSessions) pairOverTLS(conn *tls.Conn) error {
+	out := json.NewEncoder(conn)
+	in := json.NewDecoder(io.LimitReader(conn, 2048))
+	if s.token == nil {
+		offer, pending, err := offerPairing(s.terminal.config.SettingsDir, s.terminal.config.Generation)
+		if err != nil {
+			return err
+		}
+		if err = out.Encode(offer); err != nil {
+			return err
+		}
+		if pending == nil {
+			return pairRefusal(offer.Error)
+		}
+		var proof pairProof
+		if err = in.Decode(&proof); err != nil {
+			return err
+		}
+		reply, err := pending.redeem(proof)
+		if err != nil {
+			return err
+		}
+		if err = out.Encode(reply); err != nil {
+			return err
+		}
+		if reply.Error != "" {
+			return pairRefusal(reply.Error)
+		}
+		return nil
+	}
+	var offer pairOffer
+	if err := in.Decode(&offer); err != nil {
+		return err
+	}
+	if offer.Error != "" {
+		return pairRefusal(offer.Error)
+	}
+	if err := verifyInstanceKey(conn.ConnectionState().PeerCertificates[0].PublicKey, offer.Pin); err != nil {
+		return err
+	}
+	proof, seal, err := s.pair.answer(offer)
+	if err != nil {
+		return err
+	}
+	if err = out.Encode(proof); err != nil {
+		return err
+	}
+	var reply pairReply
+	if err = in.Decode(&reply); err != nil {
+		return err
+	}
+	cred, err := openPairReply(reply, seal, offer.Pin)
+	if err != nil {
+		return err
+	}
+	*s.token = cred
+	return save(filepath.Join(filepath.Dir(s.terminal.config.Ready), "paired.json"), cred)
 }

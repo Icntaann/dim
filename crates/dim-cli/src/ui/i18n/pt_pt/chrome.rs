@@ -8,8 +8,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Voltar a ligar a {name}",
         "Resume this view" => "Retomar esta vista",
         "Current" => "Atual",
+        "Ctrl+X forget pairing" => "Ctrl+X esquecer emparelhamento",
+        "Forget the saved pairing for {name}?" => "Esquecer o emparelhamento guardado com {name}?",
         "Remembered" => "Guardado",
-        "Token required" => "Token necessário",
+        "Pairing required" => "Emparelhamento necessário",
+        "New pairing code" => "Novo código de emparelhamento",
+        "Pairing code" => "Código de emparelhamento",
+        "Revoke all pairings" => "Revogar todos os emparelhamentos",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Desligar todos os terminais partilhados e exigir novo emparelhamento?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Válido durante cinco minutos para um computador."
+        }
+        "Pairing code expired." => "O código de emparelhamento expirou.",
+        "Enter the pairing code shown on the other computer" => {
+            "Introduza o código de emparelhamento apresentado no outro computador"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "O código é inválido ou expirou. Gere um novo código no outro computador."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "O emparelhamento foi reposto. Gere um novo código no outro computador."
+        }
         "Add by address…" => "Adicionar por endereço…",
         "Connection method" => "Método de ligação",
         "Backend" => "Backend",
@@ -42,12 +63,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Acesso remoto",
         "Allow connections to this computer" => "Permitir ligações a este computador",
         "Computer name" => "Nome do computador",
-        "Sharing token" => "Token de partilha",
         "Addresses" => "Endereços",
-        "Reset sharing token" => "Repor o token de partilha",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Desligar todos os terminais remotos e gerar um novo token?"
-        }
         "y confirm · Esc cancel" => "y confirmar · Esc cancelar",
         "Enter save · Esc cancel" => "Enter guardar · Esc cancelar",
         "Loading…" => "A carregar…",

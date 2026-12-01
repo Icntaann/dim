@@ -8,8 +8,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Erneut mit {name} verbinden",
         "Resume this view" => "Ansicht wiederherstellen",
         "Current" => "Aktuell",
+        "Ctrl+X forget pairing" => "Ctrl+X Kopplung vergessen",
+        "Forget the saved pairing for {name}?" => "Die gespeicherte Kopplung mit {name} vergessen?",
         "Remembered" => "Gespeichert",
-        "Token required" => "Token erforderlich",
+        "Pairing required" => "Kopplung erforderlich",
+        "New pairing code" => "Neuer Kopplungscode",
+        "Pairing code" => "Kopplungscode",
+        "Revoke all pairings" => "Alle Kopplungen widerrufen",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Alle freigegebenen Terminals trennen und erneut koppeln?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Fünf Minuten lang für einen Computer gültig."
+        }
+        "Pairing code expired." => "Kopplungscode abgelaufen.",
+        "Enter the pairing code shown on the other computer" => {
+            "Gib den Kopplungscode vom anderen Computer ein"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "Kopplungscode ungültig oder abgelaufen. Erzeuge am anderen Computer einen neuen Code."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Kopplung zurückgesetzt. Erzeuge am anderen Computer einen neuen Code."
+        }
         "Add by address…" => "Per Adresse hinzufügen…",
         "Connection method" => "Verbindungsart",
         "Backend" => "Backend",
@@ -42,12 +63,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Fernzugriff",
         "Allow connections to this computer" => "Verbindungen zu diesem Computer erlauben",
         "Computer name" => "Computername",
-        "Sharing token" => "Freigabetoken",
         "Addresses" => "Adressen",
-        "Reset sharing token" => "Freigabetoken zurücksetzen",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Alle verbundenen Terminals trennen und ein neues Token ausstellen?"
-        }
         "y confirm · Esc cancel" => "y bestätigen · Esc abbrechen",
         "Enter save · Esc cancel" => "Enter speichern · Esc abbrechen",
         "Loading…" => "Wird geladen…",

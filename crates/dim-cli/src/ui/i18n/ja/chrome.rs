@@ -8,8 +8,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "{name} に再接続",
         "Resume this view" => "この画面に戻る",
         "Current" => "現在",
+        "Ctrl+X forget pairing" => "Ctrl+X ペアリングを削除",
+        "Forget the saved pairing for {name}?" => "{name} との保存済みのペアリングを削除しますか？",
         "Remembered" => "保存済み",
-        "Token required" => "トークンが必要",
+        "Pairing required" => "ペアリングが必要",
+        "New pairing code" => "新しいペアリングコード",
+        "Pairing code" => "ペアリングコード",
+        "Revoke all pairings" => "すべてのペアリングを解除",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "すべての共有端末を切断し、再ペアリングを要求しますか？"
+        }
+        "Valid for five minutes and one computer." => {
+            "5 分間有効で、1 台のコンピューターに使用できます。"
+        }
+        "Pairing code expired." => "ペアリングコードの有効期限が切れました。",
+        "Enter the pairing code shown on the other computer" => {
+            "もう一方のコンピューターに表示されたペアリングコードを入力してください"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "コードが無効か期限切れです。もう一方のコンピューターで新しいコードを発行してください。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "ペアリングがリセットされました。もう一方のコンピューターで新しいコードを発行してください。"
+        }
         "Add by address…" => "アドレスで追加…",
         "Connection method" => "接続方式",
         "Backend" => "バックエンド",
@@ -42,12 +63,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "リモートアクセス",
         "Allow connections to this computer" => "このコンピューターへの接続を許可",
         "Computer name" => "コンピューター名",
-        "Sharing token" => "共有トークン",
         "Addresses" => "アドレス",
-        "Reset sharing token" => "共有トークンをリセット",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "すべてのリモート端末を切断し、新しいトークンを発行しますか？"
-        }
         "y confirm · Esc cancel" => "y 確定 · Esc キャンセル",
         "Enter save · Esc cancel" => "Enter 保存 · Esc キャンセル",
         "Loading…" => "読み込み中…",

@@ -37,6 +37,9 @@ func main() {
 			os.Exit(exit.ExitCode())
 		}
 		fmt.Fprintln(os.Stderr, err)
+		if errors.Is(err, errPinMismatch) {
+			fmt.Fprintln(os.Stderr, "The computer has a different identity. If you replaced it, use share forget with its saved address, then pair again.")
+		}
 		os.Exit(1)
 	}
 }
@@ -45,7 +48,7 @@ func run(ctx context.Context, args []string) error {
 		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, tailscale.Plugin, tailnetSessionRow, terminalSessionRow, registrationRow)
 	}
 	if len(args) < 3 {
-		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|reset|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
+		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|pair-code|reset|forget TARGET|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
 	}
 	dir, err := filepath.Abs(filepath.Join(args[1], "sharing"))
 	if err != nil {
@@ -74,6 +77,11 @@ func run(ctx context.Context, args []string) error {
 		return sharing(ctx, dir, rest[0])
 	case "known", "discover":
 		return listDevices(ctx, dir, op == "discover", len(rest) == 1 && rest[0] == "--picker")
+	case "forget":
+		if len(rest) != 1 || rest[0] == "" {
+			return errors.New("use share forget TARGET with a remembered address or computer name")
+		}
+		return forget(dir, rest[0])
 	case "tunnel":
 		if len(rest) != 1 {
 			return errors.New("tunnel needs an address")
@@ -108,6 +116,15 @@ func run(ctx context.Context, args []string) error {
 			os.Setenv("DIMCODE_TERMINAL_PICK", "1")
 		}
 		return connect(ctx, dir, address, remember, fresh, append([]string{"--home", filepath.Dir(filepath.Dir(dir))}, args...), nil)
+	case "pair-code":
+		if len(rest) != 0 {
+			return errors.New("use share pair-code")
+		}
+		code, err := issuePairingCode(dir)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(code)
 	case "status", "enable", "disable", "rename", "reset", "tailscale":
 		var s settings
 		var err error

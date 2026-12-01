@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/net/tsaddr"
 	"time"
@@ -131,6 +133,7 @@ func advertise(ctx context.Context, name string, bound *net.TCPAddr) {
 
 type device struct {
 	Name     string  `json:"name"`
+	Label    string  `json:"label"`
 	Routes   []route `json:"routes"`
 	Verified bool    `json:"verified"`
 	Identity string  `json:"identity,omitempty"`
@@ -139,28 +142,43 @@ type device struct {
 func savedDevices(k known) []device {
 	devices := []device{}
 	for pin, saved := range k.Devices {
-		d := device{Name: saved.Name, Identity: pin, Verified: true}
-		for _, r := range saved.Routes {
-			if r.supported() {
-				d.Routes = append(d.Routes, r)
-			}
-		}
-		if len(d.Routes) > 0 {
-			devices = append(devices, d)
-		}
+		devices = append(devices, device{Name: saved.Name, Identity: pin, Verified: true, Routes: saved.Routes})
 	}
 	sort.Slice(devices, func(i, j int) bool {
 		if devices[i].Name == devices[j].Name {
-			return devices[i].Routes[0].address() < devices[j].Routes[0].address()
+			return devices[i].Identity < devices[j].Identity
 		}
 		return devices[i].Name < devices[j].Name
 	})
 	return devices
 }
 
+func labelDevices(devices []device) {
+	counts := map[string]int{}
+	used := map[string]bool{}
+	for _, d := range devices {
+		name := strings.ToLower(d.Name)
+		counts[name]++
+		used[name] = true
+	}
+	next := map[string]int{}
+	for i, d := range devices {
+		label := d.Name
+		name := strings.ToLower(d.Name)
+		if counts[name] > 1 {
+			for used[strings.ToLower(label)] {
+				next[name]++
+				label = fmt.Sprintf("%s-%d", d.Name, next[name])
+			}
+			used[strings.ToLower(label)] = true
+		}
+		devices[i].Label = label
+	}
+}
+
 type pickerResult struct {
-	Devices   []device `json:"devices"`
-	Tailscale bool     `json:"tailscale"`
+	Devices []device `json:"devices"`
+	Methods []string `json:"methods"`
 }
 
 func listDevices(ctx context.Context, dir string, discover, picker bool) error {
@@ -172,27 +190,39 @@ func listDevices(ctx context.Context, dir string, discover, picker bool) error {
 	if err != nil {
 		return err
 	}
+	result, err := availableDevices(ctx, dir, st, savedDevices(k), discover)
+	if err != nil {
+		return err
+	}
+	for i, d := range result.Devices {
+		result.Devices[i].Routes = slices.DeleteFunc(slices.Clone(d.Routes), func(r route) bool { return !slices.Contains(result.Methods, r.Type) })
+	}
+	result.Devices = slices.DeleteFunc(result.Devices, func(d device) bool { return len(d.Routes) == 0 })
+	labelDevices(result.Devices)
+	if picker {
+		return json.NewEncoder(os.Stdout).Encode(result)
+	}
+	return json.NewEncoder(os.Stdout).Encode(result.Devices)
+}
+
+func availableDevices(ctx context.Context, dir string, st settings, devices []device, discover bool) (pickerResult, error) {
 	tailnet := clientTailnetStatus(ctx, dir, st.Tailnet.Node)
-	devices := savedDevices(k)
+	methods := slices.Sorted(maps.Keys(routeDialers))
 	if tailnet == nil {
-		for i := range devices {
-			devices[i].Routes = slices.DeleteFunc(devices[i].Routes, func(r route) bool { return r.Type == "tailscale" })
-		}
-		devices = slices.DeleteFunc(devices, func(d device) bool { return len(d.Routes) == 0 })
+		methods = slices.DeleteFunc(methods, func(kind string) bool { return kind == "tailscale" })
 	}
 	if discover {
+		var err error
 		devices, err = browse(ctx, devices, tailnet)
 		if err != nil {
-			return err
+			return pickerResult{}, err
 		}
 	}
-	if picker {
-		return json.NewEncoder(os.Stdout).Encode(pickerResult{devices, tailnet != nil})
-	}
-	return json.NewEncoder(os.Stdout).Encode(devices)
+	return pickerResult{devices, methods}, nil
 }
 
 func browse(ctx context.Context, devices []device, tailnet *ipnstate.Status) ([]device, error) {
+	savedCount := len(devices)
 	var observed bytes.Buffer
 	window, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -242,5 +272,10 @@ func browse(ctx context.Context, devices []device, tailnet *ipnstate.Status) ([]
 			}
 		}
 	}
+	found := devices[savedCount:]
+	for i := range found {
+		slices.SortFunc(found[i].Routes, func(a, b route) int { return strings.Compare(a.address(), b.address()) })
+	}
+	slices.SortFunc(found, func(a, b device) int { return strings.Compare(a.Routes[0].address(), b.Routes[0].address()) })
 	return devices, nil
 }

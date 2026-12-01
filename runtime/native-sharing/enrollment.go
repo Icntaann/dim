@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,12 +17,13 @@ import (
 )
 
 type registrationConfig struct {
-	Issuer      []byte `json:"issuer,omitempty"`
-	SettingsDir string `json:"settingsDir,omitempty"`
-	Generation  string `json:"generation,omitempty"`
-	Port        int    `json:"port,omitempty"`
-	ServerCert  []byte `json:"serverCert,omitempty"`
-	ExchangeDir string `json:"exchangeDir,omitempty"`
+	Pair        *pairInput `json:"pair,omitempty"`
+	Issuer      []byte     `json:"issuer,omitempty"`
+	SettingsDir string     `json:"settingsDir,omitempty"`
+	Generation  string     `json:"generation,omitempty"`
+	Port        int        `json:"port,omitempty"`
+	ServerCert  []byte     `json:"serverCert,omitempty"`
+	ExchangeDir string     `json:"exchangeDir,omitempty"`
 }
 
 func (i identity) generation() string {
@@ -134,6 +136,9 @@ var registrationRow = rutis.Define(rutis.Plugin[registrationConfig]{
 func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error) {
 	cfg := s.cfg
 	var outbound []byte
+	if cfg.Pair != nil {
+		return openPairingClient(far, *cfg.Pair, cfg.ExchangeDir)
+	}
 	if cfg.ExchangeDir != "" {
 		var request enrollmentRequest
 		file := filepath.Join(cfg.ExchangeDir, "request.json")
@@ -174,9 +179,23 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		}
 	}
 	received, admitted := false, false
+	var pairing *pairOfferState
 	return tcp.Near{Receive: func(_ context.Context, frame []byte) error {
 		if len(frame) > 8192 {
 			return errors.New("admission-malformed")
+		}
+		if pairing != nil {
+			session := pairing
+			pairing = nil
+			var proof pairProof
+			if err := json.Unmarshal(frame, &proof); err != nil {
+				return err
+			}
+			reply, err := session.redeem(proof)
+			if err != nil {
+				return err
+			}
+			return sendRegistrationFrame(far, reply)
 		}
 		if received {
 			if !admitted {
@@ -236,6 +255,13 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		case reply.Error != "":
 		case json.Unmarshal(frame, &request) != nil:
 			reply.Error = "admission-malformed"
+		case request.Operation == "pair":
+			var offer pairOffer
+			offer, pairing, err = offerPairing(cfg.SettingsDir, cfg.Generation)
+			if err != nil {
+				return err
+			}
+			return sendRegistrationFrame(far, offer)
 		case request.Operation == "locate" && len(request.CSR) == 0 && len(request.Secret) == 0:
 		case request.Operation == "enroll":
 			reply, err = st.Identity.enroll(request, cfg.Issuer)
@@ -262,4 +288,52 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		}
 		return far.Send(wire)
 	}, End: func(context.Context, tcp.CloseReason) error { release(); return nil }}, nil
+}
+
+func sendRegistrationFrame(far tcp.Far, value any) error {
+	wire, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return far.Send(wire)
+}
+
+type pairResult struct {
+	Credential credential `json:"credential"`
+	Error      string     `json:"error,omitempty"`
+}
+
+func openPairingClient(far tcp.Far, input pairInput, dir string) (tcp.Near, error) {
+	var offer pairOffer
+	var seal cipher.AEAD
+	finished := false
+	if err := sendRegistrationFrame(far, enrollmentRequest{Operation: "pair"}); err != nil {
+		return tcp.Near{}, err
+	}
+	return tcp.Near{Receive: func(_ context.Context, frame []byte) error {
+		if finished || len(frame) > 2048 {
+			return errors.New("malformed pairing message")
+		}
+		var result pairResult
+		var err error
+		if seal == nil {
+			if err = json.Unmarshal(frame, &offer); err == nil {
+				var proof pairProof
+				proof, seal, err = input.answer(offer)
+				if err == nil {
+					return sendRegistrationFrame(far, proof)
+				}
+			}
+		} else {
+			var reply pairReply
+			if err = json.Unmarshal(frame, &reply); err == nil {
+				result.Credential, err = openPairReply(reply, seal, offer.Pin)
+			}
+		}
+		finished = true
+		if err != nil {
+			result.Error = pairingErrorCode(err)
+		}
+		return save(filepath.Join(dir, "paired.json"), result)
+	}, End: func(context.Context, tcp.CloseReason) error { return nil }}, nil
 }

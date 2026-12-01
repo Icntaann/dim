@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,7 +10,6 @@ import (
 	"crypto/x509"
 	"encoding/base32"
 	"errors"
-	"strings"
 	"time"
 )
 
@@ -16,7 +17,7 @@ const secretSize = 24
 const pinSize = 20
 
 var encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
-var errCredential = errors.New("invalid sharing token")
+var errCredential = errors.New("Pairing was reset. Generate a new code on the other computer.")
 
 type identity struct {
 	Seed   []byte `json:"seed"`
@@ -43,55 +44,24 @@ func fingerprint(key ed25519.PublicKey) []byte {
 	return sum[:pinSize]
 }
 
-func (i identity) token() string {
+var errPinMismatch = errors.New("pin-mismatch")
+
+func verifyInstanceKey(public crypto.PublicKey, pin []byte) error {
+	key, ok := public.(ed25519.PublicKey)
+	if !ok || !bytes.Equal(fingerprint(key), pin) {
+		return errPinMismatch
+	}
+	return nil
+}
+
+type credential struct {
+	Pin    []byte `json:"pin"`
+	Secret []byte `json:"secret"`
+}
+
+func (i identity) credential() credential {
 	key := ed25519.NewKeyFromSeed(i.Seed)
-	return credential{pin: fingerprint(key.Public().(ed25519.PublicKey)), secret: i.Secret}.token()
-}
-
-type credential struct{ pin, secret []byte }
-
-// token is the compact token previous versions write and read.
-func (c credential) token() string {
-	return "DIM1-" + encoding.EncodeToString(c.pin) + "-" + encoding.EncodeToString(c.secret)
-}
-
-func (c credential) MarshalText() ([]byte, error) {
-	return []byte(c.token()), nil
-}
-
-func (c *credential) UnmarshalText(text []byte) error {
-	parsed, err := parseCredential(string(text))
-	if err == nil {
-		*c = parsed
-	}
-	return err
-}
-
-// parseCredential reads a token typed by hand: the separators the settings
-// page inserts every four characters are optional, so the grouped form on
-// screen and the compact form on the wire both parse.
-func parseCredential(text string) (credential, error) {
-	compact := strings.Map(func(r rune) rune {
-		if r == '-' || r == ' ' || r == '_' {
-			return -1
-		}
-		return r
-	}, strings.ToUpper(strings.TrimSpace(text)))
-	const prefix = "DIM1"
-	pinChars, secretChars := encoding.EncodedLen(pinSize), encoding.EncodedLen(secretSize)
-	if !strings.HasPrefix(compact, prefix) {
-		return credential{}, errCredential
-	}
-	encoded := compact[len(prefix):]
-	if len(encoded) != pinChars+secretChars {
-		return credential{}, errCredential
-	}
-	pin, e1 := encoding.DecodeString(encoded[:pinChars])
-	secret, e2 := encoding.DecodeString(encoded[pinChars:])
-	if e1 != nil || e2 != nil || len(pin) != pinSize || len(secret) != secretSize {
-		return credential{}, errCredential
-	}
-	return credential{pin, secret}, nil
+	return credential{fingerprint(key.Public().(ed25519.PublicKey)), i.Secret}
 }
 
 func (i identity) certificate() (tls.Certificate, error) {

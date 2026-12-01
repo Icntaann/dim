@@ -543,6 +543,10 @@ jobs:
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache: false
+      - name: Verify concurrent pairing code redemption on Windows
+        if: needs.changes.outputs.sharing == 'true'
+        working-directory: runtime/native-sharing
+        run: go test -mod=readonly -run '^TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections$' .
       - name: Verify shared daemon shutdown from the Windows CLI
         if: needs.changes.outputs.sharing == 'true'
         shell: powershell

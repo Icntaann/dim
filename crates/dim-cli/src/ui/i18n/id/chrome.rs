@@ -8,8 +8,27 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Sambungkan kembali ke {name}",
         "Resume this view" => "Lanjutkan tampilan ini",
         "Current" => "Saat ini",
+        "Ctrl+X forget pairing" => "Ctrl+X lupakan pemasangan",
+        "Forget the saved pairing for {name}?" => "Lupakan pemasangan yang tersimpan untuk {name}?",
         "Remembered" => "Tersimpan",
-        "Token required" => "Token diperlukan",
+        "Pairing required" => "Perlu pemasangan",
+        "New pairing code" => "Kode pemasangan baru",
+        "Pairing code" => "Kode pemasangan",
+        "Revoke all pairings" => "Cabut semua pemasangan",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Putuskan semua terminal bersama dan wajibkan pemasangan ulang?"
+        }
+        "Valid for five minutes and one computer." => "Berlaku lima menit untuk satu komputer.",
+        "Pairing code expired." => "Kode pemasangan kedaluwarsa.",
+        "Enter the pairing code shown on the other computer" => {
+            "Masukkan kode pemasangan yang ditampilkan di komputer lain"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "Kode tidak valid atau kedaluwarsa. Buat kode baru di komputer lain."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Pemasangan telah direset. Buat kode baru di komputer lain."
+        }
         "Add by address…" => "Tambahkan lewat alamat…",
         "Connection method" => "Metode koneksi",
         "Backend" => "Backend",
@@ -42,12 +61,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Akses jarak jauh",
         "Allow connections to this computer" => "Izinkan koneksi ke komputer ini",
         "Computer name" => "Nama komputer",
-        "Sharing token" => "Token berbagi",
         "Addresses" => "Alamat",
-        "Reset sharing token" => "Atur ulang token berbagi",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Putuskan semua terminal jarak jauh dan buat token baru?"
-        }
         "y confirm · Esc cancel" => "y konfirmasi · Esc batal",
         "Enter save · Esc cancel" => "Enter simpan · Esc batal",
         "Loading…" => "Memuat…",

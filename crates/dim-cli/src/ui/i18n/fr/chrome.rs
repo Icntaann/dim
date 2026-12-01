@@ -8,8 +8,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Reconnect {name}" => "Se reconnecter à {name}",
         "Resume this view" => "Reprendre cette vue",
         "Current" => "Actuel",
+        "Ctrl+X forget pairing" => "Ctrl+X oublier le jumelage",
+        "Forget the saved pairing for {name}?" => "Oublier le jumelage enregistré avec {name} ?",
         "Remembered" => "Mémorisé",
-        "Token required" => "Jeton requis",
+        "Pairing required" => "Jumelage requis",
+        "New pairing code" => "Nouveau code de jumelage",
+        "Pairing code" => "Code de jumelage",
+        "Revoke all pairings" => "Révoquer tous les jumelages",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Déconnecter tous les terminaux partagés et exiger un nouveau jumelage ?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Valable cinq minutes pour un seul ordinateur."
+        }
+        "Pairing code expired." => "Le code de jumelage a expiré.",
+        "Enter the pairing code shown on the other computer" => {
+            "Saisissez le code de jumelage affiché sur l’autre ordinateur"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "Le code est invalide ou a expiré. Générez-en un nouveau sur l’autre ordinateur."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Le jumelage a été réinitialisé. Générez un nouveau code sur l’autre ordinateur."
+        }
         "Add by address…" => "Ajouter par adresse…",
         "Connection method" => "Mode de connexion",
         "Backend" => "Moteur",
@@ -42,12 +63,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Accès à distance",
         "Allow connections to this computer" => "Autoriser les connexions à cet ordinateur",
         "Computer name" => "Nom de l’ordinateur",
-        "Sharing token" => "Jeton de partage",
         "Addresses" => "Adresses",
-        "Reset sharing token" => "Réinitialiser le jeton de partage",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Déconnecter tous les terminaux distants et générer un nouveau jeton ?"
-        }
         "y confirm · Esc cancel" => "y confirmer · Échap annuler",
         "Enter save · Esc cancel" => "Entrée enregistrer · Échap annuler",
         "Loading…" => "Chargement…",
