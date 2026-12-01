@@ -163,7 +163,7 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		}
 		if s.retired == "" {
 			s.pending[peer] = struct{}{}
-			timer.Reset(lanConnectTimeout)
+			timer.Reset(connectTimeout)
 		}
 		return s.retired
 	}

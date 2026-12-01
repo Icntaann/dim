@@ -74,7 +74,7 @@ func (r admissionRefusal) Error() string {
 	if r.Unwrap() != nil {
 		return errCredential.Error() + ": " + string(r)
 	}
-	return "LAN admission: " + string(r)
+	return "sharing admission: " + string(r)
 }
 
 func (r admissionRefusal) Unwrap() error {
@@ -100,8 +100,14 @@ func (h *linkHost) waitForTerminal(ctx context.Context, dir string) (targetInfo,
 	if err := h.waitFile(ctx, filepath.Join(dir, "target.json"), &decision); err != nil {
 		return targetInfo{}, err
 	}
-	if decision.Error != "" {
+	switch decision.Error {
+	case "":
+	case "pin-mismatch":
+		return targetInfo{}, errPinMismatch
+	case "sharing-disabled", "revoked", "admission-denied":
 		return targetInfo{}, admissionRefusal(decision.Error)
+	default:
+		return targetInfo{}, fmt.Errorf("terminal connection: %s", decision.Error)
 	}
 	if err := h.active(ctx); err != nil {
 		return targetInfo{}, err
@@ -138,7 +144,18 @@ func (h *linkHost) waitFile(ctx context.Context, path string, value any) error {
 }
 
 func mountLAN(ctx, startup context.Context, dir, name, provider string, link linkConfig, config any) (*linkHost, error) {
-	tmp, err := os.MkdirTemp(dir, ".lan-")
+	link.ControlService = "lanControl"
+	isolate := map[string]string{"rutis/sessions": "dim-terminal"}
+	rows := []linkRow{{ID: "terminal", Name: provider, Config: config, Isolate: isolate}, {ID: "lan", Name: name, Config: link, Isolate: isolate}}
+	if link.CredentialService != "" {
+		isolate[link.CredentialService] = "dim-terminal"
+		rows[1].Inject = []string{"rutis/sessions", link.CredentialService}
+	}
+	return mountLink(ctx, startup, dir, "link", rows, name == "go:link-tcp-listen")
+}
+
+func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, listening bool) (*linkHost, error) {
+	tmp, err := os.MkdirTemp(dir, ".link-")
 	if err != nil {
 		return nil, err
 	}
@@ -148,21 +165,14 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 			os.RemoveAll(tmp)
 		}
 	}()
-	link.ControlService = "lanControl"
-	isolate := map[string]string{"rutis/sessions": "dim-terminal"}
-	rows := []linkRow{{ID: "terminal", Name: provider, Config: config, Isolate: isolate}, {ID: "lan", Name: name, Config: link, Isolate: isolate}}
-	if link.CredentialService != "" {
-		isolate[link.CredentialService] = "dim-terminal"
-		rows[1].Inject = []string{"rutis/sessions", link.CredentialService}
-	}
 	file := filepath.Join(tmp, "rutis.json")
-	if err = save(file, manifest[linkRow]{"dim-lan", map[string]goBinaries{"go": {[]string{sibling("dim-sharing")}}}, rows}); err != nil {
+	if err = save(file, manifest[linkRow]{"dim-sharing", map[string]goBinaries{"go": {[]string{sibling("dim-sharing")}}}, rows}); err != nil {
 		return nil, err
 	}
 	run, stop := context.WithCancel(ctx)
-	cmd := exec.CommandContext(run, sibling("dim-terminal-transport"), "link", file)
+	cmd := exec.CommandContext(run, sibling("dim-terminal-transport"), mode, file)
 	cmd.Dir = tmp
-	if name == "go:link-tcp-listen" {
+	if listening {
 		cmd.Stderr = os.Stderr
 	}
 	output, err := cmd.StdoutPipe()
@@ -194,7 +204,7 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 	defer cancel()
 	select {
 	case state := <-ready:
-		if state.Phase == "listening" || state.Phase == "connected" {
+		if state.Phase == "listening" || state.Phase == "connected" || (mode != "link" && state.Phase == "mounted") {
 			h.bound = state.LocalAddress
 			keep = true
 			return h, nil
@@ -208,10 +218,14 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 		if state.LastError == "pin-mismatch" {
 			return nil, errPinMismatch
 		}
-		if state.LastError != "" {
-			return nil, fmt.Errorf("LAN link: %s", state.LastError)
+		name := "LAN link"
+		if mode == "tailnet" {
+			name = "Tailscale link"
 		}
-		return nil, fmt.Errorf("LAN link failed to start: %w", errors.Join(h.err, net.ErrClosed))
+		if state.LastError != "" {
+			return nil, fmt.Errorf("%s: %s", name, state.LastError)
+		}
+		return nil, fmt.Errorf("%s failed to start: %w", name, errors.Join(h.err, net.ErrClosed))
 	case <-deadline.Done():
 		stop()
 		<-h.done

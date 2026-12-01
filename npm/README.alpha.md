@@ -51,7 +51,7 @@ The lower composer border shows the selected computer beside the project path, f
 
 For a remembered computer, `dima --target "Office PC"` opens its active sessions directly. Add `--resume SESSION_ID` or `--cwd /srv/project` to open a specific conversation or directory. Use the same target option for scripts, for example `dima --target "Office PC" --cwd /srv/project exec -p "Run the tests"`.
 
-On the computer at the keyboard, run `dima share discover` to see LAN candidates, or use an address from the other computer directly. A Tailscale IP or DNS name works too.
+On the computer at the keyboard, run `dima share discover` to see nearby LAN candidates and online tailnet nodes tagged `tag:dim-share`. You can also add a LAN address or Tailscale MagicDNS name directly in Computers.
 
 For LAN sharing, allow TCP ports 7443 and 7444 on the sharing computer by default. Enter the registration address (port 7443 by default) in Computers. Dim uses it to verify the computer, enroll a client certificate on first contact and locate the terminal port. Resetting the sharing token disconnects clients and requires them to pair again.
 
@@ -63,6 +63,10 @@ Sharing token: _
     |
     +-- Enter --> remote TUI
 ```
+
+For Tailscale sharing, sign both computers in to the same tailnet. On the sharing computer run `dima share tailscale allow <client-MagicDNS-name>` (or use an allowed `tag:NAME`) and `dima share enable`. Permit TCP port 7445 in your tailnet policy. For automatic discovery, assign `tag:dim-share` to the sharing computer in Tailscale. Manual entry accepts a MagicDNS name or a tailnet IPv4 address without this discovery tag. Use the MagicDNS name for IPv6 nodes so the link can try the addresses advertised for that computer. Connect with `dima share connect tailscale://<sharing-computer>` or choose Tailscale in Computers. Once both routes have independently verified the same Dim public key, reconnecting by name can use either route with the same sharing token.
+
+To use an embedded Tailscale node, select a hostname with `dima share tailscale backend <hostname>` and supply a Tailscale auth key in `TS_AUTHKEY` to the process starting the node. Its state persists under the selected Dim home. On the client, the first embedded dialing node is named `<hostname>-dial-1`. Concurrent connections use additional numbered nodes, which can share an allowed tailnet tag. Select `system` to use the system daemon again. With an embedded listener, Remote access currently reports successful startup. If the node key expires later, check the sharing node in the Tailscale admin console. [Live listener status](https://github.com/arcships/rutis-network/issues/85)
 
 **Run one remote CLI command.** Put the command after `--`. For example, `dima share connect <address> -- mcp list` prints the target's MCP configuration and returns to the shell. A previous successful pairing lets you run this without another token prompt. Connecting by computer name tries its last successfully remembered address first. Entering a saved address tries that address first, then the other verified addresses for the same computer. For a specific target directory, use `dima share connect <address> -- --cwd /srv/project mcp list`. To reopen a known session in the TUI, use `dima share connect <address> -- --resume <session-id>`.
 

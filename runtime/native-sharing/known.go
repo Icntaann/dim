@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -81,42 +83,86 @@ func (k known) owner(r route) string {
 	return ""
 }
 
-func (c savedComputer) lanEndpoints() []string {
-	var endpoints []string
-	for _, r := range c.Routes {
-		if r.Type == "lan" {
-			endpoints = append(endpoints, r.Endpoint)
-		}
+const tailnetPort = "7445"
+
+func (r route) address() string {
+	if r.Type == "tailscale" {
+		return "tailscale://" + r.Endpoint
 	}
-	return endpoints
+	return r.Endpoint
 }
 
-func (k known) destinations(target string) (string, []string, error) {
-	endpoint := target
-	if _, _, err := net.SplitHostPort(endpoint); err != nil {
-		endpoint = net.JoinHostPort(strings.Trim(endpoint, "[]"), "7443")
+func (r route) supported() bool { return r.Type == "lan" || r.Type == "tailscale" }
+
+func (c savedComputer) startingWith(r route) []route {
+	routes := []route{r}
+	for _, other := range c.Routes {
+		if other.Type == r.Type && other != r {
+			routes = append(routes, other)
+		}
 	}
-	if pin := k.owner(route{"lan", endpoint}); pin != "" {
-		routes := k.Devices[pin].lanEndpoints()
-		return pin, append([]string{endpoint}, slices.DeleteFunc(routes, func(s string) bool { return s == endpoint })...), nil
+	for _, other := range c.Routes {
+		if other.Type != r.Type {
+			routes = append(routes, other)
+		}
+	}
+	return routes
+}
+
+func (k known) destinations(target string) (string, []route, error) {
+	explicit := strings.Contains(target, "://")
+	kind, endpoint := "lan", target
+	if explicit {
+		kind, endpoint, _ = strings.Cut(target, "://")
+	}
+	r := route{kind, endpoint}
+	if !r.supported() || endpoint == "" || strings.ContainsAny(endpoint, "/?#") {
+		return "", nil, errors.New("enter a LAN address or tailscale://node")
+	}
+	if kind == "tailscale" {
+		host, _, err := net.SplitHostPort(endpoint)
+		if err != nil {
+			host = strings.Trim(endpoint, "[]")
+		}
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().Is6() {
+			return "", nil, errors.New("for an IPv6 Tailscale node, enter its MagicDNS name")
+		}
+	}
+	if kind == "lan" {
+		if _, _, err := net.SplitHostPort(endpoint); err != nil {
+			r.Endpoint = net.JoinHostPort(strings.Trim(endpoint, "[]"), "7443")
+		}
+	}
+	if pin := k.owner(r); pin != "" {
+		routes := k.Devices[pin].startingWith(r)
+		return pin, slices.DeleteFunc(routes, func(r route) bool { return !r.supported() }), nil
 	}
 	var pin string
-	for id, c := range k.Devices {
-		if c.Name == target && len(c.lanEndpoints()) != 0 {
-			if pin != "" {
-				return "", nil, errors.New("multiple saved computers have this name; enter an address")
+	var routes []route
+	if !explicit {
+		for id, c := range k.Devices {
+			if c.Name != target {
+				continue
 			}
-			pin = id
+			for _, other := range c.Routes {
+				if !other.supported() {
+					continue
+				}
+				if pin != "" && pin != id {
+					return "", nil, errors.New("multiple saved computers have this name; enter an address")
+				}
+				pin = id
+				routes = append(routes, other)
+			}
 		}
 	}
-	if pin == "" {
-		return "", []string{endpoint}, nil
+	if pin != "" {
+		return pin, routes, nil
 	}
-	endpoints := k.Devices[pin].lanEndpoints()
-	return pin, endpoints, nil
+	return "", []route{r}, nil
 }
 
-func remember(dir, address, name string, pair lanPairing) error {
+func remember(dir string, r route, name string, pair lanPairing) error {
 	lock := flock.New(filepath.Join(dir, "known.lock"))
 	if err := lock.Lock(); err != nil {
 		return err
@@ -126,7 +172,6 @@ func remember(dir, address, name string, pair lanPairing) error {
 	if err != nil {
 		return err
 	}
-	r := route{"lan", address}
 	pin := encoding.EncodeToString(pair.Token.pin)
 	if previous := k.owner(r); previous != "" && previous != pin {
 		c := k.Devices[previous]
@@ -134,12 +179,16 @@ func remember(dir, address, name string, pair lanPairing) error {
 		if len(c.Routes) == 0 {
 			delete(k.Devices, previous)
 		} else {
+			c.Preferred = c.Routes[0].Type
 			k.Devices[previous] = c
 		}
 	}
 	c := k.Devices[pin]
+	if pair.Certificate == nil && bytes.Equal(c.Token.secret, pair.Token.secret) {
+		pair.Certificate = c.Certificate
+	}
 	c.Name, c.Preferred, c.lanPairing = name, r.Type, pair
-	c.Routes = append([]route{r}, slices.DeleteFunc(c.Routes, func(other route) bool { return other == r })...)
+	c.Routes = c.startingWith(r)
 	k.Devices[pin] = c
 	return save(filepath.Join(dir, "devices.json"), k)
 }

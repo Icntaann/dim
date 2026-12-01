@@ -928,9 +928,11 @@ During `serve` and `RunningServer::restart`, process assembly follows the scoped
 inactivity policy in [How Dim uses rutis](../rutis-usage.md#appendix-a-rust-binding).
 Continuous row activation can keep initialization alive beyond one interval.
 A stalled process opening fails and cleans up; no partially initialized index
-is published. An individual stored Agent retains its existing creation timeout:
-when it expires while process initialization can still proceed, the Agent is
-recorded unavailable and other owners continue loading. Dependency-driven Agents
+is published. Agent creation waits for the instance and its required rows to
+become active within one deadline. The directory publishes the Agent after its
+scope registers. When that deadline expires for a stored Agent while process
+initialization can still proceed, the Agent is recorded unavailable and other
+owners continue loading. Dependency-driven Agents
 reload uses the same per-Agent policy. Returned initialization errors remain
 errors. No fixed total startup or restart budget is added.
 

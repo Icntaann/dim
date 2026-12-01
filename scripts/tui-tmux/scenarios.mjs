@@ -1352,6 +1352,10 @@ const scenarios = [
         return {text: ANSWER};
       }});
       const env = tui.environment({DIMCODE_SHARING_LISTEN: '127.0.0.1:0'});
+      const tailnet = process.env.DIM_TEST_TAILNET_TMUX === '1';
+      if (tailnet) Object.assign(env, {
+        TS_CONTROL_URL: process.env.TS_CONTROL_URL, TS_AUTHKEY: 'test-only', TS_NO_LOGS_NO_SUPPORT: 'true',
+      });
       if (!fs.existsSync(path.join(path.dirname(tui.binary), 'dim-sharing'))) {
         const terminal = await tui.launch([], {env, waitForComposer: true});
         terminal.send('/devices');
@@ -1369,6 +1373,11 @@ const scenarios = [
       fs.mkdirSync(path.join(project, '.fixture-hidden'));
       const remote = (...args) => execFileSync(tui.binary, ['--home', remoteHome, '--model-config', tui.modelFile, ...args],
         {encoding: 'utf8', env, cwd: project, timeout: 20000});
+      if (tailnet) {
+        remote('share', 'tailscale', 'backend', 'office');
+        remote('share', 'tailscale', 'allow', 'keyboard-dial-1');
+        execFileSync(tui.binary, ['--home', tui.home, 'share', 'tailscale', 'backend', 'keyboard'], {env});
+      }
       const shared = JSON.parse(remote('share', 'enable'));
       try {
         remote('share', 'rename', 'OfficeFixture');
@@ -1386,6 +1395,8 @@ const scenarios = [
           terminal.key('Enter');
           await terminal.waitFor('Add by address');
           terminal.key('End', 'Enter');
+          await terminal.waitFor('Connection method');
+          terminal.key('Home', 'Enter');
           await terminal.waitFor('Computer address');
           terminal.send(shared.addresses[0]);
           terminal.key('Enter');
@@ -1440,16 +1451,21 @@ const scenarios = [
           terminal.send('remote draft');
           await devicesOverDraft();
           terminal.key('End', 'Enter');
+          await terminal.waitFor('Connection method');
+          terminal.key('Home', 'Enter');
           await terminal.waitFor('Computer address');
           terminal.send('127.0.0.1:1');
           terminal.key('Enter');
           await terminal.waitFor(/refused/i);
+          terminal.key('Escape');
+          await terminal.waitFor('This computer');
           terminal.key('Escape');
           await terminal.waitForAbsent('Computers');
           terminal.key('Escape');
           terminal.key('Escape');
           await terminal.waitFor('remote draft');
           const calls = turnRequests(tui.model).length;
+          await devicesOverDraft();
           const reset = JSON.parse(remote('share', 'reset'));
           await terminal.waitFor('Reconnect OfficeFixture');
           terminal.key('Home', 'Enter');
@@ -1487,6 +1503,50 @@ const scenarios = [
           await exitWith(terminal);
           await exitWith(owner);
         }
+        const switcher = await tui.launch(['--target', 'OfficeFixture', '--cwd', project], {env, waitForComposer: true});
+        await switcher.sendPrompt('History before switching routes');
+        await switcher.waitFor(ANSWER);
+        switcher.send('Draft across routes');
+        switcher.key('C-o');
+        await switcher.waitFor(/Commands|Suggestions|Command Palette/);
+        switcher.send('devices');
+        switcher.key('Enter');
+        await switcher.waitFor('Remembered');
+        switcher.key('End', 'Enter');
+        await switcher.waitFor('Connection method');
+        switcher.key(tailnet ? 'End' : 'Home', 'Enter');
+        await switcher.waitFor(tailnet ? 'MagicDNS' : 'Computer address');
+        const alternative = tailnet ? 'office' : shared.addresses[0].replace('127.0.0.1', 'localhost');
+        switcher.send(alternative);
+        switcher.key('Enter');
+        await switcher.waitForAbsent('Connection method');
+        await switcher.waitFor('Draft across routes');
+        await switcher.waitFor('History before switching routes');
+        const records = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'devices.json')));
+        assert.equal(Object.values(records.devices).length, 1);
+        assert.deepEqual(Object.values(records.devices)[0].routes[0], {
+          type: tailnet ? 'tailscale' : 'lan', endpoint: alternative,
+        });
+        if (tailnet) {
+          switcher.key('C-o');
+          await switcher.waitFor(/Commands|Suggestions|Command Palette/);
+          switcher.send('devices');
+          switcher.key('Enter');
+          await switcher.waitFor('Remembered');
+          remote('share', 'tailscale', 'allow', 'unlisted-client');
+          await switcher.waitFor('Reconnect OfficeFixture');
+          switcher.key('Home', 'Down', 'Down', 'Enter');
+          await switcher.waitFor('OfficeFixture · Addresses');
+          switcher.key('Home', 'Enter');
+          await switcher.waitForAbsent('OfficeFixture · Addresses', {timeout: 35000});
+          await switcher.waitFor('History before switching routes');
+          await switcher.waitFor('Draft across routes');
+          const reconnected = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'devices.json')));
+          assert.equal(Object.values(reconnected.devices)[0].preferred, 'lan');
+        }
+        switcher.key('C-c');
+        await switcher.waitForAbsent('Draft across routes');
+        await exitWith(switcher);
         const named = await tui.launch(['--target', 'OfficeFixture'], {env});
         await named.waitFor('OfficeFixture · Sessions');
         named.key('Escape');
@@ -1613,6 +1673,8 @@ const scenarios = [
         terminal.key('Enter');
         await terminal.waitFor('Computers');
         terminal.key('End', 'Enter');
+        await terminal.waitFor('Connection method');
+        terminal.key('Home', 'Enter');
         await terminal.waitFor('Computer address');
         terminal.send(shared.addresses[0]);
         terminal.key('Enter');
@@ -1714,16 +1776,16 @@ const scenarios = [
       terminal.key('Enter');
       await terminal.waitFor('Allow connections to this computer');
       terminal.key('Enter');
-      await terminal.waitFor('DIM1-');
+      await terminal.waitFor('Sharing token');
       const token = status().token;
       terminal.key('Down', 'Enter');
       await terminal.waitFor('Enter save');
       terminal.send('-fixture');
       terminal.key('Enter');
       await terminal.waitFor('-fixture');
-      terminal.key('Down', 'Enter');
+      terminal.key('End', 'Up', 'Enter');
       await terminal.waitFor('Esc back');
-      assert(terminal.capture().includes(token), 'the complete sharing token is readable');
+      assert(terminal.capture().replace(/[^A-Z0-9]/g, '').includes(token.replaceAll('-', '')), 'the complete sharing token is readable');
       terminal.key('Escape', 'Down', 'Enter');
       await terminal.waitFor('Disconnect all shared terminals');
       terminal.key('y');
@@ -1740,7 +1802,7 @@ const scenarios = [
       await terminal.waitFor('Allow connections to this computer');
       assert.equal(status().enabled, false);
       terminal.key('Home', 'Enter');
-      await terminal.waitFor('DIM1-');
+      await terminal.waitFor('Sharing token');
       assert(status().token && status().token !== previousToken, 'rotation while off replaces the token on next enable');
     },
   },

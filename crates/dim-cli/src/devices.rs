@@ -24,9 +24,45 @@ use tokio::{
 };
 
 #[derive(Deserialize)]
+pub(crate) struct Picker {
+    pub devices: Vec<Device>,
+    pub tailscale: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum LinkKind {
+    Lan,
+    Tailscale,
+}
+
+impl LinkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "LAN",
+            Self::Tailscale => "Tailscale",
+        }
+    }
+
+    pub fn address(self, endpoint: &str) -> String {
+        match self {
+            Self::Lan => endpoint.to_owned(),
+            Self::Tailscale => format!("tailscale://{endpoint}"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeviceRoute {
+    #[serde(rename = "type")]
+    pub kind: LinkKind,
+    pub endpoint: String,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct Device {
     pub name: String,
-    pub addresses: Vec<String>,
+    pub routes: Vec<DeviceRoute>,
     pub verified: bool,
     pub identity: Option<String>,
 }
@@ -140,9 +176,9 @@ impl Devices {
         }
     }
 
-    pub async fn list(&self, discover: bool) -> Result<Vec<Device>> {
+    pub async fn list(&self, discover: bool) -> Result<Picker> {
         let output = Command::from(sharing::command(&self.options.home)?)
-            .arg(if discover { "discover" } else { "known" })
+            .args([if discover { "discover" } else { "known" }, "--picker"])
             .kill_on_drop(true)
             .output()
             .await?;

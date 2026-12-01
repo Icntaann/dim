@@ -10,8 +10,26 @@ pub(crate) struct Status {
     pub name: String,
     pub enabled: bool,
     pub token: Option<String>,
-    pub addresses: Vec<String>,
+    pub types: Vec<LinkStatus>,
     pub error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LinkStatus {
+    pub id: crate::devices::LinkKind,
+    pub state: String,
+    pub routes: Vec<String>,
+    pub error: Option<String>,
+    pub config: LinkConfig,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LinkConfig {
+    pub port: Option<u16>,
+    pub terminal_port: Option<u16>,
+    pub allow: Option<String>,
+    pub node: Option<String>,
 }
 
 pub(crate) fn installed() -> bool {
@@ -32,11 +50,18 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
     if args.is_empty()
         || !matches!(
             args[0].as_str(),
-            "status" | "enable" | "disable" | "reset" | "rename" | "discover" | "connect"
+            "status"
+                | "enable"
+                | "disable"
+                | "reset"
+                | "rename"
+                | "discover"
+                | "connect"
+                | "tailscale"
         )
     {
         return Err(
-            "Use share status, enable, disable, rename NAME, reset, discover or connect ADDRESS"
+            "Use share status, enable, disable, rename NAME, reset, tailscale, discover or connect ADDRESS"
                 .into(),
         );
     }

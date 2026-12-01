@@ -7,24 +7,27 @@ use super::{
     terminal::{KeyCode, KeyEvent},
     theme::Palette,
 };
-use crate::devices::{Device, Devices, Directories, Overview, OverviewSession, Prepared, Target};
+use crate::devices::{
+    Device, Devices, Directories, LinkKind, Overview, OverviewSession, Picker, Prepared, Target,
+};
 use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
 
 enum Page {
     Computers(Vec<Device>),
     Addresses,
+    Add,
     Sessions(Vec<OverviewSession>),
     Directories,
 }
 enum Field {
-    Address,
+    Address(LinkKind),
     Token(String),
     Path,
 }
 enum Reply {
-    Known(Vec<Device>),
-    Found(Vec<Device>),
+    Known(Picker),
+    Found(Picker),
     Overview(Arc<Target>, Overview),
     Dirs(Directories),
     Opened(Box<Prepared>),
@@ -46,6 +49,8 @@ pub(super) struct DevicePanel {
     list: ListPanel,
     page: Page,
     field: Option<(Field, LineInput)>,
+    tailnet_available: bool,
+    disconnected: bool,
     remember: bool,
     resume_current: bool,
     pending: Option<Pending>,
@@ -64,6 +69,7 @@ impl DevicePanel {
         current: Arc<Target>,
         local_return: Option<(String, Option<String>)>,
         reconnect: Option<(String, Option<String>)>,
+        disconnected: bool,
     ) -> Self {
         let mut p = Self {
             devices,
@@ -81,6 +87,8 @@ impl DevicePanel {
             .without_filter(),
             page: Page::Computers(Vec::new()),
             field: None,
+            tailnet_available: false,
+            disconnected,
             remember: true,
             resume_current: false,
             pending: None,
@@ -113,13 +121,18 @@ impl DevicePanel {
         self.list.set_title(t("Computers"));
         self.list.set_notes(Vec::new());
         self.list.set_hint(t("Enter select · Esc back").into());
-        self.found(vec![]);
+        self.found(Picker {
+            devices: vec![],
+            tailscale: false,
+        });
         let devices = self.devices.clone();
         self.request(async move { Ok(Reply::Known(devices.list(false).await?)) });
     }
-    fn found(&mut self, found: Vec<Device>) {
+    fn found(&mut self, picker: Picker) {
+        let found = picker.devices;
+        self.tailnet_available = picker.tailscale;
         let mut items = Vec::new();
-        if self.reconnect.is_some() && self.current.address.is_some() {
+        if self.disconnected && self.current.address.is_some() {
             items.push(Item::new(
                 "reconnect",
                 tf("Reconnect {name}", &[("name", &self.current.name)]),
@@ -136,12 +149,19 @@ impl DevicePanel {
             },
         ));
         for device in &found {
-            if let Some(addr) = device.addresses.first() {
+            if let Some(first) = device.routes.first() {
+                let addr = first.kind.address(&first.endpoint);
+                let mut kinds = vec![first.kind.label()];
+                if let Some(other) = device.routes.iter().find(|r| r.kind != first.kind) {
+                    kinds.push(other.kind.label());
+                }
                 items.push(Item::new(
-                    format!("device:{}", device.identity.as_ref().unwrap_or(addr)),
+                    format!("device:{}", device.identity.as_ref().unwrap_or(&addr)),
                     crate::sanitize::safe_line(&device.name),
                     format!(
-                        "{}  {addr}",
+                        "{}  {}  {}",
+                        kinds.join(" / "),
+                        crate::sanitize::safe_line(&first.endpoint),
                         if device.verified {
                             t("Remembered")
                         } else {
@@ -154,25 +174,47 @@ impl DevicePanel {
         items.push(Item::new(
             "address",
             t("Add by address…"),
-            t("LAN or Tailscale"),
+            if self.tailnet_available {
+                t("LAN or Tailscale")
+            } else {
+                "LAN"
+            },
         ));
         let selected = self.list.selected_id();
         self.list.set_items(Ok(items), selected.as_deref());
         self.page = Page::Computers(found);
+    }
+    pub fn disconnected(&mut self) {
+        self.disconnected = true;
+        if let Page::Computers(devices) = &mut self.page {
+            let devices = std::mem::take(devices);
+            self.found(Picker {
+                devices,
+                tailscale: self.tailnet_available,
+            });
+        } else if self
+            .target
+            .as_ref()
+            .is_some_and(|t| t.id == self.current.id)
+            && matches!(self.page, Page::Sessions(_) | Page::Directories)
+        {
+            self.computers();
+        }
     }
     fn select_device(&mut self, key: &str) {
         let Page::Computers(devices) = &self.page else {
             return;
         };
         let Some((device, address)) = devices.iter().find_map(|device| {
-            let address = device.addresses.first()?;
-            (device.identity.as_ref().unwrap_or(address) == key).then_some((device, address))
+            let first = device.routes.first()?;
+            let address = first.kind.address(&first.endpoint);
+            (device.identity.as_ref().unwrap_or(&address) == key).then_some((device, address))
         }) else {
             return;
         };
         self.selected_identity = device.identity.clone();
-        if device.addresses.len() == 1 {
-            self.connect(Some(address.clone()), String::new());
+        if device.routes.len() == 1 {
+            self.connect(Some(address), String::new());
             return;
         }
         self.pending = None;
@@ -182,13 +224,14 @@ impl DevicePanel {
             t("Addresses")
         ));
         let items = device
-            .addresses
+            .routes
             .iter()
-            .map(|addr| {
+            .map(|r| {
+                let addr = r.kind.address(&r.endpoint);
                 Item::new(
                     format!("remote:{addr}"),
-                    crate::sanitize::safe_line(addr),
-                    "",
+                    crate::sanitize::safe_line(&r.endpoint),
+                    r.kind.label(),
                 )
             })
             .collect();
@@ -203,19 +246,26 @@ impl DevicePanel {
         self.pairing = address.clone();
         self.list.set_hint(t("Connecting…").into());
         let local_return = self.local_return.clone();
-        let reopen = self
-            .resume_current
-            .then(|| self.reconnect.clone())
-            .flatten();
-        let current = self.current.id.clone();
+        let resume = self.resume_current;
+        let disconnected = self.disconnected;
+        let view = self.reconnect.clone();
+        let current = self.current.clone();
         self.request(async move {
-            let target = runtime
-                .connect(address.clone(), token, remember, identity)
-                .await?;
-            if let Some((cwd, id)) = reopen {
-                if target.id != current {
-                    return Err("The selected computer identity changed".into());
-                }
+            let target = if !resume
+                && !disconnected
+                && identity.as_ref() == Some(&current.id)
+                && address == current.address
+            {
+                current.clone()
+            } else {
+                runtime
+                    .connect(address.clone(), token, remember, identity)
+                    .await?
+            };
+            if target.id == current.id
+                && (resume || disconnected || target.address != current.address)
+                && let Some((cwd, id)) = view
+            {
                 return Ok(Reply::Opened(Box::new(target.open(cwd, id).await?)));
             }
             if address.is_none()
@@ -401,7 +451,9 @@ impl DevicePanel {
                     let text = input.text().trim().to_owned();
                     if !text.is_empty() {
                         match field {
-                            Field::Address => self.connect(Some(text), String::new()),
+                            Field::Address(kind) => {
+                                self.connect(Some(kind.address(&text)), String::new())
+                            }
                             Field::Token(a) => self.connect(Some(a), text),
                             Field::Path => self.directories(Some(text)),
                         }
@@ -417,7 +469,7 @@ impl DevicePanel {
             self.pending = None;
             match self.page {
                 Page::Computers(_) => return Effect::Close,
-                Page::Addresses | Page::Sessions(_) => self.computers(),
+                Page::Add | Page::Addresses | Page::Sessions(_) => self.computers(),
                 Page::Directories => {
                     let target = self.target.as_ref().unwrap().clone();
                     self.request(async move {
@@ -439,7 +491,21 @@ impl DevicePanel {
                 "address" => {
                     self.selected_identity = None;
                     self.pending = None;
-                    self.field = Some((Field::Address, LineInput::new("")));
+                    let mut kinds = vec![Item::new("lan", "LAN", "")];
+                    if self.tailnet_available {
+                        kinds.push(Item::new("tailscale", "Tailscale", ""));
+                    }
+                    self.list.set_title(t("Connection method"));
+                    self.list.set_items(Ok(kinds), Some("lan"));
+                    self.page = Page::Add;
+                }
+                "lan" | "tailscale" => {
+                    let kind = if id == "lan" {
+                        LinkKind::Lan
+                    } else {
+                        LinkKind::Tailscale
+                    };
+                    self.field = Some((Field::Address(kind), LineInput::new("")));
                 }
                 "new" => self.directories(None),
                 "path" => self.field = Some((Field::Path, LineInput::new(""))),
@@ -493,7 +559,10 @@ impl DevicePanel {
             return self.list.render(width, rows, p);
         };
         let (title, shown) = match field {
-            Field::Address => (t("Computer address"), input.text().into()),
+            Field::Address(LinkKind::Lan) => (t("Computer address"), input.text().into()),
+            Field::Address(LinkKind::Tailscale) => {
+                ("Tailscale · MagicDNS / IPv4", input.text().into())
+            }
             Field::Path => (t("Directory path"), input.text().into()),
             Field::Token(_) => (t("Sharing token"), "*".repeat(input.text().chars().count())),
         };

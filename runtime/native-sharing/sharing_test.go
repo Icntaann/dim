@@ -37,8 +37,8 @@ func TestPairingSurvivesRouteAndNameChangesButNotTokenReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, route := range []string{"office.local:7443", "office.test:7443"} {
-		if err = remember(client, route, "Office", lanPairing{Token: proof}); err != nil {
+	for _, endpoint := range []string{"office.local:7443", "office.test:7443"} {
+		if err = remember(client, route{"lan", endpoint}, "Office", lanPairing{Token: proof}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -76,7 +76,7 @@ func TestReassignedAddressResolvesToItsCurrentComputer(t *testing.T) {
 			t.Fatal(err)
 		}
 		current = encoding.EncodeToString(token.pin)
-		if err := remember(dir, "desk:7443", "Desk", lanPairing{Token: token}); err != nil {
+		if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Token: token}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -117,7 +117,7 @@ func TestAmbiguousOrUnrecognizedRememberedDevicesCannotBeUsedOrOverwritten(t *te
 			if err := run(t.Context(), []string{"--home", home, "known"}); err == nil {
 				t.Fatal("invalid stored identities became available")
 			}
-			if err := remember(dir, "desk:7443", "Desk", lanPairing{Token: c}); err == nil {
+			if err := remember(dir, route{"lan", "desk:7443"}, "Desk", lanPairing{Token: c}); err == nil {
 				t.Fatal("a new pairing overwrote an unreadable store")
 			}
 			after, err := os.ReadFile(path)
@@ -167,7 +167,7 @@ func TestRememberedTokensStayInTheCompactFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%q: %v", entered, err)
 		}
-		if err = remember(dir, "192.0.2.10:7443", "office-pc", lanPairing{Token: cred}); err != nil {
+		if err = remember(dir, route{"lan", "192.0.2.10:7443"}, "office-pc", lanPairing{Token: cred}); err != nil {
 			t.Fatal(err)
 		}
 		var disk struct {
@@ -264,7 +264,7 @@ func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
 
 func TestTerminalHandoffRejectsPublishedEndpointAfterExitOrDeadline(t *testing.T) {
 	dir := t.TempDir()
-	if err := save(filepath.Join(dir, "target.json"), terminalAdmission{Target: &targetInfo{"Desk", dir}}); err != nil {
+	if err := save(filepath.Join(dir, "target.json"), terminalAdmission{Target: &targetInfo{Name: "Desk", WorkingDirectory: dir}}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "ready"), nil, 0600); err != nil {

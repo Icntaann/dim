@@ -64,7 +64,7 @@
 ### 3.4 添加、合并与切换
 
 - **自动发现**：由具备发现能力的连接方式提供（局域网 mDNS、Tailscale 的 tailnet 发现）。
-- **手动添加**：先选连接方式，再填该方式要求的入口（局域网地址；Tailscale 的 MagicDNS 名或 IP）。手动与自动发现的条目进同一张表。
+- **手动添加**：先选连接方式，再填该方式要求的入口（局域网地址；Tailscale 的 MagicDNS 名或 IPv4 地址）。手动与自动发现的条目进同一张表。
 - **合并**：未验证的候选只按「方式 + 入口」区分，不按名字合并；第一次连接验证通过后按设备身份合并，这台电脑的所有路径归到一行。
 - **切换**：连接顺序为上次成功的方式 → 其余方式。手动选择会被记住。换方式是同一台电脑的重连，保留会话、目录和草稿；断线时提示可重连或返回本机。
 
@@ -101,7 +101,8 @@ dim-sharing（本机共享进程）
 - LAN 对外提供一个配对地址。首次配对时，客户端在本机生成 Ed25519 私钥，在已核对共享端公钥的连接上提交 Token 的 secret 和已签名的证书请求。此端口只提供注册和业务端口查询。共享端返回签发方、客户端证书以及业务端口的服务器证书。客户端核对本机公钥、签发链、用途和有效期，再通过第二个端口建立 mTLS。业务端口在 TLS 握手中验证客户端证书，通过 TCP 的 `OPEN` 准入后才启动终端。重连时，客户端在已核对公钥的配对连接上取得业务端口、服务端证书和当前签发方，核对签发方公钥后用已有证书建立 mTLS。
 - 业务监听行通过隔离的 `lanCredentials.acquire("listen")` 获取本次 TLS 握手使用的证书材料。共享关闭或签发方已轮换时，旧监听行拒绝握手。若设置在握手期间变化，终端入口会在启动终端前再次检查。配对端口仍可达时，错误 Token 返回 `admission-denied`，共享已关闭返回 `sharing-disabled`，签发方已轮换返回 `revoked`。客户端保留已校验公钥的配对连接，直到业务拨号结束，并在这条连接上确认最终准入结果。共享端撤下监听前，通过仍在交接的配对连接通知关闭或撤销原因。业务端口不可达时，只有经过该连接确认的拒绝才能改变错误分类。客户端在终端端点就绪并收到准入确认后保存配对并报告连接成功。
 - 默认配对端口为 7443，业务端口为 7444。设置配对端口后，业务端口取下一个端口（65535 配 65534）。选择 0 时由系统分配两个端口。两者使用同一监听地址，`status.types[].config` 显示实际端口。用户在 Computers 中只输入配对地址。
-- **其他链路**。Tailscale 负责 tailnet 节点准入，Dim 在开放业务流或合并设备前还要验证目标实例的公钥。各方式分别说明实例身份和业务通道如何对应。发现名称和对端自报的标识只用于展示。
+- **Tailscale**。共享端在 tailnet 的 7445 端口监听，限定允许的节点或标签。链路监听节点的首个 tailnet 地址。手动连接 IPv6 节点时使用 MagicDNS 名，拨号行可依次尝试该节点公布的地址。Tailscale 先校验节点身份。Dim 在这条连接中进行 TLS 1.3 握手，用共享实例的 Ed25519 密钥签署握手记录。客户端用 Token 中的公钥指纹验证签名方，再通过同一条加密连接发送共享 secret。授权成功后双方继续在这条连接上传输终端消息。首次连接与重连使用同一流程，用户只需输入 MagicDNS 名或 tailnet IPv4 地址。
+- 系统后端使用已登录的 tailscaled，内嵌后端把 tsnet 身份保存在 Dim 的私有目录。两者均从所在 tailnet 查找带有 `tag:dim-share` 的在线节点。节点名称和发现标签用于查找候选，只有在选定路径验证实例公钥后才会保存路径。
 
 ### 4.3 两层职责
 
@@ -121,7 +122,7 @@ dim-sharing（本机共享进程）
 
 | 插件 | 传输 | 用途 |
 | --- | --- | --- |
-| `link/tailscale` | tailnet，WireGuard 加密，`allowPeer`/`allowTag` | Tailscale 方式的主路径；不需要证书，身份由 Dim 签名证明 |
+| `link/tailscale` | tailnet，WireGuard 加密，`allowPeer`/`allowTag` | Tailscale 方式的主路径；Dim 实例签署 TLS 握手，客户端复用共享 Token |
 | `link/tcp` | 双向 mTLS | 局域网方式的主路径；首次连接需要单向认证 + 指纹校验（[rutis-network#48](https://github.com/arcships/rutis-network/issues/48)），之后可切双向 mTLS |
 | `link/websocket` | `wss` + `tokenFile` | 局域网或自定义部署；服务端证书同样要在首次连接时用指纹校验（[rutis-network#48](https://github.com/arcships/rutis-network/issues/48)） |
 | `link/rcp` | 中继 + 端到端加密 + 凭据文件 | 跨 NAT 的远程方式，自带加密与凭据 |
@@ -155,7 +156,7 @@ dim-sharing（本机共享进程）
 }
 ```
 
-`endpoint` 的含义由 `type` 定义：局域网是 `host:port`，Tailscale 是 MagicDNS 名或 tailnet IP。`config` 只含用户可见配置；私钥与证书材料不进 `status`。
+`endpoint` 的含义由 `type` 定义：局域网是 `host:port`，Tailscale 是 MagicDNS 名或 tailnet IPv4 地址。`config` 只含用户可见配置；私钥与证书材料不进 `status`。
 
 Token 例外地保留在 `status` 里，因为本机面板要显示和照抄它：`status` 是本机进程之间的一次调用（`dimcode share status`），不经网络、不进日志；发现结果、`Hello`、链路元数据 等任何对端可见的输出都不包含 token。
 
@@ -242,6 +243,7 @@ Token 是 Dim 层的凭据，由两部分组成：
 ## 10. 规则核对
 
 - 作用域：共享状态属于本机共享进程；不写 Timeline，不新增 Dim 部件。
+- Tailscale 行注入上游 `rutis/sessions.open`。客户端的 `tailnetSession.wait` 随当前会话结束返回。共享端持续监听，每个已授权的会话独立释放终端入口，监听行卸载时结束等待。两种方式都将授权后的消息交给同一终端服务。
 - 服务面：`status`/`discover` 是 `dim-sharing` 的进程协议，不是 Dim 服务面；`crates/dim-cli/src/sharing.rs` 是唯一消费者。
 - 数据：连接方式、路径、设备各定义一次；Go 与 Rust 字段一一对应，不做二次归一化。
 - 持久化：客户端设备记录见 §5.3，共享端的按方式配置与实例材料见 §5.4。
@@ -250,6 +252,8 @@ Token 是 Dim 层的凭据，由两部分组成：
 
 - LAN 的宿主与首次配对使用已发布的 TCP 公钥校验和准入能力。上游契约见 [准入配置](https://github.com/arcships/rutis-network/issues/47) 与 [首次连接](https://github.com/arcships/rutis-network/issues/48)。
 - 供未来有额外绑定需求的应用选择的增强见 [rutis-network#83](https://github.com/arcships/rutis-network/issues/83)。原生共享按 §4.2 验收。
+- Tailscale 监听端需要允许同一节点的候选连接独立完成准入，以便新连接取消时原终端继续工作；由链路所有者提供并发监听选项。见 [rutis-network#84](https://github.com/arcships/rutis-network/issues/84)。
+- 共享设置需要读取当前监听节点的实际状态，以显示登录、过期和恢复；节点的所有者提供状态，宿主按状态更新入口。见 [rutis-network#85](https://github.com/arcships/rutis-network/issues/85)。
 - Dim 侧跟踪：[#2372](https://github.com/arcships/dim/issues/2372)。
 - 打包与加载归 #2275；TUI 契约归 [Tui.md §3.6](plugins/Tui.md#36-ui-registry-and-ui-leaves)。
 

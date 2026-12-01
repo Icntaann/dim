@@ -16,6 +16,9 @@ import (
 )
 
 type terminalSessionConfig struct {
+	Link             string    `json:"link,omitempty"`
+	ClientDir        string    `json:"-"`
+	TailnetNode      string    `json:"-"`
 	TLS              *tlsFiles `json:"tls,omitempty"`
 	Ready            string    `json:"ready,omitempty"`
 	Endpoint         string    `json:"endpoint"`
@@ -93,7 +96,7 @@ func (s *terminalSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error
 		}
 		decision := terminalAdmission{Error: st.admissionError(cfg.Generation)}
 		if decision.Error == "" {
-			decision.Target = &targetInfo{st.Name, cfg.WorkingDirectory}
+			decision.Target = &targetInfo{Name: st.Name, WorkingDirectory: cfg.WorkingDirectory, Link: cfg.Link}
 		}
 		info, err := json.Marshal(decision)
 		if err == nil {
@@ -179,6 +182,7 @@ func (s *terminalSessions) startPeer(ctx context.Context, cancel context.CancelF
 const maxFrame = 16 << 20
 
 type targetInfo struct {
+	Link             string `json:"link,omitempty"`
 	Name             string `json:"name"`
 	WorkingDirectory string `json:"workingDirectory"`
 }

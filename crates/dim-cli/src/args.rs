@@ -219,6 +219,8 @@ Commands:
   migration retry TASK [--source OLD_HOME]
                                   Resume a task, reconciling imported objects
   share status|enable|disable|rename NAME|reset|discover
+  share tailscale allow NODE|tag:TAG
+  share tailscale backend system|HOSTNAME
                                   Manage inbound sharing on this computer
   share connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]
                                   Open a native client on a shared computer

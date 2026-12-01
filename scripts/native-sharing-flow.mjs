@@ -98,7 +98,8 @@ test('a remembered shared link carries independent native streams, large frames 
   const {port, terminalPort} = types[0].config;
   assert.equal(port, Number(address.split(':').at(-1)));
   assert.ok(terminalPort > 0 && terminalPort !== port);
-  assert.deepEqual(types, [{id: 'lan', state: 'ready', routes: [address], config: {port, terminalPort}}]);
+  assert.deepEqual(types[0], {id: 'lan', state: 'ready', routes: [address], config: {port, terminalPort}});
+  assert.equal(types[1].id, 'tailscale');
   const runtime = path.join(b, 'rust', 'sharing', 'lan-runtime');
   const listener = (await readdir(runtime)).find(name => name.startsWith('listener-'));
   const ca = await readFile(path.join(runtime, listener, 'cert.pem'));
@@ -503,4 +504,128 @@ test('daemon stop reports the same cleanup result through direct and shared conn
       assert.equal(shared.err.replace('Sharing token: ', ''), direct.err);
     });
   }
+});
+
+test('paired LAN and tailnet routes reconnect to the same native server', {
+  skip: !process.env.DIM_TEST_TAILNET, timeout: 120_000,
+}, async t => {
+  const {temp, a, b, env, start, run} = await environment(t);
+  const busy = createServer();
+  busy.listen(0, '127.0.0.1');
+  await once(busy, 'listening');
+  t.after(() => busy.close());
+  env.DIMCODE_SHARING_LISTEN = '127.0.0.1:' + busy.address().port;
+  async function share(home, ...args) {
+    const result = await run(['--home', home, 'share', ...args]);
+    assert.equal(result.code, 0, result.err);
+    return JSON.parse(result.out);
+  }
+  await share(a, 'tailscale', 'backend', 'alpha');
+  await share(b, 'tailscale', 'backend', 'bravo');
+  await share(b, 'tailscale', 'allow', 'alpha-dial-1');
+  const target = path.join(b, 'rust', 'daemon.sock');
+  const supervisorHelper = path.join(temp, 'supervisor-helper');
+  await writeFile(supervisorHelper, '#!/bin/sh\necho $$ > "$2/sharing-supervisor.pid"\nexec "$DIM_TEST_SHARING_HELPER" "$@"\n', {mode: 0o700});
+  env.DIM_TEST_SHARING_HELPER = helper;
+  const server = start(['app-server', '--sharing-helper', supervisorHelper, '--home', path.dirname(target), '--model-config', model, '--no-ws', '--unix', target]);
+  server.stderr.resume();
+  await once(server.stdout, 'data');
+  const {token, name, types} = await share(b, 'enable');
+  assert.equal(types.find(row => row.id === 'lan').state, 'unavailable');
+  const status = types.find(row => row.id === 'tailscale');
+  assert.equal(status.state, 'ready', status.error);
+  await new Promise(resolve => busy.close(resolve));
+  const {addresses: [address]} = await share(b, 'rename', name);
+  assert.ok(address);
+  const ipv6 = await run(['--home', a, 'share', 'connect', 'tailscale://[fd7a:115c:a1e0::1]:7445', '--', 'mcp', 'list']);
+  assert.notEqual(ipv6.code, 0);
+  assert.match(ipv6.err, /enter its MagicDNS name/);
+  assert.doesNotMatch(ipv6.err, /Sharing token:/);
+  const candidates = await share(a, 'discover');
+  const candidate = candidates.find(d => d.name === 'bravo' && !d.verified);
+  assert.equal(candidate?.routes[0].type, 'tailscale');
+  const entry = candidate.routes[0].endpoint;
+  const remote = 'tailscale://' + entry;
+  const pin = token.split('-')[1];
+  const connect = (addr, ...input) => run(['--home', a, 'share', 'connect', addr, '--', 'mcp', 'list'], ...input);
+  const wrongPin = (pin[0] === 'A' ? 'B' : 'A') + pin.slice(1);
+  const rejected = await connect(remote, token.replace(pin, wrongPin) + '\n');
+  assert.notEqual(rejected.code, 0);
+  assert.match(rejected.err, /pin-mismatch/);
+  const [prefix, fingerprint, secret] = token.split('-');
+  const wrongSecret = (secret[0] === 'A' ? 'B' : 'A') + secret.slice(1);
+  const denied = await connect(remote, [prefix, fingerprint, wrongSecret].join('-') + '\n');
+  assert.notEqual(denied.code, 0);
+  assert.match(denied.err, /admission-denied/);
+  await assert.rejects(readFile(path.join(a, 'rust', 'sharing', 'devices.json')), {code: 'ENOENT'});
+  const paired = await connect(remote, token + '\n');
+  assert.equal(paired.code, 0, paired.err);
+  const proxy = createServer(incoming => {
+    const outgoing = createConnection({port: Number(address.split(':').at(-1)), host: '127.0.0.1'});
+    incoming.on('error', () => outgoing.destroy());
+    outgoing.on('error', () => incoming.destroy());
+    incoming.pipe(outgoing).pipe(incoming);
+  });
+  proxy.listen(0, '127.0.0.1');
+  await once(proxy, 'listening');
+  t.after(() => proxy.close());
+  const lan = '127.0.0.1:' + proxy.address().port;
+  async function tunnel(addr, kind, use) {
+    const child = start(['--home', path.join(a, 'rust'), 'tunnel', addr], helper);
+    const exited = once(child, 'close');
+    let diagnostics = '';
+    child.stderr.on('data', chunk => { diagnostics += chunk; });
+    child.stdin.write(JSON.stringify({identity: pin, remember: true}) + '\n');
+    const {value, done} = await createInterface({input: child.stdout})[Symbol.asyncIterator]().next();
+    assert.equal(done, false, diagnostics);
+    const ready = JSON.parse(value);
+    assert.equal(ready.identity, pin);
+    assert.equal(ready.link, kind);
+    const client = await rpc(ready.endpoint);
+    try {
+      return await use(client);
+    } finally {
+      client.stream.destroy();
+      child.stdin.end();
+      await exited;
+    }
+  }
+  const sessionId = await tunnel(lan, 'lan', async client =>
+    (await client.call('session.create', {cwd: temp})).result.sessionId);
+  const list = await run(['--home', path.join(a, 'rust'), 'known'], '', helper);
+  assert.deepEqual(JSON.parse(list.out), [{name, identity: pin, verified: true, routes: [
+    {type: 'lan', endpoint: lan}, {type: 'tailscale', endpoint: entry},
+  ]}]);
+  await tunnel(remote, 'tailscale', client => client.call('session.attach', {sessionId}));
+  await share(b, 'tailscale', 'allow', 'unlisted-client');
+  await tunnel(name, 'lan', async client =>
+    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId));
+  await share(b, 'tailscale', 'allow', 'tag:dim-client');
+  await new Promise(resolve => proxy.close(resolve));
+  for (let i = 0; i < 2; i++) {
+    await tunnel(name, 'tailscale', async client => {
+      assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId);
+      const session = (await client.call('session.active', {})).result.find(s => s.sessionId === sessionId);
+      assert.equal(await realpath(session.cwd), await realpath(temp));
+    });
+    const record = JSON.parse(await readFile(path.join(a,'rust','sharing','devices.json'))).devices[pin];
+    assert.equal(record.preferred,'tailscale');
+    assert.ok(record.certificate);
+  }
+  const supervisor = Number(await readFile(path.join(b, 'rust', 'sharing-supervisor.pid'), 'utf8'));
+  const settings = path.join(b, 'rust', 'sharing', 'sharing.json');
+  const before = await readFile(settings, 'utf8');
+  process.kill(supervisor, 'SIGSTOP');
+  const reset = share(b, 'reset');
+  try {
+    for (let i = 0; i < 100 && await readFile(settings, 'utf8') === before; i++) await delay(30);
+    assert.notEqual(await readFile(settings, 'utf8'), before);
+    const stale = await connect(remote);
+    assert.notEqual(stale.code, 0);
+    assert.match(stale.err, /revoked/);
+  } finally {
+    process.kill(supervisor, 'SIGCONT');
+    await reset;
+  }
+
 });

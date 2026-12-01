@@ -16,10 +16,11 @@ import (
 )
 
 type settings struct {
-	Name     string   `json:"name"`
-	Enabled  bool     `json:"enabled"`
-	Identity identity `json:"identity"`
-	Revision uint64   `json:"revision"`
+	Tailnet  tailnetSettings `json:"tailscale,omitzero"`
+	Name     string          `json:"name"`
+	Enabled  bool            `json:"enabled"`
+	Identity identity        `json:"identity"`
+	Revision uint64          `json:"revision"`
 }
 
 func (s settings) admissionError(generation string) string {
@@ -113,6 +114,19 @@ func mutate(dir, op, name string) (settings, error) {
 			return s, errors.New("name must be 1 to 63 UTF-8 bytes without control characters")
 		}
 		s.Name = name
+	case "tailscale-allow":
+		s.Tailnet.Allow = name
+		if err := s.Tailnet.validate(); err != nil {
+			return s, err
+		}
+	case "tailscale-backend":
+		s.Tailnet.Node = name
+		if name == "system" {
+			s.Tailnet.Node = ""
+		}
+		if err := s.Tailnet.validate(); err != nil {
+			return s, err
+		}
 	case "reset":
 		s.Identity.Secret, err = randomBytes(secretSize)
 		if err != nil {
