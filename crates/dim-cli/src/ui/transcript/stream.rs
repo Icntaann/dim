@@ -641,9 +641,8 @@ pub fn close_open_fence(text: &str) -> String {
 /// there.
 fn roll_back(stream: &mut ActiveStream, input: Input) {
     let end = input.end();
-    let machine = stream.fence.is_some()
-        && stream.window_start < end
-        && end >= stream.committed_len;
+    let machine =
+        stream.fence.is_some() && stream.window_start < end && end >= stream.committed_len;
     if machine {
         // The machine rewinds to before its youngest body line: the state
         // that line's predecessors fixed, without re-reading the committed
@@ -1515,8 +1514,8 @@ mod tests {
                     id: "s",
                     text: &buffer,
                     base,
-                revision: 0,
-                    }],
+                    revision: 0,
+                }],
                 &[],
                 width,
                 &render_marked,
@@ -1645,7 +1644,7 @@ mod tests {
                 id: "s",
                 text: &buffer,
                 base,
-            revision: 0,
+                revision: 0,
             }],
             &[],
             60,
@@ -1668,7 +1667,7 @@ mod tests {
                 id: "s",
                 text: &buffer,
                 base,
-            revision: 0,
+                revision: 0,
             }],
             &[],
             30,
@@ -1694,7 +1693,7 @@ mod tests {
                 id: "s",
                 text: &buffer,
                 base,
-            revision: 0,
+                revision: 0,
             }],
             &[],
             30,

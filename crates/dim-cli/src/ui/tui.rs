@@ -8674,7 +8674,7 @@ impl App {
                             text: &text[..shown],
                             base: 0,
                             revision: 0,
-                            });
+                        });
                         live_items.push(LiveItem::Text(row.row_id.clone()));
                         held = true;
                         hold_index = hold_index.min(index + 1);
@@ -8685,7 +8685,7 @@ impl App {
                             text,
                             base: 0,
                             revision: 0,
-                            });
+                        });
                         settled.push((index, row.row_id.clone()));
                     }
                 },
@@ -22506,10 +22506,7 @@ mod tests {
             small, large,
             "the retained input must not grow with the committed fence body: 4 lines={small} 4000 lines={large}",
         );
-        assert!(
-            small > 0,
-            "the uncommitted tail must be retained: {small}"
-        );
+        assert!(small > 0, "the uncommitted tail must be retained: {small}");
     }
 
     /// The rolling input trusts the producer's signal: text that shrinks
@@ -22521,7 +22518,10 @@ mod tests {
     fn shrinking_text_without_a_revision_signal_is_a_contract_violation() {
         let mut drawn = Drawn::new((72, 20), Some(0), true);
         drawn.app.thinking_detail = Detail::Expanded;
-        show(&mut drawn, vec![thinking_row("first paragraph\n\nsecond", true)]);
+        show(
+            &mut drawn,
+            vec![thinking_row("first paragraph\n\nsecond", true)],
+        );
         show(&mut drawn, vec![thinking_row("first", true)]);
     }
 

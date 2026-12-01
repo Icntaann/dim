@@ -115,5 +115,4 @@ mod tests {
             assert_eq!(out, "abcd");
         }
     }
-
 }
