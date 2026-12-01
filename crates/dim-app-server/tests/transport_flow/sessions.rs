@@ -686,10 +686,23 @@ async fn client_session_at(
     policy: Value,
     cwd: std::path::PathBuf,
 ) -> Session {
+    client_session_with(client, agent, policy, cwd, vec![json!("confirm")]).await
+}
+
+/// A client Session whose creation names `cwd` and mounts `tools` — a
+/// registered tool is only offered when the Session's mount list names it, so
+/// a fixture that squats on a registered spelling mounts that name alongside.
+async fn client_session_with(
+    client: &mut Client,
+    agent: &Agent,
+    policy: Value,
+    cwd: std::path::PathBuf,
+    tools: Vec<Value>,
+) -> Session {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd":cwd,"tools":["confirm"],"permissionPolicy":policy}),
+            json!({"cwd":cwd,"tools":tools,"permissionPolicy":policy}),
         )
         .await;
     assert_ok(&created);
@@ -4045,11 +4058,12 @@ async fn launch_cap_never_rewrites_a_registered_name() {
     })
     .await;
     save_docs_mcp(&mut client, &url).await;
-    let starter = client_session_at(
+    let starter = client_session_with(
         &mut client,
         &agent,
         json!({"preset":"workspace-write","allowedTools":[legacy]}),
         starter_cwd.clone(),
+        vec![json!("confirm"), json!(legacy)],
     )
     .await;
     let minted = minted(&starter).await;
@@ -4076,11 +4090,9 @@ async fn launch_cap_never_rewrites_a_registered_name() {
         .get_session(reply["sessionId"].as_str().unwrap())
         .unwrap();
     // The surviving legacy rule admits the literal spelling in the child —
-    // had composition rewritten it to the minted name, this call would fall
-    // back to the preset. The registered contribution answers the same rule
-    // through its own derived alias, which the registration binds either way.
+    // had composition rewritten it to the minted name, nothing in the child
+    // registers that spelling and the rule would not match this call.
     assert!(matches!(decide(&child, &legacy).await, Decision::Allow));
-    assert!(matches!(decide(&child, &minted).await, Decision::Allow));
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(&home).ok();
