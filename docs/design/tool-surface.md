@@ -193,9 +193,8 @@ Resulting surfaces, computed from the §1.1 measurement by removing the measured
 
 Member: 26 827 − 4 055 (Scheduler) − 1 362 (`events`) − 347 (`goal_update`) − 1 456 (`ask_user`).
 Non-interactive leader: 33 439 − 4 055 − 1 456 − 706 (two approval tools); it keeps `goal_update`
-and `events` (§3.2, §3.3). Every guide entry of these plugins stays in every Session (§2); the
-member keeps the `dim-goal`, `dim-scheduler` and `dim-event` entries and lacks only
-`dim-agent-approval`, as today.
+and `events` (§3.2, §3.3). The `dim-goal`, `dim-scheduler` and `dim-event` entries stay in every
+Session (§2). Only interactive leaders keep `dim-agent-approval` (§3.5).
 
 ### 3.1 Scheduler
 
@@ -414,13 +413,12 @@ approval. The transition is fail-closed:
 | `disallowedTools` contains `agent` | no delegation | every `agent` action is denied, `reject` and `approve` included |
 | no entry for any of these | — | the preset decides, as in the table above |
 
-So the two old names keep their meaning as the policy names of the two actions: Permission
-decides `approve` under the name `member_approval_allow` and `reject` under `member_approval_reject`.
-A policy written before the change keeps exactly its effect; a policy that names only `agent`
-cannot grant approval. This needs one generic capability from Permission: a handler-supplied policy
-name that replaces the tool name in the `allowedTools` and `disallowedTools` lookup (R5). Without
-it, the approval move does not ship; the decisions stay as the two tools and only the per-kind
-mounting of §3.5 applies.
+Permission uses `member_approval_allow` as the policy name for `approve` and
+`member_approval_reject` for `reject`. Existing allows and denies under those names still apply to
+the corresponding actions. An `agent` allow cannot grant approval, and an `agent` deny now also
+blocks both approval actions. R5 defines the lookup and deny precedence. The approval move depends
+on R5. Until Permission supports it, the decisions stay as two tools with the per-kind mounting of
+§3.5.
 
 ### 4.3 Clients and compatibility
 
@@ -621,7 +619,7 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | --- | --- |
 | Blocked by | [Permission policy](../architecture/rust-agent/plugins/Permission.md#policy-contract): `allowedTools` and `disallowedTools` match the call's tool name only, so merging two tools into one changes what stored policies mean (§4.2) |
 | Existing mechanisms considered | Per-call risk: keeps preset defaults, not stored exceptions. Rewriting stored policies: changes user data and cannot tell a deliberate `agent` allow from one written before approval joined `agent`. Keeping two tools: works, but forgoes the merge |
-| Generic capability | `ToolHandler` may return a policy name for a call; Permission uses it instead of the tool name in the `allowedTools` and `disallowedTools` lookup, and still uses the tool name when the handler returns none. A deny on either the tool name or the policy name denies; an allow on the tool name alone does not cover a call that has a policy name |
+| Generic capability | `ToolHandler` may return a policy name for a call. Permission checks denies against both the tool name and the policy name before checking allows. For allows it uses the policy name when supplied and the tool name otherwise |
 | Effect on sequence, batch, interrupt, reload | None: admission reads the call once, as today |
 | Owner and issue | Permission; #2389 |
 
