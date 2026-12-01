@@ -3,18 +3,18 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/ed25519"
-	"crypto/tls"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,9 +43,12 @@ func tokenInput() (string, error) {
 	return token.String(), nil
 }
 
+const lanConnectTimeout = 22 * time.Second
+
 var errPairingRequired = errors.New("Enter the sharing token shown on the other computer")
 
 type tunnelRequest struct {
+	Identity string `json:"identity,omitempty"`
 	Token    string `json:"token"`
 	Remember bool   `json:"remember"`
 }
@@ -82,100 +85,18 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	if err != nil {
 		return err
 	}
-	var identity string
-	var routes []string
-	for id, computer := range known.Tokens {
-		if computer.Name == address && known.Routes[address] == "" {
-			if identity != "" {
-				return errors.New("multiple saved computers have this name; enter an address")
-			}
-			identity = id
-		}
-	}
-	if identity != "" {
-		for route, id := range known.Routes {
-			if id == identity {
-				routes = append(routes, route)
-			}
-		}
-		sort.Strings(routes)
-		if len(routes) == 0 {
-			return errors.New("no saved address for this computer")
-		}
-		address = routes[0]
-	}
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		address = net.JoinHostPort(strings.Trim(address, "[]"), "7443")
-	}
-	if len(routes) == 0 {
-		routes = []string{address}
-		if id := known.Routes[address]; id != "" {
-			for other, owner := range known.Routes {
-				if other != address && owner == id {
-					routes = append(routes, other)
-				}
-			}
-			sort.Strings(routes[1:])
-		}
-	}
-	var token string
-	var cred credential
-	confirmed := identity
-	if confirmed == "" {
-		confirmed = known.Routes[address]
-	}
-	if !fresh {
-		token = known.Tokens[confirmed].Token
-	}
-	if token == "" && !fresh && confirmed == "" && len(known.Tokens) > 0 {
-		raw, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", address)
-		if err != nil {
-			return err
-		}
-		probe := tls.Client(raw, &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: func(state tls.ConnectionState) error {
-			if len(state.PeerCertificates) == 1 {
-				if key, ok := state.PeerCertificates[0].PublicKey.(ed25519.PublicKey); ok {
-					token = known.Tokens[encoding.EncodeToString(fingerprint(key))].Token
-				}
-			}
-			return errors.New("identity lookup complete")
-		}})
-		probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		_ = probe.HandshakeContext(probeCtx)
-		cancel()
-		raw.Close()
-	}
-	if request != nil && fresh {
-		token = request.Token
-	}
-	if token == "" && request != nil {
-		return errPairingRequired
-	}
-	if token == "" {
-		token, err = tokenInput()
-		if err != nil {
-			return err
-		}
-	}
-	cred, err = parseCredential(token)
+	confirmed, routes, err := known.destinations(address)
 	if err != nil {
 		return err
 	}
-	if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) && !fresh {
-		return errors.New("the computer at this address changed; use --pair to confirm its new token")
-	}
-	tlsConn, info, address, err := dialTarget(ctx, routes, cred)
-	if err != nil {
-		return err
-	}
-	defer tlsConn.Close()
-	if saveToken {
-		if err = remember(dir, address, cred.token(), info.Name, cred); err != nil {
-			return err
+	if request != nil && request.Identity != "" {
+		if confirmed != "" && confirmed != request.Identity {
+			return errors.New("the selected computer identity changed; reopen Computers")
 		}
+		confirmed = request.Identity
 	}
-	tmp, err := os.MkdirTemp("", "dim-link-")
-	if err != nil {
+	tmp := filepath.Join(os.TempDir(), "dim-link-"+rand.Text()[:12])
+	if err := mkdirPrivate(tmp); err != nil {
 		return err
 	}
 	defer os.RemoveAll(tmp)
@@ -187,29 +108,75 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		}
 		endpoint = `\\.\pipe\dim-link-` + encoding.EncodeToString(suffix)
 	}
-	ready := filepath.Join(tmp, "ready")
-	link, stop := context.WithCancel(ctx)
-	done := make(chan error, 1)
-	go func() { done <- runPeer(link, tlsConn, sibling("dim-terminal-transport"), "connect", endpoint, ready) }()
-	defer func() { stop(); tlsConn.Close(); <-done }()
-	deadline := time.NewTimer(15 * time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(30 * time.Millisecond)
-	defer tick.Stop()
-	for {
-		if _, err = os.Stat(ready); err == nil {
-			break
+	cfg := terminalSessionConfig{Endpoint: endpoint}
+	var pair lanPairing
+	var lan *linkHost
+	var info targetInfo
+	deadline := time.Now().Add(lanConnectTimeout)
+	if !fresh && known.Devices[confirmed].Token.pin != nil {
+		pair = known.Devices[confirmed].lanPairing
+		lan, info, address, err = dialLAN(ctx, deadline, tmp, routes, cfg, &pair)
+	} else if !fresh && confirmed == "" {
+		pins := slices.Sorted(maps.Keys(known.Devices))
+		for index, pin := range pins {
+			computer := known.Devices[pin]
+			if len(computer.lanEndpoints()) == 0 {
+				continue
+			}
+			pair = computer.lanPairing
+			pinDeadline := time.Now().Add(time.Until(deadline) / time.Duration(len(pins)-index))
+			lan, info, address, err = dialLAN(ctx, pinDeadline, tmp, routes, cfg, &pair)
+			if err == nil || !errors.Is(err, errPinMismatch) {
+				break
+			}
 		}
-		select {
-		case err := <-done:
-			done <- err
-			return fmt.Errorf("terminal transport unavailable: %v", err)
-		case <-deadline.C:
-			return errors.New("terminal transport startup timed out")
-		case <-tick.C:
+		if errors.Is(err, errPinMismatch) {
+			err = nil
 		}
 	}
-	id := encoding.EncodeToString(cred.pin)
+	if err != nil {
+		if request == nil && errors.Is(err, errCredential) {
+			return fmt.Errorf("reconnect with --pair and the current sharing token: %w", err)
+		}
+		return err
+	}
+	if lan == nil {
+		var token string
+		if request != nil {
+			token = request.Token
+			if token == "" {
+				return errPairingRequired
+			}
+		} else {
+			token, err = tokenInput()
+			if err != nil {
+				return err
+			}
+		}
+		cred, err := parseCredential(token)
+		if err != nil {
+			return err
+		}
+		if request != nil && request.Identity != "" && request.Identity != encoding.EncodeToString(cred.pin) {
+			return errors.New("sharing token belongs to a different computer")
+		}
+		if confirmed != "" && confirmed != encoding.EncodeToString(cred.pin) {
+			routes = routes[:1]
+		}
+		pair = lanPairing{Token: cred}
+		lan, info, address, err = dialLAN(ctx, time.Now().Add(lanConnectTimeout), tmp, routes, cfg, &pair)
+		if err != nil {
+			return err
+		}
+	}
+	defer lan.close()
+	endpoint = lan.endpoint
+	if saveToken {
+		if err = remember(dir, address, info.Name, pair); err != nil {
+			return err
+		}
+	}
+	id := encoding.EncodeToString(pair.Token.pin)
 	if request != nil {
 		if err := json.NewEncoder(os.Stdout).Encode(tunnelReady{info, endpoint, id, address}); err != nil {
 			return err
@@ -217,9 +184,8 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 		select {
 		case <-ctx.Done():
 			return nil
-		case err := <-done:
-			done <- err
-			return err
+		case <-lan.done:
+			return lan.err
 		}
 	}
 	cmd := exec.CommandContext(ctx, sibling("dimcode"), args...)
@@ -228,42 +194,29 @@ func connect(ctx context.Context, dir, address string, saveToken, fresh bool, ar
 	return cmd.Run()
 }
 
-func dialTarget(ctx context.Context, routes []string, cred credential) (net.Conn, targetInfo, string, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{protocol}, InsecureSkipVerify: true, VerifyConnection: cred.verify}
+func dialLAN(ctx context.Context, deadline time.Time, dir string, routes []string, cfg terminalSessionConfig, pair *lanPairing) (*linkHost, targetInfo, string, error) {
 	var failures []error
-	for _, route := range routes {
+	for index, address := range routes {
 		if ctx.Err() != nil {
 			return nil, targetInfo{}, "", ctx.Err()
 		}
-		conn, info, err := dialRoute(ctx, route, cfg, cred)
+		attempt, cancel := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(routes)-index))
+		candidate := cfg
+		if runtime.GOOS == "windows" {
+			candidate.Endpoint += "-" + strconv.Itoa(index)
+		} else {
+			candidate.Endpoint = filepath.Join(dir, strconv.Itoa(index)+".sock")
+		}
+		lan, info, err := connectLAN(ctx, attempt, dir, address, candidate, pair)
+		cancel()
 		if err == nil {
-			return conn, info, route, nil
+			return lan, info, address, nil
+		}
+		var refusal admissionRefusal
+		if errors.As(err, &refusal) {
+			return nil, targetInfo{}, "", err
 		}
 		failures = append(failures, err)
 	}
 	return nil, targetInfo{}, "", errors.Join(failures...)
-}
-
-func dialRoute(ctx context.Context, route string, cfg *tls.Config, cred credential) (net.Conn, targetInfo, error) {
-	raw, err := (&net.Dialer{Timeout: 8 * time.Second}).DialContext(ctx, "tcp", route)
-	if err != nil {
-		return nil, targetInfo{}, err
-	}
-	conn, err := authenticate(ctx, raw, cfg, false, cred.secret)
-	if err != nil {
-		raw.Close()
-		return nil, targetInfo{}, fmt.Errorf("sharing authentication failed (use --pair after a token reset): %w", err)
-	}
-	var info targetInfo
-	if err = conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err == nil {
-		info, err = readTarget(conn)
-	}
-	if err == nil {
-		err = conn.SetReadDeadline(time.Time{})
-	}
-	if err != nil {
-		raw.Close()
-		return nil, targetInfo{}, err
-	}
-	return conn, info, nil
 }

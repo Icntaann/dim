@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createPrivateKey, randomUUID, X509Certificate } from 'node:crypto';
+import tls from 'node:tls';
 import { once } from 'node:events';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { rpc } from './tui-tmux/native-rpc.mjs';
+import { createConnection, createServer } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -47,7 +49,7 @@ async function environment(t) {
 }
 
 test('a remembered shared link carries independent native streams, large frames and revocation', { skip: windows, timeout: 90_000 }, async (t) => {
-  const { temp, a, b, tmp, env, start, run } = await environment(t);
+  const { temp, a, b, env, start, run } = await environment(t);
   for (const flag of ['--help', '--version']) {
     const local = await run([flag]);
     const targeted = await run(['--target', '127.0.0.1:1', flag]);
@@ -87,28 +89,104 @@ test('a remembered shared link carries independent native streams, large frames 
   await writeFile(replacement, [
     '#!/bin/sh', 'if [ ! -e "$2/restart-check" ]; then',
     '  touch "$2/restart-check"', '  exit 1', 'fi',
-    'echo "starting repaired helper" >&2', 'exec "$DIM_TEST_SHARING_HELPER" "$@"', '',
+    'echo $$ > "$2/sharing-supervisor.pid"', 'echo "starting repaired helper" >&2', 'exec "$DIM_TEST_SHARING_HELPER" "$@"', '',
   ].join('\n'));
   await chmod(replacement, 0o700);
   await waitForDiagnostic('starting repaired helper');
   assert.equal((await share('status')).enabled, false);
-  const { token, addresses: [address] } = await share('enable');
-  const clientArgs = ['--home', a, 'share', 'connect', address];
-  assert.notEqual((await run([...clientArgs, '--', 'mcp', 'list'], 'incorrect\n')).code, 0);
+  const { token, name, addresses: [address], types } = await share('enable');
+  const {port, terminalPort} = types[0].config;
+  assert.equal(port, Number(address.split(':').at(-1)));
+  assert.ok(terminalPort > 0 && terminalPort !== port);
+  assert.deepEqual(types, [{id: 'lan', state: 'ready', routes: [address], config: {port, terminalPort}}]);
+  const runtime = path.join(b, 'rust', 'sharing', 'lan-runtime');
+  const listener = (await readdir(runtime)).find(name => name.startsWith('listener-'));
+  const ca = await readFile(path.join(runtime, listener, 'cert.pem'));
+  const anonymous = tls.connect({host: '127.0.0.1', port: terminalPort, ca,
+    servername: new X509Certificate(ca).subjectAltName.slice(4), ALPNProtocols: ['rutis-admit/1']});
+  const [tlsError] = await once(anonymous, 'error');
+  assert.match(tlsError.message, /certificate required|bad certificate/i);
 
-  const hold = start([...clientArgs, '--', '--no-tui']);
-  hold.stdin.write(token + '\n');
-  let proxy;
-  for (let i = 0; i < 200 && !proxy; i++) {
-    for (const entry of await readdir(tmp, { withFileTypes: true })) {
-      if (entry.isDirectory() && entry.name.startsWith('dim-link-')) {
-        const dir = path.join(tmp, entry.name);
-        if ((await readdir(dir)).includes('ready')) proxy = path.join(dir, 'rpc.sock');
-      }
-    }
-    if (!proxy) await delay(50);
+  const clientDir = path.join(a, 'rust', 'sharing');
+  const retired = path.join(clientDir, 'known.json');
+  const knownFile = path.join(clientDir, 'devices.json');
+  const pin = token.split('-')[1];
+  await mkdir(clientDir, { recursive: true, mode: 0o700 });
+  await writeFile(retired, JSON.stringify({
+    tokens: { [pin]: { name, token } }, routes: { [address]: pin },
+  }), { mode: 0o600 });
+  const discovered = await run(['--home', a, 'share', 'discover']);
+  assert.equal(discovered.code, 0, discovered.err);
+  assert.deepEqual(JSON.parse(discovered.out).filter(device => device.verified), []);
+  await assert.rejects(readFile(retired), { code: 'ENOENT' });
+  const clientArgs = ['--home', a, 'share', 'connect', address];
+  const unpaired = await run([...clientArgs, '--', 'mcp', 'list'], 'incorrect\n');
+  assert.notEqual(unpaired.code, 0);
+  assert.match(unpaired.err, /Sharing token: /);
+  await assert.rejects(readFile(knownFile), { code: 'ENOENT' });
+  const wrongPin = (pin.startsWith('A') ? 'B' : 'A') + pin.slice(1);
+  const rejected = await run([...clientArgs, '--', 'mcp', 'list'], token.replace(pin, wrongPin) + '\n');
+  assert.notEqual(rejected.code, 0);
+  assert.match(rejected.err, /pin-mismatch/);
+  await assert.rejects(readFile(knownFile), { code: 'ENOENT' });
+
+  const hold = start(['--home', path.join(a, 'rust'), 'tunnel', address], helper);
+  let tunnelError = '';
+  hold.stderr.on('data', chunk => { tunnelError += chunk; });
+  const ready = createInterface({ input: hold.stdout })[Symbol.asyncIterator]();
+  hold.stdin.write(JSON.stringify({ token, remember: true }) + '\n');
+  const { value, done } = await ready.next();
+  assert.equal(done, false, tunnelError || 'the authenticated tunnel reports its private endpoint');
+  const { endpoint: proxy } = JSON.parse(value);
+  const paired = JSON.parse(await readFile(knownFile, 'utf8'));
+  const clientCert = paired.devices[pin].certificate;
+  const leaf = new X509Certificate(Buffer.from(clientCert.leaf, 'base64'));
+  const issuer = new X509Certificate(Buffer.from(clientCert.issuer, 'base64'));
+  assert.ok(leaf.verify(issuer.publicKey), 'the enrolled client certificate is signed by the sharing authority');
+  const savedToken = paired.devices[pin].token;
+  const parts = savedToken.split('-');
+  parts[2] = (parts[2][0] === 'A' ? 'B' : 'A') + parts[2].slice(1);
+  paired.devices[pin].token = parts.join('-');
+  await writeFile(knownFile, JSON.stringify(paired));
+  const invalidEnrollment = await run([...clientArgs, '--pair', '--', 'mcp', 'list'], parts.join('-') + '\n');
+  assert.notEqual(invalidEnrollment.code, 0);
+  assert.match(invalidEnrollment.err, /admission-denied/);
+  assert.equal(invalidEnrollment.out, '');
+  assert.equal(await readFile(knownFile, 'utf8'), JSON.stringify(paired));
+  const certOnly = await run([...clientArgs, '--no-remember', '--', 'mcp', 'list']);
+  assert.equal(certOnly.code, 0, certOnly.err);
+  paired.devices[pin].token = savedToken;
+  await writeFile(knownFile, JSON.stringify(paired));
+  const sharingDir = path.join(b, 'rust', 'sharing');
+  const settingsFile = path.join(sharingDir, 'sharing.json');
+  const originalSettings = await readFile(settingsFile, 'utf8');
+  const supervisor = Number(await readFile(path.join(b, 'rust', 'sharing-supervisor.pid'), 'utf8'));
+  const setSettings = async contents => {
+    await writeFile(settingsFile + '.new', contents, {mode: 0o600});
+    await rename(settingsFile + '.new', settingsFile);
+  };
+  process.kill(supervisor, 'SIGSTOP');
+  try {
+    await setSettings(JSON.stringify({...JSON.parse(originalSettings), enabled: false}));
+    const disabled = await run([...clientArgs, '--', 'mcp', 'list']);
+    assert.notEqual(disabled.code, 0);
+    assert.match(disabled.err, /sharing-disabled/);
+    assert.equal(disabled.out, '');
+    assert.equal(await readFile(knownFile, 'utf8'), JSON.stringify(paired));
+    const cert = `-----BEGIN CERTIFICATE-----\n${clientCert.leaf}\n-----END CERTIFICATE-----`;
+    const key = createPrivateKey({key: {...leaf.publicKey.export({format: 'jwk'}),
+      d: Buffer.from(clientCert.seed, 'base64').toString('base64url')}, format: 'jwk'});
+    const directBusiness = tls.connect({host: '127.0.0.1', port: terminalPort, ca, cert,
+      key: key.export({format: 'pem', type: 'pkcs8'}), servername: new X509Certificate(ca).subjectAltName.slice(4),
+      ALPNProtocols: ['rutis-admit/1']});
+    await assert.rejects(once(directBusiness, 'secureConnect'));
+  } finally {
+    try { await setSettings(originalSettings); } finally { process.kill(supervisor, 'SIGCONT'); }
   }
-  assert.ok(proxy, 'the authenticated client must publish its private socket');
+  const guest = path.join(temp, 'guest');
+  const guestCommand = await run(['--home', guest, 'share', 'connect', address, '--no-remember', '--', 'mcp', 'list'], token + '\n');
+  assert.equal(guestCommand.code, 0, guestCommand.err);
+  await assert.rejects(readFile(path.join(guest, 'rust', 'sharing', 'devices.json')), { code: 'ENOENT' });
   const first = await rpc(proxy), second = await rpc(proxy);
   t.after(() => { first.stream.destroy(); second.stream.destroy(); });
   const database = path.join(temp, 'keyboard.sqlite');
@@ -196,12 +274,66 @@ test('a remembered shared link carries independent native streams, large frames 
   const expected = await direct.call('sharing.absent', large);
   const actual = await second.call('sharing.absent', large);
   assert.deepEqual(actual.error, expected.error);
+  const heldBin = path.join(temp, 'held-bin');
+  await mkdir(heldBin);
+  const heldHelper = path.join(heldBin, 'dim-sharing');
+  await copyFile(helper, heldHelper);
+  await writeFile(path.join(heldBin, 'dim-terminal-transport'), [
+    '#!/bin/sh',
+    'if [ "$1" = link ] && grep -q "go:link-tcp-dial" "$2" && grep -q "go:dim-terminal-sessions" "$2"; then',
+    '  touch "$DIM_TEST_STAGE/dialing"',
+    '  for i in $(seq 1 200); do [ -f "$DIM_TEST_STAGE/resume" ] && break; sleep 0.05; done',
+    '  [ -f "$DIM_TEST_STAGE/drop" ] && exit 1',
+    'fi',
+    'exec "$DIM_TEST_TRANSPORT" "$@"', '',
+  ].join('\n'), {mode: 0o700});
+  async function holdBusinessDial(pairingToken) {
+    const stage = await mkdtemp(path.join(temp, 'handoff-'));
+    const saved = await readFile(knownFile, 'utf8');
+    const pending = run(['--home', path.join(a, 'rust'), 'connect', address, '--pair', '--', 'mcp', 'list'],
+      pairingToken + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')});
+    for (let i = 0; i < 100; i++) {
+      if ((await readdir(stage)).includes('dialing')) break;
+      await delay(50);
+    }
+    assert.ok((await readdir(stage)).includes('dialing'), 'registration completed before the business dial was held');
+    return async reason => {
+      if (reason === 'offline') await writeFile(path.join(stage, 'drop'), '');
+      await writeFile(path.join(stage, 'resume'), '');
+      const result = await pending;
+      assert.notEqual(result.code, 0);
+      assert.equal(result.out, '');
+      if (reason === 'offline') {
+        assert.match(result.err, /LAN link failed to start/);
+        assert.doesNotMatch(result.err, /revoked|sharing-disabled|admission-denied/);
+      } else {
+        assert.ok(result.err.includes(reason), result.err);
+      }
+      assert.equal(await readFile(knownFile, 'utf8'), saved);
+    };
+  }
+  const lostBusiness = await holdBusinessDial(token);
+  await lostBusiness('offline');
+  const resetHandoff = await holdBusinessDial(token);
   const pendingClose = once(second.stream, 'close');
+  const handshake = createConnection({ host: '127.0.0.1', port: Number(address.split(':').at(-1)) });
+  await once(handshake, 'connect');
+  handshake.write(Buffer.from([22, 3]));
+  const interrupted = new Promise(resolve => {
+    handshake.on('error', () => {});
+    handshake.once('close', resolve);
+    handshake.resume();
+  });
+  const beforeReset = await readFile(knownFile, 'utf8');
   await share('reset');
-  await pendingClose;
+  await resetHandoff('revoked');
+  await Promise.all([pendingClose, interrupted]);
   hold.stdin.end();
   const stale = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.notEqual(stale.code, 0);
+  assert.match(stale.err, /--pair.*invalid sharing token.*revoked/);
+  assert.equal(stale.out, '');
+  assert.equal(await readFile(knownFile, 'utf8'), beforeReset);
   assert.doesNotMatch(stale.err, /Sharing token: /, 'reconnect must try its saved credential');
   const current = await share('status');
   assert.notEqual(current.token, token);
@@ -210,14 +342,95 @@ test('a remembered shared link carries independent native streams, large frames 
   const reconnected = await run([...clientArgs, '--', 'mcp', 'list']);
   assert.equal(reconnected.code, 0, reconnected.err);
   assert.doesNotMatch(reconnected.err, /Sharing token: /);
+  const selected = await run(['--home', path.join(a, 'rust'), 'known'], '', helper);
+  assert.equal(JSON.parse(selected.out).find(device => device.verified).identity, pin);
+  const beforeSelection = await readFile(knownFile, 'utf8');
+  const otherPin = (pin[0] === 'a' ? 'b' : 'a') + pin.slice(1);
+  const changed = await run(['--home', path.join(a, 'rust'), 'tunnel', address],
+    JSON.stringify({ identity: otherPin, token: current.token, remember: true }) + '\n', helper);
+  assert.notEqual(changed.code, 0);
+  assert.match(changed.err, /selected computer identity changed/);
+  assert.equal(await readFile(knownFile, 'utf8'), beforeSelection);
+  let staleDials = 0;
+  const staleRoutes = [];
+  for (let i = 0; i < 3; i++) {
+    const withdrawn = createServer(socket => {
+      staleDials++;
+      socket.on('error', () => {});
+      socket.resume();
+    });
+    withdrawn.listen(0, '127.0.0.1');
+    await once(withdrawn, 'listening');
+    t.after(() => withdrawn.close());
+    staleRoutes.push({ type: 'lan', endpoint: `127.0.0.1:${withdrawn.address().port}` });
+  }
+  const staleAddress = staleRoutes[0].endpoint;
+  const saved = JSON.parse(await readFile(knownFile, 'utf8'));
+  saved.devices[pin].routes.unshift(...staleRoutes);
+  await writeFile(knownFile, JSON.stringify(saved));
+  const fallbackStarted = Date.now();
+  const fallback = await run(['--home', a, 'share', 'connect', staleAddress, '--', 'mcp', 'list']);
+  assert.equal(fallback.code, 0, fallback.err);
+  assert.ok(Date.now() - fallbackStarted < 30_000, 'the next route connects within the picker deadline');
+  assert.equal(staleDials, staleRoutes.length);
+  const afterFallback = JSON.parse(await readFile(knownFile, 'utf8'));
+  assert.equal(afterFallback.devices[pin].preferred, 'lan');
+  assert.deepEqual(afterFallback.devices[pin].routes, [
+    { type: 'lan', endpoint: address }, ...staleRoutes,
+  ]);
   const named = await run(['--home', a, '--target', current.name, '--cwd', folder, 'mcp', 'list']);
   assert.equal(named.code, 0, named.err);
   assert.equal(named.out, reconnected.out);
+  assert.equal(staleDials, staleRoutes.length, 'a named reconnect starts with the last successful route');
   const alternateAddress = address.replace('127.0.0.1', 'localhost');
   const alternate = await run(['--home', a, 'share', 'connect', alternateAddress, '--', 'mcp', 'list']);
   assert.equal(alternate.code, 0, alternate.err);
   assert.doesNotMatch(alternate.err, /Sharing token: /, 'a different route to the same authenticated instance can reconnect');
-  assert.deepEqual((await share('disable')).addresses, []);
+  const remembered = JSON.parse(await readFile(knownFile, 'utf8'));
+  assert.deepEqual(remembered.devices[pin].routes[0], { type: 'lan', endpoint: alternateAddress });
+  const disabledHandoff = await holdBusinessDial(current.token);
+  const stopped = await share('disable');
+  await disabledHandoff('sharing-disabled');
+  assert.deepEqual(stopped.addresses, []);
+  assert.deepEqual(stopped.types, []);
+  const withdrawnPort = createConnection({host: '127.0.0.1', port: Number(address.split(':').at(-1))});
+  await assert.rejects(once(withdrawnPort, 'connect'), { code: 'ECONNREFUSED' });
+  const reopened = await share('enable');
+  const previousCertificate = remembered.devices[pin].certificate;
+  const restart = await run(['--home', a, 'share', 'connect', reopened.addresses[0], '--', 'mcp', 'list']);
+  assert.equal(restart.code, 0, restart.err);
+  assert.deepEqual(JSON.parse(await readFile(knownFile, 'utf8')).devices[pin].certificate, previousCertificate);
+  await share('disable');
+});
+
+test('Windows status preserves the owner and permissions of an existing sharing directory', {skip: !windows}, async t => {
+  const {a, run} = await environment(t);
+  const status = () => run(['--home', a, 'status'], '', helper);
+  const dir = path.join(a, 'sharing');
+  const acl = async script => {
+    const result = await run(['-NoProfile', '-NonInteractive', '-Command', "$ErrorActionPreference = 'Stop'; " + script],
+      '', 'powershell.exe', { DIM_TEST_SHARING_DIR: dir });
+    assert.equal(result.code, 0, result.err);
+    return result.out.trim();
+  };
+  assert.equal((await status()).code, 0);
+  const descriptor = () => acl('(Get-Acl -LiteralPath $env:DIM_TEST_SHARING_DIR).Sddl');
+  const original = await descriptor();
+  const existing = await status();
+  assert.equal(existing.code, 0, existing.err);
+  assert.equal(await descriptor(), original);
+  const change = await run([dir, '/grant', '*S-1-1-0:(OI)(CI)R'], '', 'icacls.exe');
+  assert.equal(change.code, 0, change.err);
+  const elevated = await acl('([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)');
+  if (elevated === 'True') {
+    const otherOwner = await run([dir, '/setowner', '*S-1-5-32-544'], '', 'icacls.exe');
+    assert.equal(otherOwner.code, 0, otherOwner.err);
+  }
+  const before = await descriptor();
+  const refusal = await status();
+  assert.notEqual(refusal.code, 0);
+  assert.match(refusal.err, elevated === 'True' ? /different owner/ : /private inheritable access list/);
+  assert.equal(await descriptor(), before);
 });
 
 test('a native file receipt arrives before the client closes the socket or named pipe', { timeout: 30_000 }, async (t) => {

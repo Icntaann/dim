@@ -7512,10 +7512,11 @@ impl App {
         {
             let tasks = shown_tasks(&snapshot.tasks, now);
             if !(self.fullscreen && self.composer.palette_open()) {
+                let first_task_row = live.len() + 1;
                 frame.task_rows = tasks
                     .iter()
                     .enumerate()
-                    .map(|(row, (task, _))| (live.len() + row, task.id.clone()))
+                    .map(|(row, (task, _))| (first_task_row + row, task.id.clone()))
                     .collect();
             }
             live.extend(
@@ -7535,10 +7536,11 @@ impl App {
             },
         );
         let status_rows = 1;
+        let task_rows = task_strip.saturating_sub(1);
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + task_strip
+                    + task_rows
                     + if !self.fullscreen && self.composer.palette_open() {
                         3
                     } else {
@@ -7852,7 +7854,9 @@ impl App {
                         Some(Prompt::Export(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::Report(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::Fork(prompt)) => Some(prompt.render(list_width, budget, p)),
-                        Some(Prompt::Models(prompt)) => Some(prompt.render(list_width, budget, p)),
+                        Some(Prompt::Models(prompt)) => {
+                            Some(prompt.render(list_width, budget, p, true))
+                        }
                         Some(Prompt::Providers(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
@@ -7906,7 +7910,7 @@ impl App {
             Some(Prompt::Export(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Report(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Fork(prompt)) => Some(prompt.render(outer, panel_rows, p)),
-            Some(Prompt::Models(prompt)) => Some(prompt.render(outer, panel_rows, p)),
+            Some(Prompt::Models(prompt)) => Some(prompt.render(outer, panel_rows, p, false)),
             Some(Prompt::Providers(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Plugins(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Runtime(prompt)) => Some(prompt.render(outer, panel_rows, p)),
@@ -10659,7 +10663,29 @@ fn task_lines(
     p: &Palette,
 ) -> Vec<String> {
     use crate::ui::text::truncate_cells;
-    let mut rows = Vec::new();
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let bg = p.surface.as_deref().or(p.tool_hover.as_deref());
+    let styled = |text: &str, fg| {
+        paint(
+            text,
+            Paint {
+                fg,
+                bg,
+                ..Paint::default()
+            },
+        )
+    };
+    let rail = styled("│ ", Some(&p.muted));
+    let width = width.saturating_sub(3);
+    let title = truncate_cells(t("Background tasks"), width);
+    let title_pad = " ".repeat(width.saturating_sub(display_width(&title)) + 1);
+    let mut rows = vec![format!(
+        "{rail}{}{}",
+        styled(&title, Some(&p.text)),
+        styled(&title_pad, None),
+    )];
     for (task, end) in tasks {
         let started = task.started_at / 1000;
         let at = end.unwrap_or(now).max(started);
@@ -10684,6 +10710,11 @@ fn task_lines(
             }
             None => ("◐ ", &p.activity),
         };
+        let elapsed = if width >= display_width(mark) + elapsed.len() + 2 {
+            elapsed.as_str()
+        } else {
+            ""
+        };
         let room = width.saturating_sub(display_width(mark) + elapsed.len() + 2);
         let agent = task.agent.as_deref().map_or(String::new(), |name| {
             let name = crate::sanitize::safe(name);
@@ -10700,12 +10731,12 @@ fn task_lines(
             display_width(mark) + display_width(&label) + display_width(&agent) + elapsed.len(),
         );
         rows.push(format!(
-            "{}{}{}{}{}",
-            fg(mark, color),
-            fg(&label, &p.text),
-            fg(&agent, &p.muted),
-            " ".repeat(padding),
-            fg(&elapsed, &p.muted),
+            "{rail}{}{}{}{}{}",
+            styled(mark, Some(color)),
+            styled(&label, Some(&p.text)),
+            styled(&agent, Some(&p.muted)),
+            styled(&" ".repeat(padding), None),
+            styled(&format!("{elapsed} "), Some(&p.muted)),
         ));
     }
     rows
@@ -14313,6 +14344,7 @@ mod tests {
                 .iter()
                 .position(|row| row.contains('╭'))
                 .expect("the composer's top border");
+            assert_eq!(rows[line - 1].trim(), "│ Background tasks");
             assert!(line < composer, "{fullscreen}: the line sits above it");
         }
 
@@ -14366,7 +14398,11 @@ mod tests {
                         ..ViewSnapshot::default()
                     })));
                     let frame = app.frame(size);
-                    let rows: Vec<_> = frame.live[frame.dock..frame.anchor]
+                    assert_eq!(
+                        strip_escapes(&frame.live[frame.dock]).trim(),
+                        "│ Background tasks"
+                    );
+                    let rows: Vec<_> = frame.live[frame.dock + 1..frame.anchor]
                         .iter()
                         .map(|row| strip_escapes(row))
                         .collect();
@@ -14555,7 +14591,7 @@ mod tests {
             let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
             assert!(overlay.contains("Loading output..."), "{overlay}");
             assert!(overlay.contains("x stop command · Esc close"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 6, "the tasks prompt keeps the strip");
+            assert_eq!(strip(&frame).len(), 7, "the tasks prompt keeps the strip");
             assert!(sent.borrow().iter().any(|command| matches!(command, Command::WatchTaskOutput { target: Some(target), .. } if target.task_id == "t1")));
             let mut screen = FullScreen::new(size, true);
             let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
@@ -14610,7 +14646,7 @@ mod tests {
             let frame = app.frame(size);
             let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
             assert!(overlay.contains("cargo test"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 6);
+            assert_eq!(strip(&frame).len(), 7);
 
             let mut approval = app.snapshot.clone().unwrap();
             approval.approvals = vec![crate::model::view::ApprovalView {
@@ -14667,7 +14703,7 @@ mod tests {
         );
         assert_eq!(
             frame.live[frame.dock..frame.anchor].len(),
-            6,
+            7,
             "the scrollback strip stays above the detail: {rows:?}"
         );
     }
@@ -14731,8 +14767,8 @@ mod tests {
         }
         let rows = drawn(&mut app);
         assert!(
-            !rows.contains("cargo "),
-            "the erasing frame draws no task row: {rows}"
+            !rows.contains("cargo ") && !rows.contains("Background tasks"),
+            "the erasing frame removes the entire task strip: {rows}"
         );
         assert!(!app.tick(), "and then it stops asking");
     }

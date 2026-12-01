@@ -21,13 +21,15 @@ type settings struct {
 	Identity identity `json:"identity"`
 	Revision uint64   `json:"revision"`
 }
-type savedComputer struct {
-	Name  string `json:"name"`
-	Token string `json:"token"`
-}
-type known struct {
-	Tokens map[string]savedComputer `json:"tokens"`
-	Routes map[string]string        `json:"routes"`
+
+func (s settings) admissionError(generation string) string {
+	if !s.Enabled {
+		return "sharing-disabled"
+	}
+	if s.Identity.generation() != generation {
+		return "revoked"
+	}
+	return ""
 }
 
 func load(path string, dst any) error {
@@ -121,30 +123,4 @@ func mutate(dir, op, name string) (settings, error) {
 	}
 	s.Revision++
 	return s, save(filepath.Join(dir, "sharing.json"), s)
-}
-func readKnown(dir string) (known, error) {
-	k := known{Tokens: map[string]savedComputer{}, Routes: map[string]string{}}
-	err := load(filepath.Join(dir, "known.json"), &k)
-	if errors.Is(err, os.ErrNotExist) {
-		err = nil
-	}
-	if err == nil && (k.Tokens == nil || k.Routes == nil) {
-		err = errors.New("invalid remembered computers")
-	}
-	return k, err
-}
-func remember(dir, address, token, name string, c credential) error {
-	lock := flock.New(filepath.Join(dir, "known.lock"))
-	if err := lock.Lock(); err != nil {
-		return err
-	}
-	defer lock.Unlock()
-	k, err := readKnown(dir)
-	if err != nil {
-		return err
-	}
-	id := encoding.EncodeToString(c.pin)
-	k.Tokens[id] = savedComputer{name, token}
-	k.Routes[address] = id
-	return save(filepath.Join(dir, "known.json"), k)
 }

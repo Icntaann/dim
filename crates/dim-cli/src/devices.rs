@@ -28,6 +28,7 @@ pub(crate) struct Device {
     pub name: String,
     pub addresses: Vec<String>,
     pub verified: bool,
+    pub identity: Option<String>,
 }
 
 #[derive(Clone)]
@@ -156,12 +157,14 @@ impl Devices {
         address: Option<String>,
         token: String,
         remember: bool,
+        identity: Option<String>,
     ) -> Result<Arc<Target>> {
         let mut options = self.options.clone();
         let mut lifetime = None;
         let (name, id, route, workspace, endpoint) = if let Some(address) = address {
             #[derive(Serialize)]
             struct Pair {
+                identity: Option<String>,
                 token: String,
                 remember: bool,
             }
@@ -172,7 +175,11 @@ impl Devices {
                 .stderr(Stdio::piped())
                 .spawn()?;
             let mut input = child.stdin.take().expect("piped input");
-            let mut bytes = serde_json::to_vec(&Pair { token, remember })?;
+            let mut bytes = serde_json::to_vec(&Pair {
+                token,
+                remember,
+                identity,
+            })?;
             bytes.push(b'\n');
             input.write_all(&bytes).await?;
             let out = child.stdout.take().expect("piped output");

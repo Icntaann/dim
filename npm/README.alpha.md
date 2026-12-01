@@ -35,7 +35,7 @@ Dim's original source uses MIT. See `NOTICE` for distribution attribution. Nativ
 
 On the computer you want to control, open `/settings → Remote access` and turn on **Allow connections to this computer**, or run `dima share enable` in a shell. Both show the reachable addresses and the complete token. The token is readable on a narrow screen by selecting it in Settings. Sharing starts off and stays available when you exit the TUI while the App Server is running.
 
-On the computer at the keyboard, start `dima` and open `/devices` from Home or a conversation. Select a computer or choose **Add by address**. On first use, enter the token displayed on the other computer. Leave **Remember on this computer** selected to reconnect using the saved credential.
+On the computer at the keyboard, start `dima` and open `/devices` from Home or a conversation. Select a computer or choose **Add by address**. On first use, enter the token displayed on the other computer. Leave **Remember on this computer** selected to reconnect using the saved credential. After upgrading from a version that stored devices in `known.json`, select each computer again and enter its current token once.
 
 ```text
 /devices
@@ -51,7 +51,9 @@ The lower composer border shows the selected computer beside the project path, f
 
 For a remembered computer, `dima --target "Office PC"` opens its active sessions directly. Add `--resume SESSION_ID` or `--cwd /srv/project` to open a specific conversation or directory. Use the same target option for scripts, for example `dima --target "Office PC" --cwd /srv/project exec -p "Run the tests"`.
 
-On the computer at the keyboard, run `dima share discover` to see LAN candidates, or use an address from the other computer directly. A Tailscale IP or DNS name works too. The default port is 7443.
+On the computer at the keyboard, run `dima share discover` to see LAN candidates, or use an address from the other computer directly. A Tailscale IP or DNS name works too.
+
+For LAN sharing, allow TCP ports 7443 and 7444 on the sharing computer by default. Enter the registration address (port 7443 by default) in Computers. Dim uses it to verify the computer, enroll a client certificate on first contact and locate the terminal port. Resetting the sharing token disconnects clients and requires them to pair again.
 
 **Open the remote TUI from a shell.** Run the following in your terminal. At the first prompt, type the token from the computer you want to control and press Enter. Input is hidden. Successful pairing opens an interactive TUI on that computer.
 
@@ -62,7 +64,15 @@ Sharing token: _
     +-- Enter --> remote TUI
 ```
 
-**Run one remote CLI command.** Put the command after `--`. For example, `dima share connect <address> -- mcp list` prints the target's MCP configuration and returns to the shell. A previous successful pairing lets you run this without another token prompt. For a specific target directory, use `dima share connect <address> -- --cwd /srv/project mcp list`. To reopen a known session in the TUI, use `dima share connect <address> -- --resume <session-id>`.
+**Run one remote CLI command.** Put the command after `--`. For example, `dima share connect <address> -- mcp list` prints the target's MCP configuration and returns to the shell. A previous successful pairing lets you run this without another token prompt. Connecting by computer name tries its last successfully remembered address first. Entering a saved address tries that address first, then the other verified addresses for the same computer. For a specific target directory, use `dima share connect <address> -- --cwd /srv/project mcp list`. To reopen a known session in the TUI, use `dima share connect <address> -- --resume <session-id>`.
+
+In **Computers**, selecting a computer with several remembered addresses opens its address list. The last successful address is selected. Use the arrow keys and Enter to choose another.
+
+```text
+Computers               Office · Addresses
+> Office    Remembered  > office.local:7443
+                          192.168.1.42:7443
+```
 
 Use `--no-remember` for a one-time pairing. After a token reset, enter the new one with `dima share connect <address> --pair`. Resetting the token or turning sharing off disconnects existing remote terminals. Remote access in Settings always controls the computer at the keyboard.
 
