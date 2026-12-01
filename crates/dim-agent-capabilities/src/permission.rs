@@ -15,7 +15,7 @@ use crate::{
     file_access::FileAccessFacts,
     host::{CancelledFn, HostError, HostFuture, call_until_cancelled},
     host_platform::HostPlatform,
-    tool_registry::ToolRegistry,
+    tool_registry::{ToolContribution, ToolRegistry},
     workspace_tools::files::{Access, canonical_prefix, resolve_path},
 };
 use dim_agent_runtime::{
@@ -213,16 +213,10 @@ pub struct Permission {
     advisors: Arc<Registrations<Arc<dyn AdviseTool>>>,
 }
 
-/// The former opaque spelling the tool registered under `name` answers to,
-/// when that registration is bound to an MCP server and original tool. The
-/// alias comes from the contribution's own metadata, never from the name's
-/// shape, so a rule written before the readable minting governs only the
-/// tool it was written for. `None` is no alias: a name nothing registered,
-/// a tool that is not an MCP contribution, or a composition without a
-/// registry, and none of those can answer a legacy rule.
-fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> Option<String> {
-    let registry = registry?;
-    let metadata = registry
+/// The tool registered under `name`, looked up the same way for every rule
+/// arm: host tools, then registered contributions, then the source sets.
+fn registered(registry: &ToolRegistry, name: &str) -> Option<Arc<ToolContribution>> {
+    registry
         .fixed(name)
         .or_else(|| registry.contributed(name))
         .or_else(|| {
@@ -231,13 +225,43 @@ fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> Option<Stri
                 .iter()
                 .flat_map(|set| set.tools.iter().cloned())
                 .find(|tool| tool.definition.name == name)
-        })?
-        .definition
-        .metadata
-        .clone()?;
+        })
+}
+
+/// The former opaque spelling `tool` answers to, when its registration is
+/// bound to an MCP server and original tool. The alias comes from the
+/// contribution's own metadata, never from the name's shape, so a rule
+/// written before the readable minting governs only the tool it was written
+/// for. `None` is no alias: a tool that is not an MCP contribution, or a
+/// composition without a registry, and none of those can answer a legacy
+/// rule.
+fn legacy_alias(tool: Option<&ToolContribution>) -> Option<String> {
+    let metadata = tool?.definition.metadata.clone()?;
     let server = metadata.mcp_server_id?;
     let original = metadata.mcp_original_tool_name?;
     Some(crate::mcp_names::legacy(&server, &original))
+}
+
+/// Whether the exact rule `name` still governs the registration answering
+/// under it. A minted spelling is a commitment of the registration's MCP
+/// identity, so an exact allow governs only while the registration mints its
+/// own name: when its metadata binds it to an MCP server and original tool
+/// whose minted name is different, some other tool answered the name and the
+/// rule is no longer its own. `true` is a tool without MCP identity metadata
+/// (its name is its identity) and a name nothing registered, which executes
+/// nothing either way. The metadata is the only evidence; the name's shape
+/// never decides.
+fn exact_match_is_the_registration(tool: Option<&ToolContribution>, name: &str) -> bool {
+    let Some(metadata) = tool.and_then(|tool| tool.definition.metadata.as_ref()) else {
+        return true;
+    };
+    let (Some(server), Some(original)) = (
+        metadata.mcp_server_id.as_deref(),
+        metadata.mcp_original_tool_name.as_deref(),
+    ) else {
+        return true;
+    };
+    crate::mcp_names::mint(crate::mcp_names::display_server(server), server, original) == name
 }
 #[rutis::service]
 impl Permission {
@@ -392,23 +416,35 @@ impl Permission {
             },
             None => None,
         };
-        let legacy = legacy_alias(self.ctx.get_at(&self.registry).as_ref(), &call.name);
+        let registration = self
+            .ctx
+            .get_at(&self.registry)
+            .and_then(|registry| registered(&registry, &call.name));
+        let legacy = legacy_alias(registration.as_deref());
+        let exact = exact_match_is_the_registration(registration.as_deref(), &call.name);
         let dispatched = self.state.get();
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
         let name = &call.name;
         // A rule written against the tool's exact name or the former opaque
         // spelling its registration is bound to governs the call; nothing
-        // else does, however close its spelling.
+        // else does, however close its spelling. The exact arm of an allow
+        // further requires the registration to mint its own name when it
+        // carries an MCP identity: a foreign registration answering under
+        // the name is not the tool the rule was written for, so the allow
+        // treats it as though the rule were absent. Denies hit the literal
+        // spelling either way — a deny names what must never run.
         let aliases = legacy.as_deref();
         let matches_rule = |item: &String| item == name || Some(item.as_str()) == aliases;
+        let allows_rule =
+            |item: &String| (exact && item == name) || Some(item.as_str()) == aliases;
         if policy.disallowed_tools.iter().any(&matches_rule) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
         if write
-            && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &matches_rule)
+            && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &allows_rule)
         {
             return Ok(decision);
         }
@@ -464,7 +500,7 @@ impl Permission {
                 }
                 if access == FileAccess::WorkspaceReadWrite {
                     if facts.workspace || facts.grant {
-                        return Ok(decide(&policy, name, risk, &matches_rule));
+                        return Ok(decide(&policy, name, risk, &allows_rule));
                     }
                     return Ok(Decision::Ask {
                         reason: format!(
@@ -481,7 +517,7 @@ impl Permission {
             } else if access == FileAccess::WorkspaceReadWrite {
                 return Ok(match target {
                     Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
-                        decide(&policy, name, risk, &matches_rule)
+                        decide(&policy, name, risk, &allows_rule)
                     }
                     Some(Ok((_, target))) => Decision::Ask {
                         reason: format!(
@@ -556,7 +592,7 @@ impl Permission {
             }
         }
         let (Some(command), Some(rules)) = (command, rules) else {
-            return Ok(decide(&policy, name, risk, &matches_rule));
+            return Ok(decide(&policy, name, risk, &allows_rule));
         };
         let rules = match rules {
             Ok(rules) => rules,
@@ -583,7 +619,7 @@ impl Permission {
                 ),
             });
         }
-        Ok(match decide(&policy, name, risk, &matches_rule) {
+        Ok(match decide(&policy, name, risk, &allows_rule) {
             Decision::Ask { .. }
                 if !command.contains(COMMAND_SEPARATORS)
                     && rules.iter().any(|rule| {
@@ -839,8 +875,9 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-/// `matches_rule` is the caller's policy-rule match: the exact call name and
-/// the legacy spelling the tool's registration is bound to, nothing else.
+/// `matches_rule` is the caller's allow-side match: the exact call name
+/// while the registration mints its own name, and the legacy spelling the
+/// registration is bound to, nothing else.
 fn decide(
     policy: &PermissionPolicy,
     name: &str,
