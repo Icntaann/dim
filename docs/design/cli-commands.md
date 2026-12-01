@@ -159,7 +159,13 @@ thoughts the same as for every other block. Lines already written are never
 rewritten, so a resize never replays them from a copy held for the renderer:
 committed source lives in the retained history block, and a resize rebuilds
 the renderer state from width-independent state plus the lines not yet
-committed.
+committed. Inside the streaming planner every position is a byte offset
+into the rolling input: `base` is where its buffer starts, `committed_len`
+how far native history already holds, `stable_len` how far the scanned text
+is newline-complete and `consumed` how far it has been fed; they satisfy
+`base <= trim floor <= committed_len <= consumed`, with `stable_len` never
+behind `committed_len`, and each watermark only moves forward while the text
+it indexes only grows.
 
 A turn that ends before its thinking is written to the Timeline — an interrupt,
 a failure — settles the thought with the written text only. Progress ahead of
