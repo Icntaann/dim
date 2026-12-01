@@ -12,9 +12,7 @@ no route answers a member's question, and following external events is not its t
 Session that no one can answer declares `ask_user`, the Scheduler tools and the approval decisions.
 This design fixes the tool set once, when the Session is created, from what the Session is: each
 plugin decides from the Session's creation configuration whether its tool part mounts, and keeps
-its guide entries and the controls of work it already persisted wherever they still apply. It
-also folds `member_approval_allow` and `member_approval_reject` into `agent`, where the rest of
-the leader's control of members already lives.
+its guide entries and the controls of work it already persisted wherever they still apply.
 
 ## 1. Use and scope
 
@@ -48,7 +46,7 @@ Bytes are the serialized OpenAI `tools[]` entry of each tool.
 | `events` | 1 362 | 1 362 | declared and usable | declared and usable |
 | `goal_update` | 347 | 347 | declared; no product client sets a member's goal (§3.2) | declared and usable |
 | `ask_user` | 1 456 | 1 456 | declared; no route answers it (§3.4) | declared; answers "No one is available to answer questions in this session." |
-| `member_approval_allow` | 392 | — | not registered | declared; every forwarded ask is denied first (§4) |
+| `member_approval_allow` | 392 | — | not registered | declared; every forwarded ask is denied first (§3.5) |
 | `member_approval_reject` | 314 | — | not registered | declared; as above |
 
 The other 15 tools (`read`, `write`, `edit`, `glob`, `grep`, `exec`, `exec_stop`, `branch`,
@@ -59,7 +57,7 @@ design.
 
 | Caller | Wants | After this design |
 | --- | --- | --- |
-| User in a client Session | Every capability the product offers | Unchanged set, minus the two approval names, which become `agent` actions |
+| User in a client Session | Every capability the product offers | All 24 measured tools, including both member approval tools |
 | Leader delegating a survey, review or analysis | A member that sees the tools for the work | No Goal, Scheduler, EventHub or Questions tool; every guide entry whose marker can reach it stays |
 | Scheduler and Workflow launches (`sessions.launch`) | An unattended run | No `ask_user`, no Scheduler tool, no approval decision; keeps Goal and EventHub |
 | `session.create {interactive: false}` | Same as a launch | Same as a launch |
@@ -67,15 +65,13 @@ design.
 
 ### 1.3 What this design owns and does not own
 
-It owns the rule that decides a Session's tool parts from its creation configuration, the
-per-part decisions in §3, and the `agent` approval actions in §4.
+This design defines the creation-time mounting rule and the per-part decisions in §3.
 
 It does not own the mount list contract ([session access A.3](contracts/session-access.md#a3-sessionconfig-fields)),
 ToolRegistry's declaration order and adoption ([tool contributions](../architecture/rust-agent/tool-contributions.md)),
 the part registry ([ADR 006 D3](../adr/006-plugin-contract.md#d3-a-plugin-is-one-row-each-instance-mounts-the-parts-registered-for-it)),
-Permission's policy type ([Permission](../architecture/rust-agent/plugins/Permission.md#policy-contract)),
-the protocol handshake, tool modes ([agent tool modes](agent-tool-modes.md)) or the loop and
-wakeup semantics (#2388). Those owners' documents change only through the requirements in §7.
+tool modes ([agent tool modes](agent-tool-modes.md)) or the loop and
+wakeup semantics (#2388). The affected owners and their decisions are listed in §6.
 
 No part this design touches becomes or stops being a Capability. GoalBranch is a Capability and
 stays mounted on every branch (§3.2); every Session part listed here registers tools, guide
@@ -83,6 +79,9 @@ entries or methods and folds no branch facts.
 
 ### 1.4 Not in scope
 
+- **Merging member approval into `agent`.** [#2389](https://github.com/arcships/dim/issues/2389)
+  tracks that proposal separately. The mounting rule uses the existing
+  [decision tools](subagent-tool-approval.md#5-decision-tools-and-detail-query).
 - **Runtime exposure.** Declaring a tool when a goal is set, a member appears or an image arrives
   changes the tool set mid-Session, so the next request misses the prompt cache and the model sees
   a tool appear. The tool set changes only through a configuration the user changes on purpose
@@ -118,7 +117,7 @@ method that manages what it wrote, in an unconditional part. Goal, Scheduler and
 have such a part (§3.1 to §3.3). A marker moves with the tool part only when every writer of
 the marker can reach only Sessions that mount the tool part. `dim-agent-approval` is such a
 marker: Collaboration's forwarding writes it, not a tool call, but only into a leader branch that
-offers the approval actions (§3.5).
+offers both decision tools (§3.5).
 
 **A `sessionMethods` namespace has one registrar.** `SessionMethods` fails a second registration
 of a namespace ([methods.rs](../../crates/dim-agent-capabilities/src/methods.rs) `register`), so a
@@ -170,7 +169,7 @@ parts. What still holds from #30:
    own generator decides for its own part.
 2. A fork keeps the tool set and prompt prefix. The fork copies both fields the generators read.
 
-The new permission and the contract text it changes are R1 (§7). They need maintainer
+The new permission and the contract text it changes are R1 (§6). They need maintainer
 confirmation before implementation.
 
 ## 3. Per-part decisions
@@ -181,20 +180,20 @@ confirmation before implementation.
 | `SchedulerTools` (Scheduler) | `interactive && collaboration_role == leader` | `schedule`, `loop`, `wakeup` | `SchedulerSession`: the `dim-scheduler` entry and both `session.wakeup` / `session.loop` namespaces, whose create methods answer `scheduler_unavailable` where the tools do not mount |
 | `EventHubSession` (EventHub) | `collaboration_role == leader` | `events` | new `EventHubGuide` part: the `dim-event` / `dim-event-guide` entry |
 | `Questions` (Questions) | `interactive && collaboration_role == leader` | `ask_user`, `session.question.*` | — |
-| `agent` approval actions (Collaboration) | `interactive && collaboration_role == leader` | the `approve` and `reject` actions (§4), `dim-agent-approval` entry | — |
+| Member approval tools (Collaboration, §3.5) | `interactive && collaboration_role == leader` | `member_approval_allow`, `member_approval_reject` and their guide entry | Other Collaboration contributions keep their own registration rules |
 
 Resulting surfaces, computed from the §1.1 measurement by removing the measured entries:
 
 | Session | Tools | Declaration bytes | Change |
 | --- | --- | --- | --- |
-| Interactive leader | 22 | ≈ 33 440 | two approval tools become two `agent` actions; §4.4 |
+| Interactive leader | 24 | 33 439 | All measured declarations retained |
 | Member, no `profile.tools` | 16 | 19 607 | −7 220, −27 % |
 | Non-interactive leader | 18 | 27 222 | −6 217, −19 % |
 
 Member: 26 827 − 4 055 (Scheduler) − 1 362 (`events`) − 347 (`goal_update`) − 1 456 (`ask_user`).
 Non-interactive leader: 33 439 − 4 055 − 1 456 − 706 (two approval tools); it keeps `goal_update`
 and `events` (§3.2, §3.3). The `dim-goal`, `dim-scheduler` and `dim-event` entries stay in every
-Session (§2). Only interactive leaders keep `dim-agent-approval` (§3.5).
+Session (§2). An interactive leader keeps `dim-agent-approval` when its mount list permits both decision tools (§3.5).
 
 ### 3.1 Scheduler
 
@@ -340,21 +339,17 @@ Questions therefore mounts only in interactive leaders.
 - If a member-question route is added later, Questions widens its condition to members in the same
   change.
 
-### 3.5 Collaboration approval actions
+### 3.5 Collaboration decision tools
 
-The `approve` and `reject` actions of §4 are offered only to interactive leaders. A
-non-interactive leader already takes the "leader cannot decide" path for every forwarded ask
-([subagent tool approval §6](subagent-tool-approval.md#6-cancellation-races-and-recovery)):
-Collaboration denies the member's ask and messages the member before any leader approval input
-exists. The two actions could never be called there.
+Collaboration registers `member_approval_allow` and `member_approval_reject` in interactive
+leader Sessions. The condition applies only to these two tool registrations and their guide.
+The `agent` tool and the `session.collaboration` namespace keep their existing registration rules.
 
-The `dim-agent-approval` entry is registered only where the actions are offered: Collaboration
-writes that marker only into a leader branch it forwards an ask to, which is exactly where the
-actions exist. Its text today ends "Decide with member_approval_allow or member_approval_reject
-using that approvalId" ([approvals.rs](../../crates/dim-app-server/src/collaboration/approvals.rs)).
-With the move it reads "Decide with the agent tool, action approve or reject, using that
-approvalId", and every other sentence is unchanged. The text change is part of R3, and the
-member-approval flow test asserts it (§5).
+In an interactive leader, the mount list still selects each tool by name. Forwarding and the
+`dim-agent-approval` guide require both decision tools. A non-interactive leader already denies
+a forwarded ask and tells the member why before creating any leader approval input. Its tool
+surface therefore omits both names and the guide. The [member approval contract](subagent-tool-approval.md#5-decision-tools-and-detail-query)
+governs the tool inputs, permissions and client responses. R3 covers the mounting rule.
 
 ### 3.6 Profile and member mount lists
 
@@ -364,188 +359,22 @@ any unregistered name ([tool contributions §6](../architecture/rust-agent/tool-
 `profile.tools` keeps narrowing within what the Session kind offers, and Collaboration's "an omitted
 list mounts the full tool set" now means the full set a member Session offers (R3).
 
-## 4. Member approval as `agent` actions
-
-### 4.1 Decision
-
-`member_approval_allow` and `member_approval_reject` become two leader actions of `agent`:
-
-```json
-{"action": "approve", "approvalId": "ap-3"}
-{"action": "reject", "approvalId": "ap-3"}
-```
-
-Each takes exactly `approvalId`. The rest of the decision contract ([subagent tool approval §5](subagent-tool-approval.md#5-decision-tools-and-detail-query))
-is unchanged: the handler resolves the immutable descriptor from its own branch state, answers
-through the member branch's Approval, returns `not_pending` for a stale id, and the result carries
-the route id and outcome in `content`.
-
-Why one tool:
-
-- The two names exist only to give the decisions different risks. A handler's per-call risk
-  already does that ([tool_executor.rs](../../crates/dim-agent-capabilities/src/tool_executor.rs)
-  reads `handler.risk(&call)` before the definition's risk), as `events` and `plugin` do.
-- Approval is part of leading members; `agent` is where the leader requests, messages, cancels and
-  reads them.
-
-### 4.2 Risk and Permission
-
-`AgentTool` gains a per-call risk:
-
-| Action | Risk | read-only | workspace-write | full-access |
-| --- | --- | --- | --- | --- |
-| `reject` | `session` | allow | allow | allow |
-| `approve` | unclassified (as `member_approval_allow` today) | deny | ask | allow |
-| every other action | unchanged | unchanged | unchanged | unchanged |
-
-Per-action risk keeps the preset defaults. It does not keep exceptions stored in a policy.
-`allowedTools` and `disallowedTools` match tool names ([Permission policy](../architecture/rust-agent/plugins/Permission.md#policy-contract)),
-and merging the two names into `agent` changes what an existing policy means in two ways: a deny of
-`member_approval_allow` would lose its target, and an allow of `agent` would start to cover
-approval. The transition is fail-closed:
-
-| Existing policy | Meaning today | After |
-| --- | --- | --- |
-| `disallowedTools` contains `member_approval_allow` | never approve, still reject | `approve` is denied. `reject` and the other `agent` actions are unaffected |
-| `disallowedTools` contains `member_approval_reject` | never reject | `reject` is denied |
-| `allowedTools` contains `member_approval_allow` | approve without asking | `approve` runs without asking |
-| `allowedTools` contains `agent` | every `agent` action without asking, none of which was approval | `approve` is **not** covered: it is asked under workspace-write unless `member_approval_allow` is also allowed |
-| `disallowedTools` contains `agent` | no delegation | every `agent` action is denied, `reject` and `approve` included |
-| no entry for any of these | — | the preset decides, as in the table above |
-
-Permission uses `member_approval_allow` as the policy name for `approve` and
-`member_approval_reject` for `reject`. Existing allows and denies under those names still apply to
-the corresponding actions. An `agent` allow cannot grant approval, and an `agent` deny now also
-blocks both approval actions. R5 defines the lookup and deny precedence. The approval move depends
-on R5 and the R6 admission boundary (§4.3). Until Permission supports R5 and the App Server and
-Collaboration owners accept the R6 boundary, the two decision tools stay and only the per-kind
-mounting in §3.5 ships.
-
-### 4.3 Clients and compatibility
-
-Clients recognise a leader's member-approval request by the call's tool name today:
-
-| Client | Where |
-| --- | --- |
-| CLI | [session.rs](../../crates/dim-cli/src/session.rs), [session_host.rs](../../crates/dim-cli/src/session_host.rs), [prompts.rs](../../crates/dim-cli/src/ui/prompts.rs) |
-| ACP gateway | [interaction.rs](../../crates/dim-acp/src/interaction.rs), [gateway.rs](../../crates/dim-acp/src/gateway.rs) |
-| Web | [ApprovalPrompt.vue](../../web/src/features/chat/ApprovalPrompt.vue), [chat.ts](../../web/src/stores/chat.ts), [tool-summary.ts](../../web/packages/chat-ui/src/timeline/tool-summary.ts) |
-| App Server | `approvalDetail` binds the leader request to `member_approval_allow` ([approvals.rs](../../crates/dim-app-server/src/collaboration/approvals.rs)); `approval_tools` checks both names in the mount list ([collaboration.rs](../../crates/dim-app-server/src/collaboration.rs)) |
-
-After the change each recognises `call.name == "agent" && call.input.action == "approve"`, and
-`dim-agent-types` replaces the two name constants with the action names.
-
-**The risk the gate removes.** A client that does not know the new call shape would show an
-`agent approve` request as an ordinary tool approval and would not fetch
-`session.collaboration.approval.get`, so the user could allow a member action without reviewing
-it. The [release notes](../release/README.md#member-approval-client-compatibility) already name
-this risk for protocol-v3 clients. The gate keeps such a request away from any client that cannot
-review it.
-
-**A per-attachment capability, not a protocol bump.** The daemon learns nothing about a client's
-features today: `hello` carries only `protocolVersion`, `clientKind` and `clientName`
-([protocol.rs](../../crates/dim-app-server/src/protocol.rs) `Hello`), and `features` flows from
-daemon to client. Raising `PROTOCOL_VERSION` is not an option: the Web handshake, native file
-upload and the Web asset check admit only the exact current version
-([transport.rs](../../crates/dim-app-server/src/transport.rs), [web_entry.rs](../../crates/dim-app-server/src/web_entry.rs)),
-so a bump would refuse v4 Web clients and v4 uploads in every Session. The gate instead follows
-the pattern `session.attach.expectedConfig` already uses: the daemon advertises a feature, and a
-client that has it sends an optional parameter.
-
-- The daemon lists `session.attach.memberApproval` in `hello.features`. `session.attach` accepts
-  an optional `memberApproval: true`. A client sends it only when the feature is listed, because
-  `session.attach` rejects unknown fields on older daemons. A client sends it only if it renders
-  `agent approve` with the detail query.
-- The attachment transition takes effect when the App Server admits the attachment and records
-  its capability, before replay and independently of notice handling. The App Server orders this
-  transition against creation, replay, live delivery and response admission for the leader's
-  `agent approve` Approval requests. Creation requires the leader Session to be `capable` at
-  that boundary. If an incompatible attach takes effect first, a racing ask takes the "leader
-  cannot decide" path: Collaboration denies the member's ask and messages the member with the
-  cause.
-- An attachment without `memberApproval` never receives a replayed or live request of this class.
-  The App Server rejects responses from that attachment at admission, including direct
-  `approval.respond` calls. A response that settled before the transition stays settled. If an
-  incompatible attach takes effect while a request is pending, the App Server closes client
-  response admission for that request until Collaboration's deny settles it. A client response
-  still in flight at the transition cannot settle the request. Ordinary approvals use their
-  existing creation, delivery and response paths.
-- Collaboration answers a request pending at the incompatible transition with a deny through the
-  leader branch's own Approval `respond`. It also denies the member's ask and messages the member.
-  The App Server gate applies before Collaboration processes the notice. The leader's
-  `agent approve` call returns the deny as its tool result, so the leader turn continues.
-- With no attachment, the request is not created. **This is a change.** Today a pending leader
-  request with no attached client waits, and a client that attaches later can answer it
-  ([subagent tool approval §6](subagent-tool-approval.md#6-cancellation-races-and-recovery),
-  "Leader detaches"). Under the gate, a member ask that arrives while the leader has no attachment
-  is denied at once. A request created while an attachment existed keeps waiting after that client
-  detaches, as today, and the next attachment is checked as above. The new cause is added to
-  subagent tool approval §6 (R3).
-
-Nothing else changes for older clients: they keep their protocol version, their handshake, their
-uploads and every method they use today. The only difference they see is that a member's ask is
-denied with an explanation instead of reaching them.
-
-This needs the App Server to record the attachment parameter per attachment, to expose a
-Session's attachment state as one of three values, and to send a Session notice on every attach
-and detach (R6). The three values are:
-
-| State | Meaning | Collaboration on a new ask | Collaboration on a pending request |
-| --- | --- | --- | --- |
-| `none` | no attachment | deny the ask | keep it pending |
-| `capable` | at least one attachment, and every attachment declared `memberApproval` | create the request | keep it pending |
-| `incapable` | at least one attachment did not declare it | deny the ask | deny it (above) |
-
-Two flags are not enough: `none` and `incapable` both mean "do not create", but only `incapable`
-ends a pending request. For example, the last capable client detaches (`none`, the request
-waits), then a client without the capability attaches (`incapable`). Collaboration must see that
-second transition, so the notice is sent on every attach and detach, whatever the previous state.
-
-**Mount lists.** A stored `tools` list that names `member_approval_allow` and
-`member_approval_reject` mounts the approval route today. After the change `agent` decides it; the
-old names in a stored list are reported as unregistered once. `approvalTools` changes meaning
-(§6, ADR 002 D5 row; R3).
-
-**Hooks.** A hook matcher naming either old name stops matching; a matcher on `agent` sees approval
-calls too. No alias is added ([Hooks G.2](plugins/Hooks.md#g2-tool-names) lists migration aliases
-for Claude/Codex names only).
-
-**Persisted history.** Stored `step/tool-call` events with the old names stay as written and keep
-rendering as their tool name; replay grants nothing ([subagent tool approval §6](subagent-tool-approval.md#6-cancellation-races-and-recovery):
-"old executions and route ids confer no authority").
-
-**Evaluation fixture.** `xtask` scenario evaluation lists the product tools
-([scenario_eval.rs](../../xtask/src/scenario_eval.rs)); its `tools-product` preflight fails until
-the two names leave the list.
-
-### 4.4 Declaration size
-
-The leader's `agent` declaration is the largest entry (8 983 B). The two actions add their
-descriptions and one shared `approvalId` property; removing the two tools saves 706 B of schema
-and framing. The net is expected near zero bytes with two fewer names; the implementation
-re-measures it.
-
-## 5. Verification
+## 4. Verification
 
 | What | How |
 | --- | --- |
 | Member surface | Collaboration flow test: an `agent request` without `profile.tools` creates a member whose first request declares none of `goal_update`, `schedule`, `loop`, `wakeup`, `events`, `ask_user`; its input guide keeps the `dim-goal`, `dim-scheduler` and `dim-event` entries, and its `dim-scheduler` entry carries the sentence for a Session without the `loop` tool (§3.1) |
-| Launch surface | Flow test: a `sessions.launch` Session declares `goal_update` and `events` and none of `ask_user`, the Scheduler tools or the approval actions; `session.question.pending` answers `unknown_method` |
+| Launch surface | Flow test: a `sessions.launch` Session declares `goal_update` and `events` and none of `ask_user`, the Scheduler tools or the two member approval tools; `session.question.pending` answers `unknown_method` |
 | Scheduled launch guide | Flow test: a `launch` job's Session receives `<dim-scheduler kind="scheduled-run">` and its first request carries the `dim-scheduler` entry |
 | Subscribed member guide | Flow test: `eventhub.subscribe` on a member, then a publish; the member's request carries `<dim-event>` and the generic `dim-event` entry |
 | Persisted work across upgrade | Flow test with a store written by the previous build that holds a fixed-cadence loop, a self-paced loop and a wakeup, each targeting a member and a non-interactive Session: after restore, `session.loop.list` and `session.wakeup.list` return them; the self-paced loop delivers its armed round and then waits; `session.loop.stop` and `session.wakeup.cancel` end them, and the next timer pass writes nothing |
 | Scheduler create methods | `session.wakeup.create` and `session.loop.start` answer `scheduler_unavailable` in a member and a non-interactive Session, and work in an interactive leader, with both namespaces registered once |
 | Pre-upgrade member goal | Flow test with a store whose member holds an `active` goal: after restore the goal reads `paused` with `interrupted_reload`, no continuation is written, and the member declares no `goal_update` |
 | Member subscription removal | Flow test: a member subscription created before the upgrade is listed by `eventhub.subscriptions` and removed by `eventhub.unsubscribe` |
-| Interactive leader | Existing tool-set fixtures, updated only for the approval move |
+| Interactive leader | Compare the default declarations to the §1.1 baseline, including the original schemas for `agent` and both decision tools |
 | Restore and fork | A member created under this rule, restored, and a forked leader declare the same set as before the restore or fork |
 | Plugin toggle | Disabling and re-enabling Scheduler while a leader is open removes and restores its tools, as today |
-| Approval actions | Member-approval flow tests rewritten for `agent approve`/`reject`: risk per preset (§4.2), `not_pending`, the detail query binding, and the `dim-agent-approval` entry's new last sentence (§3.5) |
-| Policy transition | One case per row of the §4.2 policy table, including a stored policy that allows `agent` and must still be asked for `approve` |
-| Mixed clients | Pause Collaboration's notice processing. Attach a client without `memberApproval` while a leader request is pending and race a new ask against the attach. The incompatible client receives neither replay nor live delivery and its direct `approval.respond` for the pending request is rejected. Cover both creation orderings: an ask admitted before the transition is subject to the pending-request deny, and one admitted after it creates no request. A response settled before the transition stays settled, and a response from the capable client still in flight at the transition cannot settle a request awaiting the deny. Check ordinary approvals still replay, deliver live and accept responses through the same attachment. Resume notice processing and verify the member gets the deny with its explanation, the leader's call returns the deny and the leader turn continues |
-| Detach and reattach | With no attachment, an ask is denied. A request created while attached keeps waiting after the last capable client detaches. If a client without `memberApproval` then attaches, the same admission gate and pending-request deny apply |
-| Older clients outside approval | A protocol-4 Web client and a protocol-4 CLI keep their handshake, a native file upload and `session.attach` without `memberApproval`, in a Session that never forwards an ask |
-| Clients | CLI, Web and ACP approval tests for the new call shape |
+| Member approval | Existing member-approval flow: both named tools and their guide are available to the default interactive leader. Exclude either tool via the mount list and verify that forwarding is denied and the guide is absent. In a non-interactive leader verify both declarations and the guide are absent and a forwarded ask still gives the member the non-interactive denial |
 | Size | Re-run the §1.1 capture and record the per-kind table in the PR |
 | Evaluation | Scenario evaluation on delegation tasks: the leader still delegates and approves, members finish without reaching for removed tools. Results go in the issue |
 
@@ -556,7 +385,7 @@ Material uncertainties:
 - Whether a member should keep `events` for a long-running delegated watch. The design removes the
   tool; a client can still subscribe the member through the management methods.
 
-## 6. Rule check
+## 5. Rule check
 
 | Rule | Answer |
 | --- | --- |
@@ -564,23 +393,22 @@ Material uncertainties:
 | §4.1 commands and results | Unchanged: approval still answers through the member branch's Approval |
 | §4.2 handover | Unchanged |
 | §4.3 before callbacks | None added |
-| §4.4 core has no business meaning | Assembly and ToolRegistry gain nothing; each plugin decides for itself. Permission's policy-name capability (R5) carries no business meaning |
+| §4.4 core has no business meaning | Each plugin chooses its own tool parts. Assembly and ToolRegistry continue to use the part registry |
 | §4.5 batches | No new facts |
 | §4.6 context | Fewer declarations; guide entries stay wherever their markers can arrive; no new context path |
 | §4.7 public interaction only | Generators read their own Session's creation configuration, a value Agents hands every part |
-| §4.8 infrastructure | Part registry and `SessionMethods` semantics unchanged (`Option` generators exist; each namespace keeps one registrar). Session access, Permission and the App Server's attachment record change only through R1, R5 and R6, each closing within its owner; the protocol version is unchanged |
+| §4.8 infrastructure | R1 requires the Session access and overview owners to permit reading the two creation fields. The existing part registry supports optional generators, and each method namespace keeps one registrar |
 | §4.9 Timeline | No new events |
-| §7.2 owners | Each part's owner decides its own mounting. Collaboration owns the approval actions, their risk and the deny path. Permission owns the policy lookup. The App Server owns the attachment record and admission gate. Scheduler keeps its list, stop and cancel operations on its own faces |
+| §7.2 owners | Each plugin decides which Sessions mount its tools. Collaboration owns decision-tool registration and forwarding. Scheduler keeps its list, stop and cancel operations on its own faces |
 | ADR 002 D1 | Parts stay in their scopes |
 | ADR 002 D2 | No wiring module or central exclusion table |
 | ADR 002 D3 | Core parts do not depend on the changed plugins; a missing part affects only its feature |
 | ADR 002 D4 | No new configuration; `interactive` and `collaborationRole` remain Session creation data |
-| ADR 002 D5 | `agent`'s new actions are data. `collaborationSession.approvalDestination` keeps its shape, but `approvalTools` changes meaning from "both decision tools are mounted" to "`agent` is mounted and offers the approval actions" (R3) |
+| ADR 002 D5 | `collaborationSession.approvalDestination` reports whether both named decision tools are mounted. Scheduler uses the existing `wakeups` and `loops` faces (§3.1) |
 
-## 7. Requirements raised to mechanism owners
+## 6. Requirements raised to mechanism owners
 
-None of R1 to R6 is confirmed. Each needs its owner's acceptance before the part of the design
-that depends on it is implemented; the measurement in §1.1 does not depend on any of them.
+Implement each mounting change once the owners named below accept the contracts it requires.
 
 **R1. Session access and overview: generators may read creation-time Session kind.**
 
@@ -606,9 +434,9 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 
 | Item | Content |
 | --- | --- |
-| Blocked by | Collaboration: an omitted `profile.tools` declares the full set. Subagent tool approval §3.1: `approvalTools` means both decision tools are mounted; §4: the guide tells the leader to choose one of the decision tools, and "`interactive` never selects assembly or the prompt prefix"; §5: the two decision tools, and "role controls declarations; `interactive` does not alter assembly"; §6: the causes of "leader cannot decide", and a pending request with no attached client waits. The `dim-agent-approval` entry text names the two tools |
-| Existing mechanisms considered | None; these are Collaboration's own contracts |
-| Generic capability | None. The full set reads "the full set a member Session offers". §3.1's `approvalTools` reads "`agent` is mounted and offers the approval actions". §4 and the entry text name the `agent` actions, and §4 and §5 state that the actions and the entry are offered only to interactive leaders. §5 replaces the two tools with the `agent` actions of §4. §6 adds the attachment-capability cause of §4.3, the denial of an ask that arrives with no attachment, and the deny answer Collaboration gives a pending leader request when the state becomes `incapable` |
+| Blocked by | [Collaboration](plugins/Collaboration.md) describes the default member set as the full tool set. [Subagent tool approval §§4–5](subagent-tool-approval.md#5-decision-tools-and-detail-query) uses role alone to register the decision tools and states that interactivity does not alter assembly |
+| Existing mechanisms considered | A profile mount list can narrow a single member's tools. It cannot set the default surface of every member or unattended leader |
+| Generic capability | None. Collaboration defines the default as the full set eligible for a member. Subagent tool approval limits registration of its two named tools to interactive leaders (§3.5). The existing rule requiring both tools for the route and guide still applies |
 | Effect on sequence, batch, interrupt, reload | None |
 | Owner and issue | Collaboration; #2389 |
 
@@ -621,26 +449,6 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | Generic capability | None. Each document states its mount condition from §3. Scheduler moves its tools to `SchedulerTools`, keeps the entry and both namespaces in `SchedulerSession`, gives `session.wakeup.create` and `session.loop.start` the `scheduler_unavailable` error outside interactive leaders, corrects §12.6, and adds the entry sentence for a Session without the `loop` tool (§3.1). EventHub adds `EventHubGuide` |
 | Effect on sequence, batch, interrupt, reload | None |
 | Owner and issue | Scheduler, EventHub, Questions; #2389 |
-
-**R5. Permission: a policy name supplied by the tool handler.**
-
-| Item | Content |
-| --- | --- |
-| Blocked by | [Permission policy](../architecture/rust-agent/plugins/Permission.md#policy-contract): `allowedTools` and `disallowedTools` match the call's tool name only, so merging two tools into one changes what stored policies mean (§4.2) |
-| Existing mechanisms considered | Per-call risk: keeps preset defaults, not stored exceptions. Rewriting stored policies: changes user data and cannot tell a deliberate `agent` allow from one written before approval joined `agent`. Keeping two tools: works, but forgoes the merge |
-| Generic capability | `ToolHandler` may return a policy name for a call. Permission checks denies against both the tool name and the policy name before checking allows. For allows it uses the policy name when supplied and the tool name otherwise |
-| Effect on sequence, batch, interrupt, reload | None: admission reads the call once, as today |
-| Owner and issue | Permission; #2389 |
-
-**R6. App Server: a capability a client declares when it attaches.**
-
-| Item | Content |
-| --- | --- |
-| Blocked by | The daemon learns no client feature: `hello` has `protocolVersion`, `clientKind` and `clientName` ([protocol.rs](../../crates/dim-app-server/src/protocol.rs)), `features` flows from daemon to client, and the per-Session presence read exposes only channel and label |
-| Existing mechanisms considered | Raising `PROTOCOL_VERSION` would refuse v4 Web clients and uploads in every Session because the Web handshake, native upload and asset check require the exact version ([transport.rs](../../crates/dim-app-server/src/transport.rs), [web_entry.rs](../../crates/dim-app-server/src/web_entry.rs)). A client feature list in `hello` would change the handshake for every client. A Session notice alone leaves a window for replay, live delivery or response before Collaboration applies the deny |
-| Generic capability | `session.attach` accepts an optional `memberApproval: true`, advertised as `session.attach.memberApproval` in `hello.features` (the `session.attach.expectedConfig` pattern). The App Server records it per attachment, exposes a Session's attachment state as `none`, `capable` or `incapable` (§4.3), and sends a Session notice carrying the state on every attach and detach, even when the state stays the same. The protocol version is unchanged |
-| Effect on sequence, batch, interrupt, reload | The App Server orders the attachment transition against creation, replay, live delivery and response admission for the leader's `agent approve` request class (§4.3). An incompatible attachment receives no request of this class and its responses are rejected. Earlier settlements stand. An incompatible transition closes client response admission for a pending request, and Collaboration applies the deny through the leader branch's existing Approval `respond`. Connection state stays outside the Timeline |
-| Owner and issue | App Server (Rpc, connections) and Collaboration, #2389. Until both owners accept the boundary, the approval move is blocked, the two decision tools stay and only the per-kind mounting in §3.5 ships |
 
 ## Appendix A. Rust binding
 
@@ -668,17 +476,3 @@ mounted in every Session: the required mounter waits for the registration
 nothing to mount. Questions keeps its required status (`require_feature` in
 [lib.rs](../../crates/dim-agent-questions/src/lib.rs)); Goal is an ordinary plugin row and is not
 required by the product profile.
-
-`AgentTool` implements the per-call risk, and the policy name of R5 once Permission provides it:
-
-```rust
-fn risk(&self, call: &ToolCall) -> Option<&'static str> {
-    match call.input.get("action").and_then(Value::as_str) {
-        Some("reject") => Some("session"),
-        _ => None,
-    }
-}
-```
-
-`approve` and the other actions return `None` and fall back to the definition's risk, which is
-unset (unclassified), as `member_approval_allow` is today.
