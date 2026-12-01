@@ -149,9 +149,11 @@ Why it keeps the prompt cache:
 restores with fewer tools than it last declared. Its next request carries a different tool list,
 so that one request misses the prompt cache, and the model no longer sees tools that its history
 may show it calling. The Scheduler tools and `ask_user` could not complete their work in those
-Sessions (§1.1). `events` and `goal_update` could: a member could subscribe itself, and could
-report a goal that an external client had set on it. The persisted work of the removed tools and
-methods is settled in §3.1 (wakeups and loops), §3.2 (goals) and §3.3 (subscriptions).
+Sessions (§1.1). The two approval decision tools could not complete their work in a non-interactive
+leader either: forwarding denies the ask before creating a route (§3.5). `events` and `goal_update`
+could: a member could subscribe itself, and could report a goal that an external client had set on
+it. The persisted work of the removed tools and methods is settled in §3.1 (wakeups and loops),
+§3.2 (goals) and §3.3 (subscriptions).
 
 ### 2.1 Change to an existing contract
 
@@ -351,6 +353,13 @@ a forwarded ask and tells the member why before creating any leader approval inp
 surface therefore omits both names and the guide. The [member approval contract](subagent-tool-approval.md#5-decision-tools-and-detail-query)
 governs the tool inputs, permissions and client responses. R3 covers the mounting rule.
 
+The existing [`collaborationSession.approvalDestination`](subagent-tool-approval.md#31-data-face)
+read keeps reporting whether both decision tools are mounted. Its owner derives `approvalTools`
+from the registration condition and the mount list together: it is `true` only for an interactive
+leader whose mount list permits both tools. A non-interactive leader reports `false` even when
+its stored list names both tools. Native and wire reads use this same owner operation; the reply
+shape and the separate `interactive` field keep their existing contracts.
+
 ### 3.6 Profile and member mount lists
 
 A part that does not mount cannot be named back by a mount list: a member `profile.tools` that
@@ -374,7 +383,7 @@ list mounts the full tool set" now means the full set a member Session offers (R
 | Interactive leader | Compare the default declarations to the §1.1 baseline, including the original schemas for `agent` and both decision tools |
 | Restore and fork | A member created under this rule, restored, and a forked leader declare the same set as before the restore or fork |
 | Plugin toggle | Disabling and re-enabling Scheduler while a leader is open removes and restores its tools, as today |
-| Member approval | Existing member-approval flow: both named tools and their guide are available to the default interactive leader. Exclude either tool via the mount list and verify that forwarding is denied and the guide is absent. In a non-interactive leader verify both declarations and the guide are absent and a forwarded ask still gives the member the non-interactive denial |
+| Member approval | Existing member-approval flow: both named tools and their guide are available to the default interactive leader. During an active delegation, native and wire `collaborationSession.approvalDestination` reads both report `approvalTools: true`. Exclude either tool via the mount list and verify both reads report `approvalTools: false`, forwarding is denied and the guide is absent. In a non-interactive leader whose stored mount list names both decision tools, verify both reads report `approvalTools: false`, both declarations and the guide are absent, and a forwarded ask still gives the member the non-interactive denial |
 | Size | Re-run the §1.1 capture and record the per-kind table in the PR |
 | Evaluation | Scenario evaluation on delegation tasks: the leader still delegates and approves, members finish without reaching for removed tools. Results go in the issue |
 
@@ -436,7 +445,7 @@ Implement each mounting change once the owners named below accept the contracts 
 | --- | --- |
 | Blocked by | [Collaboration](plugins/Collaboration.md) describes the default member set as the full tool set. [Subagent tool approval §§4–5](subagent-tool-approval.md#5-decision-tools-and-detail-query) uses role alone to register the decision tools and states that interactivity does not alter assembly |
 | Existing mechanisms considered | A profile mount list can narrow a single member's tools. It cannot set the default surface of every member or unattended leader |
-| Generic capability | None. Collaboration defines the default as the full set eligible for a member. Subagent tool approval limits registration of its two named tools to interactive leaders (§3.5). The existing rule requiring both tools for the route and guide still applies |
+| Generic capability | None. Collaboration defines the default as the full set eligible for a member. Subagent tool approval limits registration of its two named tools to interactive leaders and keeps the `approvalDestination` projection consistent with that condition (§3.5). The existing rule requiring both tools for the route and guide still applies |
 | Effect on sequence, batch, interrupt, reload | None |
 | Owner and issue | Collaboration; #2389 |
 
