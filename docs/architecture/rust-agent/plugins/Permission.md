@@ -54,13 +54,6 @@ so a rule written before the readable minting governs the same tool. Derivation 
 name's shape: a lookalike that merely shares the digest answers only to its own rules, and in a composition
 without a registry, or for a name nothing registered, only the exact spelling matches.
 
-The exact-name arm of an allow governs only while the registration answering under the spelling mints that same
-name from its own MCP identity. A minted spelling is a commitment of the registration that mints it, so when
-another registration answers under it — one whose metadata mints a different name — the allow treats the rule as
-absent: it was written for a tool this one is not, however close its identity. A deny hits the spelling either
-way, because a deny names what must never run. A registration without MCP identity metadata matches its exact
-name as before, its name being its identity, and a name nothing registered executes nothing either way.
-
 The type ignores keys it does not name. Policies written while ADR 017's `fileAccess` and
 `toolApproval` existed still load, with those keys dropped: nothing compares or migrates them, and
 a record that ran under a stricter override admits by its preset. Session configuration and
@@ -84,8 +77,8 @@ targets. Neither is an injected dependency, so their absence does not gate the
 part.
 
 `S:ToolRegistry` is looked up the same way, when a call is decided: it binds the call's name to the MCP identity
-whose legacy minted spelling a rule may carry and whose minted name an exact allow expects (above). Without it
-the exact spelling alone matches, as it does for a name nothing registered.
+whose legacy minted spelling a rule may carry (above). Without it the exact spelling alone matches, as it does
+for a name nothing registered.
 
 ### Tool advice
 
