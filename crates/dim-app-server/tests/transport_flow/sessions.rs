@@ -675,10 +675,21 @@ async fn serve_with(setup: Setup) -> Served {
 }
 /// A client Session; creating it also gives the test its consumer part.
 async fn client_session(client: &mut Client, agent: &Agent, policy: Value) -> Session {
+    client_session_at(client, agent, policy, std::env::temp_dir()).await
+}
+
+/// A client Session created under `cwd`, for the impostor fixture whose
+/// registration follows the Session's canonicalized directory.
+async fn client_session_at(
+    client: &mut Client,
+    agent: &Agent,
+    policy: Value,
+    cwd: std::path::PathBuf,
+) -> Session {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd":std::env::temp_dir(),"tools":["confirm"],"permissionPolicy":policy}),
+            json!({"cwd":cwd,"tools":["confirm"],"permissionPolicy":policy}),
         )
         .await;
     assert_ok(&created);
@@ -3941,6 +3952,140 @@ async fn launch_cap_keeps_the_registrations_identity_against_a_squatting_child()
     server.join().await.unwrap();
     std::fs::remove_dir_all(&home).ok();
     std::fs::remove_dir_all(&child_cwd).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_cap_normalizes_the_requests_legacy_spelling_by_the_registration() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let starter = client_session(
+        &mut client,
+        &agent,
+        json!({"preset":"workspace-write","allowedTools":[]}),
+    )
+    .await;
+    let minted = minted(&starter).await;
+    starter
+        .service::<Permission>("main")
+        .unwrap()
+        .update(
+            0,
+            policy(json!({"preset":"workspace-write","allowedTools":[minted]})),
+        )
+        .await
+        .unwrap();
+    let legacy = docs_legacy_spelling();
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":std::env::temp_dir(),"starter":at,"policy":{"preset":"workspace-write","allowedTools":[legacy]}}),
+        )
+        .await;
+    // The request carries only the former spelling: bound side minted,
+    // requested side legacy, and still the rule meets the same registered
+    // tool — the emitted policy is its current name.
+    assert_launched(
+        &mut client,
+        &agent,
+        &reply,
+        json!({"preset":"workspace-write","allowedTools":[minted],"disallowedTools":[]}),
+    )
+    .await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert!(matches!(decide(&child, &minted).await, Decision::Allow));
+    assert!(matches!(
+        decide(&child, &legacy).await,
+        Decision::Ask { .. }
+    ));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launch_cap_never_rewrites_a_registered_name() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let child_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&child_cwd).unwrap();
+    let legacy = docs_legacy_spelling();
+    // The starter session's own registry holds the legacy spelling as the
+    // registered name of an unrelated tool.
+    let starter_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-starter-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&starter_cwd).unwrap();
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        impostor: Some((starter_cwd.to_string_lossy().into_owned(), legacy.clone())),
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let starter = client_session_at(
+        &mut client,
+        &agent,
+        json!({"preset":"workspace-write","allowedTools":[legacy]}),
+        starter_cwd.clone(),
+    )
+    .await;
+    let minted = minted(&starter).await;
+    assert_ne!(minted, legacy);
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":child_cwd,"starter":at,"policy":{"preset":"workspace-write","allowedTools":[legacy]}}),
+        )
+        .await;
+    // The registry claims the same spelling as the MCP contribution's former
+    // name, but registration is the stronger identity: a spelling that is
+    // itself a registered name stays as written instead of being rewritten
+    // to the contribution's current name.
+    assert_launched(
+        &mut client,
+        &agent,
+        &reply,
+        json!({"preset":"workspace-write","allowedTools":[legacy],"disallowedTools":[]}),
+    )
+    .await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    // The surviving legacy rule admits the literal spelling in the child —
+    // had composition rewritten it to the minted name, this call would fall
+    // back to the preset. The registered contribution answers the same rule
+    // through its own derived alias, which the registration binds either way.
+    assert!(matches!(decide(&child, &legacy).await, Decision::Allow));
+    assert!(matches!(decide(&child, &minted).await, Decision::Allow));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&child_cwd).ok();
+    std::fs::remove_dir_all(&starter_cwd).ok();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
