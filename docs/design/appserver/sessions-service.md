@@ -216,8 +216,8 @@ claims — one it derives as the legacy minted spelling of a registered MCP cont
 tool's registered name, so a rule saved before the readable minting still meets the current name of the tool it
 was written for. The mapping reads the registration's own identity, never the spelling's shape: a lookalike that
 merely shares the digest is not an alias, a spelling nothing registered claims stays as written, and a registered
-name is never rewritten. `cap` itself is unchanged — exact names — and without a starter there is no session registry, so the
-composition matches spellings exactly. The effective policy carries the registered names, never a bare legacy
+name is never rewritten. `cap` itself is unchanged — exact names — and without a starter there is no session registry to consult, so
+`cap` matches spellings exactly. The effective policy carries the registered names, never a bare legacy
 spelling.
 
 The host bound today: workspace-write in the product and API-key profiles; read-only with `echo` and `wait`
