@@ -389,10 +389,6 @@ fn resolve_legacy_spellings(
             *entry = current.clone();
         }
     }
-    let mut seen = std::collections::HashSet::new();
-    policy
-        .allowed_tools
-        .retain(|entry| seen.insert(entry.clone()));
     policy
 }
 
