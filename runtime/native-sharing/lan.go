@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/arcships/rutis-network/link/tcp"
@@ -47,18 +48,24 @@ type linkRow struct {
 	Inject  []string          `json:"inject,omitempty"`
 }
 type linkHost struct {
-	endpoint string
-	dir      string
-	bound    string
-	stop     context.CancelFunc
-	done     chan struct{}
-	err      error
+	readiness atomic.Pointer[listenerReadiness]
+	endpoint  string
+	dir       string
+	bound     string
+	stop      context.CancelFunc
+	done      chan struct{}
+	err       error
 }
 
 func (h *linkHost) close() {
 	h.stop()
 	<-h.done
 	os.RemoveAll(h.dir)
+}
+
+type listenerReadiness struct {
+	State  string `json:"state"`
+	Reason string `json:"reason,omitempty"`
 }
 
 type rowStatus struct {
@@ -161,10 +168,10 @@ func mountLAN(ctx, startup context.Context, dir, name, provider string, link lin
 		isolate[link.CredentialService] = "dim-terminal"
 		rows[1].Inject = []string{"rutis/sessions", link.CredentialService}
 	}
-	return mountLink(ctx, startup, dir, "link", rows, name == "go:link-tcp-listen")
+	return mountLink(ctx, startup, dir, "link", rows, name == "go:link-tcp-listen", "")
 }
 
-func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, listening bool) (*linkHost, error) {
+func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, listening bool, readinessService string) (*linkHost, error) {
 	tmp, err := os.MkdirTemp(dir, ".link-")
 	if err != nil {
 		return nil, err
@@ -180,7 +187,11 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 		return nil, err
 	}
 	run, stop := context.WithCancel(ctx)
-	cmd := exec.CommandContext(run, sibling("dim-terminal-transport"), mode, file)
+	args := []string{mode, file}
+	if readinessService != "" {
+		args = append(args, readinessService)
+	}
+	cmd := exec.CommandContext(run, sibling("dim-terminal-transport"), args...)
 	cmd.Dir = tmp
 	if listening {
 		cmd.Stderr = os.Stderr
@@ -205,8 +216,27 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 	ready := make(chan rowStatus, 1)
 	go func() {
 		var state rowStatus
-		decodeErr := json.NewDecoder(output).Decode(&state)
+		decoder := json.NewDecoder(output)
+		decodeErr := decoder.Decode(&state)
+		watch := readinessService != "" && state.Phase == "mounted"
+		readReadiness := func() error {
+			var snapshot listenerReadiness
+			if err := decoder.Decode(&snapshot); err != nil {
+				return err
+			}
+			h.readiness.Store(&snapshot)
+			return nil
+		}
+		if watch {
+			decodeErr = readReadiness()
+		}
+		if decodeErr != nil {
+			state.Phase = "failed"
+		}
 		ready <- state
+		for watch && decodeErr == nil {
+			decodeErr = readReadiness()
+		}
 		h.err = errors.Join(decodeErr, cmd.Wait())
 		close(h.done)
 	}()
@@ -235,6 +265,9 @@ func mountLink(ctx, startup context.Context, dir, mode string, rows []linkRow, l
 			return nil, errPinMismatch
 		}
 		name := "LAN link"
+		if mode == "rcp" {
+			name = "RCP link"
+		}
 		if mode == "tailnet" {
 			name = "Tailscale link"
 		}
@@ -332,7 +365,7 @@ func listenLAN(ctx context.Context, parent, address string, terminalPort int, te
 		return nil, err
 	}
 	reg := registrationConfig{
-		SettingsDir: terminal.SettingsDir, Generation: terminal.Generation,
+		SettingsDir: terminal.SettingsDir, Generation: terminal.Generation, Method: terminal.Link,
 		Issuer: ca.cert.Raw, Port: addr.Port, ServerCert: server.Certificate[0],
 	}
 	cfg := linkConfig{BindHost: bind, Port: bound.Port, Security: entryTLS}
@@ -353,6 +386,40 @@ func lanEndpoint(value string) (string, error) {
 		return value, nil
 	}
 	return net.JoinHostPort(strings.Trim(value, "[]"), strconv.Itoa(defaultLANPort)), nil
+}
+
+func (reply enrollmentReply) serverCertificate(pin []byte) (*x509.Certificate, error) {
+	if reply.Port <= 0 || reply.Port > 65535 {
+		return nil, errors.New("invalid LAN service port")
+	}
+	server, err := x509.ParseCertificate(reply.ServerCert)
+	if err != nil {
+		return nil, err
+	}
+	if server.IsCA || verifyInstanceKey(server.PublicKey, pin) != nil {
+		return nil, errPinMismatch
+	}
+	return server, nil
+}
+
+func openRegistration(ctx, startup context.Context, dir string, link linkConfig, request enrollmentRequest) (*linkHost, enrollmentReply, error) {
+	if err := save(filepath.Join(dir, "request.json"), request); err != nil {
+		return nil, enrollmentReply{}, err
+	}
+	entry, err := mountLAN(ctx, startup, dir, "go:link-tcp-dial", "go:dim-lan-registration", link, registrationConfig{ExchangeDir: dir})
+	if err != nil {
+		return nil, enrollmentReply{}, fmt.Errorf("LAN registration: %w", err)
+	}
+	var reply enrollmentReply
+	if err := entry.waitFile(startup, filepath.Join(dir, "reply.json"), &reply); err != nil {
+		entry.close()
+		return nil, enrollmentReply{}, err
+	}
+	if reply.Error != "" {
+		entry.close()
+		return nil, enrollmentReply{}, admissionRefusal(reply.Error)
+	}
+	return entry, reply, nil
 }
 
 func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalSessionConfig, pair *devicePairing) (*linkHost, targetInfo, error) {
@@ -397,6 +464,8 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 		pair.Input = nil
 	}
 	cred := pair.Credential
+	pin := tcp.ServerPin{Algorithm: "dim-ed25519-sha256-160", Hex: hex.EncodeToString(cred.Pin)}
+	link := linkConfig{Host: host, Port: port, Reconnect: &retry, Security: &tcp.SecurityPolicy{Mode: "tls", Pin: &pin}}
 	request := enrollmentRequest{Operation: "locate"}
 	var seed []byte
 	if cert == nil {
@@ -408,36 +477,32 @@ func connectLAN(ctx, startup context.Context, dir, address string, cfg terminalS
 		if err != nil {
 			return nil, targetInfo{}, err
 		}
-		request.Operation = "enroll"
+		queryDir, err := os.MkdirTemp(attempt, "capabilities-")
+		if err != nil {
+			return nil, targetInfo{}, err
+		}
+		query, capabilities, err := openRegistration(ctx, startup, queryDir, link, enrollmentRequest{Operation: "locate", QueryEnrollment: true})
+		if err != nil {
+			return nil, targetInfo{}, err
+		}
+		query.close()
+		request.Operation = boundEnrollment
+		if !capabilities.BoundEnrollment {
+			if _, err := capabilities.serverCertificate(cred.Pin); err != nil {
+				return nil, targetInfo{}, fmt.Errorf("LAN enrollment capability reply: %w", err)
+			}
+			request.Operation = "enroll"
+		}
 		request.Secret = cred.Secret
 	}
-	if err = save(filepath.Join(attempt, "request.json"), request); err != nil {
-		return nil, targetInfo{}, err
-	}
-	pin := tcp.ServerPin{Algorithm: "dim-ed25519-sha256-160", Hex: hex.EncodeToString(cred.Pin)}
-	link := linkConfig{Host: host, Port: port, Reconnect: &retry, Security: &tcp.SecurityPolicy{Mode: "tls", Pin: &pin}}
-	entry, err := mountLAN(ctx, startup, attempt, "go:link-tcp-dial", "go:dim-lan-registration", link, registrationConfig{ExchangeDir: attempt})
+	entry, reply, err := openRegistration(ctx, startup, attempt, link, request)
 	if err != nil {
-		return nil, targetInfo{}, fmt.Errorf("LAN registration: %w", err)
+		return nil, targetInfo{}, err
 	}
 	defer entry.close()
-	var reply enrollmentReply
-	err = entry.waitFile(startup, filepath.Join(attempt, "reply.json"), &reply)
+	server, err := reply.serverCertificate(cred.Pin)
 	if err != nil {
 		return nil, targetInfo{}, err
-	}
-	if reply.Error != "" {
-		return nil, targetInfo{}, admissionRefusal(reply.Error)
-	}
-	if reply.Port <= 0 || reply.Port > 65535 {
-		return nil, targetInfo{}, errors.New("invalid LAN service port")
-	}
-	server, err := x509.ParseCertificate(reply.ServerCert)
-	if err != nil {
-		return nil, targetInfo{}, err
-	}
-	if server.IsCA || verifyInstanceKey(server.PublicKey, cred.Pin) != nil {
-		return nil, targetInfo{}, errPinMismatch
 	}
 	if cert == nil {
 		cert = &lanCertificate{Issuer: reply.Issuer, Leaf: reply.Certificate, Seed: seed}

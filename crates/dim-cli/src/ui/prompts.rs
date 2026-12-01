@@ -255,6 +255,7 @@ pub enum Effect {
     /// Sign this described account out; the host reports its state again.
     Logout(crate::model::session::AccountTarget),
     /// Read this account's state; the host reports it back.
+    RemoteAccessLogin,
     LoginStatus(String),
     ChatGptProfiles,
     SelectChatGptProfile {

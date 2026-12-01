@@ -213,6 +213,7 @@ fn stored_input(session: &str) -> Value {
 async fn launch(index: &Arc<AgentIndex>, agent: Option<String>, cwd: &Path) -> String {
     index
         .launch(LaunchRequest {
+            launch_id: None,
             agent,
             cwd: cwd.to_str().unwrap().into(),
             model: None,

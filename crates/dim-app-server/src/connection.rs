@@ -2270,6 +2270,7 @@ impl Connection {
                 origin,
                 params.worktree,
                 &self.closed,
+                None,
             )
             .await?;
         if startup_admission.is_some() || source.is_some() {

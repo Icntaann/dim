@@ -620,7 +620,7 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
                 DROP TABLE provider_catalog_revision;
                 DROP TABLE provider_bundle;
                 DROP INDEX timeline_events_branch_interrupts;
-                DROP TABLE agent_store_format;
+                DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {version}));
                 INSERT INTO agent_store_format VALUES ({version});"));
             if version < 39 { without_array_references(&older); }
@@ -656,7 +656,7 @@ async fn timeline_export_reads_a_live_product_home_and_its_copies() {
 
         let future = dim_app_server::storage::STORE_FORMAT + 1;
         for (name, sql) in [
-            ("newer.sqlite", format!("DROP TABLE agent_store_format;
+            ("newer.sqlite", format!("DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
                 INSERT INTO agent_store_format VALUES ({future});")),
             ("changed.sqlite", "CREATE TABLE extra (id TEXT)".into()),

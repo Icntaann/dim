@@ -867,9 +867,12 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     let locale = crate::ui::i18n::interface_locale(&options.home);
     crate::ui::i18n::set(locale);
     if let Action::Share(arguments) = &options.action {
+        if arguments.first().is_some_and(|arg| arg == "account") {
+            return sharing::account::run(&options, locale, &arguments[1..]).await;
+        }
         if matches!(
             arguments.first().map(String::as_str),
-            Some("enable" | "reset" | "rename")
+            Some("enable" | "reset" | "rename" | "method")
         ) {
             let mut local = options.clone();
             local.action = Action::Chat;

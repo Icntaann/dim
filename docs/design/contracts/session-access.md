@@ -246,7 +246,8 @@ Input, lookup, stop and idle on a line are that line's own operations, not `sess
 
 ```text
 // LaunchRequest
-{ "agent?": "string",                // Agent profile id; absent: Agents' default profile
+{ "launchId?": "string",             // stable retry key; absent: create every time
+  "agent?": "string",                // Agent profile id; absent: Agents' default profile
   "cwd": "string",
   "model?": { "providerId": "string", "modelId": "string" },  // takes precedence over the profile's model
   "policy?": { /* PermissionPolicy data */ },  // narrowed request; absent: starter's or read-only default

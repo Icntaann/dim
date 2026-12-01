@@ -216,6 +216,8 @@ export interface WorktreeReply {
   branch: string;
 }
 export interface LaunchRequest {
+  /** Stable retry key; absent: create every time. */
+  launchId?: string | null;
   agent?: string | null;
   cwd: string;
   model?: ModelId | null;

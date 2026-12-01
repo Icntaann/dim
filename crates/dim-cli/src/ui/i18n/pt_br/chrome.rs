@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Concluir",
+        "Account sharing changed." => "O compartilhamento da conta mudou.",
+        "Dim account remote access" => "Acesso remoto pela conta Dim",
+        "Add device" => "Adicionar dispositivo",
+        "Authorized devices" => "Dispositivos autorizados",
+        "Allow connections" => "Permitir conexões",
+        "Revoke all local pairings" => "Revogar todos os pareamentos locais",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Desconectar os terminais LAN e Tailscale e exigir novo pareamento?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "O acesso pela conta está indisponível nesta versão."
+        }
+        "Authorize and enable" => "Autorizar e ativar",
+        "Enable a connection method first." => "Ative primeiro um método de conexão.",
+        "No authorized devices" => "Nenhum dispositivo autorizado",
+        "Revoke access" => "Revogar acesso",
+        "Device authorization" => "Autorização do dispositivo",
+        "Revoke access?" => "Revogar acesso?",
+        "Show QR code" => "Mostrar código QR",
+        "Account invitation" => "Convite da conta",
+        "Generate a new code" => "Gerar novo código",
+        "Device authorized" => "Dispositivo autorizado",
+        "Enlarge the terminal to show the QR code." => {
+            "Amplie o terminal para mostrar o código QR."
+        }
+        "Space toggle · Enter open · Esc back" => "Espaço alternar · Enter abrir · Esc voltar",
+        "↑↓ move · Enter select · Esc back" => "↑↓ mover · Enter selecionar · Esc voltar",
+        "Sharing helper stopped." => "O processo de compartilhamento parou.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Seu plano Dim expirou. Os modelos hospedados pela Dim estão indisponíveis."
         }

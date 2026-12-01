@@ -532,7 +532,7 @@ pub struct ModelSelection {
 /// `cwd` is the source workspace, and the reply names the worktree and the Session's
 /// starting directory. Sent only when `hello.features` carries the entry's
 /// `session.create.worktree` or `sessions.launch.worktree` feature.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateWorktree {
     #[serde(default, deserialize_with = "optional_non_null")]

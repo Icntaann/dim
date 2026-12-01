@@ -27,6 +27,8 @@ The Dim account (`dimcode-api-oauth`) is the Rust plugin in [`crates/dim-oauth`]
 
 The account's OAuth client IDs never enter the repository. `dimcode` reads `DIM_OAUTH_CLIENT_ID_CN` and `DIM_OAUTH_CLIENT_ID_GLOBAL` at compile time: with both set it is the account build, with neither the API-key build, and with only one the build fails. Locally they come from `.env.dev` or the environment, so `./dev` builds the account build when they are set; release CI reads them from the repository secrets of the same names. No Node, package or extraction is involved. Development uses its own home, so a development login never touches the product home's `auth.json`.
 
+Native account sharing reads the optional build-time secret `DIM_REMOTE_ACCESS_PROFILES`. Each issuer selects its manager and registered native clients. Its absence leaves LAN and Tailscale usable. Keep deployment values in the private build environment.
+
 ## CLI and daemon lifecycle
 
 `dimcode models PROVIDER [--refresh]` uses the catalog/refresh RPCs and prints model IDs and availability without credential information; its `enable`, `disable`, `edit`, `set`, `add`, `remove` and `inspect` verbs manage the same Provider's models through `provider.management` and the `provider.models.*` writes. `--provider` and `--model` select a model for a new session.

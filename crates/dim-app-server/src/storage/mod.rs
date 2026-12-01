@@ -41,7 +41,10 @@ pub use sqlite::{
     FORMAT as STORE_FORMAT, SqliteStorage, SqliteStoragePlugin, StorageReport, Vacuumed,
     vacuum_store,
 };
-pub(crate) use sqlite::{ImportUser, ReplaceUser, UserDecision, UserDocument, UserWriteError};
+pub(crate) use sqlite::{
+    ImportUser, LaunchKeyInput, LaunchKeyRecord, ReplaceUser, UserDecision, UserDocument,
+    UserWriteError,
+};
 #[cfg(feature = "testing")]
 pub use sqlite::{assembly_report_interval, set_upgrade_report_delay, take_upgrade_steps};
 pub use text::initialize_session_text_index;

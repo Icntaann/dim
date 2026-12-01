@@ -1,3 +1,5 @@
+pub(crate) mod account;
+
 use crate::devices::{Device, display_ip, link_label};
 use serde::Deserialize;
 use std::{
@@ -11,6 +13,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 pub(crate) struct Status {
     pub name: String,
     pub enabled: bool,
+    #[serde(rename = "lanEnabled")]
+    pub lan_enabled: bool,
+    #[serde(rename = "tailnetEnabled")]
+    pub tailnet_enabled: bool,
+    #[serde(rename = "tailnetConfig")]
+    pub tailnet_config: LinkConfig,
     pub types: Vec<LinkStatus>,
     pub error: Option<String>,
 }
@@ -21,7 +29,6 @@ pub(crate) struct LinkStatus {
     pub state: String,
     pub routes: Vec<String>,
     pub error: Option<String>,
-    pub config: LinkConfig,
 }
 
 #[derive(Deserialize, Default)]
@@ -59,6 +66,7 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
                 | "discover"
                 | "connect"
                 | "tailscale"
+                | "method"
         )
     {
         return Err(
@@ -70,7 +78,14 @@ pub(crate) fn run(home: &Path, args: &[String]) -> crate::Result<i32> {
     if std::io::stdout().is_terminal()
         && matches!(
             op,
-            "discover" | "status" | "enable" | "disable" | "reset" | "rename" | "tailscale"
+            "discover"
+                | "status"
+                | "enable"
+                | "disable"
+                | "reset"
+                | "rename"
+                | "tailscale"
+                | "method"
         )
         && !(matches!(op, "status" | "discover") && args.get(1).is_some_and(|arg| arg == "--json"))
     {

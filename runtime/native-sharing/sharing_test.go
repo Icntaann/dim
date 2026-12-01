@@ -222,7 +222,7 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 	gen := s.Identity.generation()
 	start := func(code string) (*pairOfferState, pairProof) {
 		t.Helper()
-		offer, session, err := offerPairing(dir, gen)
+		offer, session, err := offerPairing(dir, gen, "lan")
 		if err != nil || offer.Error != "" {
 			t.Fatalf("offer: %s %v", offer.Error, err)
 		}
@@ -314,7 +314,7 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 		if r, err := expired.redeem(proof); err != nil || r.Error != "pairing-code-invalid" {
 			t.Fatal("expired exchange was accepted", err)
 		}
-		if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
+		if o, _, err := offerPairing(dir, gen, "lan"); err != nil || o.Error != "pairing-code-invalid" {
 			t.Fatal("expired code started a new exchange", err)
 		}
 	})
@@ -334,8 +334,32 @@ func TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections(t *testing.T) {
 			t.Fatal("invalid code was accepted", err)
 		}
 	}
-	if o, _, err := offerPairing(dir, gen); err != nil || o.Error != "pairing-code-invalid" {
+	if o, _, err := offerPairing(dir, gen, "lan"); err != nil || o.Error != "pairing-code-invalid" {
 		t.Fatal("attempt limit did not invalidate code", err)
+	}
+}
+
+func TestMethodSwitchPreservesTheOtherListenerAndFencesOldReaders(t *testing.T) {
+	dir := t.TempDir()
+	old, err := mutate(dir, "enable", "")
+	if err != nil || old.Version != 2 {
+		t.Fatal("expected a legacy shared switch")
+	}
+	generation := old.Identity.generation()
+	if _, err = issuePairingCode(dir); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := mutate(dir, "method-off", "lan")
+	if err != nil || updated.Version != 3 || updated.admissionError(generation, "lan") != "sharing-disabled" || updated.admissionError(generation, "tailscale") != "" {
+		t.Fatal("method switch did not preserve Tailscale access")
+	}
+	offer, _, err := offerPairing(dir, generation, "lan")
+	if err != nil || offer.Error != "sharing-disabled" {
+		t.Fatal("disabled LAN accepted enrollment")
+	}
+	offer, _, err = offerPairing(dir, generation, "tailscale")
+	if err != nil || offer.Error != "" {
+		t.Fatal("enabled Tailscale lost the pending pairing")
 	}
 }
 
@@ -401,9 +425,10 @@ func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	request := enrollmentRequest{Operation: "enroll", Secret: s.Identity.Secret, CSR: csr}
+	var binding *tcp.ChannelBinding
 	issue := func(r enrollmentRequest) enrollmentReply {
 		t.Helper()
-		reply, err := s.Identity.enroll(r, ca.cert.Raw)
+		reply, err := s.Identity.enroll(r, ca.cert.Raw, binding)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -424,6 +449,45 @@ func TestLANEnrollmentChecksProofKeyIssuerAndReset(t *testing.T) {
 	damaged.CSR[len(csr)-1] ^= 1
 	if issue(damaged).Error != "admission-malformed" {
 		t.Fatal("invalid CSR was accepted")
+	}
+	bound := enrollmentRequest{Operation: boundEnrollment, CSR: csr}
+	dir := t.TempDir()
+	dial := registrationSessions{row: t.Context(), cfg: registrationConfig{ExchangeDir: dir}}
+	pending := enrollmentRequest{Operation: boundEnrollment, Secret: s.Identity.Secret, CSR: csr}
+	for _, binding = range []*tcp.ChannelBinding{nil, {Type: "other", Data: make([]byte, 32)}, {Type: "tls-exporter", Data: make([]byte, 31)}} {
+		if err := save(filepath.Join(dir, "request.json"), pending); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dial.Open(t.Context(), tcp.Far{ChannelBinding: binding}); !errors.Is(err, admissionRefusal("channel-binding-unavailable")) {
+			t.Fatalf("client opened bound enrollment without a usable exporter: %v", err)
+		}
+		if issue(bound).Error != "channel-binding-unavailable" {
+			t.Fatal("bound enrollment requires the RFC 9266 exporter")
+		}
+	}
+	binding = &tcp.ChannelBinding{Type: "tls-exporter", Data: make([]byte, 32)}
+	if err := save(filepath.Join(dir, "request.json"), pending); err != nil {
+		t.Fatal(err)
+	}
+	bound = enrollmentRequest{}
+	near, err := dial.Open(t.Context(), tcp.Far{ChannelBinding: binding, Send: func(frame []byte) error {
+		return json.Unmarshal(frame, &bound)
+	}, Close: func(tcp.CloseReason) {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer near.End(t.Context(), tcp.CloseReason{})
+	if bound.Operation != boundEnrollment || len(bound.Secret) != 0 || len(issue(bound).Certificate) == 0 {
+		t.Fatal("client must authorize the CSR with a connection proof alone")
+	}
+	bound.CSR = damaged.CSR
+	if issue(bound).Error != "admission-denied" {
+		t.Fatal("enrollment proof must cover the submitted CSR")
+	}
+	bound.CSR = csr
+	bound.Secret = s.Identity.Secret
+	if issue(bound).Error != "admission-denied" {
+		t.Fatal("bound enrollment accepted a reusable secret")
 	}
 	s, err = mutate(server, "reset", "")
 	if err != nil {
@@ -477,7 +541,7 @@ func TestRegistrationSessionsReleaseResourcesWhileTheRowRemainsLive(t *testing.T
 	}
 	synctest.Test(t, func(t *testing.T) {
 		row := liveRegistrationRow{context.Background(), make(chan struct{})}
-		s := registrationSessions{row: row, cfg: registrationConfig{SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}, pending: make(map[*registrationPeer]struct{})}
+		s := registrationSessions{row: row, cfg: registrationConfig{Method: "lan", SettingsDir: dir, Generation: st.Identity.generation(), Port: 7444}, pending: make(map[*registrationPeer]struct{})}
 		open := func() (net.Conn, <-chan error) {
 			t.Helper()
 			peer, listener := net.Pipe()

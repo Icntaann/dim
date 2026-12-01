@@ -85,6 +85,18 @@ fn main() {
         mallopt(-3, 64 * 1024);
         mallopt(-8, 1);
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("sharing-account-owner"))
+    {
+        if let Err(error) = dim_oauth::remote_host::run(
+            std::env::args_os().nth(2),
+            CLIENT_IDS.is_some(),
+            option_env!("DIM_REMOTE_ACCESS_PROFILES"),
+        ) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("ocr-helper") {
         let mut stdout = std::io::stdout();
         let mut stderr = std::io::stderr();

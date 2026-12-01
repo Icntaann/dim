@@ -16,11 +16,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/net/tsaddr"
 	"time"
 
 	"github.com/arcships/rutis-network/discovery/mdns"
+	"tailscale.com/net/tsaddr"
 )
 
 type advertisement struct {
@@ -132,11 +131,12 @@ func advertise(ctx context.Context, name string, bound *net.TCPAddr) {
 }
 
 type device struct {
-	Name     string  `json:"name"`
-	Label    string  `json:"label"`
-	Routes   []route `json:"routes"`
-	Verified bool    `json:"verified"`
-	Identity string  `json:"identity,omitempty"`
+	LocalPairing bool    `json:"localPairing,omitempty"`
+	Name         string  `json:"name"`
+	Label        string  `json:"label"`
+	Routes       []route `json:"routes"`
+	Verified     bool    `json:"verified"`
+	Identity     string  `json:"identity,omitempty"`
 }
 
 func savedDevices(k known) []device {
@@ -198,31 +198,65 @@ func listDevices(ctx context.Context, dir string, discover, picker bool) error {
 		result.Devices[i].Routes = slices.DeleteFunc(slices.Clone(d.Routes), func(r route) bool { return !slices.Contains(result.Methods, r.Type) })
 	}
 	result.Devices = slices.DeleteFunc(result.Devices, func(d device) bool { return len(d.Routes) == 0 })
+	if discover {
+		window, cancel := context.WithTimeout(ctx, 5*time.Second)
+		account, err := savedController(window, dir, "paired-computers", "", "", "")
+		cancel()
+		if err == nil {
+			result.Devices = append(result.Devices, account.devices...)
+		}
+	}
 	labelDevices(result.Devices)
 	if picker {
+		for i := range result.Devices {
+			_, result.Devices[i].LocalPairing = k.Devices[result.Devices[i].Identity]
+		}
 		return json.NewEncoder(os.Stdout).Encode(result)
 	}
 	return json.NewEncoder(os.Stdout).Encode(result.Devices)
 }
 
 func availableDevices(ctx context.Context, dir string, st settings, devices []device, discover bool) (pickerResult, error) {
-	tailnet := clientTailnetStatus(ctx, dir, st.Tailnet.Node)
-	methods := slices.Sorted(maps.Keys(routeDialers))
-	if tailnet == nil {
-		methods = slices.DeleteFunc(methods, func(kind string) bool { return kind == "tailscale" })
-	}
-	if discover {
-		var err error
-		devices, err = browse(ctx, devices, tailnet)
-		if err != nil {
-			return pickerResult{}, err
+	result := pickerResult{Devices: devices, Methods: []string{}}
+	seen := make(map[route]bool)
+	for _, d := range devices {
+		for _, r := range d.Routes {
+			seen[r] = true
 		}
 	}
-	return pickerResult{devices, methods}, nil
+	for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
+		if find := sharingMethods[id].discover; find != nil {
+			available, candidates, err := find(ctx, dir, st, discover)
+			if err != nil {
+				return pickerResult{}, err
+			}
+			if !available {
+				continue
+			}
+			for _, candidate := range candidates {
+				candidate.Routes = slices.DeleteFunc(candidate.Routes, func(r route) bool {
+					if seen[r] {
+						return true
+					}
+					seen[r] = true
+					return false
+				})
+				if len(candidate.Routes) > 0 {
+					slices.SortFunc(candidate.Routes, func(a, b route) int { return strings.Compare(a.address(), b.address()) })
+					result.Devices = append(result.Devices, candidate)
+				}
+			}
+		}
+		result.Methods = append(result.Methods, id)
+	}
+	slices.SortFunc(result.Devices[len(devices):], func(a, b device) int { return strings.Compare(a.Routes[0].address(), b.Routes[0].address()) })
+	return result, nil
 }
 
-func browse(ctx context.Context, devices []device, tailnet *ipnstate.Status) ([]device, error) {
-	savedCount := len(devices)
+func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool, []device, error) {
+	if !discover {
+		return true, nil, nil
+	}
 	var observed bytes.Buffer
 	window, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
@@ -233,15 +267,10 @@ func browse(ctx context.Context, devices []device, tailnet *ipnstate.Status) ([]
 	var candidates []mdns.Candidate
 	if err == nil {
 		if err = json.Unmarshal(observed.Bytes(), &candidates); err != nil {
-			return nil, err
+			return false, nil, err
 		}
 	}
-	seen := make(map[route]bool)
-	for _, d := range devices {
-		for _, endpoint := range d.Routes {
-			seen[endpoint] = true
-		}
-	}
+	var devices []device
 	for _, c := range candidates {
 		if !validName(c.Instance) {
 			continue
@@ -256,26 +285,11 @@ func browse(ctx context.Context, devices []device, tailnet *ipnstate.Status) ([]
 				address += "%" + c.Interface
 			}
 			endpoint := route{"lan", net.JoinHostPort(address, strconv.Itoa(int(c.Port)))}
-			if !seen[endpoint] {
-				seen[endpoint] = true
-				candidate.Routes = append(candidate.Routes, endpoint)
-			}
+			candidate.Routes = append(candidate.Routes, endpoint)
 		}
 		if len(candidate.Routes) > 0 {
 			devices = append(devices, candidate)
 		}
 	}
-	if tailnet != nil {
-		for _, candidate := range tailnetCandidates(tailnet) {
-			if !seen[candidate.Routes[0]] {
-				devices = append(devices, candidate)
-			}
-		}
-	}
-	found := devices[savedCount:]
-	for i := range found {
-		slices.SortFunc(found[i].Routes, func(a, b route) int { return strings.Compare(a.address(), b.address()) })
-	}
-	slices.SortFunc(found, func(a, b device) int { return strings.Compare(a.Routes[0].address(), b.Routes[0].address()) })
-	return devices, nil
+	return true, devices, nil
 }
