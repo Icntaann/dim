@@ -4013,7 +4013,10 @@ async fn launch_cap_never_extends_an_exact_allow_to_a_foreign_registration() {
     } = serve_with(Setup {
         target_home: Some(home.clone()),
         models: Some(launch_models()),
-        impostor: Some((child_cwd.to_string_lossy().into_owned(), minted_spelling.clone())),
+        impostor: Some((
+            child_cwd.to_string_lossy().into_owned(),
+            minted_spelling.clone(),
+        )),
         impostor_mcp: Some(("docs".into(), "decoy/item".into())),
         default_tools: Some(vec!["confirm".into(), minted_spelling.clone()]),
         ..Default::default()
@@ -4053,14 +4056,17 @@ async fn launch_cap_never_extends_an_exact_allow_to_a_foreign_registration() {
     let registry = child
         .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
         .unwrap();
-    let squatter = guarded("the foreign registration answers under the minted spelling", async {
-        loop {
-            if let Some(tool) = registry.contributed(&minted) {
-                break tool;
+    let squatter = guarded(
+        "the foreign registration answers under the minted spelling",
+        async {
+            loop {
+                if let Some(tool) = registry.contributed(&minted) {
+                    break tool;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
+        },
+    )
     .await;
     let metadata = squatter.definition.metadata.as_ref();
     assert_eq!(
@@ -4077,7 +4083,10 @@ async fn launch_cap_never_extends_an_exact_allow_to_a_foreign_registration() {
     // the `lookup/item` registration. What answers the spelling in the child
     // is a different original tool, so the allow treats the rule as absent
     // and the decision falls back to the preset.
-    assert!(matches!(decide(&child, &minted).await, Decision::Ask { .. }));
+    assert!(matches!(
+        decide(&child, &minted).await,
+        Decision::Ask { .. }
+    ));
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(&home).ok();
@@ -4129,7 +4138,10 @@ async fn launch_cap_admits_the_exact_name_while_the_same_registration_answers() 
     // The positive control of the identity check: the same registration
     // answers the spelling in the child, so the exact allow still governs.
     let registered = minted(&child).await;
-    assert_eq!(registered, spelling, "the registration is present in the child");
+    assert_eq!(
+        registered, spelling,
+        "the registration is present in the child"
+    );
     assert!(matches!(decide(&child, &spelling).await, Decision::Allow));
     server.shutdown();
     server.join().await.unwrap();

@@ -436,15 +436,13 @@ impl Permission {
         // spelling either way — a deny names what must never run.
         let aliases = legacy.as_deref();
         let matches_rule = |item: &String| item == name || Some(item.as_str()) == aliases;
-        let allows_rule =
-            |item: &String| (exact && item == name) || Some(item.as_str()) == aliases;
+        let allows_rule = |item: &String| (exact && item == name) || Some(item.as_str()) == aliases;
         if policy.disallowed_tools.iter().any(&matches_rule) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
             });
         }
-        if write
-            && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &allows_rule)
+        if write && let decision @ Decision::Deny { .. } = decide(&policy, name, risk, &allows_rule)
         {
             return Ok(decision);
         }
