@@ -417,8 +417,9 @@ Permission uses `member_approval_allow` as the policy name for `approve` and
 `member_approval_reject` for `reject`. Existing allows and denies under those names still apply to
 the corresponding actions. An `agent` allow cannot grant approval, and an `agent` deny now also
 blocks both approval actions. R5 defines the lookup and deny precedence. The approval move depends
-on R5. Until Permission supports it, the decisions stay as two tools with the per-kind mounting of
-§3.5.
+on R5 and the R6 admission boundary (§4.3). Until Permission supports R5 and the App Server and
+Collaboration owners accept the R6 boundary, the two decision tools stay and only the per-kind
+mounting in §3.5 ships.
 
 ### 4.3 Clients and compatibility
 
@@ -455,17 +456,24 @@ client that has it sends an optional parameter.
   an optional `memberApproval: true`. A client sends it only when the feature is listed, because
   `session.attach` rejects unknown fields on older daemons. A client sends it only if it renders
   `agent approve` with the detail query.
-- Collaboration creates the leader's `agent approve` Approval request only while the leader Session
-  has at least one attachment and every attachment declared `memberApproval`. Otherwise it takes
-  the "leader cannot decide" path: it denies the member's ask and messages the member with the
+- The attachment transition takes effect when the App Server admits the attachment and records
+  its capability, before replay and independently of notice handling. The App Server orders this
+  transition against creation, replay, live delivery and response admission for the leader's
+  `agent approve` Approval requests. Creation requires the leader Session to be `capable` at
+  that boundary. If an incompatible attach takes effect first, a racing ask takes the "leader
+  cannot decide" path: Collaboration denies the member's ask and messages the member with the
   cause.
-- An attachment without `memberApproval` made while an `agent approve` request is pending ends
-  that request. Collaboration answers it with a deny through the leader branch's own Approval
-  `respond`, which is the operation an approval route already uses on a branch it owns. It then
-  denies the member's ask and messages the member, as above. Collaboration does not need Approval's
-  cancellation: that runs only from the admission caller's token, a reload or a close. The leader's
-  `agent approve` call returns the deny as its tool result, so the leader turn continues and
-  unrelated leader work is not interrupted.
+- An attachment without `memberApproval` never receives a replayed or live request of this class.
+  The App Server rejects responses from that attachment at admission, including direct
+  `approval.respond` calls. A response that settled before the transition stays settled. If an
+  incompatible attach takes effect while a request is pending, the App Server closes client
+  response admission for that request until Collaboration's deny settles it. A client response
+  still in flight at the transition cannot settle the request. Ordinary approvals use their
+  existing creation, delivery and response paths.
+- Collaboration answers a request pending at the incompatible transition with a deny through the
+  leader branch's own Approval `respond`. It also denies the member's ask and messages the member.
+  The App Server gate applies before Collaboration processes the notice. The leader's
+  `agent approve` call returns the deny as its tool result, so the leader turn continues.
 - With no attachment, the request is not created. **This is a change.** Today a pending leader
   request with no attached client waits, and a client that attaches later can answer it
   ([subagent tool approval §6](subagent-tool-approval.md#6-cancellation-races-and-recovery),
@@ -534,7 +542,8 @@ re-measures it.
 | Plugin toggle | Disabling and re-enabling Scheduler while a leader is open removes and restores its tools, as today |
 | Approval actions | Member-approval flow tests rewritten for `agent approve`/`reject`: risk per preset (§4.2), `not_pending`, the detail query binding, and the `dim-agent-approval` entry's new last sentence (§3.5) |
 | Policy transition | One case per row of the §4.2 policy table, including a stored policy that allows `agent` and must still be asked for `approve` |
-| Mixed clients | A leader attached by one client with `memberApproval` and one without: a forwarded ask is denied with the message. A client without it attaching while a request is pending: the request is answered with a deny, the leader's call returns the deny and the leader turn continues. With no attachment, an ask is denied; a request created while attached keeps waiting after the client detaches. The last capable client detaches while a request is pending, then a client without the capability attaches: the request is answered with a deny |
+| Mixed clients | Pause Collaboration's notice processing. Attach a client without `memberApproval` while a leader request is pending and race a new ask against the attach. The incompatible client receives neither replay nor live delivery and its direct `approval.respond` for the pending request is rejected. Cover both creation orderings: an ask admitted before the transition is subject to the pending-request deny, and one admitted after it creates no request. A response settled before the transition stays settled, and a response from the capable client still in flight at the transition cannot settle a request awaiting the deny. Check ordinary approvals still replay, deliver live and accept responses through the same attachment. Resume notice processing and verify the member gets the deny with its explanation, the leader's call returns the deny and the leader turn continues |
+| Detach and reattach | With no attachment, an ask is denied. A request created while attached keeps waiting after the last capable client detaches. If a client without `memberApproval` then attaches, the same admission gate and pending-request deny apply |
 | Older clients outside approval | A protocol-4 Web client and a protocol-4 CLI keep their handshake, a native file upload and `session.attach` without `memberApproval`, in a Session that never forwards an ask |
 | Clients | CLI, Web and ACP approval tests for the new call shape |
 | Size | Re-run the §1.1 capture and record the per-kind table in the PR |
@@ -561,7 +570,7 @@ Material uncertainties:
 | §4.7 public interaction only | Generators read their own Session's creation configuration, a value Agents hands every part |
 | §4.8 infrastructure | Part registry and `SessionMethods` semantics unchanged (`Option` generators exist; each namespace keeps one registrar). Session access, Permission and the App Server's attachment record change only through R1, R5 and R6, each closing within its owner; the protocol version is unchanged |
 | §4.9 Timeline | No new events |
-| §7.2 owners | Each part's owner decides its own mounting; Collaboration owns the approval actions, their risk and the gate; Permission owns the policy lookup; the App Server owns the attachment record; Scheduler keeps its list, stop and cancel operations on its own faces |
+| §7.2 owners | Each part's owner decides its own mounting. Collaboration owns the approval actions, their risk and the deny path. Permission owns the policy lookup. The App Server owns the attachment record and admission gate. Scheduler keeps its list, stop and cancel operations on its own faces |
 | ADR 002 D1 | Parts stay in their scopes |
 | ADR 002 D2 | No wiring module or central exclusion table |
 | ADR 002 D3 | Core parts do not depend on the changed plugins; a missing part affects only its feature |
@@ -628,10 +637,10 @@ that depends on it is implemented; the measurement in §1.1 does not depend on a
 | Item | Content |
 | --- | --- |
 | Blocked by | The daemon learns no client feature: `hello` has `protocolVersion`, `clientKind` and `clientName` ([protocol.rs](../../crates/dim-app-server/src/protocol.rs)), `features` flows from daemon to client, and the per-Session presence read exposes only channel and label |
-| Existing mechanisms considered | Raising `PROTOCOL_VERSION`: the Web handshake, native upload and Web asset check admit only the exact current version ([transport.rs](../../crates/dim-app-server/src/transport.rs), [web_entry.rs](../../crates/dim-app-server/src/web_entry.rs)), so v4 Web clients and uploads would be refused in every Session. A client feature list in `hello`: a handshake change for every client, when only attachments to a leader matter |
-| Generic capability | `session.attach` accepts an optional `memberApproval: true`, advertised as `session.attach.memberApproval` in `hello.features` (the `session.attach.expectedConfig` pattern). The App Server records it per attachment, exposes a Session's attachment state as `none`, `capable` or `incapable` (§4.3), and sends a Session notice carrying the state on every attach and detach, whether or not the state changed. The protocol version is unchanged |
-| Effect on sequence, batch, interrupt, reload | None: connection state outside the Timeline. Collaboration reads the state when it forwards an ask and on each notice; ending a pending request uses the leader branch's existing Approval `respond` |
-| Owner and issue | App Server (Rpc, connections); #2389 |
+| Existing mechanisms considered | Raising `PROTOCOL_VERSION` would refuse v4 Web clients and uploads in every Session because the Web handshake, native upload and asset check require the exact version ([transport.rs](../../crates/dim-app-server/src/transport.rs), [web_entry.rs](../../crates/dim-app-server/src/web_entry.rs)). A client feature list in `hello` would change the handshake for every client. A Session notice alone leaves a window for replay, live delivery or response before Collaboration applies the deny |
+| Generic capability | `session.attach` accepts an optional `memberApproval: true`, advertised as `session.attach.memberApproval` in `hello.features` (the `session.attach.expectedConfig` pattern). The App Server records it per attachment, exposes a Session's attachment state as `none`, `capable` or `incapable` (§4.3), and sends a Session notice carrying the state on every attach and detach, even when the state stays the same. The protocol version is unchanged |
+| Effect on sequence, batch, interrupt, reload | The App Server orders the attachment transition against creation, replay, live delivery and response admission for the leader's `agent approve` request class (§4.3). An incompatible attachment receives no request of this class and its responses are rejected. Earlier settlements stand. An incompatible transition closes client response admission for a pending request, and Collaboration applies the deny through the leader branch's existing Approval `respond`. Connection state stays outside the Timeline |
+| Owner and issue | App Server (Rpc, connections) and Collaboration, #2389. Until both owners accept the boundary, the approval move is blocked, the two decision tools stay and only the per-kind mounting in §3.5 ships |
 
 ## Appendix A. Rust binding
 
