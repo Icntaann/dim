@@ -337,7 +337,7 @@ impl ConfigurationPublisher {
     pub(crate) async fn await_published(&self, sequence: u64) -> dim_agent_runtime::Result<u64> {
         let mut publication = self.timeline.watch();
         while publication.borrow().0 < sequence {
-            if let Some(error) = self.timeline.failure() {
+            if let Some(error) = self.timeline.failure().map(AgentError::from) {
                 return Err(error);
             }
             publication.changed().await.map_err(|_| {

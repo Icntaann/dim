@@ -1584,7 +1584,7 @@ pub(super) async fn migrate(timeline: &Timeline) -> Result<bool> {
     let sequence = events[0].sequence;
     let mut published = timeline.watch();
     while published.borrow_and_update().0 < sequence {
-        if let Some(error) = timeline.failure() {
+        if let Some(error) = timeline.failure().map(AgentError::from) {
             return Err(error);
         }
         published

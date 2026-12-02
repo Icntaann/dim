@@ -380,7 +380,7 @@ impl BackgroundExec {
                         .await;
                     let published = publication.borrow().0;
                     if published < event.sequence
-                        && let Some(error) = owner.timeline.failure()
+                        && let Some(error) = owner.timeline.failure().map(AgentError::from)
                     {
                         ended = Err(error);
                     }
