@@ -10,16 +10,19 @@ use crate::model_catalog::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::{
-    file_storage::{FileLease, FilePath, FileStorage, FileStorageError},
+    file_storage::{
+        Bytes, ClaimRequest, FileError, FileStorage, ReadRequest, ReleaseRequest, RootRef,
+        UpdateRequest,
+    },
     host::ModelProtocol,
 };
 use openid::{Discovery, TokenReply, has_plan, receive};
 use reqwest::{Client, StatusCode};
+use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    io,
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -50,7 +53,8 @@ pub(super) fn descriptor() -> ProviderDescriptor {
 
 pub(super) struct ChatGpt {
     files: Arc<FileStorage>,
-    path: FilePath,
+    ctx: Ctx,
+    root: usize,
     issuer: Url,
     api: Url,
     client: OnceCell<Client>,
@@ -289,10 +293,11 @@ pub(super) enum BeginReply {
 }
 
 impl ChatGpt {
-    pub(super) fn new(files: Arc<FileStorage>, root: usize) -> Result<Arc<Self>> {
+    pub(super) fn new(files: Arc<FileStorage>, ctx: Ctx, root: usize) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
-            path: files.path(root, "chatgpt-account.json").map_err(storage)?,
             files,
+            ctx,
+            root,
             issuer: Url::parse("https://auth.openai.com").unwrap(),
             api: Url::parse("https://api.openai.com/v1/").unwrap(),
             client: OnceCell::new(),
@@ -314,25 +319,42 @@ impl ChatGpt {
         self.tasks.wait().await;
     }
 
-    async fn lock(&self, cancel: &CancellationToken) -> Result<FileLease> {
-        loop {
-            if self.stop.is_cancelled() || cancel.is_cancelled() {
-                return Err(ManagedError::Cancelled);
-            }
-            match self.files.lock(&self.path, cancel).await {
-                Ok(lease) => return Ok(lease),
-                Err(FileStorageError::Locked) => tokio::select! {
-                    _ = self.stop.cancelled() => return Err(ManagedError::Cancelled),
-                    _ = cancel.cancelled() => return Err(ManagedError::Cancelled),
-                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                },
-                Err(error) => return Err(storage(error)),
-            }
+    async fn path(&self) -> Result<String> {
+        Ok(self
+            .files
+            .root_path(RootRef { root: self.root })
+            .await
+            .map_err(|error| storage(FileError::from(error)))?
+            .path)
+    }
+
+    async fn hold(&self, cancel: &CancellationToken) -> Result<Held> {
+        let path = self.path().await?;
+        let claimed = tokio::select! {
+            _ = self.stop.cancelled() => return Err(ManagedError::Cancelled),
+            _ = cancel.cancelled() => return Err(ManagedError::Cancelled),
+            claimed = self.files.claim(&self.ctx, ClaimRequest { path: path.clone() }) => claimed,
         }
+        .map_err(|error| storage(FileError::from(error)))?;
+        Ok(Held {
+            claim: claimed.claim_id,
+            files: self.files.clone(),
+            path,
+        })
     }
 
     async fn read(&self, cancel: &CancellationToken) -> Result<Option<Store>> {
-        decode_store(self.files.read(&self.path, cancel).await)
+        let path = self.path().await?;
+        let _ = cancel;
+        decode_store(
+            self.files
+                .read(ReadRequest {
+                    path,
+                    offset: None,
+                    length: None,
+                })
+                .await,
+        )
     }
 
     pub(super) async fn status(&self, cancel: &CancellationToken) -> Result<AccountSnapshot> {
@@ -371,9 +393,8 @@ impl ChatGpt {
         profile_id: Uuid,
         cancel: &CancellationToken,
     ) -> Result<AccountSnapshot> {
-        let mut lease = self.lock(cancel).await?;
-        let mut state =
-            decode_store(lease.read(cancel).await)?.ok_or(ManagedError::InvalidInput)?;
+        let held = self.hold(cancel).await?;
+        let mut state = held.read().await?.ok_or(ManagedError::InvalidInput)?;
         let profile = state
             .profiles
             .iter()
@@ -385,7 +406,7 @@ impl ChatGpt {
         if state.active != Some(profile_id) {
             state.active = Some(profile_id);
             state.change_account()?;
-            write(&mut lease, &state).await?;
+            held.write(&state).await?;
         }
         Ok(state.snapshot(&self.issuer))
     }
@@ -416,12 +437,12 @@ impl ChatGpt {
         {
             return Err(ManagedError::InvalidInput);
         }
-        let mut lease = self.lock(cancel).await?;
-        let mut store = match decode_store(lease.read(cancel).await)? {
+        let held = self.hold(cancel).await?;
+        let mut store = match held.read().await? {
             Some(store) => store,
             None => {
                 let store = Store::new();
-                write(&mut lease, &store).await?;
+                held.write(&store).await?;
                 store
             }
         };
@@ -438,7 +459,7 @@ impl ChatGpt {
                     store.change_account()?;
                 }
                 store.legacy_codex_hidden = true;
-                write(&mut lease, &store).await?;
+                held.write(&store).await?;
             }
             return Ok(BeginReply::Migrated { migrated: true });
         }
@@ -588,9 +609,8 @@ impl ChatGpt {
         client_id: String,
         cancel: &CancellationToken,
     ) -> Result<AccountSnapshot> {
-        let mut lease = self.lock(cancel).await?;
-        let mut state =
-            decode_store(lease.read(cancel).await)?.ok_or(ManagedError::InvalidStore)?;
+        let held = self.hold(cancel).await?;
+        let mut state = held.read().await?.ok_or(ManagedError::InvalidStore)?;
         if state.revision() != pending.revision {
             return Err(ManagedError::AccountChanged);
         }
@@ -600,7 +620,7 @@ impl ChatGpt {
                 Some(_) => {}
                 None => {
                     state.pending_client_id = Some(client_id.clone());
-                    write(&mut lease, &state).await?;
+                    held.write(&state).await?;
                 }
             }
         }
@@ -662,13 +682,13 @@ impl ChatGpt {
         state.active = Some(id);
         state.legacy_codex_hidden |= pending.migrate_legacy;
         state.change_account()?;
-        write(&mut lease, &state).await?;
+        held.write(&state).await?;
         Ok(state.snapshot(&self.issuer))
     }
 
     pub(super) async fn logout(&self, cancel: &CancellationToken) -> Result<bool> {
-        let mut lease = self.lock(cancel).await?;
-        let Some(mut state) = decode_store(lease.read(cancel).await)? else {
+        let held = self.hold(cancel).await?;
+        let Some(mut state) = held.read().await? else {
             return Ok(true);
         };
         let active = state.active;
@@ -683,7 +703,7 @@ impl ChatGpt {
             .await
             .is_ok();
         state.change_account()?;
-        write(&mut lease, &state).await?;
+        held.write(&state).await?;
         Ok(confirmed)
     }
 
@@ -832,9 +852,8 @@ impl ChatGpt {
         rejected: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<(AccountSnapshot, String)> {
-        let mut lease = self.lock(cancel).await?;
-        let mut state =
-            decode_store(lease.read(cancel).await)?.ok_or(ManagedError::TokenMissing)?;
+        let held = self.hold(cancel).await?;
+        let mut state = held.read().await?.ok_or(ManagedError::TokenMissing)?;
         if state.revision() != revision {
             return Err(ManagedError::AccountChanged);
         }
@@ -878,13 +897,13 @@ impl ChatGpt {
             Ok(grant) => {
                 let access = grant.access.clone();
                 profile.tokens = Some(grant);
-                write(&mut lease, &state).await?;
+                held.write(&state).await?;
                 Ok((state.snapshot(&self.issuer), access))
             }
             Err(ManagedError::RefreshRejected | ManagedError::PlanNotGranted) => {
                 profile.tokens = None;
                 state.change_account()?;
-                write(&mut lease, &state).await?;
+                held.write(&state).await?;
                 Err(ManagedError::RefreshRejected)
             }
             Err(error) => Err(error),
@@ -945,12 +964,14 @@ fn valid_client_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
-fn decode_store(value: std::result::Result<Vec<u8>, FileStorageError>) -> Result<Option<Store>> {
+fn decode_store(
+    value: std::result::Result<dim_agent_capabilities::file_storage::ReadReply, FileError>,
+) -> Result<Option<Store>> {
     let bytes = match value {
-        Ok(bytes) => bytes,
-        Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
+        Ok(reply) => match reply.data {
+            None => return Ok(None),
+            Some(data) => data.decode().map_err(|error| storage(error))?,
+        },
         Err(error) => return Err(storage(error)),
     };
     let store: Store = serde_json::from_slice(&bytes).map_err(|_| ManagedError::InvalidStore)?;
@@ -981,21 +1002,57 @@ fn decode_store(value: std::result::Result<Vec<u8>, FileStorageError>) -> Result
     Ok(Some(store))
 }
 
-async fn write(lease: &mut FileLease, store: &Store) -> Result<()> {
-    let bytes = serde_json::to_vec(store).map_err(|_| ManagedError::InvalidStore)?;
-    #[cfg(unix)]
-    let permissions = Some(std::os::unix::fs::PermissionsExt::from_mode(0o600));
-    #[cfg(not(unix))]
-    let permissions = None;
-    lease
-        .replace(bytes, permissions, &CancellationToken::new())
-        .await
-        .map_err(storage)
+/// One claimed `chatgpt-account.json`; dropping it releases the marker.
+struct Held {
+    claim: Uuid,
+    files: Arc<FileStorage>,
+    path: String,
+}
+impl Held {
+    async fn read(&self) -> Result<Option<Store>> {
+        decode_store(
+            self.files
+                .read(ReadRequest {
+                    path: self.path.clone(),
+                    offset: None,
+                    length: None,
+                })
+                .await,
+        )
+    }
+    async fn write(&self, store: &Store) -> Result<()> {
+        let bytes = serde_json::to_vec(store).map_err(|_| ManagedError::InvalidStore)?;
+        match self
+            .files
+            .update(
+                UpdateRequest {
+                    path: self.path.clone(),
+                    claim_id: Some(self.claim),
+                },
+                move |_| Box::pin(async move { Ok(Some(Bytes::new(bytes))) }),
+            )
+            .await
+        {
+            Ok(_) | Err(FileError::Unsynced { .. }) => Ok(()),
+            Err(error) => Err(storage(error)),
+        }
+    }
+}
+impl Drop for Held {
+    fn drop(&mut self) {
+        let files = self.files.clone();
+        let claim_id = self.claim;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = files.release(ReleaseRequest { claim_id }).await;
+            });
+        }
+    }
 }
 
-fn storage(error: FileStorageError) -> ManagedError {
+fn storage(error: FileError) -> ManagedError {
     match error {
-        FileStorageError::Cancelled => ManagedError::Cancelled,
+        FileError::Cancelled { .. } => ManagedError::Cancelled,
         _ => ManagedError::StorageError,
     }
 }
