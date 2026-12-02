@@ -163,29 +163,7 @@ impl Timeline {
             FaultReporter::default(),
         )
     }
-    /// Constructs a Timeline over validated, previously committed storage,
-    /// for a caller that holds the store exclusively: an offline tool, which
-    /// opens it with no daemon running. A live branch's Timeline comes from
-    /// its owner ([`TimelineFactory::build`](crate::TimelineFactory)), never
-    /// from here. Not exported to other languages.
-    #[service(skip)]
-    pub async fn restore(
-        ctx: Ctx,
-        key: TimelineKey,
-        ancestors: Vec<(String, u64)>,
-        store: Arc<dyn TimelineStore>,
-    ) -> Result<Self> {
-        let sequence = store.head(&key).await?;
-        Ok(Self::branch(
-            ctx.instance(),
-            ctx,
-            key,
-            ancestors,
-            store,
-            sequence,
-            FaultReporter::default(),
-        ))
-    }
+
     /// The Timeline of the branch scope `instance`, restored at `sequence`.
     pub(crate) fn branch(
         instance: InstanceId,
@@ -234,7 +212,6 @@ impl Timeline {
     /// Appends one event stamped with the producer's `create_at`: the fact it
     /// records began before the producer could commit it, as a thinking block
     /// does with its first delta.
-    #[service(skip)]
     pub fn append_with_create_at(
         &self,
         original: EventDraft,
@@ -605,7 +582,6 @@ impl Timeline {
     }
     /// The last sequence a read may take: `through`, which may not pass the
     /// sequence this branch has assigned.
-    #[service(skip)]
     pub fn bound(&self, through: u64) -> Result<u64> {
         if through > self.committed() {
             return Err(AgentError::InvalidInput(format!(
@@ -756,12 +732,10 @@ impl Timeline {
     /// not event content, so the store answers it and it is not a query
     /// (ADR 020 D4). The check stays out of the service surface because no
     /// other language reads batch structure.
-    #[service(skip)]
     pub async fn batch_end(&self, sequence: u64) -> Result<()> {
         self.0.store.batch_end(&self.0.key, sequence).await
     }
     /// Returns the containing batch's end, including the branch's committed tail.
-    #[service(skip)]
     pub async fn batch_end_at(&self, sequence: u64) -> Result<u64> {
         self.bound(sequence)?;
         if sequence == 0 {
@@ -865,7 +839,6 @@ impl Timeline {
         Ok(None)
     }
     /// The stored position of the checkpoint's resume event, if it still exists.
-    #[service(skip)]
     async fn resume_position(&self, resume: &ResumePoint) -> Result<Option<TimelinePosition>> {
         let reply = self
             .query(TimelineQuery {
@@ -903,7 +876,6 @@ impl Timeline {
     }
     /// Waits for the anchor's durable publication, then writes only the cache.
     /// The owner tracks this future along with its other preparation work.
-    #[service(skip)]
     pub async fn save_snapshot(&self, snapshot: RecoverySnapshot) -> Result<()> {
         self.through(Some(snapshot.sequence))?;
         let mut changed = self.watch();
@@ -1049,6 +1021,32 @@ impl Timeline {
     /// branch instance. Only the Timeline builds it.
     fn before_name(&self) -> String {
         format!("dim/timeline/{}/before", self.0.instance)
+    }
+}
+/// The offline constructor: a caller that holds the store exclusively builds
+/// one without an owner, so it is not a service operation.
+impl Timeline {
+    /// Constructs a Timeline over validated, previously committed storage,
+    /// for a caller that holds the store exclusively: an offline tool, which
+    /// opens it with no daemon running. A live branch's Timeline comes from
+    /// its owner ([`TimelineFactory::build`](crate::TimelineFactory)), never
+    /// from here. Not exported to other languages.
+    pub async fn restore(
+        ctx: Ctx,
+        key: TimelineKey,
+        ancestors: Vec<(String, u64)>,
+        store: Arc<dyn TimelineStore>,
+    ) -> Result<Self> {
+        let sequence = store.head(&key).await?;
+        Ok(Self::branch(
+            ctx.instance(),
+            ctx,
+            key,
+            ancestors,
+            store,
+            sequence,
+            FaultReporter::default(),
+        ))
     }
 }
 
