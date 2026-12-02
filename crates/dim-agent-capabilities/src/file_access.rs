@@ -268,7 +268,7 @@ impl DynPlugin for FileAccessFactsPlugin {
                 platform.clone(),
                 ctx.require_at(&self.lifecycle)?,
                 identity.clone(),
-                identity.session_id().clone(),
+                identity.session_id(),
                 PathBuf::from(&config.cwd),
             );
             let owner = worktrees.clone();

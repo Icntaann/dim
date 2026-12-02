@@ -256,7 +256,7 @@ impl Reports {
             .iter()
             .filter(|(_, draft)| draft.expires <= Instant::now())
             .filter_map(|(_, draft)| draft.hold)
-            .collect();
+            .collect::<Vec<_>>();
         ended.extend(drafts.get(&caller_id).and_then(|draft| draft.hold));
         drafts.retain(|_, draft| draft.expires > Instant::now());
         if drafts.len() >= DRAFT_LIMIT && !drafts.contains_key(&caller_id) {
