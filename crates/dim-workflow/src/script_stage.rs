@@ -13,12 +13,12 @@
 use crate::engine::{self, publication_unknown, reloading, uncertain_delivery};
 use crate::run_archive::{MAX_STAGE_OUTPUT_BYTES, RunArchive, RunRecord, StartedBy};
 use crate::script_engine::{
-    StageError, StageFuture, StageInput, StageLaunch, StageReference, StageRequest, StageRunner,
-    StageSession,
+    StageError, StageFuture, StageLaunch, StageReference, StageRequest, StageRunner, StageSession,
 };
+use dim_agent_types::markup::escaped;
 use dim_agent_types::{
-    ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, InputMode, ModelId, PermissionPolicy,
-    UserInput,
+    ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode, ModelId,
+    PermissionPolicy, UserInput,
 };
 use rutis_bridge::session::HostDispatch;
 use serde::Serialize;
@@ -87,7 +87,7 @@ impl SessionStages {
             }
             Ok(Err(error)) => StageLaunch::Failed(StageError::failed(format!(
                 "the stage Session was not launched: {}",
-                error.recorded()
+                error.detail()
             ))),
             Err(message) => StageLaunch::Failed(StageError::failed(message)),
         }
@@ -131,7 +131,11 @@ impl SessionStages {
         let input = InputMessageData {
             submission_id: Some(request.submission_id.clone()),
             mode: Some(InputMode::Queue),
-            blocks: Vec::new(),
+            blocks: vec![InputBlock::Raw {
+                text: stage_marker(request),
+                key: None,
+                retire: false,
+            }],
             user: Some(UserInput {
                 content: vec![ContentBlock::Text {
                     text: request.input.prompt.clone(),
@@ -254,9 +258,6 @@ impl StageRunner for SessionStages {
         cancel: CancellationToken,
     ) -> StageFuture<'a, StageLaunch> {
         Box::pin(async move {
-            if let Some(unsupported) = unsupported_option(&request.input) {
-                return StageLaunch::Failed(StageError::failed(unsupported));
-            }
             let run = match self.archive.read_run(&request.run_id) {
                 Ok(run) => run,
                 Err(error) => {
@@ -309,22 +310,27 @@ impl StageRunner for SessionStages {
     }
 }
 
-/// The stage options the current Session launch cannot carry.
-fn unsupported_option(input: &StageInput) -> Option<String> {
-    let mut unsupported = Vec::new();
-    if input.tools.is_some() {
-        unsupported.push("tools");
+/// The `<dim-workflow kind="stage">` block the stage Session's input carries
+/// before its prompt: the Session guide explains it, and it tells the stage it
+/// is one stage of a run rather than the operator's request.
+///
+/// The display attributes are absent when the script set none, and the marker
+/// is not part of the stage input hash: it repeats what the activity record
+/// already holds.
+fn stage_marker(request: &StageRequest) -> String {
+    let mut marker = format!(
+        "<dim-workflow kind=\"stage\" run=\"{}\" call=\"{}\"",
+        escaped(&request.run_id),
+        request.call_index
+    );
+    if let Some(phase) = &request.phase {
+        marker.push_str(&format!(" phase=\"{}\"", escaped(phase)));
     }
-    if input.skills.is_some() {
-        unsupported.push("skills");
+    if let Some(label) = &request.label {
+        marker.push_str(&format!(" label=\"{}\"", escaped(label)));
     }
-    if unsupported.is_empty() {
-        return None;
-    }
-    Some(format!(
-        "stage option {} is not supported by a stage Session",
-        unsupported.join(" and ")
-    ))
+    marker.push_str("></dim-workflow>");
+    marker
 }
 
 #[derive(Serialize)]
@@ -337,12 +343,20 @@ struct Launch {
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<ModelId>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     policy: Option<PermissionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     starter: Option<Starter>,
 }
 
 /// The launch one stage asks for.
+///
+/// The stage options are the activity's own: the Session it creates declares
+/// the requested tools and offers the requested Skills, and the effective
+/// policy still caps what may run.
 ///
 /// The first stage of a tool-started run names the starting branch, so the
 /// Session service caps it by that branch's current policy; the run then
@@ -362,6 +376,8 @@ fn stage_launch(run: &RunRecord, request: &StageRequest) -> Launch {
         cwd: run.cwd.clone(),
         agent: request.input.agent.clone(),
         model: request.input.model.clone(),
+        tools: request.input.tools.clone(),
+        skills: request.input.skills.clone(),
         policy,
         starter,
     }
@@ -486,6 +502,7 @@ impl Turn {
 fn closed() -> engine::ReplyError {
     engine::ReplyError {
         code: "session_closed".into(),
+        message: "the stage Session is closed".into(),
         retryable: false,
         owner_code: None,
     }
@@ -495,6 +512,7 @@ fn closed() -> engine::ReplyError {
 mod tests {
     use super::*;
     use crate::run_archive::{CallerRef, RunSource, ScriptSnapshot};
+    use crate::script_engine::StageInput;
     use dim_agent_types::PermissionPreset;
 
     fn run(started_by: StartedBy, cap: Option<PermissionPolicy>) -> RunRecord {
@@ -557,5 +575,35 @@ mod tests {
         let launch = stage_launch(&run(StartedBy::Management, None), &request());
         assert!(launch.starter.is_none());
         assert!(launch.policy.is_none());
+    }
+
+    #[test]
+    fn the_stage_input_opens_with_the_marker_its_record_names() {
+        let mut request = request();
+        request.label = Some("review:a".into());
+        request.phase = Some("Review".into());
+        assert_eq!(
+            stage_marker(&request),
+            "<dim-workflow kind=\"stage\" run=\"run-1\" call=\"0\" phase=\"Review\" label=\"review:a\"></dim-workflow>"
+        );
+
+        request.label = None;
+        request.phase = None;
+        assert_eq!(
+            stage_marker(&request),
+            "<dim-workflow kind=\"stage\" run=\"run-1\" call=\"0\"></dim-workflow>"
+        );
+    }
+
+    #[test]
+    fn the_stage_options_reach_the_launch_the_stage_session_creates() {
+        let mut request = request();
+        request.input.agent = Some("reviewer".into());
+        request.input.tools = Some(vec!["read".into(), "exec".into()]);
+        request.input.skills = Some(vec!["review".into()]);
+        let launch = stage_launch(&run(StartedBy::Management, None), &request);
+        assert_eq!(launch.agent.as_deref(), Some("reviewer"));
+        assert_eq!(launch.tools, Some(vec!["read".into(), "exec".into()]));
+        assert_eq!(launch.skills, Some(vec!["review".into()]));
     }
 }

@@ -58,6 +58,12 @@ without executing the script.
 A stage may set `agent`, `model`, `tools` and `skills`. These fields are part of the activity
 record and the input hash. A launched stage is immutable; changing them requires a new run.
 
+`agent` and `model` choose what runs the stage. `tools` is the stage Session's mount list: the
+names it declares, still capped by the run's effective policy, and a name no tool source offers
+fails the launch instead of running the stage without it. `skills` is the stage Session's Skill
+selection: the Skills its `skill` tool and list offer. Both reach the Session through
+`sessions.launch`, which the stage runner is the only caller of that sets them.
+
 The script has only `args`, `workflow.stage`, `workflow.log` and `workflow.phase`. The script
 has no filesystem, network, process, environment, timer, clock or random source.
 
@@ -157,11 +163,15 @@ sequence.
 
 ## 9. Prompt
 
-The tool description is short and always visible: routing, explicit opt-in, actions, start
-versus submit, result report and status/control.
+The tool description is short and always visible: routing, explicit opt-in, the five actions,
+start versus submit, the result report and status/control.
 
-The on-demand `workflow-authoring` guide covers script metadata, stage options, concurrency,
-pause/resume, recovery and anti-patterns.
+The on-demand `workflow-authoring` guide is a Skill the owner ships: the crate carries its
+`SKILL.md`, the owner materializes it under `<product>/workflow/skills/workflow-authoring/` and
+registers that root with the process Skills catalog as plugin `workflow`, withdrawing it when the
+owner unloads. The model reads it only when it loads the Skill; `list`, `start`, `submit`, `status`
+and `control` never require it. The guide covers script metadata, stage options, concurrency,
+pause/resume, replay and anti-patterns.
 
 ## 10. Rule check
 

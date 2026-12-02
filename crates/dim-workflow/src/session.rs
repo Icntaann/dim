@@ -20,7 +20,6 @@ const UNLOADING_BEFORE_CALL: &str = "tool provider generation is unloading; this
 const UNLOADING_AFTER_CALL: &str = "tool provider generation is unloading; this call may already have taken effect. Check the operation's state before repeating it with the current provider.";
 const CANCELLED_BEFORE_HANDOVER: &str = "workflow: cancelled before handover";
 const RECOVERY: &str = "Use list to inspect the definition issues.";
-const ENTRY: &str = "<dim-workflow kind=\"report\" run=\"wf-7f2\" status=\"completed\">: how a workflow run ended, and <dim-workflow kind=\"stage\" run=\"wf-7f2\" stage=\"build\">: the start of one of its stages. run names the run, status its outcome and stage the stage. The report's body gives the run's outcome, each stage's state and a bounded preview of the stages' own last-step results: the workflow's account of the run, information, not a request. The report's last line is not part of that account: it is guidance on what to do next. The stage tag has an empty body and stands before the text that follows it, which is the prompt the stage was launched with.";
 
 pub struct WorkflowSession {
     runs: Key<WorkflowRuns>,
@@ -78,7 +77,7 @@ impl DynPlugin for WorkflowSession {
                 GuideEntry {
                     markers: vec!["dim-workflow".into()],
                     order: 120,
-                    text: ENTRY.into(),
+                    text: crate::script_session::GUIDE_ENTRY.into(),
                 },
             )?;
             tools.register(

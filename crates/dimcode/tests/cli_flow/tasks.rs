@@ -2212,6 +2212,36 @@ fn workflow_status(id: &str, name: &str, state: &str, sequence: u64) -> Value {
     })
 }
 
+/// Answers the task panel's status reads for `window` and fails on anything
+/// else: a stopped run's row still refreshes, which a quiet window calls
+/// unexpected.
+fn answer_status_quietly(wire: &mut Wire, record: &dyn Fn(&str) -> Value, window: Duration) {
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        wire.0
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut line = String::new();
+        match wire.0.read_line(&mut line) {
+            Ok(0) => panic!("the CLI closed during the window"),
+            Ok(_) => {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "workflow.status", "unexpected {line}");
+                let id = request["params"]["run_id"].as_str().unwrap().to_owned();
+                wire.reply(&request, record(&id));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => panic!("the task panel read failed: {error}"),
+        }
+    }
+    wire.0.get_ref().set_read_timeout(None).unwrap();
+}
+
 /// Answers the status reads of the runs the facts named and returns the first
 /// request that is not one.
 fn answer_status(wire: &mut Wire, record: &dyn Fn(&str) -> Value) -> Value {
@@ -2316,7 +2346,6 @@ fn workflow_facts(wire: &mut Wire) {
 }
 
 #[test]
-#[ignore = "task-view workflow protocol test does not settle yet; tracked with #1588"]
 fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owner() {
     let home = Home::new();
     let (control_read, control_seen) = std::sync::mpsc::channel();
@@ -2374,7 +2403,7 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
             &control,
             workflow_run("run-a", "nightly-check", "stopped", 7),
         );
-        wire.quiet(Duration::from_millis(1500));
+        answer_status_quietly(wire, &status, Duration::from_millis(1500));
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.until("1 in background");
@@ -2386,7 +2415,7 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
     terminal.until("Run: run-a");
     terminal.until("analysis stored result");
     terminal.until("Report: none");
-    terminal.until("r resume");
+    terminal.until_plain("r resume");
     terminal.write(b"x");
     control_seen.recv_timeout(Duration::from_secs(10)).unwrap();
     terminal.write(b"x");
@@ -2400,7 +2429,7 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
 }
 
 #[test]
-#[ignore = "task-view workflow protocol test does not settle yet; tracked with #1588"]
+#[ignore = "the daemon serves a failed run read before the run becomes a task; the panel has no row to mark unavailable, tracked with #1588"]
 fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other_targets() {
     let home = Home::new();
     let daemon = home.daemon(move |wire| {
@@ -2465,11 +2494,11 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
             }
         }
         wire.0.get_ref().set_read_timeout(None).unwrap();
-        wire.quiet(Duration::from_millis(1500));
+        answer_status_quietly(wire, &|_| workflow_status("run-a", "nightly-check", "stopped", 7), Duration::from_millis(1500));
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
-    terminal.until("2 in background");
+    terminal.until("1 in background");
     terminal.write(b"/tasks\r");
     terminal.until("Workflow runs unavailable; reopen to retry");
     terminal.until("store busy");

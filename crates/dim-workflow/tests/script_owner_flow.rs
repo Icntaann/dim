@@ -205,7 +205,57 @@ async fn control_stop_settles_the_run_without_a_report() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stage_that_asks_for_an_unsupported_option_fails_with_a_code() {
+async fn a_stage_carries_its_marker_and_the_options_it_asks_for() {
+    let home = home();
+    let model = script();
+    let server = start_with(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, home.path()).await;
+    let run_id = submit(
+        &mut client,
+        home.path(),
+        "const first = await workflow.stage({\n\
+         prompt: \"review a\", label: \"review:a\", phase: \"Review\", \
+         tools: [\"echo\"], skills: [\"workflow-authoring\"] });\n\
+         return { first };",
+    )
+    .await;
+
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["run"]["state"] == json!("completed") || status["run"]["state"] == json!("failed")
+    })
+    .await;
+    assert_eq!(status["run"]["state"], json!("completed"), "{status}");
+    let activity = &status["activities"]["items"][0];
+    assert_eq!(activity["phase"], json!("Review"));
+    assert_eq!(activity["label"], json!("review:a"));
+    let recorded: Value = serde_json::from_slice(
+        &std::fs::read(
+            home.path()
+                .join("workflow/runs")
+                .join(&run_id)
+                .join("activities/000000-00.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded["tools"], json!(["echo"]));
+    assert_eq!(recorded["skills"], json!(["workflow-authoring"]));
+
+    let stage_session = activity["session_id"].as_str().unwrap();
+    let marker = format!(
+        "<dim-workflow kind=\"stage\" run=\"{run_id}\" call=\"0\" phase=\"Review\" label=\"review:a\"></dim-workflow>"
+    );
+    let blocks = input_blocks(&mut client, stage_session).await;
+    assert!(
+        blocks.iter().any(|text| text == &marker),
+        "the stage input opens with its marker: {blocks:?}"
+    );
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_that_asks_for_an_unknown_tool_fails_with_a_code() {
     let home = home();
     let server = start(home.path()).await;
     let mut client = connect(&server).await;
@@ -213,7 +263,7 @@ async fn a_stage_that_asks_for_an_unsupported_option_fails_with_a_code() {
     let run_id = submit(
         &mut client,
         home.path(),
-        "await workflow.stage({ prompt: \"review a\", tools: [\"read\"] });\nreturn { ok: true };",
+        "await workflow.stage({ prompt: \"review a\", tools: [\"no-such-tool\"] });\nreturn { ok: true };",
     )
     .await;
 
@@ -226,12 +276,89 @@ async fn a_stage_that_asks_for_an_unsupported_option_fails_with_a_code() {
         status["run"]["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("tools"),
+            .contains("no-such-tool"),
         "{status}"
     );
     let activity = &status["activities"]["items"][0];
     assert_eq!(activity["state"], json!("failed"));
     assert_eq!(activity["error"]["code"], json!("stage_failed"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_authoring_skill_is_offered_on_demand_and_no_action_needs_it() {
+    let home = home();
+    let model = script();
+    let server = start_with(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, home.path()).await;
+
+    let skill = home
+        .path()
+        .join("workflow/skills/workflow-authoring/SKILL.md");
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !skill.exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the native owner offers its bundled Skill");
+    let text = std::fs::read_to_string(&skill).unwrap();
+    assert!(
+        text.starts_with("---\nname: workflow-authoring\n"),
+        "{text}"
+    );
+    let catalog: Value = client
+        .typed("skills.catalog", json!({"cwd": home.path()}))
+        .await
+        .unwrap();
+    assert!(
+        catalog["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == json!("workflow-authoring")
+                && entry["source"] == json!("plugin:workflow")),
+        "the catalog offers the bundled Skill: {catalog}"
+    );
+
+    let saved: Value = client
+        .typed(
+            "workflow.save",
+            json!({
+                "source": "user",
+                "name": "review-changes",
+                "script": script_with(
+                    "review-changes",
+                    "return { first: await workflow.stage({ prompt: \"review a\" }) };"
+                ),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(saved["path"].is_string(), "{saved}");
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "review-changes", "cwd": home.path()}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let status = wait_for(&mut client, run_id, |status| {
+        status["run"]["state"] == json!("completed")
+    })
+    .await;
+    assert_eq!(
+        status["run"]["result"]["preview"],
+        json!("{\"first\":\"done\"}")
+    );
+
+    let texts = model.texts();
+    assert!(
+        !texts.contains("Anti-patterns"),
+        "the guide's body stays on demand: {texts}"
+    );
     server.shutdown();
 }
 

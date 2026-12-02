@@ -3,7 +3,7 @@
 //! Sessions for process plugins in any language. The typed methods live on
 //! [`AgentIndex`]; Agents' directory part, which never reloads, serves them by
 //! name and looks up the index on each call.
-use super::AgentIndex;
+use super::{AgentIndex, Session};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
     host::ModelSelectionRequest, permission::PermissionState, timeline_tree::TimelineTree,
@@ -114,6 +114,13 @@ pub struct LaunchRequest {
     /// its text rules and writes it as the first manual title.
     #[serde(default)]
     pub title: Option<String>,
+    /// The tools the Session declares, in this order; absent: every tool
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// The Skills the Session offers; absent: every Skill available to its
+    /// cwd.
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
     /// The workspace to create; requires the `sessions.launch.worktree` feature.
     /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
     #[serde(default, deserialize_with = "crate::protocol::optional_worktree")]
@@ -220,6 +227,8 @@ struct LaunchFingerprint<'a> {
     starter: &'a Option<SessionRef>,
     origin: &'a Option<LaunchOrigin>,
     title: &'a Option<String>,
+    tools: &'a Option<Vec<String>>,
+    skills: &'a Option<Vec<String>>,
     worktree: &'a Option<crate::protocol::CreateWorktree>,
 }
 
@@ -232,10 +241,59 @@ fn launch_fingerprint(request: &LaunchRequest) -> Result<String, SessionsError> 
         starter: &request.starter,
         origin: &request.origin,
         title: &request.title,
+        tools: &request.tools,
+        skills: &request.skills,
         worktree: &request.worktree,
     };
     serde_json::to_string(&fingerprint)
         .map_err(|error| SessionsError::rejected(format!("launchId fingerprint: {error}")))
+}
+
+/// Refuses a launch whose `field` list names one thing twice or names nothing.
+fn distinct_names(names: &Option<Vec<String>>, field: &str) -> Result<(), SessionsError> {
+    let Some(names) = names else {
+        return Ok(());
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if name.trim().is_empty() {
+            return Err(SessionsError::rejected(format!(
+                "{field} names must not be empty"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(SessionsError::rejected(format!(
+                "{field} {name} is listed twice"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The requested tools the Session declares none of: a name no tool source
+/// offers is a mistyped mount list, not a tool the Session runs without.
+/// `None` when the Session's tools cannot be read, which leaves the mount list
+/// as the Session reads it.
+fn unknown_tools(
+    session: &crate::agents::Session,
+    tools: Option<&[String]>,
+) -> Option<Vec<String>> {
+    let tools = tools?;
+    let registry = session
+        .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+        .ok()?;
+    let declared: std::collections::BTreeSet<String> = registry
+        .definitions()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    Some(
+        tools
+            .iter()
+            .filter(|name| !declared.contains(*name))
+            .cloned()
+            .collect(),
+    )
 }
 
 fn unix_millis() -> i64 {
@@ -509,6 +567,8 @@ impl AgentIndex {
                 }) {
                     return Err(SessionsError::rejected("Tool names must not be empty"));
                 }
+                distinct_names(&request.tools, "tool")?;
+                distinct_names(&request.skills, "Skill")?;
                 let host = self.host(request.agent.as_deref()).ok_or_else(|| {
                     let id = request.agent.as_deref().unwrap_or(self.default_agent_id());
                     match self.unavailable_agent(id) {
@@ -538,11 +598,25 @@ impl AgentIndex {
                     None => PermissionPolicy::default(),
                 };
                 let policy = requested.cap(&bound);
+                if let Some(name) = request
+                    .tools
+                    .iter()
+                    .flatten()
+                    .find(|name| policy.disallowed_tools.contains(name))
+                {
+                    return Err(SessionsError::rejected(format!(
+                        "tool {name} is disallowed by the Session's policy"
+                    )));
+                }
                 let mut config = super::session_config(&host.profile, &self.session_defaults);
                 config.cwd = cwd;
                 config.permission_policy = policy.clone();
                 config.interactive = false;
-                config.initial_title = request.title;
+                config.initial_title = request.title.clone();
+                if let Some(tools) = request.tools.clone() {
+                    config.tools = Some(tools);
+                }
+                config.skills = request.skills.clone();
                 if self.selects_models {
                     let selection = self
                         .model_selection()
@@ -608,6 +682,7 @@ impl AgentIndex {
                     reserved_at_ms: reserved_at.unwrap_or_default(),
                 });
         let index = self.clone();
+        let requested = request.tools.clone();
         let created = tokio::spawn(async move {
             let _flight = flight;
             let _activity = activity;
@@ -623,6 +698,10 @@ impl AgentIndex {
                 )
                 .await
             {
+                Ok(created) => index.admit_tools(created, requested).await,
+                Err(error) => Err(error),
+            };
+            let created = match created {
                 Ok(created) => created,
                 Err(error) => {
                     if let Some(launch_key) = &launch_key
@@ -668,6 +747,33 @@ impl AgentIndex {
             policy,
             worktree: worktree.as_ref().map(|created| created.reply()),
         })
+    }
+
+    /// Keeps a created Session only when every tool its caller named is one
+    /// the Session declares: a name no tool source offers is a mistyped mount
+    /// list, so the Session is discarded instead of running without it.
+    async fn admit_tools(
+        self: &Arc<Self>,
+        (session, worktree): (Session, Option<crate::worktrees::CreatedWorktree>),
+        requested: Option<Vec<String>>,
+    ) -> Result<(Session, Option<crate::worktrees::CreatedWorktree>), super::CreateSessionError>
+    {
+        let missing = unknown_tools(&session, requested.as_deref()).unwrap_or_default();
+        if missing.is_empty() {
+            return Ok((session, worktree));
+        }
+        let _ = self.delete(session.id()).await;
+        if let (Some(created), Some(managed)) = (
+            &worktree,
+            self.ctx
+                .get()
+                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>()),
+        ) {
+            managed.discard(created, &self.stopping).await;
+        }
+        Err(super::CreateSessionError::Agent(AgentError::InvalidInput(
+            format!("unknown tool: {}", missing.join(", ")),
+        )))
     }
 
     async fn launch_from_key(

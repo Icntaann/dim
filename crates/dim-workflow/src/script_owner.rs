@@ -7,6 +7,7 @@
 //! archive and delivers reports. Run and activity state live only in the
 //! archive, so a status read never repairs or rewrites a record.
 
+use crate::engine;
 use crate::run_archive::{
     ArchiveError, CallerRef, ReportTarget, RunArchive, RunRecord, RunSource, RunState, StartedBy,
     now,
@@ -35,6 +36,11 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 const NAMESPACE: &str = "workflow";
+/// The Skill that carries the authoring guidance: offered on demand through
+/// the process Skills catalog, never part of a request.
+const AUTHORING_SKILL: &str = include_str!("../skills/workflow-authoring/SKILL.md");
+/// The plugin id the Skill root is registered under.
+const AUTHORING_PLUGIN: &str = "workflow";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
 #[error("{message}")]
@@ -411,6 +417,9 @@ pub struct WorkflowPlugin {
     activity: Key<ProcessActivity>,
     methods: Key<ManagementMethods>,
     sessions: Key<dyn HostDispatch>,
+    /// The process Skills catalog, when the product installs one. The plugin
+    /// works without it; the authoring Skill is simply not offered.
+    skills: Key<dyn HostDispatch>,
     parts: Key<PartRegistry>,
     product: Option<PathBuf>,
 }
@@ -421,6 +430,7 @@ impl WorkflowPlugin {
             activity: names.key()?,
             methods: names.key()?,
             sessions: host_key("sessions"),
+            skills: host_key("skillsCatalog"),
             parts: names.key()?,
             product,
         })
@@ -459,7 +469,7 @@ impl DynPlugin for WorkflowPlugin {
                 drop(startup_hold);
                 return Ok(Effect::Done);
             };
-            let archive = Arc::new(RunArchive::new(product));
+            let archive = Arc::new(RunArchive::new(product.clone()));
             let reports = Arc::new(Reports::default());
             let events = Arc::new(Events::new(Arc::new(SessionNotices::new(ctx))));
             let engine = Arc::new(
@@ -483,11 +493,19 @@ impl DynPlugin for WorkflowPlugin {
                 events,
             });
             let cleanup = shared.clone();
-            ctx.effect(move || async move {
-                cleanup.closing.cancel();
-                cleanup.tasks.close();
-                cleanup.tasks.wait().await;
-                Ok(())
+            let withdrawal = Authoring::new(&product, self.skills.clone());
+            let withdrawal_ctx = ctx.clone();
+            ctx.effect(move || {
+                let cleanup = cleanup.clone();
+                let withdrawal = withdrawal.clone();
+                let withdrawal_ctx = withdrawal_ctx.clone();
+                async move {
+                    cleanup.closing.cancel();
+                    cleanup.tasks.close();
+                    cleanup.tasks.wait().await;
+                    withdrawal.withdraw(&withdrawal_ctx).await;
+                    Ok(())
+                }
             })?;
             recover(&shared).await.map_err(|error| {
                 Error::from(rutis::host::ErrorKind::PluginFailed(
@@ -547,10 +565,82 @@ impl DynPlugin for WorkflowPlugin {
                     }
                 }
             });
+            let offer = shared.clone();
+            let authoring = Authoring::new(&product, self.skills.clone());
+            let authoring_ctx = ctx.clone();
+            shared.spawn_unheld(async move {
+                if !offer.activated().await {
+                    return;
+                }
+                authoring.offer(&authoring_ctx).await;
+            });
             drop(startup_hold);
             Ok(Effect::Done)
         })
     }
+}
+
+/// The bundled `workflow-authoring` Skill: its file under the product
+/// workflow directory and the Skills catalog that offers its root.
+///
+/// The root is materialized from the crate, so a release and a source build
+/// offer the same text; it is registered under the product's own plugin id and
+/// withdrawn when this plugin unloads.
+#[derive(Clone)]
+struct Authoring {
+    root: PathBuf,
+    catalog: Key<dyn HostDispatch>,
+}
+
+impl Authoring {
+    fn new(product: &std::path::Path, catalog: Key<dyn HostDispatch>) -> Self {
+        Self {
+            root: product.join("workflow").join("skills"),
+            catalog,
+        }
+    }
+
+    async fn offer(&self, ctx: &Ctx) {
+        let Some(catalog) = ctx.get_at(&self.catalog) else {
+            return;
+        };
+        let skill = self.root.join("workflow-authoring").join("SKILL.md");
+        if let Err(error) = write_if_changed(&skill, AUTHORING_SKILL) {
+            tracing::warn!(path = %skill.display(), %error, "the workflow-authoring Skill was not written");
+            return;
+        }
+        let args = json!({
+            "plugin": AUTHORING_PLUGIN,
+            "root": self.root.to_string_lossy(),
+        });
+        match engine::sessions(catalog.as_ref(), "register", args).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => tracing::warn!(
+                code = %error.code,
+                "the workflow-authoring Skill was refused"
+            ),
+            Err(error) => tracing::warn!(%error, "the Skills catalog was not reached"),
+        }
+    }
+
+    async fn withdraw(&self, ctx: &Ctx) {
+        let Some(catalog) = ctx.get_at(&self.catalog) else {
+            return;
+        };
+        let args = json!({"plugin": AUTHORING_PLUGIN});
+        let _ = engine::sessions(catalog.as_ref(), "withdraw", args).await;
+    }
+}
+
+/// Writes `text` to `path` unless it already holds it.
+fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    if std::fs::read(path).is_ok_and(|current| current == text.as_bytes()) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, text)
 }
 
 /// Reads the archive at startup: rebuilds a corrupt index, turns unfinished

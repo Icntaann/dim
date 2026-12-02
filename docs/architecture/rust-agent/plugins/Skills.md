@@ -191,6 +191,15 @@ where its name is registered, reads it while applying, and keeps the built-in
 text when it is absent or fails; the factory `SkillsConfig` outranks it
 ([prompt overrides](../../../design/appserver/prompt-overrides.md)).
 
+### Session selection
+
+`SessionConfig.skills` narrows what the Session offers, by Skill name, fixed at creation. The
+part keeps the selection and applies it to every catalog query for that Session, so a name outside
+it is neither listed nor loadable (the `skill` tool answers "Skill <name> is not offered by this
+Session"). A selected name the catalog holds nothing for is not offered; the selection is not a
+promise that every name resolves. `sessions.launch` sets it for the stage Sessions a workflow run
+creates; a Session created without it offers every Skill its cwd resolves.
+
 ### Content instances
 
 `SkillContentInstances` is an instanced Session extension template. Skills calls

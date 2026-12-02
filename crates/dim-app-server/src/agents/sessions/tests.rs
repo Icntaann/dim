@@ -134,6 +134,8 @@ async fn launch_id_is_idempotent_and_survives_deletion() {
         starter: None,
         origin: None,
         title: None,
+        tools: None,
+        skills: None,
         worktree: None,
     };
     let first = index.launch(request()).await.unwrap();
@@ -219,6 +221,8 @@ async fn launch_id_reclaims_a_stale_reservation() {
         starter: None,
         origin: None,
         title: None,
+        tools: None,
+        skills: None,
         worktree: None,
     };
     let fingerprint = launch_fingerprint(&request).unwrap();
@@ -279,6 +283,8 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
         starter: None,
         origin: None,
         title: None,
+        tools: None,
+        skills: None,
         worktree: None,
     };
     assert!(index.launch(request).await.is_err());
@@ -292,6 +298,8 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
         starter: None,
         origin: None,
         title: None,
+        tools: None,
+        skills: None,
         worktree: None,
     };
     let launched = index.launch(request).await.unwrap();

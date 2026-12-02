@@ -1866,6 +1866,7 @@ impl History {
 
 pub(crate) struct ReplyError {
     pub(crate) code: String,
+    pub(crate) message: String,
     pub(crate) retryable: bool,
     pub(crate) owner_code: Option<String>,
 }
@@ -1873,6 +1874,16 @@ pub(crate) struct ReplyError {
 impl ReplyError {
     pub(crate) fn recorded(&self) -> String {
         self.owner_code.clone().unwrap_or_else(|| self.code.clone())
+    }
+
+    /// The failure as a caller reports it: the face's message when it has one,
+    /// its code otherwise.
+    pub(crate) fn detail(&self) -> String {
+        if self.message.is_empty() {
+            self.recorded()
+        } else {
+            format!("{}: {}", self.recorded(), self.message)
+        }
     }
 }
 
@@ -1895,6 +1906,7 @@ pub(crate) async fn sessions(
     let error = &envelope["error"];
     Ok(Err(ReplyError {
         code: error["code"].as_str().unwrap_or("unknown").to_owned(),
+        message: error["message"].as_str().unwrap_or_default().to_owned(),
         retryable: error["retryable"] == json!(true),
         owner_code: error["owner_code"].as_str().map(str::to_owned),
     }))
