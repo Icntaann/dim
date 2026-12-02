@@ -267,9 +267,6 @@ impl<P: Copy + Ord + Default + Send + Sync + 'static> Phases<P> {
     fn get(&self) -> P {
         *self.0.borrow()
     }
-    fn watch(&self) -> tokio::sync::watch::Receiver<P> {
-        self.0.subscribe()
-    }
     async fn reach(&self, done: impl FnMut(&P) -> bool) -> Option<P> {
         let mut phase = self.0.subscribe();
         phase.wait_for(done).await.map(|phase| *phase).ok()

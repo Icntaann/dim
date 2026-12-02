@@ -1383,7 +1383,7 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
             .unwrap()
             .unwrap();
         let before = timeline.sequence();
-        let mut seen = timeline.publication_state().published;
+        let seen = timeline.publication_state().published;
         let mut sources = registry.sources_state();
         source.offer(vec![set("mcp:a", "v2", &["lookup"], &log, None)]);
         tokio::time::timeout(
@@ -1400,7 +1400,6 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
         })
         .await
         .is_ok();
-        seen = timeline.publication_state().published;
         gate.release.notify_one();
         let created = tokio::time::timeout(FLOW_GUARD, creating)
             .await

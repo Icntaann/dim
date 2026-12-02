@@ -157,10 +157,6 @@ impl DispatchProgress {
     pub(crate) fn notify(&self) {
         self.state.send_modify(|_| {});
     }
-
-    pub(crate) async fn changed(&self) {
-        let _ = self.watch().changed().await;
-    }
 }
 
 /// Delivers one branch's committed events on that branch's private channel.
