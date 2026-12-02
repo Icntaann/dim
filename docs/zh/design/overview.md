@@ -368,7 +368,7 @@ rutis 节点通过连接行相连：连接把一个通道交给 rutis session，
 
 | 事件 | 写入方 | 必要性 |
 | --- | --- | --- |
-| `input/withdraw`（[A.4](contracts/session-access.md#a4-撤回)） | 客户端（`session.input.withdraw`，由 InputQueue 提供）、进程调用方（`sessions.withdraw`） | 一个通过序号与采纳排序的指令；其所有者定义可选的原因与已检查的 Steer 候选输入 |
+| `input/withdraw`（[A.4](contracts/session-access.md#a4-撤回)） | 客户端（`session.input.withdraw`，由 InputQueue 提供）、进程调用方（`sessions.call` 调 `inputQueue.withdraw`） | 一个通过序号与采纳排序的指令；其所有者定义可选的原因与已检查的 Steer 候选输入 |
 | `input/deleted {input_id}` | InputQueue | 结果事实：被持有的输入永不被应用；队列状态必须可重建 |
 
 Questions 不新增事件：待答问题是没有 `step/tool-result` 的 `ask_user` 的 `step/tool-call`，回答就是工具结果（[Questions §2](plugins/Questions.md#2-数据与状态)）。

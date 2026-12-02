@@ -344,9 +344,9 @@ pub(crate) struct Shared {
     /// ever store a snapshot no later write has superseded.
     ///
     /// A holder may await only these external calls, and none of them takes
-    /// this lock: `sessions.pending` reads the branch's InputQueue,
-    /// `sessions.lookup` reads the Timeline by submission id, and
-    /// `sessions.input` in queue mode returns once the input is published.
+    /// this lock: `inputQueue.pending` reads the branch's InputQueue,
+    /// `timelineContext.lookup` reads the Timeline by submission id, and
+    /// `timelineContext.input` in queue mode returns once the input is published.
     /// Reads and writes of the loop file through `pluginFiles` never take it
     /// either. A holder must never await a round's turn, or anything else
     /// that can take this lock; a new external call under it joins this list

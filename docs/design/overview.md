@@ -369,7 +369,7 @@ rutis nodes connect through connection rows: a connection hands a channel to a r
 
 | Event | Writer | Why it is needed |
 | --- | --- | --- |
-| `input/withdraw` ([A.4](contracts/session-access.md#a4-withdrawal)) | Clients (`session.input.withdraw`, provided by InputQueue), process callers (`sessions.withdraw`) | A command ordered against adoption by sequence; its owner defines the optional reason and checked Steer candidate |
+| `input/withdraw` ([A.4](contracts/session-access.md#a4-withdrawal)) | Clients (`session.input.withdraw`, provided by InputQueue), process callers (`sessions.call` to `inputQueue.withdraw`) | A command ordered against adoption by sequence; its owner defines the optional reason and checked Steer candidate |
 | `input/deleted {input_id}` | InputQueue | Result fact: the held input is never applied; queue state must be rebuildable |
 
 Questions adds no events: a pending question is the `ask_user` `step/tool-call` without its `step/tool-result`, and the answer is the tool result ([Questions §2](plugins/Questions.md#2-data-and-state)).
