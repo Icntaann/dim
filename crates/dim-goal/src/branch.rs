@@ -988,12 +988,13 @@ impl Owner {
         self.await_ready().await?;
         self.await_fold().await?;
         let through = self.timeline.committed();
-        let mut dispatched = self.dispatcher.watch();
         let mut write_status = self.write_status.subscribe();
         loop {
             if let Some(error) = self
                 .dispatcher
-                .failure()
+                .dispatch()
+                .failure
+                .map(AgentError::from)
                 .or_else(|| self.timeline.failure())
             {
                 return Err(error);
@@ -1007,7 +1008,7 @@ impl Owner {
                 ));
             }
             tokio::select! {
-                result=dispatched.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,
+                result=self.dispatcher.reached(through)=>result.map_err(AgentError::from)?,
                 result=write_status.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,
                 _=self.stop.cancelled()=>return Err(AgentError::Closed("Goal".into())),
             }
@@ -1775,17 +1776,12 @@ impl Owner {
             return Ok((self.dispatcher.sequence() >= through).then_some(through));
         }
         let through = self.timeline.committed();
-        let mut dispatched = self.dispatcher.watch();
         let stepped = async {
-            while self.dispatcher.sequence() < through {
-                if let Some(error) = self.dispatcher.failure() {
-                    return Err(error);
-                }
-                if dispatched.changed().await.is_err() {
-                    return Ok(None);
-                }
+            match self.dispatcher.reached(through).await {
+                Ok(()) => Ok((self.timeline.committed() == through).then_some(through)),
+                Err(dim_agent_runtime::SessionFault::Closed(_)) => Ok(None),
+                Err(fault) => Err(fault.into()),
             }
-            Ok((self.timeline.committed() == through).then_some(through))
         };
         let result = tokio::time::timeout(CLOSING_GRACE, stepped)
             .await

@@ -818,8 +818,17 @@ pub trait SessionLines {
     fn watch(&self, line: &str) -> Result<watch::Receiver<()>> {
         Ok(self.line_of(line)?.watch())
     }
+    fn dispatch(&self, line: &str) -> Result<crate::core::DispatchSnapshot> {
+        Ok(self.line_of(line)?.dispatch())
+    }
     fn dispatch_watch(&self, line: &str) -> Result<watch::Receiver<crate::core::DispatchState>> {
         Ok(self.line_of(line)?.dispatch_watch())
+    }
+    async fn reached(&self, line: &str, sequence: u64) -> Result<()> {
+        self.line_of(line)?
+            .reached(sequence)
+            .await
+            .map_err(AgentError::from)
     }
     fn publication(&self, line: &str) -> Result<Publication> {
         Ok(self.line_of(line)?.publication())

@@ -192,16 +192,6 @@
     },
     {
       "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::failure"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::watch"
-    },
-    {
-      "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/timeline.rs",
       "item": "Timeline::append_batch_registered"
     },

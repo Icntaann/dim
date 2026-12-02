@@ -1448,7 +1448,6 @@ impl DynPlugin for SlowOpening {
                                         .len()
                                             >= 1001
                                     );
-                                    let mut dispatched = dispatcher.watch();
                                     for step in 0..7 {
                                         let event = timeline.append(
                                             EventKind::Extension(
@@ -1461,18 +1460,10 @@ impl DynPlugin for SlowOpening {
                                             )
                                             .into(),
                                         )?;
-                                        loop {
-                                            let state = dispatched.borrow_and_update().clone();
-                                            if let Some(error) = state.failure {
-                                                return Err(error);
-                                            }
-                                            if state.sequence >= event.sequence {
-                                                break;
-                                            }
-                                            dispatched.changed().await.map_err(|_| {
-                                                AgentError::Closed("opening dispatch".into())
-                                            })?;
-                                        }
+                                        dispatcher
+                                            .reached(event.sequence)
+                                            .await
+                                            .map_err(AgentError::from)?;
                                     }
                                     Ok(())
                                 }

@@ -590,8 +590,12 @@ impl Line {
         self.0.watch()
     }
     /// Dispatch progress: its dispatched sequence and failure.
-    pub fn dispatch_watch(&self) -> tokio::sync::watch::Receiver<crate::core::DispatchState> {
-        self.0.dispatch_watch()
+    pub fn dispatch(&self) -> crate::core::DispatchSnapshot {
+        self.0.dispatch()
+    }
+    /// Waits until this line's dispatch reached `sequence`.
+    pub async fn reached(&self, sequence: u64) -> std::result::Result<(), crate::SessionFault> {
+        self.0.reached(sequence).await
     }
     /// Publication progress of the line's Timeline.
     pub fn publication(&self) -> Publication {
