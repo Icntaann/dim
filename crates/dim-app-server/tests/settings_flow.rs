@@ -1,5 +1,5 @@
 use dim_agent_capabilities::{
-    file_storage::{FileLease, FilePath, FileStorage, FileStorageError, FileStoragePlugin},
+    file_storage::{FileStorage, FileStoragePlugin},
     methods::{Owner as MethodOwner, RpcError},
 };
 use dim_agent_runtime::Names;
@@ -20,7 +20,11 @@ use rutis_bridge::session::{HostDispatch, Value as RpcValue, host_key};
 use rutis_loader::resolve::Build;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use std::{fs, sync::Arc, time::Duration};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Settings keyed from the App Server's catalog, mounted on a test root.
@@ -136,25 +140,41 @@ async fn saw<E: Clone>(
     .unwrap()
     .unwrap();
 }
-/// Takes the lease once its holder releases it; retry policy belongs to the consumer.
-async fn lock_when_free(
+/// Holds one file's key until the returned task is aborted: a write takes the
+/// key before it pulls its source and never yields a chunk.
+fn hold_file(
     files: &Arc<FileStorage>,
-    path: &FilePath,
-    cancel: &CancellationToken,
-) -> FileLease {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match files.lock(path, cancel).await {
-                Err(FileStorageError::Locked) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await
-                }
-                lease => return lease.unwrap(),
-            }
-        }
-    })
-    .await
-    .unwrap()
+    path: String,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let files = files.clone();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let task = tokio::spawn(async move {
+        let _ = files
+            .write(
+                dim_agent_capabilities::file_storage::WriteRequest {
+                    path,
+                    permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(None)
+                    })
+                },
+            )
+            .await;
+    });
+    (task, entered_rx)
 }
+
 fn change(scope: SettingsScope, revision: &str) -> impl Fn(&SettingsChanged) -> bool + '_ {
     move |c| c.source == "example" && c.scope == scope && c.revision == revision
 }
@@ -673,8 +693,9 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         .read::<Document>(SettingsScope::User, &cancel)
         .await
         .unwrap();
-    let path = files.path(0, "example.json").unwrap();
-    let lock = files.lock(&path, &cancel).await.unwrap();
+    let path = home.join("example.json").to_string_lossy().into_owned();
+    let (lock, entered) = hold_file(&files, path.clone());
+    entered.await.unwrap();
     let stopped = CancellationToken::new();
     let update = settings.update(
         SettingsScope::User,
@@ -698,7 +719,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         tokio::select! { result = &mut update => panic!("unexpected {result:?}"), _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
     }
     let before = changes.borrow().len();
-    drop(lock);
+    lock.abort();
     tokio::time::timeout(
         Duration::from_secs(5),
         changes.wait_for(|log| log.len() > before),
@@ -727,7 +748,8 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
             0o600
         );
     }
-    let lock = lock_when_free(&files, &path, &cancel).await;
+    let (lock, entered) = hold_file(&files, path.clone());
+    entered.await.unwrap();
     {
         let update = settings.update(
             SettingsScope::User,
@@ -739,7 +761,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         tokio::select! { result = &mut update => panic!("unexpected {result:?}"), _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
     }
     views[1].dispose().await.unwrap();
-    drop(lock);
+    lock.abort();
     assert!(!changes.has_changed().unwrap());
     assert!(matches!(
         settings
