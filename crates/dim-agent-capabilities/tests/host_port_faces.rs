@@ -441,15 +441,15 @@ impl dim_agent_capabilities::summary_strategy::SummaryPromptSettings for PromptR
 fn prompt_ports(owner: Arc<PromptRead>) -> [(Arc<dyn HostDispatch>, &'static str); 3] {
     [
         (
-            Arc::new(dim_agent_capabilities::prompt_sources::BasePromptSettingsHost(owner.clone())),
+            owner.clone() as Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings>,
             "base",
         ),
         (
-            Arc::new(dim_agent_capabilities::skills::SkillsInstructionsSettingsHost(owner.clone())),
+            owner.clone() as Arc<dyn dim_agent_capabilities::skills::SkillsInstructionsSettings>,
             "instructions",
         ),
         (
-            Arc::new(dim_agent_capabilities::summary_strategy::SummaryPromptSettingsHost(owner)),
+            owner as Arc<dyn dim_agent_capabilities::summary_strategy::SummaryPromptSettings>,
             "systemPrompt",
         ),
     ]

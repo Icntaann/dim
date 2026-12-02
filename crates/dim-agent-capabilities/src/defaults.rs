@@ -81,7 +81,7 @@ fn install_profile(
 
 /// Installs the same capabilities without binding `PromptHost` or
 /// `InitialPromptConfiguration`: a Session capability such as PromptSources
-/// provides both. The host binds `CommandRules`.
+/// provides both. The host binds the `ReadCommandRules` port.
 pub fn install_with_prompt_capability(
     builder: &mut AgentBuilder,
     model: fn(&Names<'_>) -> Result<ModelProviderPlugin, Error>,
@@ -226,7 +226,7 @@ fn install_with_prompt_capability_and_branch(
 
 /// Product profile of the minimal execution assembly: only `execute` as the
 /// local tool, with Skills and prompt sources. No workspace tools, no wait,
-/// no branch tool. The host binds `CommandRules`. See
+/// no branch tool. The host binds the `ReadCommandRules` port. See
 /// `docs/design/appserver/minimal-execution.md`.
 pub fn install_minimal_execution(
     builder: &mut AgentBuilder,
@@ -255,7 +255,7 @@ pub fn install_minimal_execution(
 /// Product profile of the local execution and context capabilities. The
 /// composition root also registers the process plugins `HostPlatformPlugin`
 /// and `SkillsCatalogPlugin`, plus the product
-/// `SkillSettingsHost`, and binds the Session `CommandRules`. A new
+/// `SkillSettingsHost`, and binds the Session `ReadCommandRules` port. A new
 /// Session adopts `SessionConfig.model` with its prompt sources. `branch_text`
 /// is the branch tool's factory configuration: the product passes its
 /// defaults, and an evaluation passes a candidate description.
