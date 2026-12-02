@@ -1004,7 +1004,12 @@ async fn open_source(path: &str, max_bytes: u64) -> Result<Source, FileError> {
     })?;
     match file {
         Ok(file) => Ok(Arc::new(tokio::sync::Mutex::new(Some(file)))),
-        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::NotFound
+            ) =>
+        {
             Err(FileError::invalid(error.to_string()))
         }
         Err(error) => Err(error.into()),
