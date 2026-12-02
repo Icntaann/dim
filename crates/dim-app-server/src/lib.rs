@@ -1725,7 +1725,6 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
-        ("fileStorage", "object"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
         ("loader", "owner-api"),

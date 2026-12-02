@@ -324,7 +324,7 @@ impl ChatGpt {
             .files
             .root_path(RootRef { root: self.root })
             .await
-            .map_err(|error| storage(FileError::from(error)))?
+            .map_err(storage)?
             .path)
     }
 
@@ -335,7 +335,7 @@ impl ChatGpt {
             _ = cancel.cancelled() => return Err(ManagedError::Cancelled),
             claimed = self.files.claim(&self.ctx, ClaimRequest { path: path.clone() }) => claimed,
         }
-        .map_err(|error| storage(FileError::from(error)))?;
+        .map_err(storage)?;
         Ok(Held {
             claim: claimed.claim_id,
             files: self.files.clone(),
@@ -970,7 +970,7 @@ fn decode_store(
     let bytes = match value {
         Ok(reply) => match reply.data {
             None => return Ok(None),
-            Some(data) => data.decode().map_err(|error| storage(error))?,
+            Some(data) => data.decode().map_err(storage)?,
         },
         Err(error) => return Err(storage(error)),
     };

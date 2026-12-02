@@ -357,11 +357,7 @@ impl FileStorage {
     /// that path is registered again or after a release, not by every operation.
     /// Observations of one root are serialized, so a registration publishes what
     /// its open reached without overtaking or being overtaken by another.
-    pub(crate) async fn register_root(
-        &self,
-        root: PathBuf,
-        cancel: &CancellationToken,
-    ) -> Result<usize> {
+    async fn register_root(&self, root: PathBuf, cancel: &CancellationToken) -> Result<usize> {
         let owner = self.owner()?;
         let operation = {
             let mut state = self.state.lock().unwrap();
@@ -427,7 +423,7 @@ impl FileStorage {
     /// A released root serves the same directory, so leases locked before it
     /// stay valid; an open that began before it installs no descriptor. A root
     /// an observation could not open stays unavailable: a release reads no path.
-    pub fn release_root(&self, root: usize) {
+    fn release_root(&self, root: usize) {
         let mut state = self.state.lock().unwrap();
         if let Some(slot) = state.roots.get_mut(root) {
             slot.releases += 1;
@@ -476,7 +472,7 @@ impl FileStorage {
         opened.map(|handle| (handle, generation))
     }
 
-    pub(crate) fn root_path_of(&self, root: usize) -> Result<PathBuf> {
+    fn root_path_of(&self, root: usize) -> Result<PathBuf> {
         if self.stopping.is_cancelled() {
             return Err(FileStorageError::Closed);
         }
@@ -488,7 +484,7 @@ impl FileStorage {
             .ok_or(FileStorageError::InvalidPath("unknown authorized root"))
     }
 
-    pub(crate) fn path(&self, root: usize, relative: impl AsRef<Path>) -> Result<FilePath> {
+    fn path(&self, root: usize, relative: impl AsRef<Path>) -> Result<FilePath> {
         {
             let state = self.state.lock().unwrap();
             if self.stopping.is_cancelled() {
@@ -526,7 +522,7 @@ impl FileStorage {
 
     /// Resolves a trusted caller's absolute path inside an already authorized root.
     /// Does not follow links or add roots; opening retains the root-handle boundary.
-    pub(crate) fn resolve(&self, absolute: &Path) -> Result<FilePath> {
+    fn resolve(&self, absolute: &Path) -> Result<FilePath> {
         let found = self
             .roots
             .lock()
@@ -586,7 +582,7 @@ impl FileStorage {
 
     /// The directory handle and entry name a path names, with the operation
     /// guard that settles when its caller drops the result.
-    pub(crate) async fn locate(
+    async fn locate(
         &self,
         path: &FilePath,
         cancel: &CancellationToken,
@@ -632,7 +628,7 @@ impl FileStorage {
     /// path names the result without following a link. Aliases of the reserved
     /// directory or the account marker fail `InvalidPath` too. Cancellation is
     /// checked before each level.
-    pub(crate) async fn create_directories(
+    async fn create_directories(
         &self,
         path: &FilePath,
         cancel: &CancellationToken,
@@ -660,7 +656,7 @@ impl FileStorage {
     /// Lists a directory below an authorized root, sorted by name. This
     /// module's own lock, temporary and account-marker entries are omitted,
     /// including filesystem aliases of them. Links are listed, never followed.
-    pub(crate) async fn list_path(
+    async fn list_path(
         &self,
         path: &FilePath,
         cancel: &CancellationToken,
@@ -682,11 +678,7 @@ impl FileStorage {
     /// error or cancellation can leave part of a tree removed. Once the entry
     /// is absent its parent is synced, also when it already was, so a retry
     /// after `Unsynced` confirms durability.
-    pub(crate) async fn remove_path(
-        &self,
-        path: &FilePath,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
+    async fn remove_path(&self, path: &FilePath, cancel: &CancellationToken) -> Result<()> {
         let relative = path.relative.clone();
         self.run(path, cancel, move |root, _, owner, cancel| {
             let (parent, name) = match native::parent(root, &relative) {
@@ -973,7 +965,7 @@ fn physical_lock_waiting(
 ) -> Result<(OsString, PhysicalLock)> {
     loop {
         owner.check(cancel)?;
-        match physical_lock_waiting(parent, name, owner, cancel) {
+        match physical_lock(parent, name, owner) {
             Err(FileStorageError::Locked) => std::thread::sleep(Duration::from_millis(50)),
             result => return result,
         }
@@ -1439,6 +1431,13 @@ fn absent_is_removed(result: std::result::Result<(), impl Into<FileStorageError>
         Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
+}
+
+/// Drops the descriptor the generation holds for `root`; the index, its path
+/// and every path naming it stay valid. The host calls this when the last
+/// Session using an authorized project settles.
+pub fn release_root(files: &FileStorage, root: usize) {
+    files.release_root(root);
 }
 
 /// Clones share authorized root identities; each apply opens fresh I/O resources.

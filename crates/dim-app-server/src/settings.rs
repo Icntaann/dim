@@ -359,7 +359,7 @@ impl SettingsService {
     pub fn release_project(&self, cwd: &Path) {
         let root = self.projects.lock().unwrap().get(cwd).copied();
         if let Some(root) = root {
-            self.files.release_root(root);
+            dim_agent_capabilities::file_storage::release_root(&self.files, root);
         }
     }
     /// Announces a committed write on the source's channel. Callers hold the

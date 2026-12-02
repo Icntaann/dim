@@ -284,13 +284,7 @@ impl WorkflowFiles {
                 },
                 move || {
                     let bytes = bytes.clone();
-                    Box::pin(async move {
-                        Ok(bytes
-                            .lock()
-                            .unwrap()
-                            .take()
-                            .map(|bytes| FileBytes::new(bytes)))
-                    })
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(FileBytes::new)) })
                 },
             )
             .await?;

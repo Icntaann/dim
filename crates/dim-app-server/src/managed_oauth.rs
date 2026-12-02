@@ -427,7 +427,7 @@ impl Service {
             .files
             .root_path(RootRef { root: self.root })
             .await
-            .map_err(|error| OAuthError::Storage(FileError::from(error)))?
+            .map_err(OAuthError::Storage)?
             .path)
     }
 
