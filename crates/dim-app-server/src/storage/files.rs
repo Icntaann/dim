@@ -789,7 +789,8 @@ impl Files {
             match content {
                 ImportContent::Bytes(content) => {
                     let bytes = content.len() as u64;
-                    let content = std::sync::Arc::new(std::sync::Mutex::new(Some(content)));
+                    let content = std::sync::Arc::new(std::sync::Mutex::new(content));
+                    let offset = std::sync::Arc::new(std::sync::Mutex::new(0usize));
                     storage
                         .write(
                             WriteRequest {
@@ -798,8 +799,17 @@ impl Files {
                             },
                             move || {
                                 let content = content.clone();
+                                let offset = offset.clone();
                                 Box::pin(async move {
-                                    Ok(content.lock().unwrap().take().map(Bytes::new))
+                                    let content = content.lock().unwrap();
+                                    let mut offset = offset.lock().unwrap();
+                                    if *offset >= content.len() {
+                                        return Ok(None);
+                                    }
+                                    let end = (*offset + 64 * 1024).min(content.len());
+                                    let chunk = Bytes::new(&content[*offset..end]);
+                                    *offset = end;
+                                    Ok(Some(chunk))
                                 })
                             },
                         )

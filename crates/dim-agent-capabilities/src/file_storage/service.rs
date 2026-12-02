@@ -904,6 +904,7 @@ impl FileStorage {
             }
         })
         .await??;
+        let existed = current.is_some();
         let current = current.map(Bytes::new);
         let next = change(current).await?;
         let Some(next) = next else { return Ok(None) };
@@ -915,11 +916,20 @@ impl FileStorage {
         let parent = parent.try_clone()?;
         let name = name.clone();
         let cancel = cancel.clone();
+        #[cfg(unix)]
+        let mode = if existed {
+            ReplacementMode::Native(None)
+        } else {
+            use std::os::unix::fs::PermissionsExt;
+            ReplacementMode::Native(Some(std::fs::Permissions::from_mode(0o600)))
+        };
+        #[cfg(not(unix))]
+        let mode = ReplacementMode::Native(None);
         tokio::task::spawn_blocking(move || {
             super::replace_file(
                 &parent,
                 &name,
-                ReplacementMode::Native(None),
+                mode,
                 &owner,
                 &cancel,
                 |temp, owner, cancel| {
