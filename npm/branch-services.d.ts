@@ -2509,13 +2509,10 @@ export type TimelineAppend = {
 }
 
 /**
- * A store failure as data: the code a caller matches and the message the
+ * A store failure as data: the variant a caller matches and the message the
  * owner wrote.
  */
-export type StoreFault = {
-  code: string
-  message: string
-}
+export type StoreFault = { invalid: string } | { closed: string } | { cancelled: string } | { storage: string }
 
 export type TimelineSessionRequest = {
   sessionId: string
@@ -3139,7 +3136,7 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
 
 /** What a method returning `Err(StoreFault)` throws. */
-export type StoreFaultThrown = RustError<"StoreFault", string, StoreFault>
+export type StoreFaultThrown = RustError<"StoreFault", "invalid" | "closed" | "cancelled" | "storage", StoreFault>
 
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
