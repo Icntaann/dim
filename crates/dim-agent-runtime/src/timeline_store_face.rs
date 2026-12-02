@@ -321,6 +321,15 @@ pub struct StoreFault {
     pub message: String,
 }
 
+impl From<CommitFailure> for StoreFault {
+    fn from(failure: CommitFailure) -> Self {
+        Self {
+            code: failure.code,
+            message: failure.message,
+        }
+    }
+}
+
 impl From<AgentError> for StoreFault {
     fn from(error: AgentError) -> Self {
         let code = match &error {
