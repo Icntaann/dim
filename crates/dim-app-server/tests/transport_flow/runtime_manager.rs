@@ -339,6 +339,94 @@ fn load_runtimes(home: &Path, defaults: &Path, environment: Option<Environment>)
     )
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_detect_each_system_interpreter_without_acquiring_it() {
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    for available in [0, 1, 2, 4, 7] {
+        let home = tempfile::tempdir().unwrap();
+        let search = home.path().join("bin");
+        std::fs::create_dir(&search).unwrap();
+        for (index, program) in ["node", "python3", "uv"].into_iter().enumerate() {
+            if available & (1 << index) != 0 {
+                write_script(&search, program, "exit 1");
+            } else if available != 0 {
+                std::fs::write(search.join(program), "not executable").unwrap();
+            }
+        }
+        let runtimes = load_runtimes(
+            home.path(),
+            &defaults,
+            Some(environment(search.into_os_string())),
+        );
+        let server = serve(home.path(), runtimes).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let listed = client.rpc("runtime.list", json!({})).await;
+        assert_ok(&listed);
+        assert_eq!(listed["result"].as_array().unwrap().len(), 3, "{listed}");
+        for (index, entry) in listed["result"].as_array().unwrap().iter().enumerate() {
+            let source = if available & (1 << index) != 0 {
+                "system"
+            } else {
+                "download"
+            };
+            assert_eq!(entry["source"], source, "{listed}");
+            assert_eq!(entry["auto"], false, "{listed}");
+            assert_eq!(entry["status"], "off", "{listed}");
+            assert!(entry["path"].is_null(), "{listed}");
+        }
+        assert!(!home.path().join("runtimes/config.json").exists());
+        assert!(!home.path().join("runtimes/runtimes.json").exists());
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_preserve_explicit_user_and_preset_choices() {
+    for available in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let search = home.path().join("bin");
+        std::fs::create_dir(&search).unwrap();
+        if available {
+            for program in ["node", "python3", "uv"] {
+                write_script(&search, program, "exit 1");
+            }
+        }
+        let defaults = write_defaults(
+            home.path(),
+            r#"{"node": {"source": "system", "auto": true},
+                "python": {"source": "download", "auto": false},
+                "uv": {"source": "system", "auto": false}}"#,
+        );
+        let config = r#"{"node":{"source":"download","auto":false},"python":{"source":"system"}}"#;
+        std::fs::create_dir(home.path().join("runtimes")).unwrap();
+        std::fs::write(home.path().join("runtimes/config.json"), config).unwrap();
+        let runtimes = load_runtimes(
+            home.path(),
+            &defaults,
+            Some(environment(search.into_os_string())),
+        );
+        let server = serve(home.path(), runtimes).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let listed = client.rpc("runtime.list", json!({})).await;
+        assert_ok(&listed);
+        for (index, source) in ["download", "system", "system"].into_iter().enumerate() {
+            let entry = &listed["result"][index];
+            assert_eq!(entry["source"], source, "{listed}");
+            assert_eq!(entry["auto"], false, "{listed}");
+            assert_eq!(entry["status"], "off", "{listed}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(home.path().join("runtimes/config.json")).unwrap(),
+            config
+        );
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+}
+
 /// `runtime.list` shows the uv tool, off until it is installed, after the two
 /// runtimes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

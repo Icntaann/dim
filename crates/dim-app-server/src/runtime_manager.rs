@@ -202,23 +202,26 @@ impl Runtimes {
                 return Err(format!("unknown runtime {name}"));
             }
         }
-        let choice = |kind: Kind| {
+        let search = environment
+            .as_ref()
+            .map(|environment| environment.path.as_os_str());
+        let [node, python, uv] = Kind::ALL.map(|kind| {
             let preset = preset.get(kind.name()).copied().unwrap_or_default();
             let user = user.get(kind.name()).copied().unwrap_or_default();
-            (
-                user.source.or(preset.source).unwrap_or(Source::Download),
-                user.auto.or(preset.auto).unwrap_or(false),
-            )
-        };
-        Self::new(
-            home,
-            root,
-            preset.clone(),
-            environment,
-            choice(Kind::Node),
-            choice(Kind::Python),
-            choice(Kind::Uv),
-        )
+            let source = user.source.or(preset.source).unwrap_or_else(|| {
+                let program = match kind {
+                    Kind::Python if !cfg!(windows) => "python3",
+                    _ => kind.name(),
+                };
+                if which(program, search).is_some() {
+                    Source::System
+                } else {
+                    Source::Download
+                }
+            });
+            (source, user.auto.or(preset.auto).unwrap_or(false))
+        });
+        Self::new(home, root, preset.clone(), environment, node, python, uv)
     }
 
     /// The configuration this value was loaded with, read again (§2.2): the
@@ -451,7 +454,18 @@ fn which(program: &str, search: Option<&OsStr>) -> Option<PathBuf> {
         } else {
             std::path::absolute(&candidate).ok()?
         };
-        candidate.is_file().then_some(candidate)
+        let metadata = candidate.metadata().ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        Some(candidate)
     })
 }
 
