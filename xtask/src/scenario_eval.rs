@@ -550,7 +550,6 @@ const RUN_TOOLS: &[&str] = &[
     "settings",
     "skill",
     "wait",
-    "wakeup",
     "web_fetch",
     "web_search",
     "workflow",

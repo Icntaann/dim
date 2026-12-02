@@ -1,7 +1,7 @@
 //! The loop file `scheduler/loops.json`: one inner v1 JSON document inside the
 //! host's `{version, text}` envelope, kept by the same
 //! [`FileScope`](dim_app_server::plugin_files::FileScope) withLock and replace transactions as the run
-//! history and the wakeups (design §12). A loop is a session-scoped record
+//! history (design §12). A loop is a session-scoped record
 //! whose rounds are ordinary `input/message` inputs of one branch.
 //!
 //! A fixed cadence skips a due window while its previous round is still pending
@@ -361,9 +361,7 @@ const LOOP_NOT_FOUND: &str = "loop_not_found";
 /// `loop_limit` is the per-Session bound (§12.5).
 const LOOP_LIMIT: &str = "loop_limit";
 
-/// The process-side service the Session part forwards to: the same shape as
-/// [`Wakeups`](crate::wakeups::Wakeups), keyed by the Session part with
-/// `names.key()`.
+/// Process owner of the loop records used by the Session tool and methods.
 pub struct Loops {
     pub(crate) shared: Arc<Shared>,
 }
@@ -771,10 +769,10 @@ fn merge(left: Lookup, right: Lookup) -> Lookup {
 }
 
 impl Loops {
-    /// One pass of the timer over the loops, in the same one-second pass that
-    /// serves the jobs and the wakeups (design §12.3): a running loop whose
-    /// `next_at` is due delivers its round, a loop past `expires_at` settles
-    /// `expired`, and a settled record past the retention window is removed.
+    /// Evaluates loops on the same one-second timer as scheduled jobs (§12.3).
+    /// A running loop whose `next_at` is due delivers its round, a loop past
+    /// `expires_at` settles `expired`, and a settled record past the retention
+    /// window is removed.
     ///
     /// The pass reads the file once, takes one clock reading and writes at most
     /// once over the records it changed. It holds `shared.loops` across the
