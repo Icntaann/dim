@@ -7,10 +7,10 @@
 //! triggers delivery: the owner's timer retries on the contract's backoff and
 //! the startup scan picks up whatever a previous process left pending.
 
-use crate::engine;
 use crate::run_archive::{ReportRecord, ReportState, RunRecord, RunState, now};
 use crate::script_engine::{RunObserver, RunOutcome};
 use crate::script_owner::Shared;
+use crate::script_stage::deliver as deliver_input;
 use dim_agent_types::markup::escaped;
 use dim_agent_types::{InputBlock, InputMessageData, InputMode};
 use std::collections::BTreeMap;
@@ -165,12 +165,11 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
         user: None,
         handover: None,
     };
-    match engine::deliver(
+    match deliver_input(
         shared.sessions.as_ref(),
         &address.session_id,
         &address.branch_id,
         input,
-        None,
     )
     .await
     {

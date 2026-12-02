@@ -10,25 +10,241 @@
 //! The Session is non-interactive, so the `workflow` tool is refused inside a
 //! stage and a stage cannot start another workflow.
 
-use crate::engine::{self, publication_unknown, reloading, uncertain_delivery};
 use crate::run_archive::{MAX_STAGE_OUTPUT_BYTES, RunArchive, RunRecord, StartedBy};
 use crate::script_engine::{
     StageError, StageFuture, StageLaunch, StageReference, StageRequest, StageRunner, StageSession,
 };
+use crate::script_owner::WorkflowError;
 use dim_agent_types::markup::escaped;
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode, ModelId,
     PermissionPolicy, UserInput,
 };
-use rutis_bridge::session::HostDispatch;
+use rutis_bridge::session::{HostDispatch, settle};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
 const POLL: Duration = Duration::from_secs(1);
 const HISTORY_LIMIT: u64 = 256;
+
+/// A refused call of the process `sessions` service.
+pub(crate) struct ReplyError {
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) retryable: bool,
+    pub(crate) owner_code: Option<String>,
+}
+
+impl ReplyError {
+    /// The failure's recorded code, which names its owner's own error when it
+    /// has one.
+    pub(crate) fn recorded(&self) -> String {
+        self.owner_code.clone().unwrap_or_else(|| self.code.clone())
+    }
+
+    /// The failure as a caller reports it: the face's message when it has one,
+    /// its code otherwise.
+    pub(crate) fn detail(&self) -> String {
+        if self.message.is_empty() {
+            self.recorded()
+        } else {
+            format!("{}: {}", self.recorded(), self.message)
+        }
+    }
+}
+
+/// One call of a dispatched service; `Ok(Ok(None))` is a null reply.
+pub(crate) async fn sessions(
+    service: &dyn HostDispatch,
+    method: &str,
+    args: Value,
+) -> Result<Result<Option<Value>, ReplyError>, String> {
+    let call = service
+        .invoke(method, json!([args]).into())
+        .map_err(|error| error.to_string())?;
+    let envelope = settle(call)
+        .await
+        .map_err(|error| error.to_string())?
+        .json()
+        .map_err(|error| error.to_string())?;
+    if envelope["ok"] == json!(true) {
+        return Ok(Ok(envelope.get("value").cloned()));
+    }
+    let error = &envelope["error"];
+    Ok(Err(ReplyError {
+        code: error["code"].as_str().unwrap_or("unknown").to_owned(),
+        message: error["message"].as_str().unwrap_or_default().to_owned(),
+        retryable: error["retryable"] == json!(true),
+        owner_code: error["owner_code"].as_str().map(str::to_owned),
+    }))
+}
+
+/// One method of a Session line's `timelineContext` service.
+async fn line(
+    service: &dyn HostDispatch,
+    session_id: &str,
+    line_id: &str,
+    method: &str,
+    args: Vec<Value>,
+) -> Result<Result<Option<Value>, ReplyError>, String> {
+    sessions(
+        service,
+        "call",
+        json!({
+            "sessionId": session_id,
+            "lineId": line_id,
+            "service": "timelineContext",
+            "method": method,
+            "args": args,
+        }),
+    )
+    .await
+}
+
+pub(crate) fn uncertain_delivery(code: &str) -> bool {
+    matches!(
+        code,
+        "publication_unknown" | "reloading" | "session_reloading" | "service_unavailable"
+    )
+}
+
+/// Writes one input and waits for the line to publish it.
+pub(crate) async fn deliver(
+    service: &dyn HostDispatch,
+    session_id: &str,
+    branch_id: &str,
+    input: InputMessageData,
+) -> Result<(), WorkflowError> {
+    let written = line(
+        service,
+        session_id,
+        branch_id,
+        "input",
+        vec![serde_json::to_value(input).unwrap_or(Value::Null)],
+    )
+    .await
+    .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    let event = match written {
+        Ok(Some(value)) => value["event"].clone(),
+        Ok(None) => {
+            return Err(WorkflowError::new("invalid_data", "input answered nothing"));
+        }
+        Err(error) => return Err(refusal(error)),
+    };
+    let Some(sequence) = event["sequence"].as_u64() else {
+        return Err(WorkflowError::new("invalid_data", "input has no sequence"));
+    };
+    loop {
+        let published = line(
+            service,
+            session_id,
+            branch_id,
+            "waitPublished",
+            vec![json!(sequence)],
+        )
+        .await
+        .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+        match published {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                let code = error.recorded();
+                if matches!(
+                    code.as_str(),
+                    "no_session" | "no_line" | "Closed" | "UnknownBranch" | "BranchEnded"
+                ) {
+                    return Err(refusal(error));
+                }
+                if error.retryable {
+                    sleep(POLL).await;
+                    continue;
+                }
+                return Err(WorkflowError::new(
+                    "publication_unknown",
+                    "publication is unknown",
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) async fn lookup(
+    service: &dyn HostDispatch,
+    session_id: &str,
+    branch_id: &str,
+    submission_id: &str,
+) -> Result<Option<String>, WorkflowError> {
+    let reply = line(
+        service,
+        session_id,
+        branch_id,
+        "lookup",
+        vec![json!(submission_id)],
+    )
+    .await
+    .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    match reply {
+        Ok(Some(value)) => Ok(value["id"].as_str().map(str::to_string)),
+        Ok(None) => Ok(None),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+pub(crate) async fn withdraw(
+    service: &dyn HostDispatch,
+    session_id: &str,
+    branch_id: &str,
+    input_id: &str,
+) -> Result<bool, WorkflowError> {
+    let reply = sessions(
+        service,
+        "call",
+        json!({
+            "sessionId": session_id,
+            "lineId": branch_id,
+            "service": "inputQueue",
+            "method": "withdraw",
+            "args": [{"input_id": input_id, "reason": "workflow stopping"}],
+        }),
+    )
+    .await
+    .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    match reply {
+        Ok(Some(value)) => Ok(value["status"].as_str() == Some("deleted")),
+        Ok(None) => Ok(false),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+pub(crate) async fn stop_line(
+    service: &dyn HostDispatch,
+    session_id: &str,
+    branch_id: &str,
+    reason: &str,
+) -> Result<(), WorkflowError> {
+    let reply = line(service, session_id, branch_id, "stop", vec![json!(reason)])
+        .await
+        .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    match reply {
+        Ok(_) => Ok(()),
+        Err(error) => Err(refusal(error)),
+    }
+}
+
+fn refusal(error: ReplyError) -> WorkflowError {
+    WorkflowError::new(&error.recorded(), "the line refused the operation")
+}
+
+pub(crate) fn reloading(code: &str) -> bool {
+    matches!(code, "reloading" | "session_reloading" | "Reloading")
+}
+
+pub(crate) fn publication_unknown(code: &str) -> bool {
+    matches!(code, "publication_unknown" | "PublicationUnknown")
+}
 
 /// Runs stages as Sessions of the process `sessions` service.
 pub struct SessionStages {
@@ -58,7 +274,7 @@ impl SessionStages {
                 )));
             }
         };
-        match engine::sessions(self.sessions.as_ref(), "launch", args).await {
+        match sessions(self.sessions.as_ref(), "launch", args).await {
             Ok(Ok(Some(value))) => {
                 let Some(session_id) = value["sessionId"].as_str() else {
                     return StageLaunch::Failed(StageError::failed(
@@ -94,7 +310,7 @@ impl SessionStages {
     }
 
     async fn session_exists(&self, session_id: &str) -> Option<bool> {
-        match engine::sessions(
+        match sessions(
             self.sessions.as_ref(),
             "exists",
             json!({"sessionId": session_id}),
@@ -112,7 +328,7 @@ impl SessionStages {
         session_id: &str,
         request: &StageRequest,
     ) -> Result<(), StageError> {
-        match engine::lookup(
+        match lookup(
             self.sessions.as_ref(),
             session_id,
             DEFAULT_BRANCH_ID,
@@ -143,15 +359,7 @@ impl SessionStages {
             }),
             handover: None,
         };
-        match engine::deliver(
-            self.sessions.as_ref(),
-            session_id,
-            DEFAULT_BRANCH_ID,
-            input,
-            None,
-        )
-        .await
-        {
+        match deliver(self.sessions.as_ref(), session_id, DEFAULT_BRANCH_ID, input).await {
             Ok(_) => Ok(()),
             Err(error) => Err(StageError::failed(error.message)),
         }
@@ -221,7 +429,7 @@ impl SessionStages {
             if cancel.is_cancelled() {
                 return Err(StageError::Cancelled);
             }
-            match engine::lookup(
+            match lookup(
                 self.sessions.as_ref(),
                 &session.session_id,
                 DEFAULT_BRANCH_ID,
@@ -409,7 +617,7 @@ impl Turn {
         &mut self,
         service: &dyn HostDispatch,
         session_id: &str,
-    ) -> Result<(), engine::ReplyError> {
+    ) -> Result<(), ReplyError> {
         loop {
             let mut args = json!({
                 "sessionId": session_id,
@@ -420,7 +628,7 @@ impl Turn {
             if let Some(through) = self.through {
                 args["through"] = json!(through);
             }
-            let page = match engine::sessions(service, "history", args).await {
+            let page = match sessions(service, "history", args).await {
                 Ok(Ok(Some(page))) => page,
                 Ok(Ok(None)) => return Err(closed()),
                 Ok(Err(error)) => return Err(error),
@@ -492,15 +700,14 @@ impl Turn {
     /// turn is stopped.
     async fn cancel(&self, service: &dyn HostDispatch, session_id: &str) {
         if !self.consumed {
-            let _ = engine::withdraw(service, session_id, DEFAULT_BRANCH_ID, &self.input_id).await;
+            let _ = withdraw(service, session_id, DEFAULT_BRANCH_ID, &self.input_id).await;
         }
-        let _ =
-            engine::stop_line(service, session_id, DEFAULT_BRANCH_ID, "workflow stopping").await;
+        let _ = stop_line(service, session_id, DEFAULT_BRANCH_ID, "workflow stopping").await;
     }
 }
 
-fn closed() -> engine::ReplyError {
-    engine::ReplyError {
+fn closed() -> ReplyError {
+    ReplyError {
         code: "session_closed".into(),
         message: "the stage Session is closed".into(),
         retryable: false,

@@ -2429,7 +2429,6 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
 }
 
 #[test]
-#[ignore = "the daemon serves a failed run read before the run becomes a task; the panel has no row to mark unavailable, tracked with #1588"]
 fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other_targets() {
     let home = Home::new();
     let daemon = home.daemon(move |wire| {

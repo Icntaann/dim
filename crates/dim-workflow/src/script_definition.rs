@@ -28,6 +28,8 @@ pub const MAX_BODY_BYTES: usize = 256 * 1024;
 pub const MAX_META_BYTES: usize = 64 * 1024;
 pub const MAX_SOURCE_BYTES: usize = MAX_BODY_BYTES + MAX_META_BYTES;
 pub const MAX_ARGS_BYTES: usize = 256 * 1024;
+/// One stage prompt, in bytes of UTF-8.
+pub const MAX_PROMPT_BYTES: usize = 32 * 1024;
 pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_DESCRIPTION_CHARS: usize = 256;
 pub const MAX_PHASES: usize = 32;
@@ -826,4 +828,28 @@ fn object_end(bytes: &[u8], start: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Whether `value` nests no deeper than `limit` levels.
+pub(crate) fn json_depth_within(value: &Value, limit: usize) -> bool {
+    let mut stack = vec![(value, 1usize)];
+    while let Some((value, depth)) = stack.pop() {
+        if depth > limit {
+            return false;
+        }
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(fields) => {
+                for item in fields.values() {
+                    stack.push((item, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }

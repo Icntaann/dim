@@ -147,6 +147,7 @@ Commands:
                                   or from stdin for -
   workflow start NAME [PATH]      Start a definition with parameters from PATH
   workflow history NAME           List a definition's recent runs
+  workflow control RUN_ID ACTION  Pause, resume or stop one run
 
   modality                        List every Modality category and
                                   operation with its availability, its

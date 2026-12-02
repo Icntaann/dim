@@ -17,12 +17,12 @@ The panel does not create or edit scripts, install packages or submit new script
 | Interface | Use |
 | --- | --- |
 | `hello.features` | Discover `workflow.status` and `workflow.control` |
-| `workflow.event` notification | Live `run.changed`, `activity.changed`, `progress.log`, `progress.phase`, `report.changed` |
+| `session.notice` (`source` `workflow`) | Live `run.changed`, `activity.changed`, `progress.log`, `progress.phase`, `report.changed` |
 | `workflow.status { run_id }` | Authoritative snapshot and activity page |
 | `workflow.status {}` | Recent run summaries from `runs/index.json` |
 | `workflow.control` | Pause, resume or stop one run |
 
-The run archive is authoritative. `workflow.event` notifications are not authoritative; a missed event is recovered
+The run archive is authoritative. `session.notice` notifications are not authoritative; a missed event is recovered
 by reading status.
 
 A status reply returns:
@@ -83,7 +83,7 @@ On panel open:
 1. Read the recent run summaries.
 2. Select runs associated with the displayed Session.
 3. Read `workflow.status { run_id }` for each associated unfinished run.
-4. The connection automatically receives `workflow.event` notifications for this Session.
+4. The connection automatically receives `session.notice` events with `source` `workflow` for this Session.
 
 On an event:
 
@@ -142,7 +142,7 @@ shows the error.
 
 ## 6. Events and reconnect
 
-`workflow.event` carries:
+`session.notice` with `source` `workflow` carries `data`:
 
 ```text
 run_id

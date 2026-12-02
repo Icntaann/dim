@@ -18,8 +18,11 @@ Status: script-only design. This document replaces the steps, `dim.workflow/v1` 
 
 `dim-workflow` owns the script catalog, script snapshots, runs, activities and reports.
 
-The process owner provides the management methods, `pluginFiles`, `workflowFiles` and the
-stage Session service. The Session part provides the `workflow` tool.
+The process owner provides `workflowRuns`, the management methods, the run archive
+and the stage Session service, and offers the authoring Skill through the process
+Skills catalog. The Session part provides the `workflow` tool. Scripts, snapshots
+and run records are the owner's own files under the product home; no cross-language
+file binding is used.
 
 A stage is a non-interactive Session created by the run. A stage cannot start another workflow.
 

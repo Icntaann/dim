@@ -1460,14 +1460,14 @@ whole array while the panel is closed. One status read is outstanding at a time.
 +----------------------------------------------------------------+
 ```
 
-`x` sends `workflow.stop` for a `running` run and is disabled while that request
-is pending or the run is `stopping`; only the owner's returned run changes the
-row. Ctrl+X adds known running runs after the command and member stops, because
+`x` sends `workflow.control` with `action: "stop"` for a `running` run and is
+disabled while that request is pending or the run is `stopping`; only the owner's
+returned run changes the row. Ctrl+X adds known running runs after the command and member stops, because
 a Workflow stop waits for its stages. A read sent before a stop reply cannot
 replace that reply's run. While discovery is loading or failed, stop-all is
 unavailable; a failure keeps the last observed rows and stops automatic reads
 until `/tasks` is reopened. Without `workflow.status` the panel shows no Workflow
-rows; without `workflow.stop` the runs are read-only. The contract is the
+rows; without `workflow.control` the runs are read-only. The contract is the
 [Workflow task view](../../docs/design/workflow-task-view.md).
 
 Native App Server flows verify restored child/nested branch discovery, local
@@ -1664,7 +1664,7 @@ The areas below use it, over the same kinds:
 
 - MCP (`/mcp`, `dimcode mcp ...`) lists the effective catalog with `mcp.set_enabled`, reads each entry's `mcp.configuration` for its detail and its patch, writes `mcp.update`, creates with `mcp.save`, deletes with `mcp.remove`, and shows `mcp.test` and `mcp.inspect` as details. Its subcommands are `dimcode mcp list`, `add PATH`, `edit ID`, `set ID PATH`, `remove ID`, `test ID` and `inspect ID`.
 - Command rules (`/permissions`'s Command rules row, `dimcode permissions ...`) is a rule per entry from `permission.rules` with `Ctrl+R`, `Ctrl+N` and `Ctrl+X`, writing through `permission.set_rules`; its subcommands are `dimcode permissions list`, `add PATH` and `remove 'DECISION MATCH COMMAND'`.
-- Workflow (`/workflow`, `dimcode workflow ...`) lists the workspace's definitions with their source and state, toggles a project definition through the user document that holds its enablement, edits and adds user definitions over `workflow.save`, starts a definition with its parameters and inspects its recent runs. Its subcommands are `dimcode workflow list`, `enable NAME`, `disable NAME`, `edit NAME`, `set NAME PATH`, `add PATH`, `start NAME [PATH]` and `history NAME`; `/workflow:save` opens the panel in its create editor.
+- Workflow (`/workflow`, `dimcode workflow ...`) lists the workspace's scripts with their source and state, toggles a project script's per-workspace enablement through `workflow.enable`, edits and adds user scripts over `workflow.save`, starts a script with its arguments and inspects its recent runs. Its subcommands are `dimcode workflow list`, `enable NAME`, `disable NAME`, `edit NAME`, `set NAME PATH`, `add PATH`, `start NAME [PATH]` and `history NAME`; `/workflow:save` opens the panel in its create editor.
 
 The external editor is `$VISUAL`, then `$EDITOR`, then `vi` (`notepad` on Windows), run on Unix
 through `sh -c '<editor> "$@"' <editor> <file>` as git does, so a quoted path with a space

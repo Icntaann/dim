@@ -179,7 +179,7 @@ CI (#1810).
 | Normal exit and interruption | `scrollback_streams_and_exits_cleanly`, `npm_launcher_streams_and_passes_interrupts`, `streaming_status_reports_and_interrupts` | `exit::ctrl_c_*` (CI, admitted: backpressure has no tmux equivalent) |
 | Composer editing and paste | `composer_edits_multiline_and_stores_a_large_paste` | `interactive_composer_preserves_multiline_pastes_and_edits_atomic_markers` (CI) |
 | File mentions and attachments | `file_mention_inserts_a_workspace_link`, `composer_edits_multiline_and_stores_a_large_paste` | `tui_at_mentions_pick_files_from_the_working_directory` (moved), paste flows (CI) |
-| Slash commands and panels | `slash_palette_lists_curated_commands_and_settings`, `palette_tab_completes_and_enter_runs_the_command`, `command_panel_round_trip_restores_draft_and_paste` | `tui_palette_tab_only_completes_and_enter_still_runs` (moved); palette and panel flows in `session_management`, `skills`, `workflow`, `mcp` (CI) |
+| Slash commands and panels | `slash_palette_lists_curated_commands_and_settings`, `palette_tab_completes_and_enter_runs_the_command`, `command_panel_round_trip_restores_draft_and_paste` | `tui_palette_tab_only_completes_and_enter_still_runs` (moved); palette and panel flows in `session_management`, `skills`, `mcp` (CI) |
 | Missing session | `home_commands_without_a_session_answer_and_send_nothing` | `tui_mcp_without_a_session_reports_the_catalog_only` (CI: the scenario sees the answer but not that the daemon stays quiet); `tui_home_commands_without_a_session_answer_and_send_nothing` (CI: also runs `/agent` and a valued `/effort` without a model and keeps the daemon quiet); `tui_shell_session_creation_failure_…` (CI) |
 | Hook rows | `hook_context_and_stop_follow_up_stay_status_rows` | `tui_draws_a_prompt_hooks_context_as_a_status_row` (moved); `tui_draws_a_stop_hooks_follow_up_as_one_row` (CI: the resumed `resumed session · N messages` count it is skipped by needs a resumed transcript) and `tui_draws_an_operators_own_hook_marker_verbatim` (CI) |
 | Input suggestions | `prompt_suggestion_offers_and_takes_the_next_message`, `suggestion_asks_nothing_while_a_draft_exists` | four offer cases (moved); `enter_on_an_empty_composer_leaves_the_offer` (CI: the scrollback `Enter` on an empty composer); `a_narrow_terminal_…`, `settings_…` and the pending-question/goal suppression (CI) |
@@ -209,7 +209,7 @@ one.
 | One-line hook singular wording, the operator's own hook marker | **Admitted in CI** (#1810) |
 | The selected member row's stop (`x` on a member row), the scrollback `Enter` on an empty composer, and a follow-up's exclusion from the resumed `resumed session · N messages` count | **Kept in CI** (#1810): each is a distinct interaction the shared scenarios do not perform, so `tui_tasks_panel_stops_the_selected_command_or_member`, `enter_on_an_empty_composer_leaves_the_offer` and `tui_draws_a_stop_hooks_follow_up_as_one_row` stay selected |
 | A daemon that leaves without shutting down (the interface stays up, keeps raw mode and reflows a resize while disconnected) | **Kept in CI** (#1810): the suite's daemon is the CLI's own App Server, so stopping it ends the interface through the disconnect path; `tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit` needs a daemon that only closes the connection |
-| Account sign-in, model picker and management, MCP/skills/hooks/scheduled/workflow panels, goal and context rows, title, windows, startup model adoption, member cards and approval | **Admitted in CI** (#1810) |
+| Account sign-in, model picker and management, MCP/skills/hooks/scheduled panels, goal and context rows, title, windows, startup model adoption, member cards and approval | **Admitted in CI** (#1810) |
 | UI-leaf ownership, close and terminal restoration (`tests/ui_leaf.rs`) | **Admitted in CI** (#1810) |
 
 ## Dispositions from #1802
@@ -242,13 +242,13 @@ does the resumed `resumed session · N messages` count a follow-up is skipped by
 
 ## Existing terminal E2E cases
 
-`crates/dimcode/tests/cli_flow*.rs` holds 305 cases that drive the TUI (or the
-launcher that passes through to it) through a PTY, spread over 26 modules; the
+`crates/dimcode/tests/cli_flow*.rs` holds 292 cases that drive the TUI (or the
+launcher that passes through to it) through a PTY, spread over 25 modules; the
 inventory below lists each one with the disposition #1802 gave it. #1805 is
 merged, so the five cases it merged are gone and its no-session survivor is in
-their place. Of those 305, 10 are now `#[ignore]`d with the reason "TUI E2E runs
+their place. Of those 292, 10 are now `#[ignore]`d with the reason "TUI E2E runs
 in the local tmux suite" because a tmux scenario proves their behavior; 8 were
-already ignored for production (4 of them now have a scenario); the other 287
+already ignored for production (4 of them now have a scenario); the other 274
 stay selected by CI until #1810 replaces them. `tests/ui_leaf.rs` adds 4 UI
 leaf cases, all still selected by CI.
 
@@ -347,7 +347,7 @@ flows.
 **`tasks`** — 33 cases
 
 - keep (#1802), CI — `native_tui_stop_all_settles_the_member_and_reports_cancellation_to_the_leader` (ignored, production boundary)
-- unreviewed (#1802), CI — `tui_shows_the_transcript_and_submits_input_before_owner_inventory_finishes`, `opening_a_discovered_line_loads_its_transcript_through_the_task_history_queue`, `tui_task_history_resume_windows_complete_main_pages_and_preserves_the_draft`, `tui_titled_silent_command_details_keep_the_command`, `tui_fullscreen_resize_cancels_a_task_release_before_reflow`, `tui_task_inventory_restores_branch_pages_and_retries_only_on_reopen`, `tui_task_inventory_discards_old_pages_and_queued_retries_after_resuming_the_same_session`, `tui_task_stop_all_keeps_its_finite_targets_and_waits_only_for_replies`, `tui_task_stop_all_excludes_delayed_discovery_and_settles_failed_branch_reads`, `tui_task_controls_queued_before_a_replacement_never_retarget_it`, `tui_task_stop_all_keeps_admitted_targets_after_a_session_switch`, `tui_task_end_restored_by_history_is_not_notified_but_a_live_one_is`, `tui_task_inventory_keeps_fifty_terminal_facts_and_their_original_results`, `tui_member_conversation_is_read_only_and_preserves_the_leader_draft`, `tui_member_conversation_settles_old_attach_or_page_before_observing_a_replacement`, `tui_member_conversation_keeps_errors_local_and_reopens_from_a_fresh_history`, `tui_member_conversation_yields_to_a_leader_approval_and_cleans_up_its_held_page`, `tui_main_history_failure_is_visible_and_disables_submission`, `tui_workflow_runs_are_discovered_from_facts_and_stopped_through_their_owner`, `tui_workflow_inventory_errors_block_stop_all_until_reopen_and_stops_follow_other_targets`, `tui_reused_temporary_agents_keep_their_names_after_a_public_directory_read`, `tui_member_cards_share_observations_and_show_the_members_actual_model`, `tui_member_cards_attach_only_unfinished_members_and_keep_a_failed_read_unavailable`, `tui_member_cards_read_agent_names_once_for_ids_the_list_does_not_return`, `tui_member_cards_name_a_native_agent_the_hello_does_not_announce`, `tui_earlier_member_cards_use_cached_and_newly_discovered_agent_names`, `tui_member_cards_keep_the_id_when_the_shared_agent_list_read_fails`, `tui_rejected_delegations_are_not_agents_the_leader_worked_with`, `tui_new_creates_the_session_on_the_first_message`, `tui_page_up_at_the_top_draws_the_branch_from_its_first_message`, `earlier_on_an_ended_line_keeps_the_oldest_loaded_message`, `tui_resume_restores_settled_delegations_outside_the_window_in_dispatch_order`
+- unreviewed (#1802), CI — `tui_shows_the_transcript_and_submits_input_before_owner_inventory_finishes`, `opening_a_discovered_line_loads_its_transcript_through_the_task_history_queue`, `tui_task_history_resume_windows_complete_main_pages_and_preserves_the_draft`, `tui_titled_silent_command_details_keep_the_command`, `tui_fullscreen_resize_cancels_a_task_release_before_reflow`, `tui_task_inventory_restores_branch_pages_and_retries_only_on_reopen`, `tui_task_inventory_discards_old_pages_and_queued_retries_after_resuming_the_same_session`, `tui_task_stop_all_keeps_its_finite_targets_and_waits_only_for_replies`, `tui_task_stop_all_excludes_delayed_discovery_and_settles_failed_branch_reads`, `tui_task_controls_queued_before_a_replacement_never_retarget_it`, `tui_task_stop_all_keeps_admitted_targets_after_a_session_switch`, `tui_task_end_restored_by_history_is_not_notified_but_a_live_one_is`, `tui_task_inventory_keeps_fifty_terminal_facts_and_their_original_results`, `tui_member_conversation_is_read_only_and_preserves_the_leader_draft`, `tui_member_conversation_settles_old_attach_or_page_before_observing_a_replacement`, `tui_member_conversation_keeps_errors_local_and_reopens_from_a_fresh_history`, `tui_member_conversation_yields_to_a_leader_approval_and_cleans_up_its_held_page`, `tui_main_history_failure_is_visible_and_disables_submission`, `tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owner`, `tui_reused_temporary_agents_keep_their_names_after_a_public_directory_read`, `tui_member_cards_share_observations_and_show_the_members_actual_model`, `tui_member_cards_attach_only_unfinished_members_and_keep_a_failed_read_unavailable`, `tui_member_cards_read_agent_names_once_for_ids_the_list_does_not_return`, `tui_member_cards_name_a_native_agent_the_hello_does_not_announce`, `tui_earlier_member_cards_use_cached_and_newly_discovered_agent_names`, `tui_member_cards_keep_the_id_when_the_shared_agent_list_read_fails`, `tui_rejected_delegations_are_not_agents_the_leader_worked_with`, `tui_new_creates_the_session_on_the_first_message`, `tui_page_up_at_the_top_draws_the_branch_from_its_first_message`, `earlier_on_an_ended_line_keeps_the_oldest_loaded_message`, `tui_resume_restores_settled_delegations_outside_the_window_in_dispatch_order`
 
 **`title`** — 8 cases
 
@@ -360,10 +360,6 @@ flows.
 **`windows`** — 2 cases
 
 - unreviewed (#1802), CI — `an_orphan_tool_result_reads_its_arguments_only_after_expanding_details`, `tui_attach_keeps_buffered_configuration_and_skips_ended_branch_inventories`
-
-**`workflow`** — 13 cases
-
-- unreviewed (#1802), CI — `workflow_edit_set_and_history_find_a_disabled_project_definition`, `tui_workflow_panel_lists_definitions`, `tui_workflow_save_command_writes_a_definition`, `tui_workflow_panel_starts_a_run_with_parameters`, `tui_workflow_panel_keeps_a_runs_parameters_for_its_own_definition`, `tui_workflow_run_leaves_a_listed_default_unsent`, `tui_workflow_panel_starts_a_run_on_the_shown_line`, `tui_workflow_starts_without_a_session_and_reports_nowhere`, `tui_workflow_panel_reports_a_conflict_and_rereads`, `tui_workflow_panel_refuses_a_rename_and_keeps_the_draft`, `tui_workflow_save_is_refused_when_the_daemon_cannot_write`, `tui_workflow_save_reports_an_invalid_definition_and_keeps_the_draft`, `tui_workflow_panel_offers_no_write_without_the_settings_methods`
 
 **`worktrees`** — 1 case
 
@@ -386,19 +382,19 @@ flows.
 - rewrite (#1802), CI — `tui_queue_shows_held_messages_and_steers_or_withdraws_them`
 - unreviewed (#1802), CI — `explicit_model_selection_uses_protocol_field_names_from_tui_and_line_client`, `fullscreen_session_attached_before_the_first_frame_shows_one_banner`, `the_model_label_shows_the_adopted_reasoning_effort_in_both_modes`, `a_new_session_shows_the_effort_its_creation_adopted`, `the_model_label_shows_a_configured_profile_effort` (ignored, production), `home_after_new_drops_the_previous_sessions_effort`, `repicking_the_current_model_keeps_the_effort`, `a_resumed_session_draws_the_adopted_model_and_effort`, `another_clients_adoption_redraws_the_model_label`, `a_narrow_composer_drops_the_effort_before_the_model`, `tui_escape_sends_the_reason_that_records_the_interruption`, `tui_shell_mode_runs_through_session_methods_and_shows_the_recorded_run`, `tui_effort_dialog_selects_the_current_models_effort_and_cancels_without_writing`, `tui_mcp_and_configuration_commands_use_session_methods`, `tui_pasted_images_and_long_text_submit_as_user_content`, `tui_skill_rows_come_from_the_catalog_and_complete_without_sending`, `reloading_skills_changes_the_palette_rows`, `a_daemon_without_skill_catalog_keeps_a_working_command_palette`, `tui_palette_tab_only_completes_and_enter_still_runs`, `tui_sends_dropped_files_as_links_and_images_by_model_capability`, `fullscreen_login_releases_mouse_for_the_link_and_restores_the_preference_on_close`, `tui_mcp_says_when_no_server_is_configured`, `tui_mcp_shows_failure_reasons_rejections_and_the_catalog_error`, `tui_mcp_enables_and_disables_a_project_server`, `tui_web_toggles_the_daemon_switch_without_leaving`, `tui_registers_with_the_ui_registry_and_leaves_when_asked`, `tui_export_dialog_matches_the_subcommand_and_cancel_sends_nothing`, `tui_ctrl_enter_interrupts_the_run_and_starts_a_new_one_with_the_draft`, `tui_ctrl_s_steers_the_draft_while_a_run_is_in_progress`, `tui_escape_withdraws_the_queue_before_the_run_stops`, `tui_command_output_refreshes_one_read_and_preserves_its_branch_and_terminal_result`, `tui_command_output_errors_stop_refresh_and_reopening_retries`, `tui_permissions_keep_pending_file_and_member_questions_and_save_command_rules`, `tui_approval_alias_selects_presets_and_remembers_them`, `tui_shift_tab_cycles_permissions_and_preserves_the_draft_in_both_modes`, `tui_yields_the_title_and_the_bar_to_a_terminal_that_keeps_the_record`, `cold_hosted_tui_opens_without_reading_the_session_catalog`, `resume_by_id_takes_its_model_from_the_attach_record`, `resume_by_id_finds_the_model_in_the_catalog_when_the_attach_reply_is_empty`, `tui_provider_create_recovery_preserves_changed_draft_until_confirmation`, `tui_models_picker_edits_only_the_subagent_model_policy`, `tui_models_picker_cycles_reasoning_effort`, `tui_models_picker_writes_the_default_the_launch_workspace_reads`, `member_tool_approval_requires_trusted_details_in_both_terminal_modes`, `member_approval_without_the_detail_method_offers_only_rejection`, `tui_default_theme_respects_background_and_saved_choice`
 
-Modules: 26; cases: 305; already ignored before this PR: 8 (4 now covered by a
+Modules: 25; cases: 292; already ignored before this PR: 8 (4 now covered by a
 tmux scenario: `unix_npm_wrapper_…`, `tui_provider_management_…`,
 `native_tui_question_answer_…`, `tasks::native_tui_stop_all_…`); newly ignored
 for the tmux suite: 10; moved to the tmux suite: 14; still ignored with no
 scenario: `a_cold_ui_leaf_…`, `a_resumed_session_of_an_older_protocol_opens`,
 `managed_worktree_tui_…`, `the_model_label_shows_a_configured_profile_effort`;
-selected by CI: 287 in the `cli_flow*` targets; the 4 `ui_leaf` cases run in
+selected by CI: 274 in the `cli_flow*` targets; the 4 `ui_leaf` cases run in
 their own target.
 
 The `cli_flow*` targets (`cli_flow`, `cli_tui_flow`, `cli_daemon_flow`,
 `cli_session_flow`) also hold the line-mode, ACP, daemon and production flows
-that CI keeps: 434 cases on Linux (432 on macOS), of which 422 run by default
-(420 on macOS) and 12 are `--ignored` production flows in `cli_flow` that the
+that CI keeps: 407 cases on Linux (405 on macOS), of which 395 run by default
+(393 on macOS) and 11 are `--ignored` production flows in `cli_flow` that the
 CI selection names one by one. The five cases #1805
 merged, and the one case #1805 added, are recorded in the dispositions above
 rather than listed here.
@@ -429,7 +425,7 @@ No CI job runs a **migrated** TUI flow. The 10 cases whose behavior a tmux
 scenario proves are `#[ignore]`d with the reason "TUI E2E runs in the local tmux
 suite", so the ordinary `cargo test --workspace` selection compiles them and
 runs none of them; the production `--ignored` step names only the flows CI
-keeps. The other 287 `cli_flow*` TUI cases and the 4 `ui_leaf` cases have no
+keeps. The other 274 `cli_flow*` TUI cases and the 4 `ui_leaf` cases have no
 replacement yet and stay selected by CI, because dropping them would remove
 runtime coverage that only they assert (#1810). Terminal E2E coverage that has
 moved is a local verification step: a display-less runner and the suite's
@@ -443,17 +439,17 @@ CI keeps:
 - Ordinary workspace tests: the `dim-cli` component render and keyboard tests,
   `dim-app-server` protocol and transport flows, the 389 non-TUI `cli_flow*`
   cases (`--no-tui`, `exec`, piped prompts, ACP, and the scripted daemon flows),
-  and the 281 TUI cases #1810 still tracks.
+  and the 268 TUI cases #1810 still tracks.
 - The dedicated `dev-tests` step: the 7 `staged_update::recovery::`, 6
   `staged_update::tui_update::`, 6 `daemon_replace::build_identity::` and 20
   `daemon_startup_progress::` cases. It runs when their owning test files or
   the production paths they protect change. The `tui_update` cases use the
   debug-only `DIM_TEST_RELEASE_BUILD=1` override instead of a separate
   release-stamped build step. When the dedicated step is selected, the two
-  runs together keep the original 422 non-TUI and 287 TUI `cli_flow*` cases.
+  runs together keep the original 408 non-TUI and 274 TUI `cli_flow*` cases.
 - The explicit `cli_flow` step that names the 12 `--ignored` production and
   line-mode flows one by one: the production App Server, the account and
-  permission presets, the real-owner MCP/hooks/workflow writes, and the
+  permission presets, the real-owner MCP/hooks writes, and the
   line-mode startup case below.
 
 ### Line-mode routing exception

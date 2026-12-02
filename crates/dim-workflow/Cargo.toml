@@ -10,10 +10,6 @@ description = "Workflow definitions and run records for the native Workflow owne
 autotests = false
 
 [[test]]
-name = "definition_flow"
-path = "tests/definition_flow.rs"
-
-[[test]]
 name = "script_foundation"
 path = "tests/script_foundation.rs"
 
@@ -25,10 +21,6 @@ path = "tests/script_engine_flow.rs"
 name = "script_owner_flow"
 path = "tests/script_owner_flow.rs"
 
-[[test]]
-name = "workflow_flow"
-path = "tests/workflow_flow.rs"
-
 [dependencies]
 dim-agent-capabilities.workspace = true
 dim-agent-runtime.workspace = true
@@ -38,8 +30,6 @@ jiff.workspace = true
 rquickjs.workspace = true
 rutis.workspace = true
 rutis-bridge.workspace = true
-saphyr.workspace = true
-saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"

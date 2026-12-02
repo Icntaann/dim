@@ -23,13 +23,13 @@
 //! replay index of the records it read and writes every state change back
 //! before it reports the outcome.
 
-use crate::definition::{MAX_PROMPT_BYTES, json_depth_within};
 use crate::run_archive::{
     ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, ArchiveError, Failure,
     MAX_CONCURRENT_STAGES, MAX_FAILURE_MESSAGE_BYTES, RESULT_FILE, ResultRecord, RunArchive,
     RunLimits, RunRecord, RunState, now,
 };
 use crate::script_definition::ScriptDefinition;
+use crate::script_definition::{MAX_PROMPT_BYTES, json_depth_within};
 use dim_agent_types::{ModelId, PermissionPolicy};
 use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Object, Promise, prelude::*};
 use serde::{Deserialize, Serialize};

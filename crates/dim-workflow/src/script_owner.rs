@@ -7,7 +7,6 @@
 //! archive and delivers reports. Run and activity state live only in the
 //! archive, so a status read never repairs or rewrites a record.
 
-use crate::engine;
 use crate::run_archive::{
     ArchiveError, CallerRef, ReportTarget, RunArchive, RunRecord, RunSource, RunState, StartedBy,
     now,
@@ -16,7 +15,7 @@ use crate::script_engine::{RunControl, RunEngine};
 use crate::script_events::{Events, SessionNotices};
 use crate::script_report::{self, Delivery, ReportSink, Reports};
 use crate::script_run::{self, Control, StartRun, SubmitRun};
-use crate::script_stage::SessionStages;
+use crate::script_stage::{SessionStages, sessions};
 use dim_agent_capabilities::methods::{
     Handler, Interruption, MethodCall, MethodDecl, RpcError, params,
 };
@@ -532,7 +531,6 @@ impl DynPlugin for WorkflowPlugin {
                     MethodDecl::new("workflow.submit", true, Interruption::Drain),
                     MethodDecl::new("workflow.status", false, Interruption::Report),
                     MethodDecl::new("workflow.control", true, Interruption::Drain),
-                    MethodDecl::new("workflow.stop", true, Interruption::Drain),
                 ],
                 handler(shared.clone()),
             )?;
@@ -613,7 +611,7 @@ impl Authoring {
             "plugin": AUTHORING_PLUGIN,
             "root": self.root.to_string_lossy(),
         });
-        match engine::sessions(catalog.as_ref(), "register", args).await {
+        match sessions(catalog.as_ref(), "register", args).await {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => tracing::warn!(
                 code = %error.code,
@@ -628,7 +626,7 @@ impl Authoring {
             return;
         };
         let args = json!({"plugin": AUTHORING_PLUGIN});
-        let _ = engine::sessions(catalog.as_ref(), "withdraw", args).await;
+        let _ = sessions(catalog.as_ref(), "withdraw", args).await;
     }
 }
 
@@ -831,15 +829,6 @@ async fn dispatch(
                 .map_err(rpc)?;
             script_run::summary(shared, &run)
         }
-        // Temporary alias of `workflow.control` with `stop`; the panel and CLI
-        // move to the control action before the alias leaves (#1588).
-        "workflow.stop" => {
-            let request: StopParams = params(call.params)?;
-            let run = script_run::control(shared, &request.run_id, Control::Stop, None)
-                .await
-                .map_err(rpc)?;
-            script_run::summary(shared, &run)
-        }
         method => {
             return Err(RpcError::service(
                 "unknown_method",
@@ -924,10 +913,4 @@ struct StatusParams {
 struct ControlParams {
     run_id: String,
     action: ControlAction,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StopParams {
-    run_id: String,
 }

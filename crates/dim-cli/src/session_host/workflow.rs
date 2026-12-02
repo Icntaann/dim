@@ -29,6 +29,8 @@ pub(super) struct WorkflowReads {
     pub next_at: Option<tokio::time::Instant>,
     /// Automatic reads stop after a failure until the panel reopens.
     error: Option<String>,
+    /// The panel has displayed that failure; the next open retries it.
+    error_shown: bool,
     observed: bool,
     pub controls: Vec<WorkflowControl>,
 }
@@ -84,6 +86,7 @@ impl WorkflowReads {
     /// A failed read stops automatic reads; no wake stays scheduled.
     pub fn fail(&mut self, error: String) {
         self.error = Some(error);
+        self.error_shown = false;
         self.next_at = None;
     }
 
@@ -121,7 +124,7 @@ impl Worker {
         self.workflow_supported()
             && !self.session_id.is_empty()
             && self.workflow.request.is_none()
-            && self.workflow.error.is_none()
+            && (self.workflow.error.is_none() || self.workflow.discovery)
     }
 
     /// Finds run IDs in the producer-defined fields of tool results and
@@ -193,14 +196,22 @@ impl Worker {
 
     /// Reopening the panel reads every known run again and resumes reads a
     /// failure stopped.
+    ///
+    /// The first open after a failure keeps showing it; the retry it schedules
+    /// may refresh a row, and the next open clears the failure and resumes
+    /// automatic reads.
     pub(super) fn discover_workflows(&mut self) {
         if self.workflow_supported() {
             for known in self.workflow.known.values_mut() {
                 known.settled = false;
                 known.unavailable = false;
             }
+            if self.workflow.error_shown {
+                self.workflow.error = None;
+            } else if self.workflow.error.is_some() {
+                self.workflow.error_shown = true;
+            }
             self.workflow.discovery = true;
-            self.workflow.error = None;
             self.workflow.schedule();
             self.changed();
         }
@@ -289,7 +300,11 @@ impl Worker {
                         || self.default_branch.clone(),
                         |known| known.branch_id.clone(),
                     );
-                    self.workflow.observed = true;
+                    // A retry refreshes a row while the failure stays shown;
+                    // only a read without a pending failure observes it.
+                    if self.workflow.error.is_none() {
+                        self.workflow.observed = true;
+                    }
                     self.workflow
                         .adopt(&request.run_id, &branch_id, status.run.event_sequence);
                     self.projection.set_workflow(&branch_id, status);
@@ -600,10 +615,14 @@ mod tests {
         );
 
         worker.discover_workflows();
+        assert!(
+            worker.workflow.error.is_some(),
+            "the first open keeps showing the failure"
+        );
         worker.poll_workflow().await;
         assert!(
             worker.workflow.request.is_some(),
-            "reopening the panel reads again"
+            "the first open retries the read"
         );
         reply(&mut worker, Ok(json!({"not": "a status"}))).await;
         assert!(
@@ -613,10 +632,41 @@ mod tests {
 
         worker.discover_workflows();
         worker.poll_workflow().await;
-        reply(&mut worker, Ok(status("run-a", "running", 0))).await;
+        let id = worker
+            .workflow
+            .request
+            .as_ref()
+            .expect("the retry's read")
+            .run_id
+            .clone();
+        reply(&mut worker, Ok(status(&id, "running", 0))).await;
         assert!(
-            worker.projection.workflow("run-a").is_some(),
-            "the read's run is shown"
+            worker.projection.workflow(&id).is_some(),
+            "the retry's run is shown"
+        );
+        assert!(
+            worker.workflow.error.is_some() && !worker.workflow.observed,
+            "a retry refreshes the row but does not observe the inventory"
+        );
+        assert!(worker.workflow.error_shown, "the failure was shown");
+
+        worker.discover_workflows();
+        assert!(
+            worker.workflow.error.is_none(),
+            "the next open clears the failure"
+        );
+        worker.poll_workflow().await;
+        let id = worker
+            .workflow
+            .request
+            .as_ref()
+            .expect("the read after the failure cleared")
+            .run_id
+            .clone();
+        reply(&mut worker, Ok(status(&id, "running", 0))).await;
+        assert!(
+            worker.workflow.observed,
+            "a read without a failure observes the inventory"
         );
         assert!(
             worker.workflow.next_at.is_some(),
