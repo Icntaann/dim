@@ -8534,7 +8534,11 @@ async fn an_idle_line_wakes_the_wait_of_the_main_that_opened_it() {
         .await
         .unwrap();
     patient(gates.line_entered.notified()).await;
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap()
+        .subscription();
     let (call, at) = start_wait(&session).await;
     patient(subscribed.subscribed()).await;
     gates.line_release.notify_one();
@@ -8560,7 +8564,11 @@ async fn an_ended_line_wakes_the_wait_of_the_main_that_opened_it() {
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap()
+        .subscription();
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     soon(session.end_branch(
@@ -8591,7 +8599,11 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
     soon(session.idle("main")).await.unwrap();
-    let mut subscribed = session.service::<Wait>("main").unwrap().subscription();
+    let mut subscribed = session
+        .line("main")
+        .and_then(|owner| owner.service::<Wait>())
+        .unwrap()
+        .subscription();
     let (call, at) = start_wait(&session).await;
     soon(subscribed.subscribed()).await;
     let sent = tool_call(
@@ -8951,7 +8963,8 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         .unwrap();
     let command = dim_agent_capabilities::agent_loop::compact(
         &session
-            .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+            .line(&line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())
             .unwrap(),
     )
     .unwrap();
