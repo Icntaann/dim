@@ -102,8 +102,10 @@ jobs:
       matrix:
         include:
           - platform: darwin-arm64
+            target: aarch64-apple-darwin
             runner: [self-hosted, macOS, ARM64]
           - platform: darwin-x64
+            target: x86_64-apple-darwin
             runner: [self-hosted, macOS, ARM64]
           - platform: linux-arm64
             runner: [self-hosted, Linux, ARM64]
@@ -132,7 +134,7 @@ jobs:
       - name: Build native CLI
         shell: bash
         env:
-          PLATFORM: ${{ matrix.platform }}
+          DIM_BUILD_TARGET: ${{ matrix.target }}
           IMAGE: ${{ matrix.image }}
           DIM_RELEASE_BUILD: '1'
           DIM_BUILD_ID: ${{ github.run_id }}-${{ matrix.platform }}
@@ -151,14 +153,10 @@ jobs:
               'export PATH="/opt/rust/bin:$PATH"; cargo build --locked --release -p dimcode; target/release/dimcode --version'
             echo 'DIM_BIN_DIR=target/release' >> "$GITHUB_ENV"
           else
-            case "$PLATFORM" in
-              darwin-x64) target=x86_64-apple-darwin ;;
-              darwin-arm64) target=aarch64-apple-darwin ;;
-            esac
-            rustup target add "$target"
+            rustup target add "$DIM_BUILD_TARGET"
             export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/../.dim-nightly-target"
-            cargo build --locked --release --target "$target" -p dimcode
-            echo "DIM_BIN_DIR=$CARGO_TARGET_DIR/$target/release" >> "$GITHUB_ENV"
+            cargo build --locked --release --target "$DIM_BUILD_TARGET" -p dimcode
+            echo "DIM_BIN_DIR=$CARGO_TARGET_DIR/$DIM_BUILD_TARGET/release" >> "$GITHUB_ENV"
           fi
       - name: Package and check installed version
         shell: bash

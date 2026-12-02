@@ -34,7 +34,9 @@ jobs:
     steps:
       - name: Isolate Docker credentials and builder state
         shell: bash
-        run: echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")" >> "$GITHUB_ENV"
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: refs/tags/${{ inputs.release_tag }}
@@ -177,7 +179,9 @@ jobs:
     steps:
       - name: Isolate Docker credentials and builder state
         shell: bash
-        run: echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")" >> "$GITHUB_ENV"
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
       - name: Log in to GHCR
         shell: bash
         env:
@@ -221,7 +225,9 @@ jobs:
     steps:
       - name: Isolate Docker credentials and builder state
         shell: bash
-        run: echo "DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")" >> "$GITHUB_ENV"
+        run: |
+          config=$(mktemp -d "$RUNNER_TEMP/dim-docker.XXXXXXXX")
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
       - name: Log in to GHCR
         shell: bash
