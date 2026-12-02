@@ -33,12 +33,10 @@ impl PermissionPolicy {
     /// the disallowed tools, and only the allowed tools both sides allow
     /// unconditionally. It is never wider than either side. `cap` matches
     /// tool names exactly; it does not verify which tool a saved spelling
-    /// names. The launch composition does, for a starter it holds: it
-    /// rewrites the legacy minted spellings on both sides to the registered
-    /// tools the session's registry binds them to before calling `cap`
-    /// (sessions.rs's `resolve_legacy_spellings`), and without a starter no
-    /// registry exists, so the spellings it cannot verify keep the decisions
-    /// they were written with, no more and no less.
+    /// names, and no spelling is rewritten before or inside it: a rule
+    /// written before a naming scheme changed meets its tool at admission,
+    /// where the registration's own identity derives the former spelling
+    /// that still matches.
     pub fn cap(&self, bound: &PermissionPolicy) -> PermissionPolicy {
         fn allows(policy: &PermissionPolicy, tool: &String) -> bool {
             policy.preset == PermissionPreset::FullAccess || policy.allowed_tools.contains(tool)
