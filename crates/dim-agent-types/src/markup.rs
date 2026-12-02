@@ -37,7 +37,7 @@ const MARKERS: &[&str] = &[
     "dim-hooks",                // Hooks: a hook's context
     "dim-notification",         // BackgroundExec: a background command ended
     "dim-rule",                 // Prompt: an instruction in effect
-    "dim-scheduler",            // Scheduler: a job's prompt or a wakeup
+    "dim-scheduler",            // Scheduler: scheduled jobs and loop rounds
     "dim-shell-input",          // ShellInput: a command the operator ran
     "dim-skill",                // Skills: a loaded Skill's instructions
     "dim-state",                // Prompt: a piece of state

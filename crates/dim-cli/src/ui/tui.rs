@@ -333,7 +333,6 @@ fn run_terminal(
         app.open_devices(true);
     }
     let mut dirty = true;
-    let mut click_scroll = None;
     let mut last_frame: Option<Instant> = None;
     let mut resize: Option<PendingResize> = None;
     let code = loop {
@@ -542,12 +541,7 @@ fn run_terminal(
             app.host.shutdown();
             return code;
         }
-        let mouse = app.mouse
-            && if full.is_some() {
-                !app.native_selection()
-            } else {
-                app.keyboard_free() && !app.composer.is_empty()
-            };
+        let mouse = app.mouse && full.is_some() && !app.native_selection();
         if !mouse && let Some(full) = &mut full {
             full.cancel_click();
         }
@@ -612,7 +606,6 @@ fn run_terminal(
                 std::env::var_os("TERMUX_VERSION").is_some(),
             );
             if reflow || !keyboard {
-                terminal.discard_queued_mouse();
                 let rows = app.reflow_history(size.0 as usize);
                 let frame = app.frame(size);
                 let wanted = screen.wanted_for(size, frame.live.len());
@@ -636,10 +629,7 @@ fn run_terminal(
             let frame = app.frame(size);
             let bytes = match &mut full {
                 Some(full) => full.render(&frame, size, &app.palette, &app),
-                None => {
-                    terminal.discard_queued_mouse();
-                    screen.render(&frame, size)
-                }
+                None => screen.render(&frame, size),
             };
             if terminal.write(&bytes).is_err() || terminal.write_failed() {
                 let code = terminal.lost();
@@ -657,11 +647,6 @@ fn run_terminal(
                 apply_jump(full, &app, jump);
                 dirty = true;
             }
-        }
-        if !mouse || full.is_some() {
-            click_scroll = None;
-        } else if !dirty {
-            click_scroll.get_or_insert(app.composer.rendered_scroll());
         }
         let wait = match (dirty && resize.is_none(), last_frame) {
             (true, Some(at)) if !terminal.writing() => {
@@ -728,18 +713,6 @@ fn run_terminal(
             }
             Wait::Event(InputEvent::Mouse(event)) => {
                 let Some(full) = &mut full else {
-                    if mouse
-                        && !dirty
-                        && !terminal.writing()
-                        && event.kind == crate::ui::terminal::MouseKind::Press
-                        && screen.size() == terminal.size()
-                        && let Some((area, cell)) = screen.composer_hit(event.column, event.row)
-                        && click_scroll.replace(app.composer.rendered_scroll())
-                            == Some(app.composer.rendered_scroll())
-                    {
-                        app.composer.click(cell, area);
-                        dirty = true;
-                    }
                     continue;
                 };
                 dirty |= full.resize(terminal.size());
@@ -1490,7 +1463,7 @@ struct App {
     /// The `/models` picker a Provider's management area was opened from:
     /// closing the area goes back to the picker, as it was left.
     models_return: Option<ModelsPanel>,
-    /// Mouse input in both TUI modes (`tuiMouseMode`); off leaves selection and scrolling native.
+    /// Mouse input in fullscreen (`tuiMouseMode`); off leaves selection and scrolling native. Scrollback never takes the mouse.
     pub mouse: bool,
     /// Ask the terminal to notify when the run needs the user
     /// (`tuiNotifyOnComplete`).
@@ -9842,6 +9815,24 @@ impl Document for App {
                         .copied()
                         .unwrap_or(self.thinking_detail == Detail::Expanded))
         })
+    }
+
+    fn has_detail_rail(&self, block: Option<usize>, row: usize) -> bool {
+        match block {
+            Some(id) => {
+                row >= 2
+                    && id.checked_sub(self.dropped()).is_some_and(|index| {
+                        matches!(
+                            self.active_history().get(index),
+                            Some(
+                                Block::Thinking { expanded: true, .. }
+                                    | Block::Compaction { expanded: true, .. }
+                            )
+                        )
+                    })
+            }
+            None => self.live_thought(row).is_some_and(|(_, start)| row > start),
+        }
     }
 
     fn collapsible_body(
@@ -20040,8 +20031,15 @@ mod tests {
             let body = |transcript: String| {
                 transcript
                     .lines()
-                    .filter_map(|row| row.trim_start().strip_prefix('▎'))
-                    .filter(|row| !row.contains('◆'))
+                    .map(str::trim_start)
+                    .skip_while(|row| {
+                        !row.strip_prefix('◆').is_some_and(|title| {
+                            let title = title.trim_start();
+                            title.starts_with("Thinking") || title.starts_with("Thought")
+                        })
+                    })
+                    .skip(1)
+                    .map_while(|row| row.strip_prefix('│'))
                     .flat_map(str::chars)
                     .filter(|c| !c.is_whitespace() && *c != '\0')
                     .collect::<String>()
@@ -20051,7 +20049,8 @@ mod tests {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            assert_eq!(body(drawn.transcript()), expected);
+            let transcript = drawn.transcript();
+            assert_eq!(body(transcript.clone()), expected, "{transcript}");
             for expanded in [false, true] {
                 drawn.app.thinking_detail = if expanded {
                     Detail::Expanded
