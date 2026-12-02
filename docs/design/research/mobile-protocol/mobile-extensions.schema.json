@@ -118,7 +118,11 @@
       "type": "object",
       "properties": {
         "sessionId": {"type": "string", "minLength": 1},
-        "requestId": {"type": "string", "minLength": 1}
+        "requestId": {
+          "description": "The same composite approval ID sent in event/permission:requested, derived from the native session ID, branch ID, approval kind, and request ID.",
+          "type": "string",
+          "minLength": 1
+        }
       },
       "required": ["sessionId", "requestId"],
       "additionalProperties": false
