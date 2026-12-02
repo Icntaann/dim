@@ -234,8 +234,8 @@ impl Prompt {
             }
             let span = tracing::info_span!(
                 "prompt.load",
-                session_id = %self.branch_phase.session_id(),
-                branch_id = %self.branch_phase.branch_id(),
+                session_id = %self.branch_phase.identity().session_id,
+                branch_id = %self.branch_phase.identity().branch_id,
                 prompt_source = %target.source,
                 prompt_scope = match target.scope {
                     PromptScope::Branch { .. } => "branch",
@@ -449,7 +449,7 @@ impl Prompt {
     fn guide_watch(&self) -> (watch::Receiver<u64>, String) {
         (
             self.guide.changes(),
-            self.guide.compose(&self.branch_phase.branch_id()),
+            self.guide.compose(&self.branch_phase.identity().branch_id),
         )
     }
 
@@ -464,7 +464,7 @@ impl Prompt {
     /// that withdraws only because the branch is shutting down must not
     /// move its System.
     fn listen_guide(self: &Arc<Self>, mut changes: watch::Receiver<u64>, mut composed: String) {
-        let branch_id = self.branch_phase.branch_id().clone();
+        let branch_id = self.branch_phase.identity().branch_id;
         let branch_phase = self.branch_phase.clone();
         let owner = self.clone();
         self.tasks.spawn(async move {
@@ -896,7 +896,7 @@ impl DynPlugin for PromptPlugin {
                             EventKind::PromptChanged(data) => {
                                 recovery::delivered(
                                     &prompt.timeline,
-                                    &prompt.branch_phase.branch_id(),
+                                    &prompt.branch_phase.identity().branch_id,
                                     data,
                                     event.sequence,
                                 )
@@ -979,8 +979,8 @@ impl DynPlugin for PromptPlugin {
             let projected_through = timeline.sequence();
             #[cfg(feature = "testing")]
             testing::rebuild_stopped(
-                &service.branch_phase.session_id(),
-                &service.branch_phase.branch_id(),
+                &service.branch_phase.identity().session_id,
+                &service.branch_phase.identity().branch_id,
             )
             .await;
             let projection = recovery::Projection::restore(&service, projected_through).await?;
@@ -1144,8 +1144,8 @@ impl Prompt {
         let captured = self.timeline.committed();
         #[cfg(feature = "testing")]
         testing::read_captured(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         )
         .await;
         if self.branch_phase.phase() >= BranchPhase::Closing {
@@ -1153,8 +1153,8 @@ impl Prompt {
         }
         #[cfg(feature = "testing")]
         testing::read_checked(
-            &self.branch_phase.session_id(),
-            &self.branch_phase.branch_id(),
+            &self.branch_phase.identity().session_id,
+            &self.branch_phase.identity().branch_id,
         )
         .await;
         let through = self.advance_active(captured).await?;

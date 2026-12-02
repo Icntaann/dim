@@ -1041,7 +1041,7 @@ impl DynPlugin for HooksSessionPlugin {
                 platform,
                 host,
                 config,
-                session_id: lifecycle.session_id(),
+                session_id: lifecycle.identity().session_id,
                 cancel: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
             });
@@ -2298,7 +2298,7 @@ impl DynPlugin for HooksBranchPlugin {
                 registry,
                 dispatcher: dispatcher.clone(),
                 lifecycle: lifecycle.clone(),
-                branch_id: lifecycle.branch_id().clone(),
+                branch_id: lifecycle.identity().branch_id,
                 view: Mutex::new(View::default()),
                 jobs: sender,
                 pending: Pending::default(),

@@ -3980,7 +3980,7 @@ impl DynPlugin for CollaborationTimelinePlugin {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let phase = ctx.require_at(&self.phase)?;
-            let branch_id = phase.branch_id();
+            let branch_id = phase.identity().branch_id;
             let owner = service.clone();
             let unloading = branch_id.clone();
             ctx.effect(move || async move {
