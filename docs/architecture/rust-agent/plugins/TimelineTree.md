@@ -12,7 +12,7 @@ only active lines read their opening source. Parent-child adjacency orders the d
 A Session with one line is on its root without a query; a Session with more reads the root's
 newest `branch/default` or `session/forked` through the kind index to find the default branch.
 The App Server only maps these owner-produced properties into its wire fields.
-`TreeCommands.page_end` resolves a raw-event page endpoint using atomic-batch metadata through the live Timeline or the ended line’s store. It decodes no event body and has no wire binding. The default branch's answer and its write are `TreeCommands` methods too: `default_branch()` answers the line the Session's conversation is on, restored from the root's newest `branch/default` or `session/forked`, and `set_default_branch(id, source)` admits an open conversation line whose chain is not ending, then writes `branch/default` on the root. Its refusals are `branch_already_default`, `branch_not_selectable` and `branch_target_protected`, and it writes nothing for any of them. `input_if_head(id, input, head)` commits an input only while the line's last assigned sequence is still `head`; a fact behind it writes nothing and answers `null`, even for a submission id already committed, and at its head it answers the committed event or the input already committed with its submission id. A move queues its transition on every participant that is not the root, so a line owes its note from the moment it can take part, and signals every line; each line's own BranchLine drains its queue and writes the one status note its role earns; a load whose latest `branch:line` block disagrees with the tree writes the missing note once, and on the tree's current default branch a block whose text differs from the note this code writes is replaced once.
+`timelineTree.pageEnd` resolves a raw-event page endpoint using atomic-batch metadata through the live Timeline or the ended line’s store; it decodes no event body. The default line is part of the directory read (`directory().default`, restored from the root's newest `branch/default` or `session/forked`), and `setDefault(id, source)` admits an open conversation line whose chain is not ending, then writes `branch/default` on the root. Its refusals are `branch_already_default`, `branch_not_selectable` and `branch_target_protected`, and it writes nothing for any of them. A line's input is not the tree's: the line's own `timelineContext` takes it (`input`, `inputIfHead`, `inputs`), so the tree neither receives writes nor hands out a branch. A move queues its transition on every participant that is not the root, so a line owes its note from the moment it can take part, and signals every line; each line's own BranchLine drains its queue and writes the one status note its role earns; a load whose latest `branch:line` block disagrees with the tree writes the missing note once, and on the tree's current default branch a block whose text differs from the note this code writes is replaced once.
 
 ## TimelineTree
 
@@ -23,7 +23,7 @@ block a nested line is told at open, the `info.source` a line was opened with,
 the one `branch/default` fact on the root, `branch/end` to `branch/ended` on the parent, and the restore rule that leaves
 an ended line closed
 ([timeline branches §5–§10](../../../design/timeline-branches.md#10-ending-a-line)).
-Provides the TreeCommands/TimelineTreeControl ports. The `branch` tool is
+Provides the `timelineTree` data face (`create`, `end`, `set_default`, `directory`, `line`, `read`, `page_end`, `batch_end`, `display`, `end_committed`, `adopted_configuration`) and, to the assembly only, the `TimelineLifecycle` handle that creates the root line, restores a directory and settles a close. The `branch` tool is
 [BranchTool](BranchTool.md)'s. Its model-facing texts — every child's identity
 block and the branch markers — with their classes are listed on
 [timeline branches §12.4](../../../design/timeline-branches.md#124-texts-and-their-classes).
@@ -42,14 +42,14 @@ block and the branch markers — with their classes are listed on
 Produces `branch/create`, `branch/create-failed`, `branch/start`, `branch/resume`,
 `branch/end`, `branch/ended` and `branch/default`, and initial child input, through tree-owned
 operations. TreeTimeline consumes creation on the parent and an end on the
-ending line. `TreeCommands::end`
+ending line. `TimelineTree::end`
 checks only the target: it exists, it is open, and it is neither the root, the
 default branch nor an ancestor of it; a line
-that ended writes nothing and answers `branch_ended`. `info` answers for an
-ended line too, and `page` reads an open or ended line from the store at its
-head, rebuilding stored request bodies. `batch_end`
+that ended writes nothing and answers `branch_ended`. `line` answers for an
+ended line too, and `read` reads an open or ended line at its head with one
+shape, rebuilding stored request bodies. `batch_end`
 checks a cursor against that line's atomic batch boundaries.
-`query` selects a line's own facts or its inherited chain: it forwards to the Timeline while open and uses the ended head and retained directory after closing, with the property query's fixed cutoff, selection and continuation. Chain scope accepts only published facts (`include_publishing: false`), bounds every ancestor at its inherited cut and never reaches siblings or later parent facts. Continuation retains the original cutoff and query, including when a page ends in an ancestor. Own-line queries retain their existing publishing-tail contract.
+`read` selects a line's own facts or its inherited chain: it reads the published head while open and the ended head and retained directory after closing, with the property query's fixed cutoff, selection and continuation. Chain scope accepts only published facts (`include_publishing: false`), bounds every ancestor at its inherited cut and never reaches siblings or later parent facts. Continuation retains the original cutoff and query, including when a page ends in an ancestor. Own-line queries retain their existing publishing-tail contract.
 
 A child's opening input
 is the identity block, then, when the prefix it inherits holds a live roster,
@@ -61,7 +61,7 @@ line's facts are, and a failed read fails the create like any other opening
 failure (branch/create-failed). Each line's node publishes the
 sequence of its latest `turn/end`, which the line's BranchLine waits on for the
 parent block (design
-[§7.1.1](../../../design/timeline-branches.md#711-the-parent-block-branchparent)). `TreeCommands` also
+[§7.1.1](../../../design/timeline-branches.md#711-the-parent-block-branchparent)). `TimelineTree` also
 answers whether a line's parent has new activity past a sequence with an
 existence query over operator inputs and tool uses. Opening and end checks
 select lifecycle fields; inherited parent state selects the last matching
@@ -109,7 +109,7 @@ identity, and releases pending child reservations when the parent unloads.
 
 | Service | Purpose |
 | --- | --- |
-| `S:TreeCommands` | Reach the owning Session tree through its command port. |
+| `S:TimelineTree` | This branch's line record, for the opening the tree routes. |
 | `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:Dispatcher` | Consume creation events. |
 | `B:Timeline` | Parent history, creation and end settlement location. |

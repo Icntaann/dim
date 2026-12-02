@@ -32,7 +32,7 @@ pub(crate) struct ToolSetAdoption {
 }
 
 /// Publishes adopted configuration to the branch Timeline; provided by
-/// ContextPreparation for Prompt.
+/// ContextPreparationOwner for Prompt.
 pub struct ConfigurationPublisher {
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
@@ -394,7 +394,7 @@ struct PreparationState {
 /// `context/budget`, plus the compaction threshold. Token counts are
 /// estimates that travel as JSON numbers and may carry a fraction, so
 /// clients decode them as `f64`.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextUsage {
     pub through: u64,
@@ -404,6 +404,40 @@ pub struct ContextUsage {
     pub estimated_input_tokens: f64,
     pub baseline_source: BaselineSource,
 }
+/// Why a usage read answered nothing, as data: the caller maps the kind to the
+/// code its own protocol reports.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[error("{message}")]
+pub struct ContextUsageError {
+    pub kind: ContextUsageErrorKind,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextUsageErrorKind {
+    NotConfigured,
+    NotReady,
+    Model,
+    Read,
+}
+
+impl From<ContextOpError> for ContextUsageError {
+    fn from(error: ContextOpError) -> Self {
+        let kind = match &error {
+            ContextOpError::NotConfigured => ContextUsageErrorKind::NotConfigured,
+            ContextOpError::NotReady => ContextUsageErrorKind::NotReady,
+            ContextOpError::Model(_) => ContextUsageErrorKind::Model,
+            ContextOpError::Read(_) => ContextUsageErrorKind::Read,
+        };
+        Self {
+            kind,
+            message: error.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum ContextOpError {
     /// No `context/configured` in the branch's history.
@@ -426,7 +460,10 @@ struct PreparedProjection {
     context: StreamedContext,
 }
 
-pub struct ContextPreparation {
+/// The owner under its former name, which the callers that hold it directly use.
+pub use ContextPreparationOwner as ContextPreparation;
+
+pub struct ContextPreparationOwner {
     projection: Mutex<Option<PreparedProjection>>,
     state: Mutex<PreparationState>,
     tasks: TaskTracker,
@@ -446,7 +483,7 @@ pub struct ContextPreparation {
     timeline: Arc<Timeline>,
     lifecycle: Arc<BranchLifecycle>,
 }
-impl ContextPreparation {
+impl ContextPreparationOwner {
     pub(crate) fn provide_projection(&self, source: &ContextPrepareData, context: StreamedContext) {
         if self.policy.is_some() {
             *self.projection.lock().unwrap() = Some(PreparedProjection {
@@ -867,6 +904,16 @@ impl ContextPreparation {
         }
     }
 
+    /// The current head's budget for a caller that reaches this line by id:
+    /// the same read as [`Self::usage`], ended when the caller drops the call.
+    pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        self.usage(cancel).await.map_err(ContextUsageError::from)
+    }
+}
+
+impl ContextPreparationOwner {
     /// The current head's budget; writes nothing.
     pub async fn usage(
         &self,
@@ -971,7 +1018,8 @@ const DIGEST_ENTRY: &str = r#"<dim-digest>: the runtime's account of what tools 
 
 pub struct ContextPreparationPlugin {
     publisher: Key<ConfigurationPublisher>,
-    context: Key<ContextPreparation>,
+    context: Key<ContextPreparationOwner>,
+    instance: rutis::host::InstanceId,
     usage: Key<crate::context_usage::ContextUsage>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
@@ -987,7 +1035,9 @@ impl ContextPreparationPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {
         Ok(Self {
             publisher: names.key()?,
-            context: names.key()?,
+            instance: names.instance(dim_agent_runtime::BRANCH_GROUP)?,
+            context: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             usage: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
@@ -1048,7 +1098,7 @@ impl DynPlugin for ContextPreparationPlugin {
                 branch_phase,
             });
             ctx.provide_at(self.publisher.clone(), publisher)?;
-            let service = Arc::new(ContextPreparation {
+            let service = Arc::new(ContextPreparationOwner {
                 projection: Mutex::new(None),
                 state: Mutex::new(PreparationState::default()),
                 usage: ctx.require_at(&self.usage)?,
@@ -1201,8 +1251,34 @@ impl DynPlugin for ContextPreparationPlugin {
                     }),
                 )
                 .await?;
+            // The face named `contextPreparation`, served in the instance this
+            // copy runs in: the exposer serves a service type there as its
+            // name, which a `lineCall` reaches.
+            ctx.provide_at(
+                rutis::host::Key::<face::ContextPreparation>::of().instance(self.instance),
+                Arc::new(face::ContextPreparation(service.clone())),
+            )?;
             ctx.provide_at(self.context.clone(), service)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+/// The `contextPreparation` face: a delegation to the owner, so the owner's
+/// own methods stay its own surface and only this operation crosses by name.
+pub mod face {
+    use super::*;
+
+    /// The face's service name comes from this type's name.
+    #[derive(Clone)]
+    pub struct ContextPreparation(pub(super) Arc<ContextPreparationOwner>);
+
+    #[rutis::service]
+    impl ContextPreparation {
+        /// The current head's budget, for a caller that reaches this line by
+        /// id: the owner's own read, ended when the caller drops the call.
+        pub async fn usage_now(&self) -> std::result::Result<ContextUsage, ContextUsageError> {
+            self.0.usage_now().await
+        }
     }
 }

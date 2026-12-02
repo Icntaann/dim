@@ -4,6 +4,7 @@
 //! compares Goal's writes with the literal texts of support/texts.rs byte for
 //! byte.
 use crate::support;
+use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TreeTestExt};
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -15,7 +16,7 @@ use dim_agent_capabilities::history::summary_message;
 use dim_agent_capabilities::host::{
     HostError, HostFuture, ModelChunk, ModelConnection, ModelDriver, ModelStopReason, ModelStream,
 };
-use dim_agent_capabilities::timeline_tree::TreeCommands;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{BranchOptions, Session};
 use dim_agent_types::{
@@ -1215,9 +1216,9 @@ async fn goal_evaluator_judge_creates_an_evaluator_and_completes_on_done() {
     let head = session.sequence(child).unwrap();
     assert_eq!(session.ended_head(child), Some(head));
     let line_events = session
-        .session_service::<TreeCommands>()
+        .session_service::<TimelineTree>()
         .unwrap()
-        .page(child.to_owned(), 0, 256, head)
+        .line_page(child.to_owned(), 0, 256, head)
         .await
         .unwrap();
     assert_eq!(

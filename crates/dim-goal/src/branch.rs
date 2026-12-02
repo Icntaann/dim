@@ -5,7 +5,7 @@
 
 use crate::fold::{self, Conclusion, ConclusionAction, Decision, Fold, TurnEnd};
 use crate::text::{self, GoalTexts, Live};
-use dim_agent_capabilities::timeline_tree::TreeCommands;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BoxFuture, BranchLifecycle, BranchOptions, Dispatcher, Names, QueryComparison,
     QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage, QueryPick,
@@ -173,7 +173,8 @@ where
 pub struct GoalBranch {
     dispatcher: Key<Dispatcher>,
     timeline: Key<Timeline>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
+    scope: Key<dim_agent_runtime::SessionScope>,
     settings: Key<Settings>,
     lifecycle: Key<BranchLifecycle>,
     phase: Key<BranchLifecycle>,
@@ -188,6 +189,7 @@ impl GoalBranch {
             dispatcher: names.key()?,
             timeline: names.key()?,
             tree: names.key()?,
+            scope: names.key()?,
             settings: names.key()?,
             lifecycle: names.key()?,
             phase: names.key()?,
@@ -211,6 +213,7 @@ impl DynPlugin for GoalBranch {
             self.settings.erase(),
             self.phase.erase(),
             self.session.erase(),
+            self.scope.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -218,6 +221,7 @@ impl DynPlugin for GoalBranch {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let timeline = ctx.require_at(&self.timeline)?;
             let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let settings = ctx.require_at(&self.settings)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let phase = ctx.require_at(&self.phase)?;
@@ -228,6 +232,7 @@ impl DynPlugin for GoalBranch {
             let (ready, _) = watch::channel(false);
             let (write_status, _) = watch::channel(Ok(()));
             let owner = Arc::new(Owner {
+                scope,
                 branch_id: lifecycle.branch_id().clone(),
                 #[cfg(feature = "testing")]
                 session_id: lifecycle.session_id().clone(),
@@ -291,7 +296,10 @@ impl DynPlugin for GoalBranch {
                 };
                 if active
                     && !resolve.stopped()
-                    && let Ok(info) = resolve.tree.info(resolve.branch_id.clone())
+                    && let Ok(info) = resolve
+                        .tree
+                        .line(resolve.branch_id.clone())
+                        .map(|entry| entry.info)
                 {
                     let evaluation = match &info.source {
                         Some(BranchSource::Host { operation_id }) => {
@@ -477,7 +485,8 @@ struct Owner {
     session_id: String,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
+    scope: Arc<dim_agent_runtime::SessionScope>,
     settings: Arc<Settings>,
     texts: Arc<GoalTexts>,
     phase: Arc<BranchLifecycle>,
@@ -515,10 +524,35 @@ impl Owner {
         }
     }
 
+    /// Commits `input` on `line` through that line's own entrance, by name
+    /// (ADR 027 D1, D2): `method` is `input` or `inputIfHead`.
+    async fn write_input(
+        &self,
+        line: &str,
+        method: &'static str,
+        input: &InputMessageData,
+    ) -> Result<serde_json::Value, AgentError> {
+        let arg = serde_json::to_value(input)
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
+        self.scope
+            .line_call(dim_agent_runtime::LineCall::new(
+                line,
+                "timelineContext",
+                method,
+                vec![arg],
+            ))
+            .await
+            .map_err(AgentError::from)
+            .map(|reply| reply.unwrap_or(serde_json::Value::Null))
+    }
+
     /// Commits one Goal input on this branch and remembers it as the branch's
     /// newest Goal write (R5).
     async fn write(&self, input: InputMessageData) -> Result<Arc<AgentEvent>, AgentError> {
-        let event = self.tree.input(self.branch_id.clone(), input).await?;
+        let write = self.write_input(&self.branch_id, "input", &input).await?;
+        let write: dim_agent_runtime::InputWrite = serde_json::from_value(write)
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
+        let event = write.event;
         let mut state = self.state.lock().unwrap();
         state.last_write = state.last_write.max(event.sequence);
         drop(state);
@@ -533,10 +567,20 @@ impl Owner {
         input: InputMessageData,
         head: u64,
     ) -> Result<Option<Arc<AgentEvent>>, AgentError> {
-        let event = self
-            .tree
-            .input_if_head(self.branch_id.clone(), input, head)
-            .await?;
+        let arg = serde_json::to_value(&input)
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
+        let reply = self
+            .scope
+            .line_call(dim_agent_runtime::LineCall::new(
+                self.branch_id.clone(),
+                "timelineContext",
+                "inputIfHead",
+                vec![arg, serde_json::json!(head)],
+            ))
+            .await
+            .map_err(AgentError::from)?;
+        let event: Option<Arc<AgentEvent>> = serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| AgentError::fault("Goal", error.to_string()))?;
         if let Some(event) = &event {
             let mut state = self.state.lock().unwrap();
             state.last_write = state.last_write.max(event.sequence);
@@ -548,7 +592,7 @@ impl Owner {
     /// it held (R6.2): before that, the fold is partial and a record composed
     /// from it would state a state the branch does not have. The batch is
     /// written through the tree, which resolves a branch only once its build
-    /// returned (`TimelineTree::get`,
+    /// returned (`timelineTree.line`,
     /// crates/dim-agent-capabilities/src/timeline_tree.rs:118); the branch's
     /// own activation is that signal (R7.2). Bounded by `stop` like every
     /// wait; a generation that ends first fails the call.
@@ -888,7 +932,13 @@ impl Owner {
             if !active {
                 return;
             }
-            for info in previous.tree.list() {
+            for info in previous
+                .tree
+                .directory()
+                .lines
+                .into_iter()
+                .map(|entry| entry.info)
+            {
                 let Some(BranchSource::Host { operation_id }) = info.source else {
                     continue;
                 };
@@ -900,7 +950,7 @@ impl Owner {
                 }
                 let end = previous
                     .tree
-                    .end(info.id, BranchSource::Host { operation_id });
+                    .end(info.id, BranchSource::Host { operation_id }, None);
                 let result = tokio::select! {
                     result = end => result,
                     _ = previous.stop.cancelled() => return,
@@ -982,7 +1032,7 @@ impl Owner {
         head: u64,
     ) -> Result<Option<Vec<Arc<AgentEvent>>>, AgentError> {
         let admitted = if trigger.is_some() {
-            Some(self.tree.get(&self.branch_id)?)
+            Some(self.tree.line(self.branch_id.clone())?)
         } else {
             None
         };
@@ -1006,13 +1056,10 @@ impl Owner {
         // caller, which decides again from the fold that moved.
         let moved = std::cell::Cell::new(false);
         let events = self.timeline.append_batch_registered(drafts, |events| {
-            if let Some(admitted) = &admitted {
-                if admitted.is_closing() {
-                    return Err(AgentError::Closed(self.branch_id.clone()));
-                }
-                if admitted.ended() {
-                    return Err(AgentError::BranchEnded(self.branch_id.clone()));
-                }
+            if admitted.as_ref().is_some_and(|admitted| {
+                admitted.state != dim_agent_runtime::BranchDirectoryState::Open
+            }) {
+                return Err(AgentError::BranchEnded(self.branch_id.clone()));
             }
             if self.timeline.committed() != head {
                 moved.set(true);
@@ -1168,6 +1215,7 @@ impl Owner {
                     BranchSource::Host {
                         operation_id: "goal:closing".into(),
                     },
+                    None,
                 )
                 .await
             {
@@ -1282,7 +1330,7 @@ impl Owner {
             let reply = if branch == self.branch_id {
                 self.timeline.query(query.clone()).await?
             } else {
-                self.tree.query(branch.to_owned(), query.clone()).await?
+                self.tree.read(branch.to_owned(), query.clone()).await?
             };
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("key fields return rows")
@@ -1964,7 +2012,15 @@ impl Owner {
         };
         let created = self
             .tree
-            .create(self.branch_id.clone(), after, options, cancelled)
+            .create(
+                dim_agent_capabilities::timeline_tree::CreateLine {
+                    parent: self.branch_id.clone(),
+                    at: after,
+                    options,
+                    open: None,
+                },
+                cancelled,
+            )
             .await;
         if let Err(error) = &created {
             tracing::warn!(branch_id = %self.branch_id, evaluation = after, %error, "Goal evaluator creation failed");
@@ -2230,22 +2286,26 @@ impl Owner {
         self.report(&role, "continue", &fold::truncate(&text)).await
     }
 
+    /// Writes `data` to another line: that line's own entrance takes the write
+    /// and decides its result (ADR 027 D1, D2).
+    async fn write_line(&self, line: &str, data: InputMessageData) -> Result<(), AgentError> {
+        self.write_input(line, "input", &data).await.map(|_| ())
+    }
+
     /// Writes one conclusion about this evaluator's evaluation to the branch
     /// it reports to.
     async fn report(&self, role: &Role, result: &str, text: &str) -> Result<(), AgentError> {
-        self.tree
-            .input(
-                role.branch.clone(),
-                text::conclusion(
-                    &role.branch,
-                    &self.branch_id,
-                    &role.evaluation.to_string(),
-                    result,
-                    text,
-                ),
-            )
-            .await?;
-        Ok(())
+        self.write_line(
+            &role.branch,
+            text::conclusion(
+                &role.branch,
+                &self.branch_id,
+                &role.evaluation.to_string(),
+                result,
+                text,
+            ),
+        )
+        .await
     }
 
     /// The reply of the turn that ended at `through`: the text deltas of the
@@ -2617,6 +2677,7 @@ impl Owner {
                             BranchSource::Host {
                                 operation_id: fold::evaluation_operation(evaluation),
                             },
+                            None,
                         )
                         .await
                     {

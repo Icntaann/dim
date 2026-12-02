@@ -83,6 +83,10 @@ pub enum RouteError {
     /// lines. Final for that line: no hold and no retry.
     #[error("no line {line} in Session {session}")]
     NoLine { session: String, line: String },
+    /// The Session holds the line, and the line ended: its operations answer
+    /// `branch_ended`, which is what its callers handle.
+    #[error("line {line} of Session {session} has ended")]
+    LineEnded { session: String, line: String },
     /// The Session or line was selected, but no provider of `service` is
     /// installed there, for example when its profile leaves the service out.
     /// The holder answers it, not an owner; final, no retry.
@@ -127,11 +131,79 @@ impl RouteError {
             Self::SessionReloading(_) => "session_reloading",
             Self::SessionUnavailable { .. } => "session_unavailable",
             Self::NoLine { .. } => "no_line",
+            Self::LineEnded { .. } => "line_ended",
             Self::NoService { .. } => "no_service",
             Self::NotDataFace { .. } => "not_data_face",
             Self::MethodNotRoutable { .. } => "method_not_routable",
             Self::WrongScope { .. } => "wrong_scope",
             Self::Owner { .. } => "owner",
+        }
+    }
+}
+
+/// One of this Session's lines' owner `T`, selected by id for a part of the
+/// same Session (ADR 027 D1, D2).
+///
+/// Temporary: the only callers are the file tools' bound reads, the exec
+/// tool's background tasks and the reply language's cell. Each of those owners
+/// takes over its own reach — a data face, or a part in the branch scope — when
+/// its board lands ([#2026-B], [#2025], [#2027-B]), and this function goes with
+/// them. Do not add callers. A line that is not live answers
+/// [`RouteError::NoLine`].
+///
+/// [#2026-B]: https://github.com/arcships/dim/issues/2026
+/// [#2025]: https://github.com/arcships/dim/issues/2025
+/// [#2027-B]: https://github.com/arcships/dim/issues/2027
+pub fn line_owner<T: ?Sized + Send + Sync + 'static>(
+    scope: &SessionScope,
+    line_id: &str,
+) -> Routed<Arc<T>> {
+    let line = scope.line_context(line_id)?;
+    line.public::<T>().map_err(owner)
+}
+
+/// What a caller acts on when a routed call or selection fails: a line that is
+/// gone refuses the work as ended, a Session that is closing closes it, and an
+/// owner's failure keeps the owner's message under its own name.
+impl From<RouteError> for crate::AgentError {
+    fn from(error: RouteError) -> Self {
+        match error {
+            RouteError::LineEnded { line, .. } => crate::AgentError::BranchEnded(line),
+            // A line the Session does not hold is not a line that ended.
+            RouteError::NoLine { line, .. } => crate::AgentError::UnknownBranch(line),
+            RouteError::NoSession(session) | RouteError::SessionClosing(session) => {
+                crate::AgentError::Closed(session)
+            }
+            RouteError::SessionReloading(reason) => crate::AgentError::Reloading(reason),
+            RouteError::SessionUnavailable { session, reason } => {
+                crate::AgentError::Closed(format!("{session} is unavailable: {reason}"))
+            }
+            // An owner's refusal keeps its kind: the RPC layer answers the code
+            // the owner chose instead of a generic failure.
+            RouteError::Owner {
+                name,
+                code: Some(code),
+                message,
+                ..
+            } => match code.as_str() {
+                "InvalidInput" => crate::AgentError::InvalidInput(message),
+                "Closed" => crate::AgentError::Closed(message),
+                "UnknownBranch" => crate::AgentError::UnknownBranch(message),
+                "BranchEnded" => crate::AgentError::BranchEnded(message),
+                "InputBlocked" => crate::AgentError::InputBlocked(message),
+                "PublicationUnknown" => crate::AgentError::PublicationUnknown(message),
+                "Cancelled" => crate::AgentError::Cancelled(message),
+                "Reloading" => crate::AgentError::Reloading(message),
+                "AmbiguousSubmission" => crate::AgentError::AmbiguousSubmission(message),
+                _ => crate::AgentError::fault(name, message),
+            },
+            RouteError::Owner { name, message, .. } => crate::AgentError::fault(name, message),
+            error @ (RouteError::NoService { .. }
+            | RouteError::NotDataFace { .. }
+            | RouteError::MethodNotRoutable { .. }
+            | RouteError::WrongScope { .. }) => {
+                crate::AgentError::fault("route", error.to_string())
+            }
         }
     }
 }
@@ -210,7 +282,7 @@ pub const LIFECYCLE_METHODS: [(&str, &str); 8] = [
     ("dispatcher", "listen"),
     ("permission", "check"),
     ("toolHost", "execute"),
-    ("treeCommands", "create"),
+    ("timelineTree", "create"),
     ("uiResources", "publishFile"),
     ("uiResources", "withdraw"),
     ("wait", "wait"),
@@ -244,6 +316,29 @@ pub struct SessionScope {
     session_id: String,
 }
 
+/// How `line_id` resolves for `scope`'s Session, for a caller that names it:
+/// the one classification every caller reads.
+pub fn line_selection(scope: &SessionScope, line_id: &str) -> LineSelection {
+    let Some(session) = scope.session.upgrade() else {
+        return LineSelection::Closing;
+    };
+    if session.loaded().is_err() {
+        return LineSelection::Closing;
+    }
+    // A Session that started closing filters its lines out of `line` while the
+    // tree still publishes them, so its lines read as closing, not as ended.
+    if session.closing.is_cancelled() {
+        return LineSelection::Closing;
+    }
+    match session.line(line_id) {
+        Some(_) => LineSelection::Live,
+        None => match session.published_result(line_id) {
+            Ok(_) | Err(crate::AgentError::BranchEnded(_)) => LineSelection::Ended,
+            Err(_) => LineSelection::Absent,
+        },
+    }
+}
+
 impl SessionScope {
     /// The scope of the Session `session` is publishing.
     pub(crate) fn new(session: &Arc<crate::assembly::SessionAssembly>) -> Self {
@@ -273,11 +368,8 @@ impl SessionScope {
             return Err(RouteError::SessionClosing(self.session_id.clone()));
         }
         session
-            .published_line(line_id)
-            .ok_or_else(|| RouteError::NoLine {
-                session: self.session_id.clone(),
-                line: line_id.to_owned(),
-            })
+            .published_result(line_id)
+            .map_err(|error| unselectable(&self.session_id, line_id, error))
     }
 
     /// The live line `line_id` of this Session. A Session that started closing
@@ -293,15 +385,47 @@ impl SessionScope {
             Ok(_) => {}
             Err(closing) => return Err(closing),
         }
-        line.ok_or_else(|| RouteError::NoLine {
-            session: self.session_id.clone(),
-            line: line_id.to_owned(),
-        })
-        .and_then(|line| match self.live() {
-            Err(closing @ RouteError::SessionClosing(_)) => Err(closing),
-            _ => Ok(line),
+        line.map(Ok).unwrap_or_else(|| {
+            Err(match session.published_result(line_id) {
+                // Published but closing, or recorded as ended: the line ended.
+                Ok(_) => RouteError::LineEnded {
+                    session: self.session_id.clone(),
+                    line: line_id.to_owned(),
+                },
+                Err(error) => unselectable(&self.session_id, line_id, error),
+            })
         })
     }
+}
+
+/// The one answer for a line id a caller named that this Session cannot
+/// select: a line that ended (and one still closing) answers
+/// [`RouteError::LineEnded`], an id the Session does not hold answers
+/// [`RouteError::NoLine`]. Every caller that names a line classifies it here.
+fn unselectable(session_id: &str, line: &str, error: crate::AgentError) -> RouteError {
+    match error {
+        crate::AgentError::BranchEnded(_) => RouteError::LineEnded {
+            session: session_id.to_owned(),
+            line: line.to_owned(),
+        },
+        _ => RouteError::NoLine {
+            session: session_id.to_owned(),
+            line: line.to_owned(),
+        },
+    }
+}
+
+/// How a line id a caller named resolves for one Session, as every caller that
+/// names a line reads it: a live line, one that ended, none this Session
+/// holds, or a line whose Session is closing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineSelection {
+    Live,
+    Ended,
+    Absent,
+    /// The Session itself is closing or no longer loaded: its lines close with
+    /// it, and a caller answers `Closed` rather than an ended or unknown line.
+    Closing,
 }
 
 /// A Session with the router its owning instance provides: what Agents routes
@@ -341,6 +465,10 @@ pub struct RoutedSession {
 impl RoutedSession {
     pub(crate) fn new(session: Session, scope: Arc<SessionScope>) -> Self {
         Self { session, scope }
+    }
+    /// How `line_id` resolves for this Session; see [`LineSelection`].
+    pub fn selection(&self, line_id: &str) -> LineSelection {
+        line_selection(&self.scope, line_id)
     }
     pub fn session(&self) -> &Session {
         &self.session
@@ -395,6 +523,15 @@ impl Line {
     }
     pub fn id(&self) -> &str {
         self.0.id()
+    }
+    /// Closes this line's scope without ending it: the holder's own operation,
+    /// which settles the line's work and releases its subtree. The line leaves
+    /// the Session's tree once its close settles. The flow tests drive a close
+    /// through this, so it is a fixture binding rather than an owner
+    /// operation.
+    #[cfg(feature = "testing")]
+    pub fn close(&self) -> BoxFuture<'static, crate::Result<()>> {
+        self.0.close()
     }
     /// The published head of this line.
     pub fn sequence(&self) -> u64 {
@@ -645,6 +782,7 @@ fn agent_code(error: &AgentError) -> &'static str {
         AgentError::Closed(_) => "Closed",
         AgentError::UnknownBranch(_) => "UnknownBranch",
         AgentError::BranchEnded(_) => "BranchEnded",
+        AgentError::InputBlocked(_) => "InputBlocked",
         AgentError::BranchRefused { .. } => "BranchRefused",
         AgentError::Storage(_) => "Storage",
         AgentError::PublicationUnknown(_) => "PublicationUnknown",

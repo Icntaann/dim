@@ -1,5 +1,6 @@
 //! `session.keys`: the live keyed blocks of a branch segment (keyed-blocks
 //! §2 and §3), read over the v3 wire.
+
 use super::*;
 use dim_agent_capabilities::context_block;
 use dim_agent_capabilities::input_queue::{InputQueue, Withdrawal};
@@ -254,8 +255,8 @@ async fn a_deleted_input_leaves_the_key_at_its_earlier_live_block_or_absent() {
         .await
         .unwrap();
     let queue = session.service::<InputQueue>("main").unwrap();
-    let (answer, _) = queue
-        .withdraw_checked(InputWithdrawData {
+    let outcome = queue
+        .withdraw(InputWithdrawData {
             input_id: held.id.clone(),
             reason: Some("withdrawn while held".into()),
             steer: None,
@@ -263,8 +264,8 @@ async fn a_deleted_input_leaves_the_key_at_its_earlier_live_block_or_absent() {
         .await
         .unwrap();
     assert!(
-        matches!(answer, Withdrawal::Deleted { .. }),
-        "the turn holds the input unapplied: {answer:?}"
+        matches!(outcome.withdrawal, Withdrawal::Deleted { .. }),
+        "the turn holds the input unapplied: {outcome:?}"
     );
     session.stop("main", "end the wait".into()).await.unwrap();
     session.idle("main").await.unwrap();

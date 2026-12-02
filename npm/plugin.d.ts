@@ -216,6 +216,8 @@ export interface WorktreeReply {
   branch: string;
 }
 export interface LaunchRequest {
+  /** Stable retry key; absent: create every time. */
+  launchId?: string | null;
   agent?: string | null;
   cwd: string;
   model?: ModelId | null;
@@ -251,7 +253,7 @@ export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
  * `ctx.use<Services['name']>('name')`. */
 export type {
   AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionDescription, SessionFault, SessionLifecycle,
-  TreeCommands, PermissionState, SessionPermissions, SessionsErrorThrown,
+  TimelineTree, PermissionState, SessionPermissions, SessionsErrorThrown,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
   SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,

@@ -172,7 +172,8 @@ are the contract's ([A.1](../contracts/session-access.md#a1-the-sessions-service
 
 ```text
 // LaunchRequest
-{ "agent?": "string",                                  // Agent id; absent: the default Agent
+{ "launchId?": "string",                               // stable retry key; absent: create every time
+  "agent?": "string",                                  // Agent id; absent: the default Agent
   "cwd": "string",                                     // absolute
   "model?": { "providerId": "string", "modelId": "string" },
   "policy?": { /* PermissionPolicy */ },
@@ -238,9 +239,13 @@ is not a string), `agent_unknown`, `session_closed` or `branch_missing` (the sta
 starter's Permission reloads), `failed` (model resolution, project authorization, storage, an unavailable stored
 Agent, a starter that cannot be restored, Session build, or managed-worktree creation). A managed-worktree failure includes the owner's `worktree_*` code in its message; cleanup never replaces the original failure.
 
-A launch is not idempotent. If the reply is lost, the result can be an empty Session that no caller knows about. It
-is non-interactive and listed like any other Session — by `session.summaries`, and by `session.catalog` under the
-filter of the class it was created in. No launch lookup is added for this harmless case.
+**Idempotency.** A caller that supplies `launchId` gets one Session per key. The first successful creation
+persists `{launchId, fingerprint, sessionId, policy, worktree?}` in the Session store; a later call with the same
+key and fingerprint replies that record without creating another Session, across process restarts. A published key whose Session was deleted replies `session_closed` and is never reused. A user delete marks the mapping published before the Session rows go, so the key answers `session_closed` even if creation had not finished publication; only a creation rollback discards an unpublished mapping. A key reused with a different request
+(`agent`, `cwd`, `model`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. A reservation
+whose creation never committed is recovered by the next call with the same key: it removes the stale reservation
+and retries creation; a live reservation replies `reloading`. Without `launchId`, launch is non-idempotent as before
+and a lost reply can leave an empty Session.
 
 ### 6.2 input
 
@@ -334,7 +339,7 @@ recovery from it:
 | Rpc `session.submit`, protocol v3 ([connection/tree.rs](../../../crates/dim-app-server/src/connection/tree.rs)) | An optional UUID | — |
 | A line's `timelineContext.input` (§6.2) | An optional id, non-empty when present, `<source>:<uuid>` by convention | — |
 | The branch Timeline ([core/timeline.rs](../../../crates/dim-agent-runtime/src/core/timeline.rs)), through the line's `timelineContext.input` and `timelineContext.lookup` (also Rpc's `session.submit` and `session.input_lookup`) | — | Accepts each id once per branch; `accepted`, `unknown` or `ambiguous` for lookup |
-| Goal parts ([crates/dim-goal](../../../crates/dim-goal)) | `goal:<uuid>`, through `TreeCommands::input` | Nothing |
+| Goal parts ([crates/dim-goal](../../../crates/dim-goal)) | `goal:<uuid>`, through `timelineContext.input` | Nothing |
 | Workflow ([engine.ts](../../../runtime/plugins/workflow/engine.ts)) | `workflow:<uuid>` for each stage input and report, stored in its run file before the write | A retry, by the same or a replacement generation, resubmits the same id and settles from the reply |
 | Scheduler ([A.5](../plugins/Scheduler.md#a5-timeline-and-capability-mechanics), [A.6](../plugins/Scheduler.md#a6-run-outcome-delivery); runtime in draft [#317](https://github.com/arcships/dim/pull/317)) | `scheduler:<run_id>`, one per delivery | An uncertain reply is settled by lookup (A.6); a window is never written twice |
 | `dimcode` and the Rust TUI ([#312](https://github.com/arcships/dim/pull/312)) | A new UUID for each submit | Nothing yet: an uncertain submit is reported to the user, not looked up |
@@ -472,7 +477,7 @@ and `input/deleted` for an input the caller wrote.
 | Item | Rule |
 | --- | --- |
 | `through` | With `atLeast`: the published head (`Session::sequence`); below `atLeast`, `future_sequence`. Otherwise the requested `through`, which must not exceed the head (else `future_sequence`), or the head |
-| `events` | The branch's own events in `(after, through]`, read by `AgentIndex::history_page`: a loaded line pages through the branch's query and asks the store whether the page's last event ends a batch, a line that has ended reads through `TreeCommands.page` at its fixed head, and the call acquires the Session before any of this, so a Session this process does not hold is loaded rather than read from storage. A line that ends while the page is read is re-read through the tree. `after` (default 0) must end a batch. A page takes `limit` events (1 to 256, default 256) when that many remain, then runs to the end of that batch, so it can exceed `limit`; it never passes `through`. With a published head or an `idle` cutoff as `through`, every batch is whole. The caller pages with `after` set to the last returned sequence until it reaches `through` |
+| `events` | The branch's own events in `(after, through]`, read by `AgentIndex::history_page`: a loaded line pages through the branch's query and asks the store whether the page's last event ends a batch, a line that has ended reads through `TimelineTree.page` at its fixed head, and the call acquires the Session before any of this, so a Session this process does not hold is loaded rather than read from storage. A line that ends while the page is read is re-read through the tree. `after` (default 0) must end a batch. A page takes `limit` events (1 to 256, default 256) when that many remain, then runs to the end of that batch, so it can exceed `limit`; it never passes `through`. With a published head or an `idle` cutoff as `through`, every batch is whole. The caller pages with `after` set to the last returned sequence until it reaches `through` |
 | Form | Every event of the branch as an `AgentEvent` record, in the serde form `session.history` uses for the events it shows. Nothing is filtered, so the last sequence of a page always ends a batch |
 | Ancestors | Not included. Launched Sessions are read on `main`, which has none. A way to read a child branch's prefix is added when a consumer needs one |
 | Errors | `rejected` (`after` > `through`, `after` inside a batch, `limit` outside 1 to 256, `atLeast` together with `through`), `future_sequence`, `session_closed`, `branch_missing`, `reloading` |
@@ -521,7 +526,7 @@ An `inputId` the branch does not hold answers `false`; that covers both an id th
 
 `{sessionId}` → `{defaultBranchId}`; errors `rejected`, `session_closed`, `reloading`, `failed`.
 
-The read answers the line the Session's conversation is on: the tree's current default, read from its owner (`TreeCommands::default_branch`) after the Session is acquired, so an idle-unloaded Session is restored for the answer as for §6.10. It reads no history page and writes no event. It exists for the request-side defaults that name no line: a management `schedule.save` that records the default branch for a new job ([Scheduler §2.1](plugins/Scheduler.md#21-the-two-targets)), and the `loops`, `wakeups` and EventHub faces when a request omits a branch ([timeline branches §20.22](../timeline-branches.md#20-acceptance)). A caller resolves it once per request.
+The read answers the line the Session's conversation is on: the tree's current default, read from its owner (`TimelineTree::default_branch`) after the Session is acquired, so an idle-unloaded Session is restored for the answer as for §6.10. It reads no history page and writes no event. It exists for the request-side defaults that name no line: a management `schedule.save` that records the default branch for a new job ([Scheduler §2.1](plugins/Scheduler.md#21-the-two-targets)), and the `loops`, `wakeups` and EventHub faces when a request omits a branch ([timeline branches §20.22](../timeline-branches.md#20-acceptance)). A caller resolves it once per request.
 
 ## 7. Sequence
 
@@ -800,7 +805,8 @@ For the Scheduler and Workflow design reviews (zerob13); S2 does not edit those 
   `interrupted` on an Agents reload; an in-flight call fails `reloading`, except an admitted `launch` and a `delete`,
   which reply their own outcome (§8.3).
 - **Loaded Sessions.** Agents unloads a run Session that no lease has held for the grace period, and the next call
-  restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is not idempotent (§6.1).
+  restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is idempotent when the caller supplies
+  `launchId`; without it, a lost reply can leave an empty Session (§6.1).
 - **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler and Workflow delete each Session they launched when they drop the last record that names it (Scheduler: a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time; Workflow: a run leaving the last 100), Session first and record after, through `sessions.delete`. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
 - **Waiting again.** "Not consumed yet, wait again" must not loop on `idle`: on an idle branch it returns at once.
   An input with neither result at the cutoff is held (§6.4, item 2).

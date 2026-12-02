@@ -147,6 +147,32 @@ impl Store {
             worktree,
         )
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the face mirrors the owner's signature, one parameter per field the Session is created with"
+    )]
+    pub(crate) fn create_owned_session_with_launch(
+        &self,
+        session_id: &str,
+        config: &SessionConfig,
+        agent_id: &str,
+        protocol_version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<super::sqlite::LaunchKeyInput>,
+    ) -> impl Future<Output = Result<()>> {
+        self.0.create_owned_session_with_launch(
+            session_id,
+            config,
+            agent_id,
+            protocol_version,
+            leader,
+            origin,
+            worktree,
+            launch,
+        )
+    }
     pub fn worktree_directories(
         &self,
     ) -> impl Future<Output = Result<Vec<WorktreeDirectoryRecord>>> {

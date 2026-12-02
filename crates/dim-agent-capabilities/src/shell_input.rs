@@ -20,10 +20,11 @@ use crate::{
         Interruption, MethodCall, MethodDecl, Progress, RpcError, SessionMethods, params, reply,
     },
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentBuilder, Names, SessionHold, SessionLifecycle, SessionPhase, SessionScope,
+    AgentBuilder, AgentError, InputWrite, LineCall, Names, SessionHold, SessionLifecycle,
+    SessionPhase, SessionScope,
 };
 use dim_agent_types::{InputMessageData, InputMode};
 use rutis::Ctx;
@@ -134,7 +135,7 @@ struct ShellInput {
     /// `<execRoot>/shell-input/<session>`: where this Session's runs keep their
     /// command output.
     output_dir: PathBuf,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
     lifecycle: Arc<SessionLifecycle>,
     identity: Arc<SessionScope>,
     /// This generation's cancellation: with the Session's closing, it ends
@@ -382,9 +383,16 @@ impl ShellInput {
         // §15).
         let branch_id = match p.branch_id {
             Some(branch_id) => branch_id,
-            None => self.tree.default_branch().map_err(RpcError::from)?,
+            None => self.tree.directory().default,
         };
-        self.tree.get(&branch_id)?;
+        if self.tree.line(branch_id.clone())?.state != dim_agent_runtime::BranchDirectoryState::Open
+        {
+            return Err(RpcError::app(
+                -32000,
+                "branch_ended",
+                format!("line {branch_id} has ended"),
+            ));
+        }
         let prepared = async {
             #[cfg(feature = "testing")]
             testing::pause(&self.cwd).await;
@@ -727,16 +735,25 @@ impl ShellInput {
             &attributes,
             &text(&format!("$ {}\n{output}", run.command)),
         );
-        let event = self
-            .tree
-            .get(&run.branch_id)?
-            .input(InputMessageData {
-                blocks: vec![raw(marker, None)],
-                mode: Some(InputMode::Append),
-                ..InputMessageData::default()
-            })
+        let reply = self
+            .identity
+            .line_call(LineCall::new(
+                run.branch_id.clone(),
+                "timelineContext",
+                "input",
+                vec![
+                    serde_json::to_value(InputMessageData {
+                        blocks: vec![raw(marker, None)],
+                        mode: Some(InputMode::Append),
+                        ..InputMessageData::default()
+                    })
+                    .expect("an input is data"),
+                ],
+            ))
             .await?;
-        Ok(event.sequence)
+        let write: InputWrite = serde_json::from_value(reply.unwrap_or_default())
+            .map_err(|error| AgentError::fault("shellInput", error.to_string()))?;
+        Ok(write.event.sequence)
     }
 
     async fn stop(&self, value: Value, cancel: CancellationToken) -> Result<Value, RpcError> {
@@ -785,7 +802,7 @@ const SHELL_INPUT_ENTRY: &str = r#"<dim-shell-input kind="command" status="compl
 pub struct ShellInputPlugin {
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     lifecycle: Key<SessionLifecycle>,
     identity: Key<SessionScope>,
     methods: Key<SessionMethods>,

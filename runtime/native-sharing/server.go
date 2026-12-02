@@ -1,68 +1,22 @@
 package main
 
 import (
-	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/netip"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
-	"strconv"
-	"sync"
+	"strings"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/gofrs/flock"
-	"tailscale.com/net/tsaddr"
 )
 
-type status struct {
-	Name      string           `json:"name"`
-	Enabled   bool             `json:"enabled"`
-	Addresses []string         `json:"addresses"`
-	Revision  uint64           `json:"revision"`
-	Error     string           `json:"error,omitempty"`
-	Types     []linkTypeStatus `json:"types"`
-}
-
-type linkSettings struct {
-	Port         int `json:"port,omitempty"`
-	TerminalPort int `json:"terminalPort,omitempty"`
-	tailnetSettings
-}
-type linkTypeStatus struct {
-	Config linkSettings `json:"config,omitempty"`
-	ID     string       `json:"id"`
-	State  string       `json:"state"`
-	Routes []string     `json:"routes"`
-	Error  string       `json:"error,omitempty"`
-}
-
-func addresses(bound *net.TCPAddr) []string {
-	if !bound.IP.IsUnspecified() {
-		return []string{bound.String()}
-	}
-	result := []string{}
-	ifaces, _ := net.Interfaces()
-	for _, i := range ifaces {
-		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, _ := i.Addrs()
-		for _, a := range addrs {
-			ip, _, err := net.ParseCIDR(a.String())
-			addr, _ := netip.AddrFromSlice(ip)
-			if err == nil && ip.IsGlobalUnicast() && !tsaddr.IsTailscaleIP(addr.Unmap()) {
-				result = append(result, net.JoinHostPort(ip.String(), strconv.Itoa(bound.Port)))
-			}
-		}
-	}
-	return result
-}
 func sharing(ctx context.Context, dir, endpoint string) error {
 	owner := flock.New(filepath.Join(dir, "serving.lock"))
 	ok, err := owner.TryLock()
@@ -91,32 +45,28 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 	if err = watcher.Add(dir); err != nil {
 		return err
 	}
-	var stopAnnouncing func()
-	var announcements sync.WaitGroup
-	var listener *lanListener
-	stopAnnouncement := func() {
-		if stopAnnouncing != nil {
-			stopAnnouncing()
-			stopAnnouncing = nil
+	accountChange := make(chan struct{}, 1)
+	accountCtx, endAccount := context.WithCancel(ctx)
+	accountDone := make(chan struct{})
+	go func() {
+		defer close(accountDone)
+		serveAccountSharing(accountCtx, dir, runtimeDir, endpoint, accountChange)
+	}()
+	defer func() { endAccount(); <-accountDone }()
+	changed := make(chan struct{}, 1)
+	host := listenerHost{ctx: ctx, dir: dir, runtimeDir: runtimeDir, endpoint: endpoint, changed: func() {
+		select {
+		case changed <- struct{}{}:
+		default:
 		}
-	}
-	stop := func() {
-		if listener != nil {
-			listener.close()
-			listener = nil
-		}
-		stopAnnouncement()
-	}
-	defer stop()
-	var tailUpdates <-chan linkTypeStatus
-	var stopTail func()
-	var tailStatus linkTypeStatus
+	}}
+	active := make(map[string]methodListener)
 	defer func() {
-		if stopTail != nil {
-			stopTail()
+		for _, listener := range active {
+			listener.close()
 		}
 	}()
-	var applied settings
+	ids := slices.Sorted(maps.Keys(sharingMethods))
 	var previous status
 	refresh := time.NewTicker(15 * time.Second)
 	defer refresh.Stop()
@@ -126,117 +76,56 @@ func sharing(ctx context.Context, dir, endpoint string) error {
 			return err
 		}
 		st := status{Name: s.Name, Enabled: s.Enabled, Revision: s.Revision, Addresses: []string{}}
-		listen := os.Getenv("DIMCODE_SHARING_LISTEN")
-		if listen == "" {
-			listen = ":" + strconv.Itoa(defaultLANPort)
-		}
-		terminalPort := 0
-		if listener != nil {
-			terminalPort = listener.terminalPort
-			listen = listener.entry.bound
-		}
-		restart := !s.Enabled || !bytes.Equal(applied.Identity.Secret, s.Identity.Secret)
-		if restart || applied.Tailnet != s.Tailnet {
-			if stopTail != nil {
-				stopTail()
-				stopTail = nil
-				tailUpdates = nil
+		for _, id := range ids {
+			listener := active[id]
+			if !s.methodEnabled(id) {
+				if listener != nil {
+					listener.close()
+					delete(active, id)
+				}
+				continue
 			}
-		}
-		if s.Enabled && stopTail == nil {
-			generation, cancel := context.WithCancel(ctx)
-			updates := make(chan linkTypeStatus)
-			done := make(chan struct{})
-			go func() { defer close(done); serveTailnet(generation, dir, runtimeDir, endpoint, s, updates) }()
-			stopTail = func() { cancel(); <-done }
-			tailUpdates = updates
-			tailStatus = linkTypeStatus{ID: "tailscale", State: "starting", Config: linkSettings{tailnetSettings: s.Tailnet}, Routes: []string{}}
-		}
-		if restart {
-			stop()
-		}
-		if s.Enabled && listener == nil {
-			cwd, err := os.Getwd()
-			if err != nil {
-				return err
-			}
-			listener, err = listenLAN(ctx, runtimeDir, listen, terminalPort, terminalSessionConfig{Link: "lan", Endpoint: endpoint, SettingsDir: dir, WorkingDirectory: cwd}, s.Identity)
-			if err != nil {
-				st.Error = err.Error()
-			}
-		}
-		if listener != nil {
-			bound, err := net.ResolveTCPAddr("tcp", listener.entry.bound)
-			if err != nil {
-				return err
-			}
-			st.Addresses = addresses(bound)
-			st.Types = []linkTypeStatus{{ID: "lan", State: "ready", Routes: st.Addresses, Config: linkSettings{Port: bound.Port, TerminalPort: listener.terminalPort}}}
-			if stopAnnouncing == nil || applied.Name != s.Name || !slices.Equal(st.Addresses, previous.Addresses) {
-				stopAnnouncement()
-				generation, cancel := context.WithCancel(ctx)
-				stopAnnouncing = func() { cancel(); announcements.Wait() }
-				announcements.Go(func() { advertise(generation, s.Name, bound) })
-			}
-		}
-		if s.Enabled {
 			if listener == nil {
-				st.Types = []linkTypeStatus{{ID: "lan", State: "unavailable", Routes: []string{}, Error: st.Error}}
+				host.id = id
+				listener = sharingMethods[id].listen(host)
+				active[id] = listener
 			}
-			st.Types = append(st.Types, tailStatus)
-			if tailStatus.State == "ready" {
-				st.Error = ""
-			}
+			st.Types = append(st.Types, listener.refresh(s))
 		}
-		if previous.Name == "" || previous.Revision != st.Revision || !slices.Equal(st.Addresses, previous.Addresses) || previous.Error != st.Error || !reflect.DeepEqual(previous.Types, st.Types) {
-			if err = save(statusFile, st); err != nil {
+		st.projectRoutes()
+		if !reflect.DeepEqual(previous, st) {
+			if err := save(statusFile, st); err != nil {
 				return err
 			}
-		}
-		applied = s
-		previous = st
-		var exited, businessExited <-chan struct{}
-		if listener != nil {
-			exited, businessExited = listener.entry.done, listener.terminal.done
+			previous = st
 		}
 	waiting:
 		for {
 			select {
 			case <-ctx.Done():
 				return nil
-			case update := <-tailUpdates:
-				tailStatus = update
+			case <-changed:
 				break waiting
-			case <-exited:
-			case <-businessExited:
 			case err := <-watcher.Errors:
 				return err
 			case event := <-watcher.Events:
-				if filepath.Base(event.Name) == "sharing.json" {
+				name := filepath.Base(event.Name)
+				if name == "rcp-host.json" || strings.HasPrefix(name, revokedPrefix) {
+					select {
+					case accountChange <- struct{}{}:
+					default:
+					}
+				}
+				if name == "sharing.json" {
 					break waiting
 				}
-				continue
 			case <-refresh.C:
 				if s.Enabled {
 					break waiting
 				}
-				continue
 			}
-			st.Addresses = []string{}
-			st.Error = "LAN listener stopped"
-			st.Types = []linkTypeStatus{{ID: "lan", State: "unavailable", Routes: []string{}, Error: st.Error}, tailStatus}
-			if tailStatus.State == "ready" {
-				st.Error = ""
-			}
-			if err := save(statusFile, st); err != nil {
-				return err
-			}
-			previous = st
-			stop()
-			break waiting
 		}
 	}
-
 }
 func localStatus(dir string, s settings, wait bool) (status, error) {
 	st := status{Name: s.Name, Enabled: s.Enabled, Revision: s.Revision, Addresses: []string{}}
@@ -274,12 +163,19 @@ func localStatus(dir string, s settings, wait bool) (status, error) {
 	if st.Types == nil {
 		st.Types = []linkTypeStatus{}
 	}
+	st.LANEnabled = s.methodEnabled("lan")
+	st.TailnetEnabled = s.methodEnabled("tailscale")
+	st.TailnetConfig = s.Tailnet
 	if s.Enabled && len(st.Types) == 0 {
 		state := "ready"
 		if st.Error != "" {
 			state = "unavailable"
 		}
-		st.Types = append(st.Types, linkTypeStatus{ID: "lan", State: state, Routes: st.Addresses, Error: st.Error})
+		for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
+			if s.methodEnabled(id) {
+				st.Types = append(st.Types, linkTypeStatus{ID: id, State: state, Routes: []string{}, Error: st.Error, Config: json.RawMessage("{}")})
+			}
+		}
 	}
 	if st.Error != "" && wait {
 		return st, fmt.Errorf("%s", st.Error)

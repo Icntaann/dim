@@ -62,7 +62,7 @@ Waiting is cancellable and owner shutdown releases the waiters.
 
 | Service | Purpose |
 | --- | --- |
-| `B:ContextPreparation` | Validate budget and access prepared context. |
+| `B:ContextPreparationOwner` | Validate budget and access prepared context. |
 | `P:ModelHost` | The process model driver; scripted in this local graph. |
 | `P:sessionFiles` (optional) | Resolve durable images through the [SessionStore data face](../../../design/appserver/session-files.md#9-interface) before request adaptation. Read at load without a gate; standalone hosts need no file service for text or inline-image requests. |
 | `B:Dispatcher` | Replay unsettled calls, receive calls/steers/interrupts and report faults. |

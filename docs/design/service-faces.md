@@ -114,7 +114,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `modelHost` | `modelHost` | 完整模型请求直接调用所选配置的执行入口；辅助请求使用 `providerService.complete`。 |
 | `loader` | `rutis/loader` | 插件管理走数据面 |
 | `sessionStore` | `store`、`sessionFiles`、`timelineStore` | 标题与 worktree 关联直接调 store |
-| `treeCommands`、`timelineTreeControl` | `timelineTree` | 分支操作直接调用 Session 的树；不保留别名 |
+| `timelineTree`、`timelineTreeControl` | `timelineTree` | 分支操作直接调用 Session 的树；不保留别名 |
 
 ### 3.4 对象/句柄：拆成操作加 id
 
@@ -138,7 +138,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 | `toolHost` | `execute(call, caller, cancelled)` | ToolDriver、工具声明 |
 | `approval` | `pending()`、`pendingSummary()`、`decide(requestId, decision)` | 待处理请求、批次准入 |
 | `permission` | `check(call, risk, cancelled)` | 预设、权限状态、advisor |
-| `inputQueue` | `withdraw(command)` | 排序、恢复、InputSnapshot |
+| `inputQueue` | `withdraw(command)` | 排序、恢复、InputSnapshot；带 Steer 时由 owner 经 `submitChecksFace.check` 跑 Session 的提交检查 |
 | `wait` | `wait(taskId, timeoutMs, cancelled)` | 到达记录、单次等待槽 |
 
 形状与错误见所有者：[Permission](../architecture/rust-agent/plugins/Permission.md#permission-data-face)、
@@ -146,7 +146,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 [InputQueue](../architecture/rust-agent/plugins/InputQueue.md#data-face)、
 [Wait](../architecture/rust-agent/plugins/Wait.md#data-face) 与
 [toolHost](../architecture/rust-agent/tool-contributions.md#21-宿主工具的-toolhost-数据面)。
-`inputQueue.withdraw` 只做普通撤回；Steer 必须走 `session.input.withdraw` 的校验与提交检查入口。
+`inputQueue.withdraw` 是唯一入口：带 Steer 时 owner 自己跑 `submitChecksFace.check`，被拒时答 `input_blocked`，通过则写 replacement 并带回 warnings。
 
 `mcpSession` 与 `backgroundExec` 的数据面以 id 加操作暴露：
 
@@ -170,16 +170,16 @@ Proposed target operations: [Session and branch operations](contracts/runtime-ow
 
 | 名字 | scope | provider | reason | 动作 |
 | --- | --- | --- | --- | --- |
-| `agentLoop` | branch | Loop | hot-path | 待迁移；按 #1292 定义操作面 |
+| `agentLoop` | branch | Loop | hot-path | 已提供 `compactCommand` 数据操作；其余方法待按 #1292 迁移 |
 | `loopState` | branch | Loop | hot-path | 待迁移；按 #1292 定义操作面 |
-| `prompt` | branch | Prompt | hot-path | 待迁移；按 #1292 定义操作面 |
-| `contextPreparation` | branch | ContextPreparation | hot-path | 待迁移；按 #1292 定义操作面 |
+| `prompt` | branch | Prompt | hot-path | 已提供 `adoptSources` 数据操作；其余方法待按 #1292 迁移 |
+| `contextPreparation` | branch | ContextPreparation | hot-path | 已提供 `usageNow` 数据操作；owner 标 `owner-api`，其余方法待按 #2027-B 迁移 |
 | `contextUsage` | branch | ContextUsage | hot-path | 本地请求计数器、请求引用与按序统计；`session.context.usage` 是 App Server RPC。按 #1292 确认是否需要独立插件操作。 |
 | `toolBinding` | branch | ToolBinding | hot-path | 待迁移；按 #1292 定义操作面 |
 | `toolExecutor` | branch | ToolExecutor | hot-path | 待迁移；按 #1292 定义操作面 |
 | `configurationPublisher` | branch | ContextPreparation | hot-path | 待迁移；按 #1292 定义操作面 |
 | `configureControl` | branch | Prompt | hot-path | 待迁移；按 #1292 定义操作面 |
-| `fileReads` | branch | FileReads | hot-path | 待迁移；按 #1292 定义操作面 |
+| `fileReads` | branch | FileReads | hot-path | 已提供 `establishedAt`/`binding`/`setBinding`/`writeBinding`；其余方法待按 #1292 迁移 |
 | `historyRenderer` | session | SessionScope | hot-path | 待迁移；按 #1292 定义操作面 |
 | `contextModelHost` | session | SessionScope | hot-path | 待迁移；按 #1292 定义操作面 |
 | `prepareModelHost` | session | PrepareModelHost | hot-path | 待迁移；按 #1292 定义操作面 |

@@ -7,7 +7,6 @@ use crate::{
     core::TailLock,
     lifecycle::{CloseOnce, guarded},
 };
-use dim_agent_types::BranchSource;
 use rutis::host::{CtxHost, FiberView};
 use std::{
     collections::BTreeMap,
@@ -371,9 +370,9 @@ impl Agent {
             let branches: Vec<_> = session
                 .0
                 .tree
-                .list()
+                .published_ids()
                 .into_iter()
-                .filter_map(|info| session.0.tree.get(&info.id))
+                .filter_map(|id| session.0.tree.published(&id).ok())
                 .collect();
             /// One scope of a Session: its view, the loader row ids its
             /// profile requires, the required views creation awaited and the
@@ -527,7 +526,7 @@ struct SessionInner {
     owner: Arc<SessionAssembly>,
     view: FiberView,
     handle: tokio::runtime::Handle,
-    tree: Arc<dyn TimelineTreeControl>,
+    tree: Arc<dyn TimelineLifecycle>,
     created_at: u64,
     close: CloseOnce,
     agent: Mutex<Weak<AgentInner>>,
@@ -595,69 +594,6 @@ impl Session {
         }
         self.published(branch)?.configure(update).await
     }
-    /// The fixed head of an ended line, `None` for an open or unknown one.
-    pub fn ended_head(&self, branch: &str) -> Option<u64> {
-        self.0.tree.ended_head(branch)
-    }
-    pub async fn end_branch(&self, branch: &str, source: BranchSource) -> Result<()> {
-        if self.0.owner.closing.is_cancelled() {
-            return Err(AgentError::Closed(self.id().into()));
-        }
-        self.0.tree.end(branch.to_owned(), source).await
-    }
-    /// The line the Session's conversation is on: the root until the user
-    /// moves it (design §4, §5).
-    pub fn default_branch(&self) -> Result<String> {
-        self.0.tree.default_branch()
-    }
-    /// Moves the Session's conversation to `branch`; see
-    /// [`TimelineTreeControl::set_default_branch`] for the refusals.
-    pub async fn set_default_branch(&self, branch: &str, source: BranchSource) -> Result<String> {
-        if self.0.owner.closing.is_cancelled() {
-            return Err(AgentError::Closed(self.id().into()));
-        }
-        self.0
-            .tree
-            .set_default_branch(branch.to_owned(), source)
-            .await
-    }
-    pub fn branches(&self) -> Vec<TimelineInfo> {
-        self.0.tree.list()
-    }
-    /// The complete branch directory: open, ending and ended lines. `main`
-    /// comes first, then the rest in branch identity order.
-    pub fn directory(&self) -> Vec<BranchDirectoryEntry> {
-        self.0.tree.directory()
-    }
-    /// The line the Session's conversation is on and the complete directory,
-    /// read under one tree lock (design §14).
-    pub fn default_and_directory(&self) -> (String, Vec<BranchDirectoryEntry>) {
-        self.0.tree.default_and_directory()
-    }
-    pub async fn branch(&self, parent: String, at: u64, options: BranchOptions) -> Result<String> {
-        self.branch_with_admission(parent, at, options, CancellationToken::new())
-            .await
-    }
-    /// Cancellation can reject admission, but never abandons a committed create.
-    pub async fn branch_with_admission(
-        &self,
-        parent: String,
-        at: u64,
-        options: BranchOptions,
-        admission: CancellationToken,
-    ) -> Result<String> {
-        if self.0.owner.closing.is_cancelled() {
-            return Err(AgentError::Closed(self.id().into()));
-        }
-        self.published(&parent)?;
-        Ok(self
-            .0
-            .tree
-            .branch(parent, at, options, admission)
-            .await?
-            .id()
-            .to_owned())
-    }
     /// The Session scope and its capability plugins; branches are reported separately.
     pub fn diagnostics(&self) -> Result<rutis::host::diagnostics::RuntimeDiagnostics> {
         let loaded = self.0.owner.loaded()?;
@@ -686,6 +622,11 @@ impl Session {
     #[cfg(feature = "testing")]
     pub(crate) fn line_for_test(&self, id: &str) -> Result<crate::route::Line> {
         self.published(id).map(crate::route::Line::of)
+    }
+    /// The tree's assembly handle, for the flow-test binding.
+    #[cfg(feature = "testing")]
+    pub(crate) fn tree_handle(&self) -> Option<Arc<dyn TimelineLifecycle>> {
+        Some(self.0.tree.clone())
     }
     /// This Session with its router, when its owning instance provides one:
     /// the runtime alone builds the handle, so a bare [`Session`] has no path
@@ -740,13 +681,15 @@ impl Session {
         if self.0.owner.lifecycle.held() {
             return Some(InUse::Held);
         }
-        self.branches()
+        self.0
+            .tree
+            .published_ids()
             .into_iter()
-            .any(|info| {
+            .any(|id| {
                 self.0
                     .tree
-                    .get(&info.id)
-                    .is_none_or(|branch| branch.0.is_running())
+                    .published(&id)
+                    .map_or(true, |branch| branch.0.is_running())
             })
             .then_some(InUse::Running)
     }
@@ -785,11 +728,11 @@ impl Session {
         // This is the only path holding several commit locks at once; taking
         // them in id order keeps concurrent releases from deadlocking (ABBA,
         // idle-unload.md §6.1).
-        let mut branches = self.branches();
-        branches.sort_by(|a, b| a.id.cmp(&b.id));
+        let mut branches = self.0.tree.published_ids();
+        branches.sort();
         let handles = branches
             .iter()
-            .map(|info| self.0.tree.get(&info.id))
+            .map(|id| self.0.tree.published(id).ok())
             .collect::<Option<Vec<_>>>()?
             .into_iter()
             .filter(|branch| !branch.0.is_closed())
@@ -823,15 +766,15 @@ impl Session {
             let mut errors = vec![];
             this.0.tree.begin_close();
             if let Some(error) = this.0.owner.lifecycle.faults.failure() {
-                for info in this.0.tree.list() {
-                    if let Some(branch) = this.0.tree.get(&info.id) {
+                for id in this.0.tree.published_ids() {
+                    if let Ok(branch) = this.0.tree.published(&id) {
                         branch.0.mark_failure(&error);
                     }
                 }
             }
             if unloading {
-                for info in this.0.tree.list() {
-                    if let Some(branch) = this.0.tree.get(&info.id)
+                for id in this.0.tree.published_ids() {
+                    if let Ok(branch) = this.0.tree.published(&id)
                         && let Err(error) = branch.0.unload().await
                     {
                         errors.push(error);

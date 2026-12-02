@@ -850,6 +850,6 @@ impl SessionLines for crate::Session {
         Ok(())
     }
     fn ended_head(&self, line: &str) -> Option<u64> {
-        crate::Session::ended_head(self, line)
+        self.tree_handle()?.ended_head(line)
     }
 }

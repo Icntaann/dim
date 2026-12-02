@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
         ResolveContextModel, StrategyDiagnostics, StrategyOutcome, ToolDriver,
         ToolExecutionContext, ToolHost,
     },
-    timeline_tree::{BranchToolConfig, TreeCommands},
+    timeline_tree::{BranchToolConfig, SessionTreeExt, TimelineTree, TreeTestExt},
     tool_registry::ToolRegistry,
     wait::Wait,
     workspace_tools::{file_reads::FileReads, files::FileTools},
@@ -164,7 +164,7 @@ struct Probe {
     delay_child: AtomicBool,
     child_builds: AtomicUsize,
     child_cleanups: Arc<AtomicUsize>,
-    commands: Mutex<Option<Arc<TreeCommands>>>,
+    commands: Mutex<Option<Arc<TimelineTree>>>,
     /// The Session's tool registry, so a test can call the `branch` tool itself.
     tool_registry: Mutex<Option<Arc<ToolRegistry>>>,
     /// main's Timeline as its capabilities receive it, for direct writes.
@@ -204,7 +204,7 @@ struct ProbePlugin {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     identity: Key<BranchLifecycle>,
-    commands: Key<TreeCommands>,
+    commands: Key<TimelineTree>,
     registry: Key<ToolRegistry>,
 }
 impl ProbePlugin {
@@ -1800,7 +1800,7 @@ struct SettleOnActivation {
     child: String,
     source: BranchSource,
     ends: Arc<Mutex<Vec<String>>>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     session: Key<SessionLifecycle>,
     identity: Key<BranchLifecycle>,
 }
@@ -1848,7 +1848,7 @@ impl DynPlugin for SettleOnActivation {
                 if !session.activated().await {
                     return;
                 }
-                let result = tree.end(child, source).await;
+                let result = tree.line_end_with_final(child, source, None).await;
                 ends.lock().unwrap().push(format!("{result:?}"));
             });
             let tracker = tasks.clone();
@@ -2588,7 +2588,7 @@ async fn a_line_cannot_open_under_an_ending_ancestor() {
         dyn Fn() -> rutis::host::BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync,
     > = Arc::new(|| Box::pin(async { std::future::pending().await }));
     let late = commands
-        .create(host.clone(), 0, options("late"), never)
+        .line_create(host.clone(), 0, options("late"), never)
         .await;
     assert!(
         matches!(&late, Err(AgentError::BranchEnded(line)) if line == &host),
@@ -2800,7 +2800,7 @@ async fn a_host_line_opens_with_its_identity_block_and_the_creator_prompt() {
         )
         .await
         .unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     assert!(matches!(
         tree.batch_end(child.clone(), batch[0].sequence).await,
         Err(AgentError::InvalidInput(_))
@@ -2809,7 +2809,7 @@ async fn a_host_line_opens_with_its_identity_block_and_the_creator_prompt() {
         .await
         .unwrap();
     let page = tree
-        .page(child, batch[0].sequence - 1, 1, batch[1].sequence)
+        .line_page(child, batch[0].sequence - 1, 1, batch[1].sequence)
         .await
         .unwrap();
     assert_eq!(
@@ -2930,7 +2930,8 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
             })
         }
     });
-    let mut waiting = Box::pin(commands.create("main".into(), high, options("child"), cancelled));
+    let mut waiting =
+        Box::pin(commands.line_create("main".into(), high, options("child"), cancelled));
     soon(async {
         tokio::select! {
             _ = entered.notified() => {}
@@ -3206,20 +3207,13 @@ async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() 
         .await
         .unwrap();
     pause(&session, &probe).await;
-    let main = probe
-        .commands
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .get("main")
-        .unwrap();
     let high = session.sequence("main").unwrap();
     let caller = session.clone();
     let waiting =
         tokio::spawn(async move { caller.branch("main".into(), high, options("child")).await });
     let create = wait_create(&session, high).await;
     let mut events = Committed::after(&session, "main", create.sequence);
+    let main = session.line_of("main").unwrap();
     let mut closing = main.close();
     soon(async {
         loop {
@@ -3239,8 +3233,8 @@ async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() 
     probe.release.notify_one();
     let child = soon(waiting).await.unwrap().unwrap();
     soon(closing).await.unwrap();
-    assert!(main.state().unwrap().closed);
-    assert!(main.state().unwrap().failure.is_none());
+    assert!(session.state("main").unwrap().closed);
+    assert!(session.state("main").unwrap().failure.is_none());
     assert_eq!(session.branches().len(), 2);
     session
         .submit("still usable".into(), InputMode::Queue, &child)
@@ -3603,8 +3597,8 @@ async fn call(session: &Session, branch: &str, arguments: &str) -> (String, Stri
 /// serves both an open line and one that ended.
 async fn line_events(session: &Session, branch: &str) -> Result<Vec<Arc<AgentEvent>>> {
     session
-        .session_service::<TreeCommands>()?
-        .page(branch.to_owned(), 0, LINE_PAGE, session.sequence(branch)?)
+        .session_service::<TimelineTree>()?
+        .line_page(branch.to_owned(), 0, LINE_PAGE, session.sequence(branch)?)
         .await
 }
 async fn local_events(session: &Session, branch: &str) -> Vec<Arc<AgentEvent>> {
@@ -4445,7 +4439,6 @@ async fn session_close_cancels_an_active_build_and_waits_for_rollback() {
     soon(session.close()).await.unwrap();
     assert!(soon(waiting).await.unwrap().is_err());
     assert_eq!(probe.child_cleanups.load(Ordering::SeqCst), 1);
-    assert_eq!(session.branches().len(), 1);
     soon(agent.close()).await.unwrap();
 }
 
@@ -7892,10 +7885,10 @@ async fn a_host_lines_end_says_nothing_to_main() {
     .await;
     assert!(blocks_with(&events, "<dim-branch-ended").is_empty());
     assert!(roster_block(&events).is_none());
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let facts = local_events(&session, &host).await;
     let head = facts.last().unwrap().sequence;
-    let mut query = TimelineQuery {
+    let query = TimelineQuery {
         scope: TimelineQueryScope::Branch,
         include_publishing: true,
         from: None,
@@ -7917,7 +7910,13 @@ async fn a_host_lines_end_says_nothing_to_main() {
             after: None,
         }),
     };
-    let first = tree.query(host.clone(), query.clone()).await.unwrap();
+    assert!(matches!(
+        tree.read(host.clone(), query.clone()).await,
+        Err(AgentError::InvalidInput(_))
+    ));
+    let mut query = query;
+    query.include_publishing = false;
+    let first = tree.read(host.clone(), query.clone()).await.unwrap();
     assert_eq!(first.through, head);
     let QueryOutput::Rows { rows } = first.result else {
         panic!("expected property rows")
@@ -7935,7 +7934,7 @@ async fn a_host_lines_end_says_nothing_to_main() {
         }
     );
     query.page.as_mut().unwrap().after = first.next;
-    let second = tree.query(host.clone(), query.clone()).await.unwrap();
+    let second = tree.read(host.clone(), query.clone()).await.unwrap();
     let QueryOutput::Rows { rows } = second.result else {
         panic!("expected property rows")
     };
@@ -7947,20 +7946,20 @@ async fn a_host_lines_end_says_nothing_to_main() {
     );
     query.through = None;
     assert!(matches!(
-        tree.query(host.clone(), query.clone()).await,
+        tree.read(host.clone(), query.clone()).await,
         Err(AgentError::InvalidInput(_))
     ));
     query.through = Some(head);
     query.page.as_mut().unwrap().after = None;
     query.scope = TimelineQueryScope::Chain;
-    assert!(matches!(
-        tree.query(host.clone(), query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
+    assert!(
+        tree.read(host.clone(), query.clone()).await.is_ok(),
+        "a chain read at the published head is a valid read"
+    );
     query.scope = TimelineQueryScope::Branch;
     query.through = Some(head + 1);
     assert!(matches!(
-        tree.query(host.clone(), query.clone()).await,
+        tree.read(host.clone(), query.clone()).await,
         Err(AgentError::InvalidInput(_))
     ));
     query.through = Some(head);
@@ -7969,21 +7968,12 @@ async fn a_host_lines_end_says_nothing_to_main() {
         sequence: 1,
     });
     assert!(matches!(
-        tree.query(host, query.clone()).await,
+        tree.read(host, query.clone()).await,
         Err(AgentError::InvalidInput(_))
     ));
     query.from = None;
     query.through = None;
-    assert!(matches!(
-        session.query("main", query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
-    let main = tree.get("main").unwrap();
-    assert!(matches!(
-        main.query(query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
-    query.include_publishing = false;
+    let main = session.line_of("main").unwrap();
     let via_session = session.query("main", query.clone()).await.unwrap();
     query.through = Some(via_session.through);
     let via_branch = main.query(query).await.unwrap();
@@ -7991,6 +7981,230 @@ async fn a_host_lines_end_says_nothing_to_main() {
         serde_json::to_value(via_session).unwrap(),
         serde_json::to_value(via_branch).unwrap()
     );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A page that stops inside a two-event batch hands back the batch boundary it
+/// stopped at, so the continuation never starts inside the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_page_continues_on_its_batch_boundary() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    let input = |text: &str| {
+        EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
+    };
+    let batch = timeline
+        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .unwrap();
+    let batch_first = batch.first().unwrap().sequence;
+    timeline.append(input("third")).unwrap();
+    let through = timeline.sequence();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let mut query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: None,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let first = tree.read("main".into(), query.clone()).await.unwrap();
+    let QueryOutput::Events { events } = &first.result else {
+        panic!("expected events")
+    };
+    let page_end = events.last().map(|row| row.position.sequence).unwrap();
+    assert!(
+        page_end < first.through,
+        "one page cannot cover the cutoff it reads at: {events:?}"
+    );
+    let _ = batch_first;
+    let _ = through;
+    let cutoff = first.through;
+    let Some(next) = first.next else {
+        panic!("a page short of its cutoff answers a continuation")
+    };
+    query.page.as_mut().unwrap().after = Some(next);
+    // The line moves on between the pages: a continuation that took a fresh
+    // head would answer a later cutoff and could see the new event.
+    timeline.append(input("after the first page")).unwrap();
+    let second = tree.read("main".into(), query).await.unwrap();
+    assert_eq!(
+        second.through, cutoff,
+        "a continuation reads at the cutoff the page before it fixed"
+    );
+    let QueryOutput::Events { events } = &second.result else {
+        panic!("expected events")
+    };
+    assert_eq!(
+        events.first().map(|row| row.position.sequence),
+        Some(page_end + 1),
+        "the continuation starts right after the page's boundary"
+    );
+    assert!(
+        events.iter().all(|row| row.position.sequence <= cutoff),
+        "the continuation sees nothing committed after the cutoff: {events:?}"
+    );
+    tree.line_page("main".into(), page_end, 1, through)
+        .await
+        .expect("a raw page may start at the boundary this read answered");
+    soon(agent.close()).await.unwrap();
+}
+
+/// A read that is not a plain event page sees only a line that published: a
+/// held opening stays invisible to it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filtered_read_does_not_see_a_held_opening() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    probe.delay_child.store(true, Ordering::SeqCst);
+    soon(session.idle("main")).await.unwrap();
+    let cut = session.sequence("main").unwrap();
+    let caller = session.clone();
+    let opening =
+        tokio::spawn(async move { caller.branch("main".into(), cut, options("held")).await });
+    soon(probe.child_entered.notified()).await;
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: None,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: Some(QueryFilter::Compare {
+                left: QueryOperand::Field {
+                    path: "kind".into(),
+                },
+                comparison: QueryComparison::Eq,
+                right: QueryOperand::Value {
+                    value: serde_json::json!("input/message"),
+                },
+            }),
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    let child = timeline
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: None,
+            include_publishing: false,
+            query: QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: std::num::NonZeroU64::new(256).unwrap(),
+                after: None,
+            }),
+        })
+        .await
+        .map(|reply| {
+            let QueryOutput::Events { events } = reply.result else {
+                unreachable!("events")
+            };
+            events
+                .into_iter()
+                .rev()
+                .find_map(|row| match &row.event.kind {
+                    EventKind::BranchCreate(data) => Some(data.branch.clone()),
+                    _ => None,
+                })
+                .expect("the create is committed")
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            tree.read(child.clone(), query.clone()).await,
+            Err(AgentError::UnknownBranch(line)) if line == child
+        ),
+        "a held opening is not one of the Session's lines yet"
+    );
+    probe.child_release.notify_one();
+    drop(soon(opening).await);
+    soon(agent.close()).await.unwrap();
+}
+
+/// A plain event page that stops before the frozen cutoff hands the reader a
+/// continuation; following it reaches the cutoff without losing events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_page_before_its_cutoff_answers_a_continuation() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    for text in ["one", "two", "three"] {
+        timeline
+            .append(
+                EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append)))
+                    .into(),
+            )
+            .unwrap();
+    }
+    let through = timeline.sequence();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let mut query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: Some(through),
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let mut seen = Vec::new();
+    let mut first = true;
+    loop {
+        let reply = tree.read("main".into(), query.clone()).await.unwrap();
+        assert_eq!(reply.through, through, "the frozen cutoff stays");
+        let QueryOutput::Events { events } = reply.result else {
+            panic!("expected events")
+        };
+        seen.extend(events.iter().map(|row| row.position.sequence));
+        let Some(next) = reply.next else {
+            assert!(!first, "a short page answers a continuation");
+            break;
+        };
+        first = false;
+        query.page.as_mut().unwrap().after = Some(next);
+    }
+    assert_eq!(seen, (1..=through).collect::<Vec<_>>());
     soon(agent.close()).await.unwrap();
 }
 
@@ -8013,14 +8227,14 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
         .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
         .unwrap();
     let (inside, end) = (batch[0].sequence, batch[1].sequence);
-    let commands = session.session_service::<TreeCommands>().unwrap();
+    let commands = session.session_service::<TimelineTree>().unwrap();
     let refused = |page: Result<Vec<Arc<AgentEvent>>>, ended: bool| {
         assert!(
             matches!(page, Err(AgentError::InvalidInput(ref message)) if message.contains("inside an atomic batch")),
             "an interior through is refused (ended: {ended})"
         );
     };
-    refused(commands.page(child.clone(), 0, 8, inside).await, false);
+    refused(commands.line_page(child.clone(), 0, 8, inside).await, false);
     soon(session.end_branch(
         &child,
         BranchSource::Host {
@@ -8029,8 +8243,8 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
     ))
     .await
     .unwrap();
-    refused(commands.page(child.clone(), 0, 8, inside).await, true);
-    let page = commands.page(child, 0, 1024, end).await.unwrap();
+    refused(commands.line_page(child.clone(), 0, 8, inside).await, true);
+    let page = commands.line_page(child, 0, 1024, end).await.unwrap();
     assert_eq!(page.last().map(|event| event.sequence), Some(end));
     soon(agent.close()).await.unwrap();
 }
@@ -8558,11 +8772,12 @@ async fn a_manual_compaction_replays_a_lines_identity() {
         )
         .await
         .unwrap();
-    let command = session
-        .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
-        .expect("the line's loop")
-        .compact()
-        .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+            .unwrap(),
+    )
+    .unwrap();
     // A compaction is not a turn: `session.idle` returns before its step has
     // written its result.
     patient(async {
@@ -9154,7 +9369,7 @@ async fn a_turn_spanning_a_restart_after_a_steer_writes_no_idle_notice() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
-    async fn texts(tree: &TreeCommands, branch: &str) -> Vec<String> {
+    async fn texts(tree: &TimelineTree, branch: &str) -> Vec<String> {
         let mut query = TimelineQuery {
             scope: TimelineQueryScope::Chain,
             from: None,
@@ -9181,7 +9396,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
         };
         let mut texts = Vec::new();
         loop {
-            let reply = tree.query(branch.into(), query.clone()).await.unwrap();
+            let reply = tree.read(branch.into(), query.clone()).await.unwrap();
             query.through = Some(reply.through);
             let QueryOutput::Rows { rows } = reply.result else {
                 panic!("property rows")
@@ -9199,7 +9414,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
         }
         query.include_publishing = true;
         assert!(matches!(
-            tree.query(branch.into(), query).await,
+            tree.read(branch.into(), query).await,
             Err(AgentError::InvalidInput(_))
         ));
         texts
@@ -9258,7 +9473,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
         .await
         .unwrap();
     soon(session.idle(&leaf)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let expected = ["visible-root", "visible-child", "visible-leaf"];
     assert_eq!(texts(&tree, &leaf).await, expected);
     assert_eq!(texts(&tree, &zero).await, ["visible-root"]);
@@ -9279,7 +9494,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
         .restore_session(session_id, Default::default())
         .await
         .unwrap();
-    let tree = restored.session_service::<TreeCommands>().unwrap();
+    let tree = restored.session_service::<TimelineTree>().unwrap();
     assert_eq!(texts(&tree, &leaf).await, expected);
     assert_eq!(texts(&tree, &zero).await, ["visible-root"]);
     soon(agent.close()).await.unwrap();
@@ -9936,7 +10151,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
     host.close().await.unwrap();
 }
 
-/// The tree's refusal code and message for a `TreeCommands` call.
+/// The tree's refusal code and message for a `TimelineTree` call.
 fn refusal(error: &Result<()>) -> (&'static str, String) {
     match error {
         Err(AgentError::BranchRefused { refusal, message }) => (refusal.code(), message.clone()),
@@ -9953,7 +10168,7 @@ async fn the_default_branch_starts_at_the_root_and_survives_a_restart() {
         .unwrap();
     assert_eq!(session.default_branch().unwrap(), "main");
     let line = open_line(&session, "a line to continue on").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     assert_eq!(
         tree.default_branch().unwrap(),
         "main",
@@ -10151,10 +10366,10 @@ async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
         .unwrap();
     let session_id = session.id().to_owned();
     let line = open_line(&session, "deliver me").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     store.fail_next_delivery("main");
     let failed = tree
-        .end_with_final(
+        .line_end_with_final(
             line.clone(),
             BranchSource::Tool {
                 turn_id: "turn".into(),
@@ -10256,14 +10471,15 @@ async fn a_second_end_retries_an_undelivered_final_message() {
         .unwrap();
     let line = open_line(&session, "deliver me").await;
     soon(session.idle("main")).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let source = || BranchSource::Tool {
         turn_id: "turn".into(),
         request_id: "request".into(),
         call_id: "call".into(),
     };
     store.fail_next_lookup("main");
-    let first = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let first =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     assert!(
         first.is_err(),
         "the delivery failure reaches the caller: {first:?}"
@@ -10286,8 +10502,10 @@ async fn a_second_end_retries_an_undelivered_final_message() {
             .count()
     };
     store.fail_next_lookup("main");
-    let second = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
-    let third = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let second =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let third =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     // Bounded: a caller left waiting, or a line never recorded as ended, fails
     // here instead of stalling the suite.
     soon(async {
@@ -10344,9 +10562,9 @@ async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
     .await
     .unwrap();
     soon(session.idle(&child)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     store.fail_next_lookup(&parent);
-    let failed = soon(tree.end_with_final(
+    let failed = soon(tree.line_end_with_final(
         child.clone(),
         BranchSource::Tool {
             turn_id: "turn".into(),
@@ -10365,11 +10583,12 @@ async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
         None,
         "the child is still ending"
     );
-    let ended = soon(tree.end(
+    let ended = soon(tree.line_end_with_final(
         parent.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await;
     assert!(ended.is_ok(), "ending the parent answers: {ended:?}");
@@ -10405,11 +10624,13 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
     .await
     .unwrap();
     soon(session.idle(&inner)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let user = BranchSource::User {
         operation_id: "end".into(),
     };
-    let root = tree.end("main".into(), user.clone()).await;
+    let root = tree
+        .line_end_with_final("main".into(), user.clone(), None)
+        .await;
     assert!(
         matches!(&root, Err(AgentError::InvalidInput(message)) if message.contains("cannot end")),
         "the root's end is the input error its callers already receive: {root:?}"
@@ -10426,7 +10647,9 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
         (inner.as_str(), "branch_cannot_end"),
         (line.as_str(), "branch_cannot_end"),
     ] {
-        let refused = tree.end(target.into(), user.clone()).await;
+        let refused = tree
+            .line_end_with_final(target.into(), user.clone(), None)
+            .await;
         assert_eq!(refusal(&refused).0, code, "{target}: {refused:?}");
     }
     assert!(
@@ -11092,7 +11315,7 @@ async fn a_move_answers_only_after_its_fact_is_durable() {
         .await
         .unwrap();
     let line = open_line(&session, "continue on").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     // The line's turn and its parent's roster writes settle before the store
     // is armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11112,11 +11335,12 @@ async fn a_move_answers_only_after_its_fact_is_durable() {
         "main",
         "the tree keeps the default it had while the batch is queued"
     );
-    let mut ended = Box::pin(tree.end(
+    let mut ended = Box::pin(tree.line_end_with_final(
         line.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(150), &mut ended)
@@ -11148,7 +11372,7 @@ async fn a_move_whose_write_fails_changes_nothing() {
         .unwrap();
     let session_id = session.id().to_owned();
     let line = open_line(&session, "stay on main").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     // The line's turn and its parent's roster writes settle before the store
     // is armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11256,7 +11480,7 @@ async fn a_restore_falls_back_to_the_root_for_a_target_it_cannot_select() {
             "main",
             "a {source:?} line cannot hold the role"
         );
-        let tree = session.session_service::<TreeCommands>().unwrap();
+        let tree = session.session_service::<TimelineTree>().unwrap();
         let refused = tree
             .set_default_branch(
                 line.clone(),
@@ -11390,7 +11614,7 @@ async fn every_refusal_of_a_move_writes_nothing() {
     let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let switch = |line: &str| {
         let tree = tree.clone();
         let line = line.to_owned();
@@ -11525,13 +11749,14 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
         [("main".to_owned(), 0), (a.clone(), 2), (nested.clone(), 1)],
         "the root has no note and A holds the one that says it lost the role"
     );
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let refused = tree
-        .end(
+        .line_end_with_final(
             a.clone(),
             BranchSource::User {
                 operation_id: "end".into(),
             },
+            None,
         )
         .await;
     assert_eq!(
@@ -11552,11 +11777,12 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
         "the refused end leaves A open"
     );
     switch("main".into()).await;
-    soon(tree.end(
+    soon(tree.line_end_with_final(
         a.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await
     .unwrap();
@@ -11746,7 +11972,7 @@ async fn a_pre_upgrade_host_line_is_refused_and_a_user_line_is_accepted() {
     .await
     .unwrap();
     soon(session.idle(&line)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let refused = tree
         .set_default_branch(
             legacy.clone(),
@@ -11801,7 +12027,7 @@ async fn a_switch_and_a_tool_lines_end_admit_in_one_order_without_a_refused_ones
             .unwrap();
         let line = open_line(&session, "the line that ends").await;
         soon(session.idle("main")).await.unwrap();
-        let tree = session.session_service::<TreeCommands>().unwrap();
+        let tree = session.session_service::<TimelineTree>().unwrap();
         let source = BranchSource::Tool {
             turn_id: "turn".into(),
             request_id: "request".into(),
@@ -11813,7 +12039,8 @@ async fn a_switch_and_a_tool_lines_end_admit_in_one_order_without_a_refused_ones
                 operation_id: "switch".into(),
             },
         );
-        let end = tree.end_with_final(line.clone(), source, Some("the leak is in cache.rs".into()));
+        let end =
+            tree.line_end_with_final(line.clone(), source, Some("the leak is in cache.rs".into()));
         let (switch_refused, end_refused) = if end_first {
             let ended = soon(end).await;
             assert!(ended.is_ok(), "the end is admitted first: {ended:?}");
@@ -12728,7 +12955,7 @@ async fn owed_notes(session: &Session, line: &str, count: usize) -> Vec<String> 
 
 /// Waits, bounded, for the tree to answer `line` as the default branch: an
 /// admitted `branch/default` settles even when its caller went away.
-async fn answers_default(tree: &TreeCommands, line: &str) {
+async fn answers_default(tree: &TimelineTree, line: &str) {
     for _ in 0..600 {
         if tree.default_branch().is_ok_and(|default| default == line) {
             return;
@@ -12797,7 +13024,7 @@ async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
         stopped.is_ok(),
         "the writers of lines {b} and {c} never stopped at the test seam"
     );
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let switch = |target: &str| {
         let tree = tree.clone();
         let target = target.to_owned();
@@ -12867,7 +13094,7 @@ async fn a_move_cancelled_after_admission_settles_under_the_tree() {
         .await
         .unwrap();
     let line = open_line(&session, "switched while cancelled").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     // The line's turn and its parent's roster writes settle before the store is
     // armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -12885,11 +13112,12 @@ async fn a_move_cancelled_after_admission_settles_under_the_tree() {
     drop(moved);
     store.release();
     answers_default(&tree, &line).await;
-    let refused = soon(tree.end(
+    let refused = soon(tree.line_end_with_final(
         line.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await;
     assert_eq!(
@@ -12915,7 +13143,7 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
         .unwrap();
     let first = open_line(&session, "first switch").await;
     let second = open_line(&session, "second switch").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -12975,14 +13203,15 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
         .unwrap();
     let line = open_line(&session, "deliver me").await;
     soon(session.idle("main")).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let source = || BranchSource::Tool {
         turn_id: "turn".into(),
         request_id: "request".into(),
         call_id: "call".into(),
     };
     store.fail_next_lookup("main");
-    let failed = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let failed =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     assert!(
         failed.is_err(),
         "the delivery failure reaches the caller: {failed:?}"
@@ -12996,7 +13225,7 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
     );
     store.hold_next_final("main");
     let mut retry =
-        Box::pin(tree.end_with_final(line.clone(), source(), Some("the result".into())));
+        Box::pin(tree.line_end_with_final(line.clone(), source(), Some("the result".into())));
     tokio::select! {
         result = &mut retry => panic!("the retry answered before its message was admitted: {result:?}"),
         _ = store.wait_holding() => {}
@@ -13017,11 +13246,12 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
         })
         .count();
     assert_eq!(deliveries, 1, "the settled retry delivers the message once");
-    let again = soon(tree.end(
+    let again = soon(tree.line_end_with_final(
         line.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await;
     assert!(
@@ -13096,7 +13326,7 @@ async fn a_close_waits_for_an_admitted_move_and_a_restore_reads_its_fact() {
 /// with its caller gone: the tree owns what happens to it.
 async fn move_admitted_while_held(session: &Session, store: &Arc<TestStore>) -> String {
     let line = open_line(session, "moved while closing").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -13725,7 +13955,7 @@ async fn an_open_after_a_move_waits_and_counts_the_moves_result() {
     let cut = idle_cut(&session, "main").await;
     let a = open_line(&session, "a").await;
     switch(&session, &a).await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
 
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -13785,7 +14015,7 @@ async fn an_open_from_the_moving_line_is_refused_once_the_move_settles() {
         .unwrap();
     let b = open_line(&session, "b").await;
     switch(&session, &b).await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
 
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(

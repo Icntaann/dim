@@ -1,4 +1,5 @@
 //! Independent review through the public Agent and host extension contracts.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin, defaults, host::*, tool_registry::definition,
 };

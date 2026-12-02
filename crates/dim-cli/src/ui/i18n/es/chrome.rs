@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Listo",
+        "Account sharing changed." => "Ha cambiado el acceso compartido de la cuenta.",
+        "Dim account remote access" => "Acceso remoto con cuenta Dim",
+        "Add device" => "Añadir dispositivo",
+        "Authorized devices" => "Dispositivos autorizados",
+        "Allow connections" => "Permitir conexiones",
+        "Revoke all local pairings" => "Revocar todos los emparejamientos locales",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "¿Desconectar los terminales LAN y Tailscale y volver a emparejarlos?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "El acceso remoto con cuenta no está disponible en esta versión."
+        }
+        "Authorize and enable" => "Autorizar y activar",
+        "Enable a connection method first." => "Activa primero un método de conexión.",
+        "No authorized devices" => "No hay dispositivos autorizados",
+        "Revoke access" => "Revocar acceso",
+        "Device authorization" => "Autorización del dispositivo",
+        "Revoke access?" => "¿Revocar el acceso?",
+        "Show QR code" => "Mostrar código QR",
+        "Account invitation" => "Invitación de cuenta",
+        "Generate a new code" => "Generar otro código",
+        "Device authorized" => "Dispositivo autorizado",
+        "Enlarge the terminal to show the QR code." => "Amplía el terminal para ver el código QR.",
+        "Space toggle · Enter open · Esc back" => {
+            "Espacio activar/desactivar · Enter abrir · Esc volver"
+        }
+        "↑↓ move · Enter select · Esc back" => "↑↓ mover · Enter seleccionar · Esc volver",
+        "Sharing helper stopped." => "El proceso de acceso remoto se ha detenido.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Tu plan de Dim ha caducado. Los modelos alojados por Dim no están disponibles."
         }

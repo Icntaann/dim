@@ -81,7 +81,7 @@
 | 所有者 | 现有合同及需要的变化 | 时序与结算 |
 | --- | --- | --- |
 | [Provider](../appserver/provider-management.md) | 视觉能力和窗口大小无法给出具体路由的图片或请求体限制。由 Provider 维护经核验的计数规则和限额，在内置目录及 [v52 模型条目](../appserver/native-storage-format.md#v52-sparse-provider-state)的模型数据中表达，并沿已有解析结果传给执行方。自定义路由可用明确声明的值，缺失表示未知。具体存储兼容约定由存储所有者确定。 | 与单次调用的连接和模型配置一起解析，随既有配置读取和生命周期结算。 |
-| [ImageUnderstanding](../plugins/ImageUnderstanding.md) 与 [Modality](../plugins/Modality.md#94-session-image-understanding-consumer) | ImageUnderstanding 在每次调用中通过现有 `modalityTargets.resolve` 与 `auxiliaryModel.complete` 读取 Modality 选定的目标并执行请求，沿 [引用契约](../plugins/ImageUnderstanding.md#3-references)使用 `treeCommands.query` 与 `sessionFiles.read` 取得原图。ImageUnderstanding 将预算拒绝传为现有工具错误。 | 引用解析、目标选择和取消沿现有工具合同；已可复用的答案直接返回。 |
+| [ImageUnderstanding](../plugins/ImageUnderstanding.md) 与 [Modality](../plugins/Modality.md#94-session-image-understanding-consumer) | ImageUnderstanding 在每次调用中通过现有 `modalityTargets.resolve` 与 `auxiliaryModel.complete` 读取 Modality 选定的目标并执行请求，沿 [引用契约](../plugins/ImageUnderstanding.md#3-references)使用 `timelineTree.read` 与 `sessionFiles.read` 取得原图。ImageUnderstanding 将预算拒绝传为现有工具错误。 | 引用解析、目标选择和取消沿现有工具合同；已可复用的答案直接返回。 |
 | [AuxiliaryModel](../appserver/auxiliary-model.md) 与 [Aimux](../../architecture/rust-agent/plugins/ModelProvider.md#image-handling) | `auxiliaryModel.complete` 使用当次已解析的模型配置及输出预留。Aimux 当前的通用发送防线不足以执行更严的路由约束；在同一次请求准备和最终发送中完成 §3 的检查。明确的本地预算拒绝经现有失败路径传递，按不可重试处理。 | 先检查再发送，取消或 owner 关闭时释放临时数据。既有工具事实承载结果。 |
 
 ### 规则检查

@@ -101,7 +101,7 @@ pub enum Stage {
     /// After a wait read the committed cutoff it delivers, before it waits for
     /// the dispatcher to reach that cutoff.
     Cutoff,
-    /// After the evaluation decision and before `treeCommands.create`.
+    /// After the evaluation decision and before `timelineTree.create`.
     Create,
     /// After a `continue` conclusion took its action, before its settings read.
     Continue,

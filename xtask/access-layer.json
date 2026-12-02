@@ -66,11 +66,6 @@
       "item": "InputQueue::pending"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/input_queue.rs",
-      "item": "InputQueue::withdraw_checked"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
       "item": "SubmitChecks"
@@ -181,81 +176,6 @@
       "item": "SummaryPromptSettingsHost"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::activity_after"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::batch_end"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::branch"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::default_from"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::default_moves"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::end_with_final"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::get"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::head"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::inputs"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::next_move"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::page_end"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree.rs",
-      "item": "TreeCommands::turn_ends"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree/read.rs",
-      "item": "TreeCommands::adopted_configuration"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree/read.rs",
-      "item": "TreeCommands::display"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/timeline_tree/read.rs",
-      "item": "TreeCommands::end_committed"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
       "item": "ForeignRegistry"
@@ -283,16 +203,6 @@
     {
       "kind": "session-forwarding",
       "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::end_branch"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::ended_head"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
       "item": "Session::get"
     },
     {
@@ -304,11 +214,6 @@
       "kind": "session-forwarding",
       "file": "crates/dim-agent-runtime/src/agent.rs",
       "item": "Session::service"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::set_default_branch"
     },
     {
       "kind": "branch-type",

@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/hex"
@@ -14,6 +14,8 @@ import (
 	"errors"
 	"slices"
 	"time"
+
+	"github.com/arcships/rutis-network/link/tcp"
 )
 
 type lanCertificate struct {
@@ -68,21 +70,50 @@ func (ca lanIssuer) issue(pub ed25519.PublicKey) ([]byte, error) {
 	return x509.CreateCertificate(rand.Reader, leaf, ca.cert, pub, ca.key)
 }
 
+const boundEnrollment = "enroll-bound-v1"
+
 type enrollmentRequest struct {
-	Operation string `json:"operation"`
-	Secret    []byte `json:"secret,omitempty"`
-	CSR       []byte `json:"csr,omitempty"`
+	Operation       string `json:"operation"`
+	QueryEnrollment bool   `json:"queryEnrollment,omitempty"`
+	Proof           []byte `json:"proof,omitempty"`
+	Secret          []byte `json:"secret,omitempty"`
+	CSR             []byte `json:"csr,omitempty"`
 }
 type enrollmentReply struct {
-	ServerCert  []byte `json:"serverCert,omitempty"`
-	Port        int    `json:"port,omitempty"`
-	Issuer      []byte `json:"issuer,omitempty"`
-	Certificate []byte `json:"certificate,omitempty"`
-	Error       string `json:"error,omitempty"`
+	BoundEnrollment bool   `json:"boundEnrollment,omitempty"`
+	ServerCert      []byte `json:"serverCert,omitempty"`
+	Port            int    `json:"port,omitempty"`
+	Issuer          []byte `json:"issuer,omitempty"`
+	Certificate     []byte `json:"certificate,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
-func (id identity) enroll(request enrollmentRequest, issuer []byte) (enrollmentReply, error) {
-	if subtle.ConstantTimeCompare(request.Secret, id.Secret) != 1 {
+func enrollmentProof(secret, csr []byte, binding *tcp.ChannelBinding) []byte {
+	if binding == nil || binding.Type != "tls-exporter" || len(binding.Data) != 32 {
+		return nil
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("Dim LAN enrollment v1\x00"))
+	mac.Write(binding.Data)
+	mac.Write(csr)
+	return mac.Sum(nil)
+}
+
+func (id identity) enroll(request enrollmentRequest, issuer []byte, binding *tcp.ChannelBinding) (enrollmentReply, error) {
+	switch request.Operation {
+	case boundEnrollment:
+		proof := enrollmentProof(id.Secret, request.CSR, binding)
+		if proof == nil {
+			return enrollmentReply{Error: "channel-binding-unavailable"}, nil
+		}
+		if len(request.Secret) != 0 || !hmac.Equal(proof, request.Proof) {
+			return enrollmentReply{Error: "admission-denied"}, nil
+		}
+	case "enroll":
+		if len(request.Proof) != 0 || !hmac.Equal(id.Secret, request.Secret) {
+			return enrollmentReply{Error: "admission-denied"}, nil
+		}
+	default:
 		return enrollmentReply{Error: "admission-denied"}, nil
 	}
 	csr, err := x509.ParseCertificateRequest(request.CSR)

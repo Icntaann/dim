@@ -7,7 +7,7 @@ use super::*;
 use dim_agent_capabilities::file_storage::{FileStorage, testing};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
-use dim_agent_runtime::{SessionScope, TimelineTreeControl};
+use dim_agent_runtime::{SessionScope, TimelineLifecycle};
 use dim_app_server::mcp::config::McpSettings;
 use dim_app_server::settings::{SettingsScope, SettingsService};
 use rutis::host::CtxHost;
@@ -90,7 +90,7 @@ async fn checked_attach_rejects_a_different_cwd_before_restoring_the_session() {
 /// keeping that release under way until the test lets it finish.
 #[derive(Clone, Default)]
 pub(crate) struct Loads(Arc<LoadsState>);
-type Load = (String, bool, Weak<dyn TimelineTreeControl>);
+type Load = (String, bool, Weak<dyn TimelineLifecycle>);
 #[derive(Default)]
 struct LoadsState {
     loads: std::sync::Mutex<Vec<Load>>,
@@ -149,12 +149,17 @@ impl Loads {
 struct LoadsPart(
     Loads,
     rutis::host::Key<SessionScope>,
-    rutis::host::Key<dyn TimelineTreeControl>,
+    rutis::host::Key<dyn TimelineLifecycle>,
     rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
 );
 impl LoadsPart {
     fn new(names: &dim_agent_runtime::Names<'_>, a0: Loads) -> rutis::Result<Self> {
-        Ok(Self(a0, names.key()?, names.key()?, names.key()?))
+        Ok(Self(
+            a0,
+            names.key()?,
+            Key::of().instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
+            names.key()?,
+        ))
     }
 }
 impl rutis::host::DynPlugin for LoadsPart {

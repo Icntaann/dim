@@ -27,13 +27,14 @@ use dim_agent_capabilities::{
     narrative::{self, Person, Query},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     prompt_state::PromptSnapshot,
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
 };
 use dim_agent_runtime::{
-    AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, Names, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue, Session, SessionHold,
-    SessionLifecycle, SessionScope, Timeline, TimelineQuery, TimelineQueryScope,
+    AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, LineCall, Names,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue,
+    RouteError, Session, SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineQuery,
+    TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::{
@@ -413,6 +414,7 @@ impl Collaboration {
                 steer: None,
             })
             .await?
+            .withdrawal
         {
             dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => {
                 return Ok(StopEnd::Done);
@@ -930,7 +932,7 @@ impl Collaboration {
                     // A member is a Session like any other: its own
                     // defaults follow its own default branch (design §9,
                     // §15).
-                    let working = match session.default_branch() {
+                    let working = match crate::session_tree::default_line(&session) {
                         Ok(line) => line_status(self.sessions.as_ref(), &session, &line)
                             .await
                             .is_some_and(|state| state.running),
@@ -1287,7 +1289,9 @@ pub struct CollaborationSession {
     collaboration: Arc<Collaboration>,
     session_id: String,
     role: CollaborationRole,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
+    /// This Session's own scope: a member line's owners answer by id.
+    scope: Arc<SessionScope>,
     /// Gives each request its hold on this Session.
     lifecycle: Arc<SessionLifecycle>,
     /// The deployment's selectable models, when it reads them: the `models`
@@ -1652,13 +1656,13 @@ impl CollaborationSession {
             .ok_or_else(|| refusal_rpc(Refusal::TeamMemberNotFound))?;
         let branch_id = match p.branch_id {
             Some(branch_id) => branch_id,
-            None => self.tree.default_branch()?,
+            None => self.tree.directory().default,
         };
         if branch_id.is_empty() {
             return Err(RpcError::invalid("branchId must not be empty"));
         }
         // An ended or unknown branch answers its own error, never `idle`.
-        let _branch = self.tree.get(&branch_id)?;
+        self.tree.line(branch_id.clone())?;
         // The calling branch's own request is the only work this call may
         // stop. `branch.open` also holds a request that is still waiting for
         // its delivery or for a `Busy` refusal, which runs no turn of its
@@ -1838,8 +1842,8 @@ impl CollaborationSession {
         };
         let session = &peer.session;
         let (tree, line) = match (
-            session.session_service::<TreeCommands>(),
-            session.default_branch(),
+            session.session_service::<TimelineTree>(),
+            crate::session_tree::default_line(session),
         ) {
             (Ok(tree), Ok(line)) => (tree, line),
             (Err(error), _) | (_, Err(error)) => return Ok(ToolResult::error(error.to_string())),
@@ -2245,9 +2249,7 @@ impl CollaborationSession {
                     CollaborationMessageMode::Append => InputMode::Append,
                     CollaborationMessageMode::Steer => InputMode::Steer,
                 };
-                let line = peer
-                    .session
-                    .default_branch()
+                let line = crate::session_tree::default_line(&peer.session)
                     .map_err(|_| Refusal::MemberClosed)?;
                 let input = line_input(
                     self.collaboration.sessions.as_ref(),
@@ -2271,7 +2273,7 @@ impl CollaborationSession {
                     .await?;
                 if let Some(line) = self
                     .delivered_branch(&data.session_id)
-                    .or_else(|| peer.session.default_branch().ok())
+                    .or_else(|| crate::session_tree::default_line(&peer.session).ok())
                 {
                     // A stop refused because Agents reloads did not run: the
                     // delivery is refused rather than reported done.
@@ -2298,7 +2300,7 @@ impl CollaborationSession {
                 let working = self.in_flight(&data.session_id);
                 if let Some(line) = self
                     .delivered_branch(&data.session_id)
-                    .or_else(|| peer.session.default_branch().ok())
+                    .or_else(|| crate::session_tree::default_line(&peer.session).ok())
                 {
                     // A stop refused because Agents reloads did not run: the
                     // delivery is refused rather than reported done.
@@ -2417,10 +2419,8 @@ impl CollaborationSession {
         // The member's conversation is on its own default branch: the busy
         // check and the request's input address that one line (design §9,
         // §15).
-        let line = peer
-            .session
-            .default_branch()
-            .map_err(|_| Refusal::MemberClosed)?;
+        let line =
+            crate::session_tree::default_line(&peer.session).map_err(|_| Refusal::MemberClosed)?;
         let covered = {
             let state = self.state.lock().unwrap();
             state.branches.get(branch_id).and_then(|branch| {
@@ -2799,6 +2799,7 @@ impl CollaborationSession {
                 steer: None,
             })
             .await?
+            .withdrawal
         {
             // (W): no turn will run for the input; the settle names it.
             dim_agent_capabilities::input_queue::Withdrawal::Deleted { .. } => return Ok(()),
@@ -2845,6 +2846,31 @@ impl CollaborationSession {
 
     /// Posts the result input unless a stop covered the request or the
     /// branch is closing.
+    /// Whether the line is closing or gone: its own state through the line's
+    /// face, and a line the tree no longer holds counts as closed.
+    async fn line_closed(&self, branch_id: &str) -> bool {
+        if self.tree.line(branch_id.to_owned()).is_err() {
+            return true;
+        }
+        match self
+            .scope
+            .line_call(LineCall::new(
+                branch_id.to_owned(),
+                "timelineContext",
+                "state",
+                vec![],
+            ))
+            .await
+        {
+            Ok(reply) => {
+                serde_json::from_value::<dim_agent_runtime::BranchStatus>(reply.unwrap_or_default())
+                    .map(|status| status.closed)
+                    .unwrap_or(true)
+            }
+            Err(_) => true,
+        }
+    }
+
     async fn adopt(
         &self,
         branch_id: &str,
@@ -2864,8 +2890,8 @@ impl CollaborationSession {
         if suppressed {
             return Ok(());
         }
-        let branch = self.tree.get(branch_id)?;
-        if branch.is_closing() {
+        let closing = self.line_closed(branch_id).await;
+        if closing {
             return Ok(());
         }
         let status = match &data.outcome {
@@ -2893,10 +2919,24 @@ impl CollaborationSession {
             mode: Some(InputMode::Steer),
             ..Default::default()
         };
-        match branch.input(input).await {
+        let written = self
+            .scope
+            .line_call(LineCall::new(
+                branch_id.to_owned(),
+                "timelineContext",
+                "input",
+                vec![serde_json::to_value(input).expect("an input is data")],
+            ))
+            .await;
+        match written {
             Ok(_) => Ok(()),
-            Err(AgentError::Closed(_)) if branch.is_closing() => Ok(()),
-            Err(error) => Err(error),
+            Err(
+                RouteError::NoLine { .. }
+                | RouteError::LineEnded { .. }
+                | RouteError::SessionClosing(_),
+            ) if closing => Ok(()),
+            Err(RouteError::Owner { .. }) if closing => Ok(()),
+            Err(error) => Err(AgentError::from(error)),
         }
     }
 
@@ -2966,10 +3006,8 @@ impl CollaborationSession {
         self.retire_branch_approvals(branch_id).await;
         tasks.close();
         tasks.wait().await;
-        let closing = self
-            .tree
-            .get(branch_id)
-            .map_or(true, |branch| branch.is_closing());
+        let closing = self.tree.line(branch_id.to_owned()).is_err_and(|_| true)
+            || self.line_closed(branch_id).await;
         let (ops, members): (Vec<String>, Vec<String>) = {
             let state = self.state.lock().unwrap();
             let ops = state
@@ -3222,9 +3260,8 @@ fn stop_member_turn(
     turn: &str,
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
-    session
-        .service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?
-        .stop_turn(turn, reason.into())?;
+    let agent = session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?;
+    dim_agent_capabilities::agent_loop::stop_turn(&agent, turn, reason.into())?;
     Ok(())
 }
 
@@ -3768,7 +3805,7 @@ struct CollaborationSessionPlugin {
     collaboration: Key<Collaboration>,
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
     guide: Key<GuideEntries>,
@@ -3858,6 +3895,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                 session_id: identity.session_id().clone(),
                 role: config.collaboration_role,
                 tree,
+                scope: identity.clone(),
                 lifecycle,
                 selectable: ctx.get::<SelectableModelsHost>(),
                 state: Mutex::new(State::default()),
@@ -4087,7 +4125,7 @@ async fn delivered_input_line(
     input: Option<&str>,
 ) -> Option<String> {
     let input = input?;
-    for branch in member.branches() {
+    for branch in crate::session_tree::lines(member).unwrap_or_default() {
         let query = TimelineQuery {
             scope: TimelineQueryScope::Branch,
             from: None,
@@ -4495,16 +4533,24 @@ async fn restore(
                 return;
             }
             let result = async {
-                let branch = service.tree.get(&branch_id)?;
-                let queue = branch.service::<dim_agent_capabilities::input_queue::InputQueue>()?;
                 for input_id in stale_inputs {
-                    queue
-                        .withdraw(InputWithdrawData {
-                            input_id,
-                            reason: Some(RELOADING.into()),
-                            steer: None,
-                        })
-                        .await?;
+                    service
+                        .scope
+                        .line_call(LineCall::new(
+                            branch_id.clone(),
+                            "inputQueue",
+                            "withdraw",
+                            vec![
+                                serde_json::to_value(InputWithdrawData {
+                                    input_id,
+                                    reason: Some(RELOADING.into()),
+                                    steer: None,
+                                })
+                                .expect("a withdrawal is data"),
+                            ],
+                        ))
+                        .await
+                        .map_err(AgentError::from)?;
                 }
                 Ok::<_, AgentError>(())
             }

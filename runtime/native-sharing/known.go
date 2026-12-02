@@ -106,7 +106,7 @@ func (r route) address() string {
 }
 
 func (r route) supported() bool {
-	_, ok := routeDialers[r.Type]
+	_, ok := sharingMethods[r.Type]
 	return ok
 }
 
@@ -133,7 +133,7 @@ func endpointHost(endpoint string) string {
 }
 
 func (r route) host() string {
-	if host := routeDialers[r.Type].host; host != nil {
+	if host := sharingMethods[r.Type].host; host != nil {
 		return host(r.Endpoint)
 	}
 	return ""

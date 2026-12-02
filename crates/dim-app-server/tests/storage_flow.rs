@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 #[path = "storage_flow/recall.rs"]
 mod recall;
 #[path = "storage_flow/state_indexes.rs"]
@@ -16,8 +17,8 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
-    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineQueryScope, TimelineStore,
-    TimelineTrace, TimelineTreeControl, TraceStep, testing::MinimalHost,
+    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle, TimelineQueryScope,
+    TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
 };
 use dim_agent_types::{
     grant::{GrantKind, GrantMode, SessionGrant},
@@ -489,10 +490,16 @@ const V52_ADDITIONS: &[&str] = &[
 const V56_ADDITIONS: &[&str] = &[
     "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
 ];
+const V57_ADDITIONS: &[&str] = &[
+    "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
+];
 
 /// Takes a live store back to before v55: the worktree table without the
 /// recorded source and without the index over it.
 fn drop_v55(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     let has_source = connection
         .query_row(
             "SELECT 1 FROM pragma_table_info('session_worktrees') WHERE name='source_cwd'",
@@ -523,6 +530,9 @@ fn drop_v55(connection: &Connection) {
 /// the workspace index v56 added; fixtures that take a live store back to an
 /// earlier format call this.
 fn drop_v51(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     drop_v55(connection);
     connection
         .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
@@ -557,6 +567,9 @@ fn drop_v51(connection: &Connection) {
 }
 
 fn drop_v40(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     drop_v51(connection);
     connection
         .execute_batch("DROP INDEX IF EXISTS timeline_events_branch_interrupts")
@@ -622,6 +635,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
         .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
+        .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -740,6 +754,18 @@ fn v15_store(path: &std::path::Path) -> Connection {
 /// Whether the store has the schema object `name`.
 /// The schema statements of a store, sorted.
 fn schema(connection: &Connection) -> Vec<String> {
+    let version = connection
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .unwrap()
+        .unwrap_or(0);
+    if version < 57 {
+        connection
+            .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+            .unwrap();
+    }
     let mut statements: Vec<String> = connection
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
@@ -2285,10 +2311,11 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             let retry = session
                 .service::<InputQueue>("main")
                 .unwrap()
-                .withdraw_checked(withdraw(id, Some(checked(text))))
+                .withdraw(withdraw(id, Some(checked(text))))
                 .await
                 .unwrap();
-            assert_eq!(retry, (Withdrawal::NotHeld, None));
+            assert_eq!(retry.withdrawal, Withdrawal::NotHeld);
+            assert!(retry.replacement.is_none());
         }
         assert!(
             replacements
@@ -2683,15 +2710,16 @@ async fn each_tree_generation_resolves_its_own_reporting_identity() {
 /// captures belongs to the generation that just applied.
 struct CaptureTree {
     tree: rutis::host::Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
-    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
 }
 impl CaptureTree {
     fn new(
         names: &dim_agent_runtime::Names<'_>,
-        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
     ) -> rutis::Result<Self> {
         Ok(Self {
-            tree: names.key()?,
+            tree: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
             captured,
         })
     }
@@ -4503,57 +4531,57 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 1));
             INSERT INTO agent_store_format VALUES (1);
             INSERT INTO agents VALUES ('legacy', '{"name":"legacy","description":"","systemPrompt":"","tools":[]}', 1)"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 2));
             INSERT INTO agent_store_format VALUES (2);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 4));
             INSERT INTO agent_store_format VALUES (4);"#,
         ),
         // v5 calls closed only by projection fill-ins have no closing fact (agent-029).
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 5));
             INSERT INTO agent_store_format VALUES (5);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 6));
             INSERT INTO agent_store_format VALUES (6);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 7));
             INSERT INTO agent_store_format VALUES (7);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 8));
             INSERT INTO agent_store_format VALUES (8);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 10));
             INSERT INTO agent_store_format VALUES (10);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 11));
             INSERT INTO agent_store_format VALUES (11);
             DROP TABLE timeline_snapshots;
@@ -4562,14 +4590,14 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE provider_imports; DROP TABLE agent_store_format;
+            r#"DROP TABLE provider_imports; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 9));
             INSERT INTO agent_store_format VALUES (9);
             INSERT INTO providers VALUES ('preserve',7,'{"credential":"original"}');"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE settings_documents; DROP TABLE agent_store_format;
+            r#"DROP TABLE settings_documents; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 14));
             INSERT INTO agent_store_format VALUES (14);
             CREATE TABLE user_configuration (layer TEXT NOT NULL PRIMARY KEY CHECK(layer = 'user'), version INTEGER NOT NULL CHECK(version > 0), envelope TEXT NOT NULL);
@@ -9750,7 +9778,7 @@ async fn v50_provider_projection_upgrade_preserves_records_and_tracks_atomic_wri
     storage.close().await.unwrap();
     let mut connection = Connection::open(&database.0).unwrap();
     drop_v51(&connection);
-    connection.execute_batch("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
+    connection.execute_batch("DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
     let model = |id| serde_json::json!({"modelId":id,"displayName":id,"status":"active","capabilities":{"modalities":["text"],"toolCalling":true,"streaming":true,"structuredOutput":false,"vision":false,"audio":false,"reasoning":false}});
     let body = serde_json::json!({"kind":"custom","displayName":"Fixture","driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"},"credential":null,"version":7,"enabled":true,"models":[model("base")],"userModels":[model("user")],"modelConfigOverrides":[model("base")],"disabledModelIds":[]}).to_string();
     connection

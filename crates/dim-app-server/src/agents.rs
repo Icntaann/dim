@@ -1,8 +1,12 @@
+use crate::session_tree::{default_line, ended_head};
 use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
-    storage::{PreparedWorktree, SessionMetadataService, SessionStore, SqliteStorage, Store},
+    storage::{
+        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
+        SqliteStorage, Store,
+    },
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
 use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
@@ -653,16 +657,20 @@ fn held_line(
     routed: &dim_agent_runtime::RoutedSession,
     line: &str,
 ) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
-    routed.line(line).map_err(|error| match error {
-        dim_agent_runtime::RouteError::NoLine { line, .. } => {
-            if routed.session().ended_head(&line).is_some() {
-                AgentError::BranchEnded(line)
-            } else {
-                AgentError::UnknownBranch(line)
+    match routed.line(line) {
+        Ok(line) => Ok(line),
+        // The route's own classification decides: a line that ended answers
+        // `branch_ended`, an id this Session does not hold `unknown branch`.
+        Err(error) => Err(match routed.selection(line) {
+            dim_agent_runtime::LineSelection::Ended => AgentError::BranchEnded(line.to_owned()),
+            dim_agent_runtime::LineSelection::Absent => AgentError::UnknownBranch(line.to_owned()),
+            // A Session that is closing or gone closes its lines: the caller
+            // reads `Closed`, as the route answers.
+            dim_agent_runtime::LineSelection::Closing | dim_agent_runtime::LineSelection::Live => {
+                AgentError::Closed(error.to_string())
             }
-        }
-        other => AgentError::Closed(other.to_string()),
-    })
+        }),
+    }
 }
 
 /// One page of `branch`'s own facts after `after` through its Session's query:
@@ -720,10 +728,37 @@ async fn ended_page(
     limit: usize,
     through: u64,
 ) -> dim_agent_runtime::Result<Vec<Arc<dim_agent_types::AgentEvent>>> {
-    session
-        .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()?
-        .page(branch.to_owned(), after, limit, through)
-        .await
+    let events = session
+        .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+        .read(
+            branch.to_owned(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                include_publishing: false,
+                from: Some(TimelinePosition {
+                    branch_id: branch.into(),
+                    sequence: after.saturating_add(1),
+                }),
+                through: Some(through),
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(limit as u64)
+                        .unwrap_or(std::num::NonZeroU64::MIN),
+                    after: None,
+                }),
+            },
+        )
+        .await?;
+    let dim_agent_runtime::QueryOutput::Events { events } = events.result else {
+        unreachable!("an event read answers events")
+    };
+    Ok(events.into_iter().map(|row| row.event).collect())
 }
 
 /// The facts after `after` a page asks for, up to `limit`.
@@ -1160,9 +1195,9 @@ impl AgentIndex {
         // The line is selected once: a line the user ended, one that leaves
         // the tree before the selection, and one that ends during the read are
         // all served from the archive at the fixed cutoff ([#2227]).
-        let line = match session.ended_head(branch) {
-            Some(_) => None,
-            None => self.line(id, branch).ok(),
+        let line = match ended_head(&session, branch) {
+            Ok(Some(_)) => None,
+            _ => self.line(id, branch).ok(),
         };
         let Some(line) = line else {
             return ended_page(&session, branch, after, limit, through).await;
@@ -1467,7 +1502,7 @@ impl AgentIndex {
             // stores it, so loading or unloading never changes it; the
             // running state follows the line the conversation is on
             // (design §14, §15).
-            match session.default_branch().and_then(|default| {
+            match default_line(&session).and_then(|default| {
                 self.line(&summary.session.session_id, &default)
                     .and_then(|line| line.context().state())
             }) {
@@ -1580,7 +1615,7 @@ impl AgentIndex {
         // The running state and the cursor report the line the Session's
         // conversation is on, read once; the record's own sequence stays the
         // root's (design §14, §15).
-        let default = session.default_branch()?;
+        let default = default_line(session)?;
         let line = self.line(session.id(), &default)?;
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {
@@ -1849,6 +1884,10 @@ impl AgentIndex {
             .expect("event creation timestamp is unsigned")
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn prepare_session(
         &self,
         host: &AgentHost,
@@ -1857,6 +1896,7 @@ impl AgentIndex {
         leader: Option<&str>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
     ) -> Option<(String, CreateSessionOptions, Option<ProjectOwnership>)> {
         let store = self.session_store.clone()?;
         let stored = config.clone();
@@ -1866,7 +1906,7 @@ impl AgentIndex {
             self.prepared(config.cwd.clone(), &host.agent_id, move |id| {
                 Box::pin(async move {
                     store
-                        .create_owned_session(
+                        .create_owned_session_with_launch(
                             &id,
                             &stored,
                             &agent_id,
@@ -1874,6 +1914,7 @@ impl AgentIndex {
                             leader.as_deref(),
                             origin,
                             worktree,
+                            launch,
                         )
                         .await
                 })
@@ -1917,6 +1958,10 @@ impl AgentIndex {
         (id, options, ownership)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn create_with_worktree(
         &self,
         host: &AgentHost,
@@ -1925,6 +1970,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
         cancel: &CancellationToken,
+        mut launch: Option<LaunchKeyInput>,
     ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
         let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
         let worktree = match (request, &managed) {
@@ -1949,14 +1995,20 @@ impl AgentIndex {
         if let Some(created) = &worktree {
             config.cwd = created.prepared.subtree.to_string_lossy().into_owned();
         }
+        if let Some(launch) = &mut launch {
+            launch.worktree = worktree
+                .as_ref()
+                .and_then(|created| serde_json::to_string(&created.reply()).ok());
+        }
         match self
-            .create_session(
+            .create_session_with_launch(
                 host,
                 config,
                 version,
                 None,
                 origin,
                 worktree.as_ref().map(|created| created.prepared.clone()),
+                launch,
             )
             .await
         {
@@ -1970,6 +2022,100 @@ impl AgentIndex {
         }
     }
 
+    pub(crate) async fn reclaim_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        expected_created_at_ms: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reclaim_launch_key(
+                launch_id,
+                fingerprint,
+                expected_created_at_ms,
+                now_ms,
+                lease_ms,
+            )
+            .await
+    }
+
+    pub(crate) fn launch_flights(&self) -> Option<Arc<Mutex<HashMap<String, u64>>>> {
+        self.records
+            .as_ref()
+            .map(|records| records.launch_flights())
+    }
+
+    pub(crate) async fn launch_key(
+        &self,
+        launch_id: String,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.launch_key(launch_id).await
+    }
+
+    pub(crate) async fn reserve_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        now_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reserve_launch_key(launch_id, fingerprint, now_ms)
+            .await
+    }
+
+    pub(crate) async fn delete_launch_key(
+        &self,
+        launch_id: String,
+        session_id: String,
+        created_at_ms: i64,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .delete_launch_key(launch_id, session_id, created_at_ms)
+            .await
+    }
+
+    pub(crate) async fn set_launch_published(
+        &self,
+        launch_id: String,
+        session_id: String,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.set_launch_published(launch_id, session_id).await
+    }
+
+    pub(crate) async fn release_launch_key(
+        &self,
+        launch_id: String,
+        reserved_at_ms: i64,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.release_launch_key(launch_id, reserved_at_ms).await
+    }
+
     /// A new Session of `host` under protocol `version`, recorded for it.
     pub(crate) async fn create_session(
         &self,
@@ -1980,6 +2126,24 @@ impl AgentIndex {
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> dim_agent_runtime::Result<Session> {
+        self.create_session_with_launch(host, config, version, leader, origin, worktree, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    pub(crate) async fn create_session_with_launch(
+        &self,
+        host: &AgentHost,
+        config: SessionConfig,
+        version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+    ) -> dim_agent_runtime::Result<Session> {
         let _activity = self
             .activity
             .take_hold()
@@ -1987,7 +2151,7 @@ impl AgentIndex {
         let mut config = config;
         config.exclude_codemode_below(version);
         match self
-            .prepare_session(host, &config, version, leader, origin, worktree)
+            .prepare_session(host, &config, version, leader, origin, worktree, launch)
             .await
         {
             Some((id, options, ownership)) => {
@@ -2476,10 +2640,11 @@ impl AgentIndex {
             check_configuration(session, &config, &line, expected).await?;
         }
         if let Some((provider, scope)) = scope {
-            let (adopted, _) = session
-                .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()?
+            let adopted = session
+                .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
                 .adopted_configuration(ROOT_BRANCH_ID.into(), Some(at))
-                .await?;
+                .await?
+                .configuration;
             let (provider_id, metadata) = match &adopted {
                 Some(adopted) => (&adopted.provider_id, adopted.metadata.as_ref()),
                 None => (&config.model.provider_id, config.model.metadata.as_ref()),

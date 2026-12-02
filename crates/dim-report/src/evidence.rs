@@ -1,8 +1,6 @@
-use dim_agent_capabilities::{
-    methods::RpcError, prompt_state::PromptSnapshot, timeline_tree::TreeCommands,
-};
+use dim_agent_capabilities::{methods::RpcError, timeline_tree::TimelineTree};
 use dim_agent_runtime::{
-    AgentError, Branch, QueryEvent, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect,
+    AgentError, QueryEvent, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect,
     QuerySpec, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
@@ -50,7 +48,7 @@ pub(super) enum ErrorReference {
 impl ErrorReference {
     pub(super) async fn capture(
         self,
-        tree: Option<&TreeCommands>,
+        tree: Option<&TimelineTree>,
     ) -> Result<(Snapshot, Option<ModelId>), RpcError> {
         let (observed, branch, timeline) = match self {
             Self::Observed { observed } => {
@@ -58,7 +56,7 @@ impl ErrorReference {
                 // Session's conversation is on; a provider without a Session
                 // has none, and reads the root (design §9, §15).
                 let branch = match tree {
-                    Some(tree) => tree.default_branch()?,
+                    Some(tree) => tree.directory().default,
                     None => DEFAULT_BRANCH_ID.to_owned(),
                 };
                 (observed, branch, Err(Missing::NoReference))
@@ -80,10 +78,10 @@ impl ErrorReference {
             return Err(RpcError::invalid("Client version is required"));
         }
         let client_version = Some(observed.client_version.clone());
-        let default_model = tree
-            .and_then(|tree| tree.get(&branch).ok())
-            .as_ref()
-            .and_then(adopted_model);
+        let default_model = match tree {
+            Some(tree) => adopted_model(tree, &branch).await,
+            None => None,
+        };
         Ok((
             Snapshot {
                 error: Some(observed.into()),
@@ -200,10 +198,12 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    pub(super) async fn capture_session(tree: &TreeCommands) -> (Self, Option<ModelId>) {
-        let default = tree.default_branch().ok();
-        let branch = default.as_deref().and_then(|id| tree.get(id).ok());
-        let conversation_through = branch.as_ref().map(Branch::sequence);
+    pub(super) async fn capture_session(tree: &TimelineTree) -> (Self, Option<ModelId>) {
+        let default = Some(tree.directory().default);
+        let conversation_through = default
+            .as_deref()
+            .and_then(|id| tree.line(id.to_owned()).ok())
+            .map(|entry| entry.head);
         let timeline = match (default.as_deref(), conversation_through) {
             (Some(id), Some(through)) => read_window(tree, id, through, ACTIVITY_KINDS)
                 .await
@@ -214,7 +214,10 @@ impl Snapshot {
                 .map_err(|_| Missing::ReadFailed),
             _ => Err(Missing::ReadFailed),
         };
-        let model = branch.as_ref().and_then(adopted_model);
+        let model = match default.as_deref() {
+            Some(line) => adopted_model(tree, line).await,
+            None => None,
+        };
         (
             Self {
                 error: None,
@@ -237,7 +240,7 @@ pub(super) struct ConversationExcerpt {
 }
 
 pub(super) async fn capture_conversation(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     branch: &str,
     through: u64,
 ) -> Vec<ConversationExcerpt> {
@@ -398,8 +401,12 @@ fn eligible_line(line: &str) -> bool {
     .any(|pattern| lower.contains(pattern))
 }
 
-fn adopted_model(branch: &Branch) -> Option<ModelId> {
-    let configuration = branch.get::<PromptSnapshot>()?.configuration?;
+async fn adopted_model(tree: &TimelineTree, line: &str) -> Option<ModelId> {
+    let configuration = tree
+        .adopted_configuration(line.to_owned(), None)
+        .await
+        .ok()?
+        .configuration?;
     Some(ModelId {
         provider_id: configuration.provider_id,
         model_id: configuration.model_id,
@@ -490,7 +497,7 @@ fn project(event: &AgentEvent, include_completed_model: bool) -> Option<Record> 
 }
 
 async fn read(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     branch: &str,
     sequence: u64,
     operation: Operation,
@@ -533,7 +540,7 @@ async fn read(
 }
 
 async fn read_window(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     branch: &str,
     through: u64,
     extra_kinds: &[&str],
@@ -543,7 +550,7 @@ async fn read_window(
     }
     let from = through.saturating_sub(CANDIDATES - 1).max(1);
     let result = tree
-        .query(
+        .read(
             branch.to_owned(),
             TimelineQuery {
                 scope: TimelineQueryScope::Branch,

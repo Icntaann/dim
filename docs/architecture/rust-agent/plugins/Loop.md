@@ -8,7 +8,7 @@ exposes loop state without itself executing model or tool effects.
 
 | Service | Purpose |
 | --- | --- |
-| `B:ContextPreparation` | Transfer the request-local projection without another history read. |
+| `B:ContextPreparationOwner` | Transfer the request-local projection without another history read. |
 | `S:HistoryRenderer` | Render supported context history for requests. |
 | `S:ContextModelHost` | Window facts; with the strategy, context recovery and manual compaction are available. |
 | `S:CompactionStrategyHost` | The compaction strategy its manual step calls through ContextPolicy. |

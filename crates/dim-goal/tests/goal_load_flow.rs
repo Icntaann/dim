@@ -1,4 +1,5 @@
 use crate::support;
+use dim_agent_capabilities::timeline_tree::TreeTestExt;
 
 use dim_agent_runtime::{BranchOptions, TimelineQueryDirection};
 use dim_agent_types::{BranchCreateAt, BranchCreateData, BranchSource};
@@ -437,7 +438,7 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
     let at = env.probe.timeline("main").sequence();
     let create = tokio::spawn(async move {
         commands
-            .branch(
+            .line_create(
                 "main".to_owned(),
                 at,
                 BranchOptions {
@@ -446,7 +447,7 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
                         operation_id: "r62-child".into(),
                     },
                 },
-                CancellationToken::new(),
+                dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
             .await
     });
@@ -501,7 +502,7 @@ async fn e3_a_change_waits_for_the_branch_rebuild() {
         .await
         .expect("the child opens")
         .expect("the create task");
-    assert_eq!(opened.expect("the child branch").id(), child);
+    assert_eq!(opened.expect("the child branch"), child);
     let dim_agent_types::ToolContent::Text(text) = &result.content else {
         panic!("the change replies with text: {result:?}");
     };

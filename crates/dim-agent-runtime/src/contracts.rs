@@ -100,7 +100,8 @@ pub struct ConfigureUpdate {
     pub model: Option<ModelSelection>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum ConfigureOutcome {
     Unchanged,
     Adopted,
@@ -139,7 +140,8 @@ pub struct TimelineInfo {
 }
 
 /// Whether a line takes input, is finishing a committed end, or has ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum BranchDirectoryState {
     /// The line takes input, and its head is live.
     Open,
@@ -151,7 +153,8 @@ pub enum BranchDirectoryState {
 }
 
 /// One line's directory record: its identity, its state, its head and its end.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BranchDirectoryEntry {
     pub info: TimelineInfo,
     /// The published head while open or ending, the fixed head once ended.
@@ -179,43 +182,38 @@ pub struct BranchOptions {
     pub prompt: String,
     pub source: dim_agent_types::BranchSource,
 }
-pub trait TimelineTreeControl: Send + Sync + 'static {
+
+/// One Session's branch directory: its default line and every line it holds,
+/// read under one tree lock so the advertised default is never an identity or
+/// lifecycle state from before a competing move or end (design §14).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BranchDirectory {
+    pub default: String,
+    pub lines: Vec<BranchDirectoryEntry>,
+}
+
+/// The tree's assembly operations: creating the root line for a new Session,
+/// restoring a stored directory, and settling a close. The Session assembly
+/// calls them on the tree's own instance; they belong to no data face and no
+/// other part sees them (plugin contract §7.1).
+///
+/// The two reads beside them serve the Session's own maintenance (idle
+/// release, close and the assembly check) while the facade's branch reads
+/// still exist.
+pub trait TimelineLifecycle: Send + Sync + 'static {
     fn begin_close(&self);
     fn restore(&self, branches: Vec<crate::StoredBranch>) -> BoxFuture<'_, Result<()>>;
-    fn create_main(&self) -> BoxFuture<'_, Result<Branch>>;
-    fn branch(
-        &self,
-        parent: String,
-        at: u64,
-        options: BranchOptions,
-        admission: tokio_util::sync::CancellationToken,
-    ) -> BoxFuture<'_, Result<Branch>>;
-    fn get(&self, id: &str) -> Option<Branch>;
+    fn create_main(&self) -> BoxFuture<'_, Result<()>>;
+    fn close(&self) -> BoxFuture<'_, Result<()>>;
     /// `id` if it is published and open, [`AgentError::BranchEnded`] for a
     /// line that ended, and [`AgentError::UnknownBranch`] for an id this
     /// Session never had, all decided under one tree state lock so a
     /// concurrent end cannot read as unknown.
     fn published(&self, id: &str) -> Result<Branch>;
-    /// Ends the line `id` with `source`; only the target is checked.
-    fn end(&self, id: String, source: dim_agent_types::BranchSource) -> BoxFuture<'_, Result<()>>;
-    /// The line the Session's conversation is on.
-    fn default_branch(&self) -> Result<String>;
-    /// Moves the default branch to `id`, writing the fact and the notes.
-    fn set_default_branch(
-        &self,
-        id: String,
-        source: dim_agent_types::BranchSource,
-    ) -> BoxFuture<'_, Result<String>>;
+    /// The identities of the lines the tree holds, in directory order.
+    fn published_ids(&self) -> Vec<String>;
     /// The fixed head of an ended line, `None` for an open, ending or unknown
-    /// one.
+    /// one: the flow-test binding reads it where a client reads the directory.
     fn ended_head(&self, id: &str) -> Option<u64>;
-    fn list(&self) -> Vec<TimelineInfo>;
-    /// The complete branch directory: open, ending and ended lines.
-    fn directory(&self) -> Vec<BranchDirectoryEntry>;
-    /// The line the Session's conversation is on together with the complete
-    /// branch directory, both read under one tree lock, so the advertised
-    /// default is never an identity or lifecycle state from before a
-    /// competing move or end (design §14).
-    fn default_and_directory(&self) -> (String, Vec<BranchDirectoryEntry>);
-    fn close(&self) -> BoxFuture<'_, Result<()>>;
 }

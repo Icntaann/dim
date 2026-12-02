@@ -51,7 +51,7 @@ pub struct BranchRuntime {
     stop: CancellationToken,
     tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
     /// The sequence of the line's committed `branch/end`, 0 before it.
-    ended: AtomicU64,
+    ended: Arc<AtomicU64>,
     /// Serializes stop and close.
     control: AsyncMutex<()>,
     close: CloseOnce,
@@ -145,6 +145,7 @@ impl BranchRuntime {
         scope: BranchScope,
         timeline: Timeline,
         dispatcher: Dispatcher,
+        ended: Arc<AtomicU64>,
         lifecycle: BranchLifecycle,
         opening: BranchOpening,
         faults: FaultReporter,
@@ -168,7 +169,7 @@ impl BranchRuntime {
             opening,
             changed: watch::channel(()).0,
             failure: Mutex::new(None),
-            ended: AtomicU64::new(0),
+            ended,
             stop: CancellationToken::new(),
             tasks: Mutex::new(None),
             control: AsyncMutex::new(()),

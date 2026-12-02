@@ -6,7 +6,7 @@ use super::{
     },
     files,
     metadata::{self, Titles},
-    sqlite::error,
+    sqlite::{LaunchKeyInput, error, record_launch_key},
 };
 use crate::protocol::SessionOrigin;
 use dim_agent_capabilities::{
@@ -1826,6 +1826,19 @@ impl SessionStore {
             self.files.remove_output(id).await?;
         }
         self.touch_worktree_directories(id).await?;
+        let session = id.to_owned();
+        self.timeline
+            .db
+            .run(move |connection| {
+                connection
+                    .execute(
+                        "UPDATE session_launch_keys SET published=1 WHERE session_id=?1",
+                        [session],
+                    )
+                    .map_err(error)?;
+                Ok(())
+            })
+            .await?;
         self.timeline.rollback_session(id).await?;
         self.timeline.sweep_files.notify_one();
         Ok(stored)
@@ -1892,6 +1905,34 @@ impl SessionStore {
         leader: Option<&str>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
+    ) -> Result<()> {
+        self.create_owned_session_with_launch(
+            session_id,
+            config,
+            agent_id,
+            protocol_version,
+            leader,
+            origin,
+            worktree,
+            None,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    pub(crate) async fn create_owned_session_with_launch(
+        &self,
+        session_id: &str,
+        config: &SessionConfig,
+        agent_id: &str,
+        protocol_version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
     ) -> Result<()> {
         dim_agent_runtime::check_session_id(session_id)?;
         dim_agent_runtime::check_new_session_id(session_id)?;
@@ -1967,6 +2008,18 @@ impl SessionStore {
                         params![session, repository, root, subtree, source],
                     )
                     .map_err(error)?;
+            }
+            if let Some(launch) = &launch {
+                record_launch_key(
+                    connection,
+                    &launch.launch_id,
+                    &launch.fingerprint,
+                    &session,
+                    &launch.policy,
+                    launch.worktree.as_deref(),
+                    launch.reserved_at_ms,
+                    sql_sequence(dim_agent_runtime::core::unix_millis())?,
+                )?;
             }
             Ok(false)
         })
@@ -4674,7 +4727,19 @@ impl TimelineStore for SqliteTimelineStore {
             // The release command drains the writer's queued batches of the
             // Session first; the rows then go in bounded transactions (#599).
             self.release_session(session_id).await?;
-            self.delete_session_rows(session_id).await
+            self.delete_session_rows(session_id).await?;
+            let session = session_id.to_owned();
+            self.db
+                .run(move |connection| {
+                    connection
+                        .execute(
+                            "DELETE FROM session_launch_keys WHERE session_id=?1 AND published=0",
+                            [session],
+                        )
+                        .map_err(error)?;
+                    Ok(())
+                })
+                .await
         })
     }
     fn release_session<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, Result<()>> {

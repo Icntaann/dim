@@ -27,7 +27,7 @@ storage, no replay, no `model/usage` event.
 | `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionLifecycle` | `closing()` clears the offer before the channel ends. |
 | `S:SessionMethods` | Registers `session.suggestion` from `apply`, until this generation unloads. |
-| `S:TreeCommands` | The line the conversation is on: read once for the admission, the context gate and the completion's publication recheck, whose `ContextPreparation::usage` decides `compaction_due`. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `P:ModelHost` | Invokes the suggestion request. |
 
 `PromptSuggestionSettingsHost`, the `prompt-suggestion` source read at each

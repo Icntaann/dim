@@ -1797,6 +1797,61 @@ const scenarios = [
     },
   },
   {
+    name: 'settings_refresh_open_tailnet_addresses',
+    area: 'commands',
+    title: 'Open Tailscale address and pairing-code pages follow listener readiness',
+    requiresSharing: true,
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const terminal = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 90, rows: 36});
+      const share = (...args) => JSON.parse(tui.runCommand(['--home', tui.home, 'share', ...args]));
+      share('tailscale', 'backend', 'settings-test');
+      share('method', 'tailscale', 'on');
+      const file = path.join(tui.home, 'rust', 'sharing', 'listener.json');
+      const deadline = Date.now() + 15000;
+      while (share('status').types[0]?.state !== 'needs-config') {
+        assert.ok(Date.now() < deadline, 'the isolated listener settled');
+        await sleep(100);
+      }
+      const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const address = '100.64.0.42';
+      const publish = ready => {
+        const link = {...snapshot.types[0], state: ready ? 'ready' : 'unavailable',
+          routes: ready ? [address] : [], error: ready ? undefined : 'node-key-expired'};
+        fs.writeFileSync(file + '.next', JSON.stringify({...snapshot, types: [link]}), {mode: 0o600});
+        fs.renameSync(file + '.next', file);
+      };
+      publish(true);
+      terminal.send('/settings');
+      terminal.key('Enter');
+      await terminal.waitFor('Language');
+      terminal.key('End', 'Enter');
+      await terminal.waitFor(/Tailscale\s+on/);
+      terminal.key('Home', 'Down', 'Enter');
+      await terminal.waitFor('Allowed node or tag');
+      terminal.key('End', 'Enter');
+      await terminal.waitFor(address);
+      publish(false);
+      await terminal.waitForAbsent(address);
+      await terminal.waitFor('Esc back');
+      publish(true);
+      await terminal.waitFor(address);
+      terminal.key('Escape', 'Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('End', 'Up', 'Enter');
+      await terminal.waitFor('Valid for five minutes');
+      await terminal.waitFor(address);
+      const code = /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){2,3}\b/.exec(terminal.capture())?.[0];
+      assert.ok(code, 'the pairing page displays a complete code');
+      publish(false);
+      await terminal.waitForAbsent(address);
+      assert.ok(terminal.capture().includes(code), 'expiry preserves the displayed invitation');
+      publish(true);
+      await terminal.waitFor(address);
+      assert.ok(terminal.capture().includes(code), 'renewal preserves the same invitation');
+    },
+  },
+  {
     name: 'settings_manage_inbound_sharing',
     area: 'commands',
     title: 'Settings controls inbound access, issues a readable one-time code and revokes pairings',
@@ -1819,44 +1874,50 @@ const scenarios = [
       assert.equal(status().enabled, false);
       await terminal.waitFor('Remote access');
       terminal.key('Enter');
-      await terminal.waitFor('Allow connections to this computer');
-      terminal.key('Enter');
-      await terminal.waitFor('New pairing code');
+      await terminal.waitFor('Dim account remote access');
+      await terminal.waitFor(/LAN\s+off/);
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+on/);
+      assert.equal(status().tailnetEnabled, false);
       assert.ok(!('code' in status()) && !('token' in status()));
-      terminal.key('Down', 'Enter');
+      terminal.key('Enter', 'Down', 'Enter');
       await terminal.waitFor('Enter save');
       terminal.send('-fixture');
       terminal.key('Enter');
-      await terminal.waitFor('New pairing code');
       await terminal.waitFor('-fixture');
-      terminal.key('End', 'Up', 'Enter');
+      await terminal.waitFor('Revoke all local pairings');
+      terminal.key('Escape', 'End', 'Up', 'Enter');
       await terminal.waitFor('Valid for five minutes');
       const pattern = /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){3}\b/;
       const code = pattern.exec(terminal.capture())?.[0];
       assert.ok(code, 'a person can read the complete code from the settings page');
       const clientHome = path.join(tui.home, 'pairing-client');
-      terminal.key('Escape', 'Home', 'Down', 'Down', 'Enter');
-      await terminal.waitFor('127.0.0.1');
       const address = /\b127\.0\.0\.1\b(?!:)/.exec(terminal.capture())?.[0];
-      assert.ok(address, 'the host shows a LAN IP that can be typed without a port');
+      assert.ok(address, 'the invitation shows an IP without a port');
       assert.notEqual(status().addresses[0], address + ':7443');
       const connectArgs = ['--home', clientHome, 'share', 'connect', address, '--', 'mcp', 'list'];
       execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: code.toLowerCase() + '\n', timeout: 20000, stdio: 'pipe'});
       execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: '', timeout: 20000, stdio: 'pipe'});
-      terminal.key('Escape', 'End', 'Enter');
-      await terminal.waitFor('Disconnect all shared terminals');
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Home', 'Enter', 'End', 'Enter');
+      await terminal.waitFor('Disconnect LAN and Tailscale');
       terminal.key('y');
-      await terminal.waitFor('Allow connections to this computer');
-      terminal.key('Home', 'Enter');
-      await terminal.waitFor('off');
+      await terminal.waitFor('Allow connections');
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+off/);
       assert.equal(status().enabled, false);
-      terminal.key('End', 'Enter');
-      await terminal.waitFor('Disconnect all shared terminals');
+      terminal.key('Enter', 'End', 'Enter');
+      await terminal.waitFor('Disconnect LAN and Tailscale');
       terminal.key('y');
-      await terminal.waitFor('Allow connections to this computer');
+      await terminal.waitFor('Allow connections');
       assert.equal(status().enabled, false);
-      terminal.key('Home', 'Enter');
-      await terminal.waitFor('New pairing code');
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+on/);
       terminal.key('End', 'Up', 'Enter');
       await terminal.waitFor('five minutes');
       const replacement = pattern.exec(terminal.capture())?.[0];

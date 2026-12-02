@@ -18,7 +18,7 @@ use dim_agent_capabilities::{
     host::{HostError, HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params},
     session_broadcast::AttentionSource,
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     tool_registry::{
         ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution, ToolHandler,
         ToolRegistry, definition,
@@ -613,7 +613,7 @@ pub struct QuestionsPlugin {
     config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
 }
 impl QuestionsPlugin {
     pub fn new(names: &Names<'_>) -> rutis::Result<Self> {

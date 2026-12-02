@@ -2,6 +2,7 @@
 //! conclusions and the ends it records. The part harness supplies every fact
 //! the Loop and TimelineTree would write; expectations are Goal's inputs.
 use crate::support;
+use dim_agent_capabilities::timeline_tree::TreeTestExt;
 
 use std::time::Duration;
 
@@ -2774,13 +2775,14 @@ async fn an_end_that_wins_the_evaluation_request_admission_writes_no_input() {
         );
         let commands = env.probe.commands(&line);
         commands
-            .end(
+            .line_end_with_final(
                 line.clone(),
                 BranchSource::Tool {
                     turn_id: "turn".into(),
                     request_id: "request".into(),
                     call_id: "end".into(),
                 },
+                None,
             )
             .await
             .expect("the line's end is admitted and parked");
@@ -2854,12 +2856,19 @@ async fn a_close_that_wins_the_evaluation_request_admission_writes_no_input() {
             head,
             "the request is held at the cutoff it drained"
         );
-        let branch = env
-            .probe
-            .commands(&line)
-            .get(&line)
-            .expect("the line is open");
-        let closing = tokio::spawn(async move { branch.close().await });
+        let tree = env.probe.commands(&line);
+        tree.line(line.clone()).expect("the line is open");
+        let line_id = line.clone();
+        let closing = tokio::spawn(async move {
+            tree.line_end_with_final(
+                line_id,
+                BranchSource::Host {
+                    operation_id: "close".into(),
+                },
+                None,
+            )
+            .await
+        });
         close.arrived().await;
         batch.release();
         close.release();

@@ -24,7 +24,7 @@ Use the existing Session attachment and history, not a server task registry:
 | `session.exec.stop`, `session.stop` | Existing addressed command stop and member current-turn interruption |
 
 The [subscription](../../crates/dim-app-server/src/connection/subscription.rs)
-initializes state watches from `Session::branches()` and follows new branches
+initializes state watches from `timelineTree.directory()` and follows new branches
 signaled by broadcast events. On restore,
 [TimelineTree](../../crates/dim-agent-capabilities/src/timeline_tree.rs) reads the
 stored branch directory and publishes successfully restored branches; failed or

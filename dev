@@ -4,7 +4,7 @@ set -euo pipefail
 repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 inherited_names=()
 inherited_values=()
-for setting in DIM_OAUTH_CLIENT_ID_CN DIM_OAUTH_CLIENT_ID_GLOBAL DIMCODE_HOME DIMCODE_MODEL_CONFIG DIMCODE_PROVIDER DIMCODE_MODEL DIMCODE_WEB_ASSETS DIMCODE_DEFAULT_PLUGINS; do
+for setting in DIM_OAUTH_CLIENT_ID_CN DIM_OAUTH_CLIENT_ID_GLOBAL DIM_REMOTE_ACCESS_PROFILES DIMCODE_HOME DIMCODE_MODEL_CONFIG DIMCODE_PROVIDER DIMCODE_MODEL DIMCODE_WEB_ASSETS DIMCODE_DEFAULT_PLUGINS; do
   if declare -p "$setting" >/dev/null 2>&1; then
     inherited_names+=("$setting")
     inherited_values+=("${!setting}")

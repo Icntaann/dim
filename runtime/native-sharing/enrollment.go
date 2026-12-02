@@ -17,6 +17,7 @@ import (
 )
 
 type registrationConfig struct {
+	Method      string     `json:"method,omitempty"`
 	Pair        *pairInput `json:"pair,omitempty"`
 	Issuer      []byte     `json:"issuer,omitempty"`
 	SettingsDir string     `json:"settingsDir,omitempty"`
@@ -104,7 +105,7 @@ func (c *registrationControl) Finish(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	reason := st.admissionError(s.cfg.Generation)
+	reason := st.admissionError(s.cfg.Generation, s.cfg.Method)
 	if reason == "" {
 		return nil
 	}
@@ -136,6 +137,7 @@ var registrationRow = rutis.Define(rutis.Plugin[registrationConfig]{
 func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error) {
 	cfg := s.cfg
 	var outbound []byte
+	var queryEnrollment bool
 	if cfg.Pair != nil {
 		return openPairingClient(far, *cfg.Pair, cfg.ExchangeDir)
 	}
@@ -148,6 +150,14 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		if err := os.Remove(file); err != nil {
 			return tcp.Near{}, err
 		}
+		if request.Operation == boundEnrollment {
+			proof := enrollmentProof(request.Secret, request.CSR, far.ChannelBinding)
+			if proof == nil {
+				return tcp.Near{}, admissionRefusal("channel-binding-unavailable")
+			}
+			request = enrollmentRequest{Operation: boundEnrollment, CSR: request.CSR, Proof: proof}
+		}
+		queryEnrollment = request.QueryEnrollment
 		var err error
 		outbound, err = json.Marshal(request)
 		if err != nil {
@@ -230,7 +240,7 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 			if err != nil {
 				return err
 			}
-			return peer.decide(st.admissionError(cfg.Generation))
+			return peer.decide(st.admissionError(cfg.Generation, cfg.Method))
 		}
 		received = true
 		if cfg.ExchangeDir != "" {
@@ -238,10 +248,10 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 			if err := json.Unmarshal(frame, &reply); err != nil {
 				return err
 			}
-			if reply.Error == "" {
+			if reply.Error == "" && !queryEnrollment {
 				reply.Error = track()
+				admitted = reply.Error == ""
 			}
-			admitted = reply.Error == ""
 			return save(filepath.Join(cfg.ExchangeDir, "reply.json"), reply)
 		}
 		var request enrollmentRequest
@@ -250,21 +260,24 @@ func (s *registrationSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, e
 		if err != nil {
 			return err
 		}
-		reply.Error = st.admissionError(cfg.Generation)
+		reply.Error = st.admissionError(cfg.Generation, cfg.Method)
 		switch {
 		case reply.Error != "":
 		case json.Unmarshal(frame, &request) != nil:
 			reply.Error = "admission-malformed"
 		case request.Operation == "pair":
 			var offer pairOffer
-			offer, pairing, err = offerPairing(cfg.SettingsDir, cfg.Generation)
+			offer, pairing, err = offerPairing(cfg.SettingsDir, cfg.Generation, cfg.Method)
 			if err != nil {
 				return err
 			}
 			return sendRegistrationFrame(far, offer)
-		case request.Operation == "locate" && len(request.CSR) == 0 && len(request.Secret) == 0:
-		case request.Operation == "enroll":
-			reply, err = st.Identity.enroll(request, cfg.Issuer)
+		case request.Operation == "locate" && len(request.CSR) == 0 && len(request.Secret) == 0 && len(request.Proof) == 0:
+			if request.QueryEnrollment {
+				return sendRegistrationFrame(far, enrollmentReply{BoundEnrollment: true})
+			}
+		case request.Operation == "enroll" || request.Operation == boundEnrollment:
+			reply, err = st.Identity.enroll(request, cfg.Issuer, far.ChannelBinding)
 			if err != nil {
 				return err
 			}

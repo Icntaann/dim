@@ -79,7 +79,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     };
     let session = Some(SESSION_GROUP);
     register::<timeline_tree::TimelineTree>(catalog, session);
-    register::<timeline_tree::TreeCommands>(catalog, session);
+    catalog.register_shared_instance("timelineTree", SESSION_GROUP);
     register::<tool_registry::ToolRegistry>(catalog, session);
     catalog.register_shared_instance("toolSourcesView", SESSION_GROUP);
     register::<history::HistoryRenderer>(catalog, session);
@@ -100,6 +100,8 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);
+    catalog.register_shared_instance("submitChecksFace", SESSION_GROUP);
+    catalog.register_shared_instance("submitChecks", SESSION_GROUP);
     register::<session_grants::SessionGrantsHost>(catalog, session);
     register::<file_access::FileAccessFacts>(catalog, session);
     catalog.register_shared(dim_agent_runtime::names::name_of::<
@@ -108,20 +110,31 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<methods::SessionMethods>(catalog, session);
     let branch = Some(BRANCH_GROUP);
     register::<input_queue::InputQueue>(catalog, branch);
+    catalog.register_shared_instance("inputQueue", BRANCH_GROUP);
     register::<agent_loop::AgentLoop>(catalog, branch);
     register::<prompt::Prompt>(catalog, branch);
+    catalog.register_shared_instance("prompt", BRANCH_GROUP);
     register::<context_preparation::ContextPreparation>(catalog, branch);
+    catalog.register_shared_instance("contextPreparation", BRANCH_GROUP);
+    catalog.register_shared_instance(
+        dim_agent_runtime::names::name_of::<agent_loop::AgentLoop>(),
+        BRANCH_GROUP,
+    );
     register::<context_usage::ContextUsage>(catalog, branch);
     register::<context_preparation::ConfigurationPublisher>(catalog, branch);
     register::<tool_executor::ToolExecutor>(catalog, branch);
     register::<tool_binding::ToolBinding>(catalog, branch);
     register::<permission::Permission>(catalog, branch);
     register::<approval::Approval>(catalog, branch);
+    catalog.register_shared_instance("approval", BRANCH_GROUP);
     catalog.register_shared_instance("skillsBranch", BRANCH_GROUP);
     register::<prompt_sources::PromptSourcesBranch>(catalog, branch);
     register::<workspace_tools::background::BackgroundExec>(catalog, branch);
+    catalog.register_shared_instance("backgroundExec", BRANCH_GROUP);
     register::<shell_session::ShellSession>(catalog, branch);
+    catalog.register_shared_instance("shellSession", BRANCH_GROUP);
     register::<wait::Wait>(catalog, branch);
+    catalog.register_shared_instance("wait", BRANCH_GROUP);
     register::<workspace_tools::file_reads::FileReads>(catalog, branch);
     catalog.register_shared_instance("branchLine", BRANCH_GROUP);
     register::<host_platform::HostPlatform>(catalog, None);
@@ -150,7 +163,7 @@ impl PublicService for shell_session::ShellSession {}
 impl PublicService for workspace_tools::file_reads::FileReads {}
 impl PublicService for timeline_tree::BranchLine {}
 impl PublicService for tool_registry::ToolRegistry {}
-impl PublicService for timeline_tree::TreeCommands {}
+impl PublicService for timeline_tree::TimelineTree {}
 impl PublicService for prompt_sources::PromptSourcesBranch {}
 impl PublicService for wait::Wait {}
 impl PublicService for skills::SkillsBranch {}

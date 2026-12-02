@@ -24,7 +24,7 @@
 | Context RPC → target branch | `agentLoop.compact` and `contextUsage.read`. |
 | Goal and Shell admission → timelineTree | `directory({id})` returns the matching directory entry or the unknown-branch error using a single-branch lookup. Goal reads ended history through `query`; writes retain the ended/unknown errors. |
 | InputQueue and Collaboration approvals → target branch | `timelineTree.input`, `inputQueue.withdraw` after submission checks, and `approval.pending/decide` on the selected branch. |
-| PromptSuggestion → ContextUsage; Report and Agent configuration → Prompt | `contextUsage.read`, `prompt.adoptedConfiguration({}) → adopted configuration or null`. Report also uses `timelineTree.query` at the selected head for evidence. |
+| PromptSuggestion → ContextUsage; Report and Agent configuration → Prompt | `contextUsage.read`, `prompt.adoptedConfiguration({}) → adopted configuration or null`. Report also uses `timelineTree.read` at the selected head for evidence. |
 | Prompt, ToolBinding, EnvironmentClients and EnvironmentSettings → the branch-private `BranchOpening` (Rust-only, not a service name) | `admit(receipt)` / `admit_with(completion) → void`. Opening waits for admitted receipts under its existing deadline and propagates their errors. On a branch that opens without an opening input, the environment completions append their snapshot and wait for the branch to dispatch it, so the snapshot and the `input/applied` the queue writes for it are inside the sealed opening; a child line's identity input is written after the opening, so those completions append nothing there and the published branch's first pass appends instead. |
 | Fault producers and Session observers → `sessionLifecycle` | `reportFault(error) → void`, `failure({}) → SessionFault or null`, `observeFault(listener) → id`, `release(id) → boolean`. The listener receives the current failure (initially null) and subsequent reports. Caller unload releases the observation. The first fault wins until a storage failure supersedes it; the first storage failure wins. A fault reported before the Session publishes fails its assembly: the creation or restore reply is that error, no Session is published, a new Session is rolled back and a failed restore is released. After publication the Session records the fault and closes. |
 | Check providers and input admission → SubmitChecks | `register(name, check) → void`; `check({entry, branchId, user?, mode}, cancelled) → proceed{blocks, warnings} or block{message}`. Run in name order through the first block. Interrupted checks write nothing. |
@@ -59,7 +59,7 @@ tree's own methods.
 
 For a live main branch, Report captures its published head once at draft capture (`directory({id:"main"}).head`)
 and stores it as `conversationThrough` on that draft. Activity evidence and later opt-in
-conversation extraction call `timelineTree.query` with the same explicit `through`,
+conversation extraction call `timelineTree.read` with the same explicit `through`,
 existing bounded window and `include_publishing: false`. Zero yields an empty window.
 A draft without a captured cutoff does not fetch a conversation. Plan generation never
 substitutes a newer head.

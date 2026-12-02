@@ -10,8 +10,11 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
+	linktailscale "github.com/arcships/rutis-network/link/tailscale"
+	"github.com/arcships/rutis/go/rutis"
 	"github.com/gofrs/flock"
 	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
@@ -28,12 +31,15 @@ type embeddedNode struct {
 	Hostname string `json:"hostname"`
 	StateDir string `json:"stateDir"`
 }
+
 type tailnetLink struct {
-	Dial      string        `json:"dial,omitempty"`
-	Listen    string        `json:"listen,omitempty"`
-	AllowPeer string        `json:"allowPeer,omitempty"`
-	AllowTag  string        `json:"allowTag,omitempty"`
-	Node      *embeddedNode `json:"tsnet,omitempty"`
+	ConnectionPolicy string        `json:"connectionPolicy,omitempty"`
+	ReadinessService string        `json:"readinessService,omitempty"`
+	Dial             string        `json:"dial,omitempty"`
+	Listen           string        `json:"listen,omitempty"`
+	AllowPeer        string        `json:"allowPeer,omitempty"`
+	AllowTag         string        `json:"allowTag,omitempty"`
+	Node             *embeddedNode `json:"tsnet,omitempty"`
 }
 
 func (cfg tailnetSettings) validate() error {
@@ -77,7 +83,7 @@ func tailnetReady(st *ipnstate.Status) error {
 var errTailnetAllow = errors.New("choose an allowed tailnet node or tag")
 
 func (cfg tailnetSettings) listener(ctx context.Context, dir string) (tailnetLink, string, error) {
-	link := tailnetLink{Listen: ":" + tailnetPort}
+	link := tailnetLink{Listen: ":" + tailnetPort, ConnectionPolicy: "independent", ReadinessService: "tailnetReadiness"}
 	name := cfg.Node
 	if cfg.Node != "" {
 		link.Node = &embeddedNode{cfg.Node, filepath.Join(dir, "tsnet", "listen")}
@@ -108,7 +114,7 @@ func mountTailnet(ctx, startup context.Context, dir string, link tailnetLink, cf
 	isolate := map[string]string{"rutis/sessions": "dim-tailnet"}
 	rows := []linkRow{{ID: "terminal", Name: "go:dim-tailnet-sessions", Config: cfg, Isolate: isolate},
 		{ID: "tailscale", Name: "go:link-tailscale", Config: link, Isolate: isolate}}
-	return mountLink(ctx, startup, dir, "tailnet", rows, link.Listen != "")
+	return mountLink(ctx, startup, dir, "tailnet", rows, link.Listen != "", link.ReadinessService)
 }
 
 func leaseTailnetNode(ctx context.Context, dir, name string) (*embeddedNode, *flock.Flock, error) {
@@ -147,8 +153,8 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 	}
 	link := tailnetLink{Dial: net.JoinHostPort(host, port)}
 	var lease *flock.Flock
-	if cfg.TailnetNode != "" {
-		link.Node, lease, err = leaseTailnetNode(startup, cfg.ClientDir, cfg.TailnetNode)
+	if cfg.clientOptions.Tailnet.Node != "" {
+		link.Node, lease, err = leaseTailnetNode(startup, cfg.ClientDir, cfg.clientOptions.Tailnet.Node)
 		if err != nil {
 			return nil, targetInfo{}, err
 		}
@@ -224,6 +230,14 @@ func clientTailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status
 	return st
 }
 
+func discoverTailnet(ctx context.Context, dir string, s settings, discover bool) (bool, []device, error) {
+	st := clientTailnetStatus(ctx, dir, s.Tailnet.Node)
+	if st == nil || !discover {
+		return st != nil, nil, nil
+	}
+	return true, tailnetCandidates(st), nil
+}
+
 func tailnetCandidates(st *ipnstate.Status) []device {
 	var result []device
 	for _, peer := range st.Peer {
@@ -242,7 +256,54 @@ func tailnetCandidates(st *ipnstate.Status) []device {
 	return result
 }
 
-func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string, st settings, updates chan<- linkTypeStatus) {
+func init() {
+	sharingMethods["tailscale"] = sharingMethod{
+		listen: func(h listenerHost) methodListener { return &tailnetSharingListener{host: h} },
+		host:   endpointHost, endpoint: tailnetEndpoint, dial: connectTailnet,
+		discover: discoverTailnet,
+		plugins:  []*rutis.Definition{linktailscale.Plugin, tailnetSessionRow},
+	}
+}
+
+type tailnetSharingListener struct {
+	host       listenerHost
+	config     tailnetSettings
+	generation string
+	stop       func()
+	status     atomic.Pointer[linkTypeStatus]
+}
+
+func (l *tailnetSharingListener) close() {
+	if l.stop != nil {
+		l.stop()
+		l.stop = nil
+	}
+}
+
+func (l *tailnetSharingListener) refresh(s settings) linkTypeStatus {
+	generation := s.Identity.generation()
+	if l.stop == nil || generation != l.generation || l.config != s.Tailnet {
+		l.close()
+		ctx, cancel := context.WithCancel(l.host.ctx)
+		done := make(chan struct{})
+		l.stop = func() { cancel(); <-done }
+		l.generation, l.config = generation, s.Tailnet
+		starting := linkTypeStatus{ID: l.host.id, State: "starting", Routes: []string{}}.withConfig(s.Tailnet)
+		l.status.Store(&starting)
+		go func() {
+			defer close(done)
+			l.serve(ctx, s)
+		}()
+	}
+	return *l.status.Load()
+}
+
+func (l *tailnetSharingListener) publish(st linkTypeStatus) {
+	l.status.Store(&st)
+	l.host.changed()
+}
+
+func (l *tailnetSharingListener) serve(ctx context.Context, st settings) {
 	var listener *linkHost
 	defer func() {
 		if listener != nil {
@@ -251,8 +312,8 @@ func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string,
 	}()
 	var boundAddress string
 	for ctx.Err() == nil {
-		link, name, err := st.Tailnet.listener(ctx, settingsDir)
-		status := linkTypeStatus{ID: "tailscale", State: "unavailable", Routes: []string{}, Config: linkSettings{tailnetSettings: st.Tailnet}}
+		link, name, err := st.Tailnet.listener(ctx, l.host.dir)
+		status := linkTypeStatus{ID: l.host.id, State: "unavailable", Routes: []string{}}.withConfig(st.Tailnet)
 		if listener != nil && err == nil && link.Listen != boundAddress {
 			listener.close()
 			listener = nil
@@ -261,7 +322,7 @@ func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string,
 			var cwd string
 			cwd, err = os.Getwd()
 			if err == nil {
-				listener, err = mountTailnet(ctx, ctx, runtimeDir, link, tailnetSessionConfig{Terminal: terminalSessionConfig{Link: "tailscale", Endpoint: endpoint, SettingsDir: settingsDir, WorkingDirectory: cwd, Generation: st.Identity.generation()}})
+				listener, err = mountTailnet(ctx, ctx, l.host.runtimeDir, link, tailnetSessionConfig{Terminal: terminalSessionConfig{Link: l.host.id, Endpoint: l.host.endpoint, SettingsDir: l.host.dir, WorkingDirectory: cwd, Generation: st.Identity.generation()}})
 			}
 		}
 		var exited <-chan struct{}
@@ -272,17 +333,17 @@ func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string,
 			}
 		} else {
 			boundAddress = link.Listen
-			status.State = "ready"
-			status.Routes = []string{name}
+			snapshot := listener.readiness.Load()
+			status.State = snapshot.State
+			status.Error = snapshot.Reason
+			if snapshot.State == "ready" {
+				status.Routes = []string{name}
+			}
 		}
 		if listener != nil {
 			exited = listener.done
 		}
-		select {
-		case updates <- status:
-		case <-ctx.Done():
-			return
-		}
+		l.publish(status)
 		select {
 		case <-ctx.Done():
 			return
@@ -292,11 +353,7 @@ func serveTailnet(ctx context.Context, settingsDir, runtimeDir, endpoint string,
 			status.State = "unavailable"
 			status.Routes = []string{}
 			status.Error = "tailnet listener stopped"
-			select {
-			case updates <- status:
-			case <-ctx.Done():
-				return
-			}
+			l.publish(status)
 		case <-time.After(10 * time.Second):
 		}
 	}

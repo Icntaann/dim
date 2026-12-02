@@ -1,5 +1,6 @@
 //! The Agents `sessions` service (sessions service design §16), called by
 //! name through its `dyn HostDispatch` key as a process plugin calls it.
+
 use super::*;
 use dim_agent_capabilities::permission::{
     CommandRules, NoCommandRules, Permission, PermissionState,
@@ -2107,6 +2108,17 @@ async fn input_and_withdraw_reply_publication_unknown_when_the_store_fails_the_w
     };
 
     let session = launched(&sessions, &agent, json!({})).await;
+    // An absent line keeps its own code while its Session is live; a Session
+    // that started closing answers the closing error for every line id.
+    assert_eq!(
+        sessions
+            .error(
+                "withdraw",
+                json!({"sessionId":session.id(),"branchId":"no-such-line","inputId":"x"}),
+            )
+            .await,
+        "branch_missing"
+    );
     fail(&session, "input/message");
     let lost = input(
         &session,

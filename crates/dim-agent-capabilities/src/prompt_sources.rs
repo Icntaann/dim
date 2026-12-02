@@ -144,6 +144,21 @@ pub fn language_body(language: ReplyLanguage) -> String {
     )
 }
 
+/// The `dim/language` entry the operator's selection contributes to `scope`, or
+/// `None` when the language was cleared. A caller that adopts the language
+/// source by name builds it here, so the body stays the owner's.
+pub fn language_entry(language: Option<ReplyLanguage>, scope: PromptScope) -> Option<PromptEntry> {
+    let body = language.map(language_body)?;
+    Some(PromptEntry {
+        source: LANGUAGE.into(),
+        version: sha256_version(&body),
+        body,
+        scope,
+        delivery: PromptDelivery::State,
+        order: 220,
+    })
+}
+
 /// The Session System entry used by both creation and explicit profile adoption.
 pub fn session_entry(body: String, scope: PromptScope) -> Option<PromptEntry> {
     (!body.trim().is_empty()).then(|| PromptEntry {
@@ -778,7 +793,11 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     if !changed.is_empty() {
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            result = configure.clone().configure_loaded(None, changed) => {
+                            result = crate::prompt::configure_loaded(
+                                configure.clone(),
+                                None,
+                                changed,
+                            ) => {
                                 if let Err(error) = result {
                                     tracing::warn!(%error, "changed prompt sources were not adopted");
                                 }

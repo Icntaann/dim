@@ -1,8 +1,9 @@
 //! ShellInput through the public RPC interface (design Appendix D).
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin, shell_input::testing::hold_start,
-    timeline_tree::TreeCommands, workspace_tools::WorkspaceToolsConfig,
+    workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::BranchLifecycle;
 use dim_agent_runtime::SessionLines;
@@ -1028,19 +1029,13 @@ async fn reloading_workspace_tools_answers_the_page_method_with_service_reloadin
 struct Probe(Arc<std::sync::Mutex<Option<Probed>>>);
 struct Probed {
     ctx: rutis::Ctx,
-    tree: Arc<TreeCommands>,
 }
 struct ProbePlugin {
     probe: Probe,
-
-    tree: rutis::host::Key<TreeCommands>,
 }
 impl ProbePlugin {
-    fn new(names: &dim_agent_runtime::Names<'_>, probe: Probe) -> rutis::Result<Self> {
-        Ok(Self {
-            probe,
-            tree: names.key()?,
-        })
+    fn new(_names: &dim_agent_runtime::Names<'_>, probe: Probe) -> rutis::Result<Self> {
+        Ok(Self { probe })
     }
 }
 impl rutis::host::DynPlugin for ProbePlugin {
@@ -1048,18 +1043,14 @@ impl rutis::host::DynPlugin for ProbePlugin {
         "test.shell-probe"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.tree.erase()]
+        vec![]
     }
     fn apply<'a>(
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let tree = ctx.require_at(&self.tree)?;
-            *self.probe.0.lock().unwrap() = Some(Probed {
-                ctx: ctx.clone(),
-                tree,
-            });
+            *self.probe.0.lock().unwrap() = Some(Probed { ctx: ctx.clone() });
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -1254,9 +1245,6 @@ impl Shell {
         &self,
     ) -> rutis::host::BoxFuture<'static, Result<(), Arc<rutis::host::ErrorKind>>> {
         self.restart_plugin("ShellInput")
-    }
-    fn tree(&self) -> Arc<TreeCommands> {
-        self.probe.0.lock().unwrap().as_ref().unwrap().tree.clone()
     }
     /// A host's idle unload of the Session once its main branch is idle:
     /// whether the Session was released. The next call restores it.
@@ -1976,7 +1964,13 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     let held = shell.client.send("shell.run", params).await;
     started(&mut shell.client, held).await;
     let pid = read(&shell.work, "pid");
-    shell.tree().get(&child).unwrap().close().await.unwrap();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
     assert!(alive(&pid));
     std::fs::write(shell.work.join("go"), "").unwrap();
     let reply = shell.client.response(held).await;
@@ -1984,8 +1978,144 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     assert_eq!(result["status"], "completed", "{reply}");
     assert_eq!(result["output"], "started\nfinished\n");
     let error = &result["recorded"]["error"];
-    assert_eq!(error["appError"], "session_closed", "{reply}");
+    assert_eq!(error["appError"], "branch_ended", "{reply}");
     assert!(error["message"].is_string());
+    shell.shutdown().await;
+}
+
+/// An output read names the line's own task: a line this Session knows and
+/// that ended answers `branch_ended`, while a branch id that names no line is
+/// an invalid request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_tells_an_ended_line_from_an_unknown_one() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let at = shell.through().await;
+    let created = shell
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "child"}),
+        )
+        .await;
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
+    let ended = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": child, "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        ended["error"]["data"]["appError"], "branch_ended",
+        "{ended}"
+    );
+    let unknown = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": "no-such-line", "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        unknown["error"]["data"]["appError"], "session_invalid_input",
+        "{unknown}"
+    );
+    shell.shutdown().await;
+}
+
+/// A Session that started closing closes its lines, even while the tree still
+/// publishes them: an output read answers the Session-closing error, so a
+/// client retries after the reload instead of recording the line as ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_in_a_closing_session_answers_session_closed() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let mut held = dim_agent_runtime::testing::hold_close(&sid, "main");
+    let session = shell
+        .server
+        .agent()
+        .expect("the server's agent")
+        .get_session(&sid)
+        .expect("the Session");
+    let closing = tokio::spawn(async move { session.close().await });
+    settled("the Session's close reached main", held.arrived()).await;
+
+    let reply = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": "main", "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["appError"], "session_closed",
+        "a closing Session's line answers the closing error: {reply}"
+    );
+
+    held.release();
+    closing
+        .await
+        .expect("the close task")
+        .expect("the Session closed");
+    shell.shutdown().await;
+}
+
+/// A line that ended takes no new run: the owner refuses before the process
+/// starts, so an ended line never launches anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_line_refuses_a_new_run_before_it_launches() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let at = shell.through().await;
+    let created = shell
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "child"}),
+        )
+        .await;
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
+    let mut params = shell.run_params("late", "printf never", "private");
+    params["branchId"] = json!(child);
+    let refused = shell.client.rpc("shell.run", params).await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_ended",
+        "{refused}"
+    );
+    assert!(
+        !shell.work.join("pid").exists(),
+        "the ended line started no process: {refused}"
+    );
     shell.shutdown().await;
 }
 

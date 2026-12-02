@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -56,8 +57,15 @@ func issuePairingCode(dir string) (*pairingCode, error) {
 	}
 	issued := *s.Grant
 	for _, link := range st.Types {
-		if link.ID == "lan" && link.State == "ready" && link.Config.Port > 0 && link.Config.Port != defaultLANPort {
-			issued.Code += "-" + portEncoding.EncodeToString(binary.BigEndian.AppendUint16(nil, uint16(link.Config.Port)))
+		if link.ID != "lan" || link.State != "ready" {
+			continue
+		}
+		var ports lanPorts
+		if err := json.Unmarshal(link.Config, &ports); err != nil {
+			return nil, err
+		}
+		if ports.Port > 0 && ports.Port != defaultLANPort {
+			issued.Code += "-" + portEncoding.EncodeToString(binary.BigEndian.AppendUint16(nil, uint16(ports.Port)))
 		}
 	}
 	return &issued, nil
@@ -102,9 +110,9 @@ type pairReply struct {
 	Error  string `json:"error,omitempty"`
 }
 type pairOfferState struct {
-	protocol        *cpace.CPace
-	grant           pairingCode
-	dir, generation string
+	protocol              *cpace.CPace
+	grant                 pairingCode
+	dir, generation, link string
 }
 
 func pairingParams(pin []byte) *cpace.Parameters {
@@ -112,12 +120,12 @@ func pairingParams(pin []byte) *cpace.Parameters {
 	return p.Init([]byte("dim/pair/server/v1"), []byte("dim/pair/client/v1"), pin)
 }
 
-func offerPairing(dir, generation string) (pairOffer, *pairOfferState, error) {
+func offerPairing(dir, generation, link string) (pairOffer, *pairOfferState, error) {
 	s, err := readSettings(dir)
 	if err != nil {
 		return pairOffer{}, nil, err
 	}
-	if reason := s.admissionError(generation); reason != "" {
+	if reason := s.admissionError(generation, link); reason != "" {
 		return pairOffer{Error: reason}, nil, nil
 	}
 	if s.Grant == nil || !time.Now().Before(s.Grant.ExpiresAt) {
@@ -129,7 +137,7 @@ func offerPairing(dir, generation string) (pairOffer, *pairOfferState, error) {
 	if err != nil {
 		return pairOffer{}, nil, err
 	}
-	return pairOffer{Pin: pin, Session: sid, Share: share.Encode()}, &pairOfferState{protocol, *s.Grant, dir, generation}, nil
+	return pairOffer{Pin: pin, Session: sid, Share: share.Encode()}, &pairOfferState{protocol, *s.Grant, dir, generation, link}, nil
 }
 
 func pairingKeys(protocol *cpace.CPace, share []byte) ([]byte, cipher.AEAD, error) {
@@ -162,7 +170,7 @@ func (pending *pairOfferState) redeem(request pairProof) (pairReply, error) {
 	}
 	confirmed := hmac.Equal(proof, request.Proof)
 	s, err := editSettings(pending.dir, func(s *settings) error {
-		if reason := s.admissionError(pending.generation); reason != "" {
+		if reason := s.admissionError(pending.generation, pending.link); reason != "" {
 			return admissionRefusal(reason)
 		}
 		if s.Grant == nil || s.Grant.Code != pending.grant.Code || !s.Grant.ExpiresAt.Equal(pending.grant.ExpiresAt) || !time.Now().Before(s.Grant.ExpiresAt) {

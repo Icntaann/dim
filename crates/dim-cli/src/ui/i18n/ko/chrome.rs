@@ -1,5 +1,32 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "완료",
+        "Account sharing changed." => "계정 공유 상태가 변경되었습니다.",
+        "Dim account remote access" => "Dim 계정 원격 액세스",
+        "Add device" => "기기 추가",
+        "Authorized devices" => "승인된 기기",
+        "Allow connections" => "연결 허용",
+        "Revoke all local pairings" => "모든 로컬 페어링 해제",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN 및 Tailscale 터미널 연결을 끊고 다시 페어링할까요?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "이 빌드에서는 계정 공유를 사용할 수 없습니다."
+        }
+        "Authorize and enable" => "승인하고 켜기",
+        "Enable a connection method first." => "먼저 연결 방식을 켜세요.",
+        "No authorized devices" => "승인된 기기 없음",
+        "Revoke access" => "접근 권한 취소",
+        "Device authorization" => "기기 승인",
+        "Revoke access?" => "접근 권한을 취소할까요?",
+        "Show QR code" => "QR 코드 표시",
+        "Account invitation" => "계정 초대",
+        "Generate a new code" => "새 코드 생성",
+        "Device authorized" => "기기 승인됨",
+        "Enlarge the terminal to show the QR code." => "QR 코드를 보려면 터미널을 확대하세요.",
+        "Space toggle · Enter open · Esc back" => "Space 전환 · Enter 열기 · Esc 뒤로",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 이동 · Enter 선택 · Esc 뒤로",
+        "Sharing helper stopped." => "공유 프로세스가 중지되었습니다.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Dim 요금제가 만료되어 Dim에서 호스팅하는 모델을 사용할 수 없습니다."
         }

@@ -1,5 +1,30 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完成",
+        "Account sharing changed." => "账号共享状态已更改。",
+        "Dim account remote access" => "Dim 账号远程访问",
+        "Add device" => "添加设备",
+        "Authorized devices" => "已授权设备",
+        "Allow connections" => "允许连接",
+        "Revoke all local pairings" => "撤销所有本地配对",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "断开局域网和 Tailscale 终端并要求重新配对？"
+        }
+        "Account sharing is unavailable in this build." => "此版本未配置账号远程访问。",
+        "Authorize and enable" => "授权并开启",
+        "Enable a connection method first." => "请先开启一种连接方式。",
+        "No authorized devices" => "暂无已授权设备",
+        "Revoke access" => "撤销授权",
+        "Device authorization" => "设备授权",
+        "Revoke access?" => "撤销授权？",
+        "Show QR code" => "显示二维码",
+        "Account invitation" => "账号邀请",
+        "Generate a new code" => "重新生成",
+        "Device authorized" => "设备已授权",
+        "Enlarge the terminal to show the QR code." => "放大终端以显示二维码。",
+        "Space toggle · Enter open · Esc back" => "空格 开关 · Enter 详情 · Esc 返回",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 选择 · Enter 确定 · Esc 返回",
+        "Sharing helper stopped." => "共享进程已停止。",
         "Computers" => "电脑",
         "Reconnect {name}" => "重新连接 {name}",
         "Resume this view" => "恢复当前会话界面",

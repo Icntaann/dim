@@ -278,6 +278,46 @@ async fn a_line_cut_at_zero_answers_context_usage_and_compacts() {
     assert_eq!(compact["result"]["status"], "skipped", "{compact}");
 }
 
+/// The caller names the line: an id this Session does not hold is an invalid
+/// request, while a line that ended answers the ended-branch error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn context_usage_tells_an_absent_line_from_an_ended_one() {
+    let server = launch_context(Some(initial_configuration())).await;
+    let agent = server.agent().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let sid = create_session(&mut client).await;
+    let session = agent.get_session(&sid).unwrap();
+    let unknown = client
+        .rpc(
+            "session.context.usage",
+            json!({"sessionId": sid, "branchId": "no-such-line"}),
+        )
+        .await;
+    assert_eq!(
+        unknown["error"]["data"]["appError"], "session_invalid_input",
+        "{unknown}"
+    );
+    let line = open_line(&mut client, &sid).await;
+    session.idle(&line).await.unwrap();
+    let ended = client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": line}),
+        )
+        .await;
+    assert_ok(&ended);
+    let usage = client
+        .rpc(
+            "session.context.usage",
+            json!({"sessionId": sid, "branchId": line}),
+        )
+        .await;
+    assert_eq!(
+        usage["error"]["data"]["appError"], "branch_ended",
+        "{usage}"
+    );
+}
+
 /// A line stored without a configuration has one after its next opening:
 /// `branch/resume` delivers the Session's initial model and System.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -155,6 +155,14 @@ pub struct AgentLoop {
     lifecycle: CancellationToken,
     dispatcher: Arc<Dispatcher>,
 }
+#[rutis::service]
+impl AgentLoop {
+    /// [`Self::compact`] for a caller that reaches this line by id.
+    pub fn compact_command(&self) -> Result<u64> {
+        self.compact_inner()
+    }
+}
+
 impl AgentLoop {
     fn publish(&self, slot: &Option<Turn>) {
         let open = slot.as_ref().filter(|turn| turn.opened_at.is_some());
@@ -184,7 +192,7 @@ impl AgentLoop {
     /// (written and without a result) it writes nothing and returns that
     /// command's sequence, so every caller waits for the same result;
     /// otherwise it appends the command and returns its sequence.
-    pub fn compact(&self) -> Result<u64> {
+    fn compact_inner(&self) -> Result<u64> {
         let mut compaction = self.compaction.lock().unwrap();
         if let Some(command) = &compaction.command {
             return Ok(command.sequence);
@@ -205,7 +213,7 @@ impl AgentLoop {
     /// scope and effect, decided under the lock that opens and closes turns.
     /// A turn that already ended, or an id that is not the open turn's,
     /// writes nothing and answers `None`.
-    pub fn stop_turn(&self, turn_id: &str, reason: String) -> Result<Option<u64>> {
+    fn stop_turn_inner(&self, turn_id: &str, reason: String) -> Result<Option<u64>> {
         let slot = self.turn.lock().unwrap();
         if !slot
             .as_ref()
@@ -1834,7 +1842,8 @@ impl LoopPlugin {
             prepare: names.key()?,
             binding: names.key()?,
             history: names.key()?,
-            preparation: names.key()?,
+            preparation: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             context: names.key()?,
             strategy: names.key()?,
             guide: names.key()?,
@@ -1935,6 +1944,13 @@ impl DynPlugin for LoopPlugin {
                 )
                 .await?;
             ctx.provide_at(self.state.clone(), service.observable.clone())?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<AgentLoop>::of().instance(rutis::host::CtxHost::instance(ctx)),
+                service.clone(),
+            )?;
             ctx.provide_at(self.service.clone(), service.clone())?;
             ctx.provide_at(self.loop_state.clone(), service as Arc<dyn LoopState>)?;
             Ok(Effect::Done)
@@ -1961,4 +1977,15 @@ fn a_new_request_can_help(kind: ModelFailureKind) -> bool {
         | ModelFailureKind::ContentFiltered
         | ModelFailureKind::ContextTooLong => false,
     }
+}
+
+/// [`AgentLoop`]'s compaction command, for a caller that reaches the line by
+/// id.
+pub fn compact(agent: &AgentLoop) -> Result<u64> {
+    agent.compact_inner()
+}
+
+/// [`AgentLoop`]'s interrupt of one turn, for a caller outside its module.
+pub fn stop_turn(agent: &AgentLoop, turn_id: &str, reason: String) -> Result<Option<u64>> {
+    agent.stop_turn_inner(turn_id, reason)
 }

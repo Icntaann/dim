@@ -4,13 +4,12 @@ use crate::protocol::BranchCursor;
 use dim_agent_capabilities::{
     host::ModelSelectionRequest,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
-    prompt::Prompt,
     prompt_sources,
-    prompt_state::PromptSnapshot,
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    Names, PromptSourceTarget, QueryOutput, QueryPick, Session, SessionConfig, TimelineQueryScope,
+    LineCall, Names, PromptSourceTarget, QueryOutput, QueryPick, Session, SessionConfig,
+    SessionScope, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, EventKind, ModelSelection, PromptScope, SessionConfigExpectation,
@@ -41,11 +40,12 @@ pub(crate) async fn check_configuration(
             format!("Session configuration differs: {field}"),
         )
     };
-    let tree = session.session_service::<TreeCommands>()?;
+    let tree = session.session_service::<TimelineTree>()?;
     if expected.model_id.is_some() || expected.reasoning_effort.is_some() {
-        let (model, _) = tree
+        let model = tree
             .adopted_configuration(line.branch_id.clone(), Some(line.sequence))
-            .await?;
+            .await?
+            .configuration;
         let (id, config, metadata, snapshot) = match &model {
             Some(model) => (
                 &model.model_id,
@@ -109,11 +109,11 @@ pub(crate) async fn check_configuration(
 /// sequence, read from the tree's published history: a line that ended after
 /// the cursor was captured keeps the facts it published.
 async fn published_permission_change(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     line: &BranchCursor,
 ) -> Result<Option<Arc<AgentEvent>>, RpcError> {
     let reply = tree
-        .query(
+        .read(
             line.branch_id.clone(),
             super::fork::one_event(
                 TimelineQueryScope::Chain,
@@ -133,7 +133,8 @@ async fn published_permission_change(
 /// and reads back the profile the branch's configuration was adopted from.
 pub(crate) struct AgentsSessionPlugin {
     index: Key<AgentIndex>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
+    scope: Key<SessionScope>,
     methods: Key<SessionMethods>,
 }
 impl AgentsSessionPlugin {
@@ -141,6 +142,7 @@ impl AgentsSessionPlugin {
         Ok(Self {
             index: names.key()?,
             tree: names.key()?,
+            scope: names.key()?,
             methods: names.key()?,
         })
     }
@@ -150,12 +152,18 @@ impl DynPlugin for AgentsSessionPlugin {
         "AgentsSession"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.index.erase(), self.tree.erase(), self.methods.erase()]
+        vec![
+            self.index.erase(),
+            self.tree.erase(),
+            self.scope.erase(),
+            self.methods.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let index = ctx.require_at(&self.index)?;
             let tree = ctx.require_at(&self.tree)?;
+            let scope = ctx.require_at(&self.scope)?;
             let methods = ctx.require_at(&self.methods)?;
             methods.register(
                 ctx,
@@ -172,10 +180,11 @@ impl DynPlugin for AgentsSessionPlugin {
                     } = call;
                     let index = index.clone();
                     let tree = tree.clone();
+                    let scope = scope.clone();
                     Box::pin(async move {
                         match method.as_str() {
-                            "session.agent.get" => configured_agent(&tree, value),
-                            _ => adopt_profile(index, tree, value, cancel).await,
+                            "session.agent.get" => configured_agent(&tree, value).await,
+                            _ => adopt_profile(index, tree, scope, value, cancel).await,
                         }
                     })
                 }),
@@ -188,7 +197,7 @@ impl DynPlugin for AgentsSessionPlugin {
 /// `session.agent.get`: the profile recorded on the branch's adopted
 /// configuration. It reads the branch's published Prompt snapshot, which
 /// projects the configuration inherited from the branch's ancestry.
-fn configured_agent(tree: &TreeCommands, value: Value) -> Result<Value, RpcError> {
+async fn configured_agent(tree: &TimelineTree, value: Value) -> Result<Value, RpcError> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Params {
@@ -203,10 +212,19 @@ fn configured_agent(tree: &TreeCommands, value: Value) -> Result<Value, RpcError
         agent_id: Option<String>,
     }
     let Params { branch_id, .. } = params(value)?;
+    // An ended line keeps its adopted configuration in history, but this RPC
+    // has always answered it as ended, and its callers handle that.
+    if tree
+        .line(branch_id.clone())
+        .is_ok_and(|entry| entry.state != dim_agent_runtime::BranchDirectoryState::Open)
+    {
+        return Err(RpcError::from(dim_agent_runtime::AgentError::BranchEnded(
+            branch_id,
+        )));
+    }
     let agent_id = tree
-        .get(&branch_id)?
-        .get::<PromptSnapshot>()
-        .ok_or_else(RpcError::reloading)?
+        .adopted_configuration(branch_id.clone(), None)
+        .await?
         .configuration
         .and_then(|configuration| configuration.metadata)
         .and_then(|metadata| metadata.agent_id);
@@ -219,7 +237,8 @@ fn configured_agent(tree: &TreeCommands, value: Value) -> Result<Value, RpcError
 /// the record is the adopted configuration's own metadata.
 async fn adopt_profile(
     index: Arc<AgentIndex>,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
+    scope: Arc<SessionScope>,
     value: Value,
     cancel: CancellationToken,
 ) -> Result<Value, RpcError> {
@@ -239,12 +258,12 @@ async fn adopt_profile(
     } = params(value)?;
     let branch_id = match branch_id {
         Some(branch_id) => branch_id,
-        None => tree.default_branch()?,
+        None => tree.directory().default,
     };
     if branch_id.is_empty() {
         return Err(RpcError::invalid("branchId must not be empty"));
     }
-    let branch = tree.get(&branch_id)?;
+    let _line = tree.line(branch_id.clone())?;
     let profile = index
         .host(Some(&agent_id))
         .ok_or_else(crate::protocol::agent_unknown)?
@@ -271,9 +290,9 @@ async fn adopt_profile(
         }),
         // A profile without a model keeps the adopted configuration; it is
         // materialized so the configuration can carry the profile's record.
-        None => branch
-            .get::<PromptSnapshot>()
-            .ok_or_else(RpcError::reloading)?
+        None => tree
+            .adopted_configuration(branch_id.clone(), None)
+            .await?
             .configuration
             .map(|configuration| ModelSelection {
                 provider_id: configuration.provider_id,
@@ -291,17 +310,41 @@ async fn adopt_profile(
             ..selection
         }
     });
-    let scope = PromptScope::Branch {
+    let prompt_scope = PromptScope::Branch {
         timeline: branch_id.clone(),
     };
     let target = PromptSourceTarget {
         source: prompt_sources::SESSION.into(),
-        scope: scope.clone(),
+        scope: prompt_scope.clone(),
     };
-    let entry = prompt_sources::session_entry(profile.system_prompt, scope);
-    let adoption = branch
-        .service::<Prompt>()?
-        .configure_loaded(model, vec![(target, entry)]);
+    let entry = prompt_sources::session_entry(profile.system_prompt, prompt_scope);
+    let adoption = async {
+        // Cancellation before the owner admits the adoption prevents it; one
+        // already admitted settles on its own.
+        if cancel.is_cancelled() {
+            return Err(RpcError::interrupted());
+        }
+        let reply = scope
+            .line_call(LineCall::new(
+                branch_id.clone(),
+                "prompt",
+                "adoptSources",
+                vec![
+                    serde_json::to_value(dim_agent_capabilities::prompt::PromptAdoption {
+                        model,
+                        sources: vec![dim_agent_capabilities::prompt::PromptSourceAdoption {
+                            target,
+                            entry,
+                        }],
+                    })
+                    .expect("a prompt adoption is data"),
+                ],
+            ))
+            .await
+            .map_err(RpcError::from)?;
+        serde_json::from_value::<dim_agent_runtime::ConfigureOutcome>(reply.unwrap_or_default())
+            .map_err(|error| RpcError::app(-32603, "configure", error.to_string()))
+    };
     tokio::select! {
         result = adoption => reply(json!({"outcome": configuration_outcome(result?)?})),
         _ = cancel.cancelled() => Err(RpcError::interrupted()),
