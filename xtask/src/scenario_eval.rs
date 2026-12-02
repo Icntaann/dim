@@ -1603,10 +1603,14 @@ impl RenderedRequest {
 /// conversion never borrows another branch's request, parent or not.
 /// `nearest` is the previous request in the view whatever its branch: the
 /// reference the judge's instructions give a line's first request for
-/// system and tools. Three shapes cannot be read faithfully and refuse the
-/// view before judging: genuine repetitions in a request that also carries
-/// a literal `unchangedFields` key, because one object cannot hold both the
-/// list and the data; a literal list naming a field the object does not
+/// system and tools. The legacy format gives a request's own
+/// `foldedMessages` object and any non-array `unchangedFields` value no
+/// other reading than the literal data they are, so both pass through
+/// unchanged when the request upgrades no repetition of its own. Three
+/// shapes cannot be read faithfully and refuse the view before judging:
+/// genuine repetitions in a request that also carries a literal
+/// `unchangedFields` key, because one object cannot hold both the list
+/// and the data; a literal list naming a field the object does not
 /// carry when the reference the judge restores it from does, because the
 /// judge would read the reference's value where data was meant; and a
 /// repetition marker on a synthesized name whose presence in the raw
@@ -1629,14 +1633,6 @@ fn legacy_request_upgraded(
             path.display()
         )
         .into());
-    }
-    if object.contains_key("foldedMessages") {
-        return Err(view_refusal(
-            path,
-            number,
-            "this request carries a foldedMessages key: only the folded-3 renderer writes one, \
-             as the mark of its own message fold",
-        ));
     }
     let marker = json!({"unchanged": true});
     let mut upgraded = serde_json::Map::new();
@@ -1666,16 +1662,6 @@ fn legacy_request_upgraded(
                 path.display()
             )
             .into());
-        }
-        let roster_shaped = object["unchangedFields"].is_string()
-            || (object["unchangedFields"].is_object()
-                && object["unchangedFields"]["unchanged"] != json!(true));
-        if roster_shaped {
-            return Err(view_refusal(
-                path,
-                number,
-                "this request's unchangedFields is not a roster array",
-            ));
         }
         // A roster name coexisting with the field it names is a counterfeit,
         // unless the message fold hides whether the predecessor carried the
@@ -1973,7 +1959,10 @@ fn validate_folded_request(
 /// object — is upgraded line by line into the roster form the judge's
 /// instructions explain. The legacy renderer folded nothing outside request
 /// objects, so a marker-shaped value in any other payload is data and passes
-/// through unchanged. A view that fits neither format is refused: a roster
+/// through unchanged; a request's own `foldedMessages` object and, when the
+/// request upgrades no repetition of its own, a non-array `unchangedFields`
+/// value pass through the same way, since the legacy format reads neither
+/// as a fold. A view that fits neither format is refused: a roster
 /// entry in a core event's request or in a prompt/changed or
 /// context/configured event's data of a view that never declared the marker
 /// — none of those payloads can carry the key, and the legacy renderer wrote
@@ -2164,11 +2153,13 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
 /// view line: the fold reversed by the judge's instructions. In the older
 /// formats an `addedMessages` array with a count of the same-branch previous
 /// restored length plus its own is the fold and expands into the previous
-/// messages; in every format a `foldedMessages` holding exactly
+/// messages; in a folded-3 view a `foldedMessages` holding exactly
 /// `addedMessages` and `messageCount` expands the same way when its count
-/// counts the previous messages and the added ones together. `previous` is
-/// the restored length of the line's previous request on this branch, `None`
-/// when it carried no messages array.
+/// counts the previous messages and the added ones together, while the
+/// older formats never expand it: a folded-2 view refuses one outright,
+/// and a legacy view passes it through as the request's own data.
+/// `previous` is the restored length of the line's previous request on
+/// this branch, `None` when it carried no messages array.
 fn restored_messages_length(
     object: &serde_json::Map<String, Value>,
     previous: Option<usize>,
@@ -2193,8 +2184,9 @@ fn restored_messages_length(
         })
         .flatten();
     // The writer-marked fold expands only in the folded-3 view whose writer
-    // writes it: in the older formats a `foldedMessages` object is the
-    // request's own data, which those views refuse before judging.
+    // writes it: in the older formats a `foldedMessages` object is data the
+    // writer never folded — a folded-2 view refuses it before judging, and
+    // a legacy view passes it through as the request's own data.
     let mark = if current {
         object
             .get("foldedMessages")
@@ -18525,9 +18517,11 @@ mod tests {
     /// restorable from the line's previous request — or, for system and tools
     /// alone, the nearest earlier request in the view. An initialization
     /// event's data validates against the previous event of its own kind in
-    /// either format, and a legacy view refuses literal `foldedMessages`
-    /// keys, roster-shaped non-array rosters and roster names that coexist
-    /// with unambiguous fields of the request.
+    /// either format. A legacy view passes a request's own literal
+    /// `foldedMessages` object and — when the request upgrades no repetition
+    /// of its own — a non-array `unchangedFields` value through as written,
+    /// since the legacy format reads neither as a fold, while a roster name
+    /// coexisting with an unambiguous field of the request is still refused.
     #[test]
     fn a_rejudge_validates_the_unchanged_fields_roster() {
         let path = Path::new("roster.judge-view.jsonl");
@@ -18826,43 +18820,68 @@ mod tests {
             format!("{folded2_inits}\n"),
             "the folded-2 initialization view passes through byte for byte"
         );
-        // A legacy view refuses a literal foldedMessages key, a roster-shaped
-        // non-array roster, and a roster name coexisting with an unambiguous
-        // field of the request.
+        // A legacy view passes a request's own literal foldedMessages
+        // object and, when the request upgrades no repetition of its own, a
+        // non-array unchangedFields value through as written: the legacy
+        // format reads neither as a fold, so both are the request's own data.
+        // A roster name coexisting with an unambiguous field of the request
+        // is still refused.
         let legacy = |lines: &[String]| {
             let mut all = vec![r#"{"kind":"header","export":1}"#.to_owned()];
             all.extend(lines.iter().cloned());
             all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
             all.join("\n")
         };
-        let error = view_to_judge(
-            &legacy(&[
-                event("main", &json!({"messages": [user("p")]})),
-                event(
-                    "main",
-                    &json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}}),
-                ),
-            ]),
-            path,
-        )
-        .expect_err("a legacy view carries no foldedMessages key")
-        .to_string();
-        assert!(
-            error.contains("only the folded-3 renderer writes"),
-            "the legacy refusal names the format the key belongs to: {error}"
+        let literal_fold = legacy(&[
+            event("main", &json!({"messages": [user("p")]})),
+            event(
+                "main",
+                &json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}}),
+            ),
+        ]);
+        let (converted, findings) = view_to_judge(&literal_fold, path)
+            .expect("a legacy view's literal foldedMessages key passes through");
+        assert_eq!(
+            converted,
+            format!("{literal_fold}\n"),
+            "the literal foldedMessages object reaches the judge byte for byte"
         );
-        let error = view_to_judge(
-            &legacy(&[
-                event("main", &json!({"note": "a"})),
-                event("main", &json!({"note": "b", "unchangedFields": "note"})),
-            ]),
-            path,
-        )
-        .expect_err("a legacy non-array roster is refused")
-        .to_string();
         assert!(
-            error.contains("is not a roster array"),
-            "the legacy non-array refusal names the shape: {error}"
+            findings.is_empty(),
+            "no reading of the literal foldedMessages object is ambiguous: {findings:?}"
+        );
+        let literal_roster = legacy(&[
+            event("main", &json!({"note": "a"})),
+            event("main", &json!({"note": "b", "unchangedFields": "note"})),
+        ]);
+        let (converted, findings) = view_to_judge(&literal_roster, path)
+            .expect("a legacy view's literal non-array roster passes through");
+        assert_eq!(
+            converted,
+            format!("{literal_roster}\n"),
+            "the literal non-array unchangedFields reaches the judge byte for byte"
+        );
+        assert!(
+            findings.is_empty(),
+            "no reading of the literal roster is ambiguous: {findings:?}"
+        );
+        let object_roster = legacy(&[
+            event("main", &json!({"note": "a"})),
+            event(
+                "main",
+                &json!({"note": "b", "unchangedFields": {"reason": "none"}}),
+            ),
+        ]);
+        let (converted, findings) = view_to_judge(&object_roster, path)
+            .expect("a legacy view's literal object roster passes through");
+        assert_eq!(
+            converted,
+            format!("{object_roster}\n"),
+            "the literal object unchangedFields reaches the judge byte for byte"
+        );
+        assert!(
+            findings.is_empty(),
+            "no reading of the literal object roster is ambiguous: {findings:?}"
         );
         let error = view_to_judge(
             &legacy(&[
@@ -18876,6 +18895,183 @@ mod tests {
         assert!(
             error.contains("names a field the request carries"),
             "the legacy coexistence refusal names the field: {error}"
+        );
+    }
+
+    /// A legacy view's request carrying a literal string `unchangedFields`
+    /// reaches the judge unchanged through the real re-judge path: the legacy
+    /// format gives the key no roster meaning when the request upgrades no
+    /// repetition of its own, so the judge reads the value the view wrote
+    /// (decision Q1 a).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_passes_a_legacy_writers_literal_roster_key_through() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line("main", "xpkg", "did", json!({"request": {"note": "a"}})),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "b", "unchangedFields": "note"}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        let (fixture, outcome, out) =
+            legacy_rejudge("legacy-literal-roster", [format!("{view}@probe@").as_str()]).await;
+        outcome.expect("a legacy view's literal roster key passes the conversion");
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view is judged, not refused");
+        let lines = legacy_judged_lines(&asked[0]);
+        let last = legacy_restored_requests(&lines)
+            .into_iter()
+            .last()
+            .expect("the judge read the view's requests");
+        assert_eq!(
+            last,
+            json!({"note": "b", "unchangedFields": "note"}),
+            "the literal unchangedFields reaches the judge as the data it is"
+        );
+        assert!(
+            judge_content(&asked[0]).contains(r#""unchangedFields":"note""#),
+            "the judge reads the string verbatim, not a roster array"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous fold |") && !report.contains("| ambiguous repetition |"),
+            "a literal roster key reports no uncertain read: {report}"
+        );
+    }
+
+    /// A legacy view's request carrying a literal `foldedMessages` object —
+    /// even one shaped exactly like the writer's folded-3 mark — reaches the
+    /// judge unchanged through the real re-judge path: a view that never
+    /// declared the marker gives the key no fold meaning, so the judge reads
+    /// the object the view wrote (decision Q1 a).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_passes_a_legacy_writers_literal_folded_messages_through() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let fold = json!({"addedMessages": [user("q")], "messageCount": 2});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line("main", "xpkg", "did", json!({"request": {"note": "a"}})),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "b", "foldedMessages": fold.clone()}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        let (fixture, outcome, out) =
+            legacy_rejudge("legacy-literal-fold", [format!("{view}@probe@").as_str()]).await;
+        outcome.expect("a legacy view's literal foldedMessages passes the conversion");
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view is judged, not refused");
+        let lines = legacy_judged_lines(&asked[0]);
+        let last = legacy_restored_requests(&lines)
+            .into_iter()
+            .last()
+            .expect("the judge read the view's requests");
+        assert_eq!(
+            last,
+            json!({"note": "b", "foldedMessages": fold.clone()}),
+            "the literal foldedMessages object reaches the judge as the data it is"
+        );
+        assert!(
+            judge_content(&asked[0]).contains(&fold.to_string()),
+            "the judge reads the object verbatim"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous fold |") && !report.contains("| ambiguous repetition |"),
+            "a literal foldedMessages object reports no uncertain read: {report}"
+        );
+    }
+
+    /// The folded-3 collision refuses before any judge request on both paths:
+    /// an extension request carrying its own `foldedMessages` fails the
+    /// evaluation before the run is ever judged, and a saved folded-3 view
+    /// whose mark miscounts refuses the re-judge with the view file and the
+    /// line before the first judge call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_folded_3_collision_fails_before_any_judge_request() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        // The evaluation path: no judge request ever leaves either arm.
+        let scenario = json!({
+            "message": "Say hello.",
+            "budget": {"turns": 4, "seconds": 120, "window": 24000},
+            "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}],
+            "extensionEvents": [
+                {"domain": "xpkg", "name": "did", "data": {"request":
+                    {"messages": [user("p")], "foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}}}}
+            ]
+        });
+        let fixture = Fixture::start("collision-evaluation", judged_timing, scenario, &[]).await;
+        let error = fixture
+            .evaluate(&fixture.options(fixture.directory.join("refused")))
+            .await
+            .expect_err("the evaluation fails instead of recording the run")
+            .to_string();
+        assert!(
+            error.contains("carries its own foldedMessages key"),
+            "the error names the key the request carried: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl") && error.contains("line "),
+            "the error names the view file and the export line: {error}"
+        );
+        assert!(
+            fixture.judge().is_empty(),
+            "no judge request left either arm: {:?}",
+            fixture.judge()
+        );
+        // The re-judge path: the counterfeit mark refuses before the first
+        // judge call.
+        let fixture = Fixture::start(
+            "collision-rejudge",
+            judged_timing,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let counterfeit = [
+            r#"{"kind":"header","export":1,"viewFormat":"folded-3"}"#.to_owned(),
+            json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":{"messages": [user("p")]}}}})
+                .to_string(),
+            json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":{"foldedMessages": {"addedMessages": [user("q")], "messageCount": 3}}}}})
+                .to_string(),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let source = rejudge_source(&fixture.directory, "counterfeit-source", &counterfeit);
+        let mut options = fixture.options(fixture.directory.join("refused"));
+        options.rejudge = Some(source);
+        let before = fixture.judge().len();
+        let error = fixture
+            .rejudge(&options)
+            .await
+            .expect_err("the counterfeit fold refuses the re-judge")
+            .to_string();
+        assert!(
+            error.contains("this request's foldedMessages is not the writer's fold"),
+            "the refusal names the shape the writer writes: {error}"
+        );
+        assert!(
+            error.contains("line 3") && error.contains("run-0.judge-view.jsonl"),
+            "the refusal names the line and the view file: {error}"
+        );
+        assert_eq!(
+            fixture.judge().len(),
+            before,
+            "no judge call was made for the counterfeit view"
         );
     }
 
