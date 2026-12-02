@@ -415,7 +415,7 @@ async fn runtime_defaults_keep_installed_downloads_at_startup() {
     let record_file = home.path().join("runtimes/runtimes.json");
     let records = json!({
         "node": {"source":"download", "version":node.version, "packages":node_packages.file_name().unwrap().to_str().unwrap()},
-        "python": {"source":"download", "version":python.version, "packages":python.packages.as_ref().unwrap().file_name().unwrap().to_str().unwrap()},
+        "python": {"source":"system", "version":"3.12.0", "packages":python.packages.as_ref().unwrap().file_name().unwrap().to_str().unwrap()},
         "uv": {"source":"download", "version":uv.version},
     })
     .to_string();
@@ -462,6 +462,120 @@ async fn runtime_defaults_keep_installed_downloads_at_startup() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_reacquire_downloads_when_pins_change() {
+    use std::process::Stdio;
+
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    for (version_changed, packages_changed) in [(true, false), (false, true)] {
+        let home = tempfile::tempdir().unwrap();
+        let search = home.path().join("bin");
+        std::fs::create_dir(&search).unwrap();
+        let path_node_started = home.path().join("path-node-started");
+        write_script(
+            &search,
+            "node",
+            &format!("echo yes > {:?}; echo v18.0.0", path_node_started),
+        );
+        let prior = write_defaults(home.path(), r#"{"node": {"source": "download"}}"#);
+        let prior = load_runtimes(
+            home.path(),
+            &prior,
+            Some(environment(search.clone().into_os_string())),
+        );
+        let plan = prior.plan(Kind::Node);
+        let recorded_version = if version_changed {
+            "24.20.0"
+        } else {
+            &plan.version
+        };
+        assert!(!version_changed || recorded_version != plan.version);
+        let archive = archive_directory(&plan.interpreter);
+        let recorded_archive = archive.with_file_name(
+            archive
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .replace(&plan.version, recorded_version),
+        );
+        let packages = plan.packages.as_ref().unwrap();
+        let recorded_packages = if packages_changed {
+            packages.with_file_name("node-packages-1111111111111111")
+        } else {
+            packages.clone()
+        };
+        let recorded_bin = recorded_archive.join("bin");
+        std::fs::create_dir_all(&recorded_bin).unwrap();
+        write_script(&recorded_bin, "node", "exit 42");
+        std::fs::create_dir_all(&recorded_packages).unwrap();
+        let record_file = home.path().join("runtimes/runtimes.json");
+        let record = json!({"node": {
+            "source":"download", "version":recorded_version,
+            "packages":recorded_packages.file_name().unwrap().to_str().unwrap(),
+        }})
+        .to_string();
+        std::fs::write(&record_file, &record).unwrap();
+
+        let socket = home.path().join("ipc/server.sock");
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"))
+            .args(["--mock-model", "--no-ws", "--unix"])
+            .arg(&socket)
+            .arg("--home")
+            .arg(home.path())
+            .arg("--defaults")
+            .arg(&defaults)
+            .env_clear()
+            .env("PATH", &search)
+            .env("HOME", home.path())
+            .env("DIMCODE_HOME", home.path())
+            .env("HTTPS_PROXY", "http://127.0.0.1:0")
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            BufReader::new(child.stdout.take().unwrap()).read_line(&mut line),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(line.contains("unixPath"), "{line}");
+        let mut client = Client {
+            transport: Transport::Unix(BufReader::new(UnixStream::connect(&socket).await.unwrap())),
+            id: 0,
+            notices: vec![],
+            instance: Value::Null,
+            features: Value::Null,
+        };
+        assert_ok(
+            &client
+                .rpc("hello", json!({"protocolVersion": 3, "clientKind":"other"}))
+                .await,
+        );
+        let listed = client.rpc("runtime.list", json!({})).await;
+        assert_ok(&listed);
+        assert_eq!(listed["result"][0]["source"], "download", "{listed}");
+        let failed = status(&mut client, 0, "failed").await;
+        assert_eq!(failed["auto"], false, "{failed}");
+        assert!(
+            failed["reason"]
+                .as_str()
+                .unwrap()
+                .contains("SHASUMS256.txt"),
+            "{failed}"
+        );
+        assert!(!path_node_started.exists());
+        assert!(recorded_bin.join("node").is_file());
+        assert!(recorded_packages.is_dir());
+        assert_eq!(std::fs::read_to_string(record_file).unwrap(), record);
+        assert!(!home.path().join("runtimes/config.json").exists());
+        child.kill().await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

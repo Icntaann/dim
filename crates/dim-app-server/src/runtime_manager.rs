@@ -305,18 +305,17 @@ impl Runtimes {
                     packages,
                     indexes,
                 };
-                let system = match user.source.or(defaults.source) {
+                let configured = user.source.or(defaults.source);
+                let recorded_download = records
+                    .get(name)
+                    .is_some_and(|record| record.source == Source::Download);
+                let system = match configured {
                     Some(Source::Download) => None,
                     Some(Source::System) => Some(
                         which(program, search)
                             .unwrap_or_else(|| root.join(format!("no-system-{name}"))),
                     ),
-                    None if plan.archive.is_some()
-                        && plan.interpreter.is_file()
-                        && is_installed(kind, &plan, &plan.version, records.get(name)) =>
-                    {
-                        None
-                    }
+                    None if recorded_download => None,
                     None => which(program, search),
                 };
                 if let Some(interpreter) = system {
