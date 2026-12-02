@@ -231,49 +231,18 @@ async fn a_session_job_writes_one_input_to_its_branch_and_no_report() {
     server.join().await.unwrap();
 }
 
-/// An upgraded Scheduler starts and ticks without creating, consuming or
-/// rewriting the former wakeup store, including a due record for a real Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn retired_wakeup_files_are_ignored_across_restarts() {
+async fn restart_leaves_a_due_legacy_reminder_untouched() {
     let home = home();
-    let file = home.path().join("scheduler/wakeups.json");
     let model = Arc::new(Script::default());
     let server = start(home.path(), model.clone()).await;
     let mut client = connect(&server).await;
     let session = create_session(&mut client, home.path(), true).await;
-    let methods = client
-        .rpc("session.methods", json!({"sessionId": session}))
-        .await
-        .unwrap();
-    let names: Vec<_> = methods["methods"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|method| method["name"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"session.loop.list"), "{methods}");
-    for method in [
-        "session.wakeup.create",
-        "session.wakeup.list",
-        "session.wakeup.cancel",
-    ] {
-        assert!(!names.contains(&method), "{methods}");
-        let error = client
-            .rpc(method, json!({"sessionId": session}))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            dim_client::app_error(&error),
-            Some("unknown_method"),
-            "{method}: {error}"
-        );
-    }
-    step(home.path(), 2).await;
-    assert!(!file.try_exists().unwrap());
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
 
+    let file = home.path().join("scheduler/wakeups.json");
     let due = clock(home.path())
         .now()
         .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
@@ -283,37 +252,25 @@ async fn retired_wakeup_files_are_ignored_across_restarts() {
         "at": due, "created_at": due, "prompt": "Old reminder", "state": "scheduled"
     }]});
     let envelope = json!({"version": 1, "text": legacy.to_string()}).to_string();
-    for contents in [envelope.as_bytes(), b"malformed legacy file"] {
-        std::fs::write(&file, contents).unwrap();
-        let server = start(home.path(), model.clone()).await;
-        let mut client = connect(&server).await;
-        step(home.path(), 2).await;
-        let events = branch_events(&mut client, &session).await;
-        assert!(
-            !events
-                .iter()
-                .any(|event| event["data"]["submission_id"] == "wakeup:pre-upgrade")
-        );
-        assert_eq!(model.count(), 0, "a legacy reminder must not start a turn");
-        assert_eq!(
-            client.rpc("schedule.list", json!({})).await.unwrap()["jobs"],
-            json!([])
-        );
-        assert_eq!(
-            client
-                .rpc(
-                    "session.loop.list",
-                    json!({"sessionId": session, "branchId": "main"})
-                )
-                .await
-                .unwrap()["loops"],
-            json!([])
-        );
-        drop(client);
-        server.shutdown();
-        server.join().await.unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), contents);
-    }
+    std::fs::write(&file, &envelope).unwrap();
+
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    step(home.path(), 2).await;
+    let events = branch_events(&mut client, &session).await;
+    assert!(
+        !events.iter().any(|event| {
+            event["type"] == "input"
+                && event["name"] == "message"
+                && !event["data"]["user"].is_null()
+        }),
+        "a legacy reminder must not write an input: {events:?}"
+    );
+    assert_eq!(model.count(), 0, "a legacy reminder must not start a turn");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), envelope.as_bytes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

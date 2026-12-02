@@ -142,7 +142,7 @@ mod tests {
                 "dim-state",
             ),
             (
-                r#"<dim-scheduler kind="wakeup">wake</dim-scheduler>"#,
+                r#"<dim-scheduler kind="scheduled-run" job="job-1" run="run-1">Reminder</dim-scheduler>"#,
                 "dim-scheduler",
             ),
             (

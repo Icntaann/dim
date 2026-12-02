@@ -61,11 +61,6 @@
       "item": "HostPlatform::spawn_confined_process"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/input_queue.rs",
-      "item": "InputQueue::pending"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
       "item": "SubmitChecks"
@@ -515,7 +510,6 @@
     "agentConfig",
     "sessionConfig",
     "sessionIdentity",
-    "timelineIdentity",
-    "wakeups"
+    "timelineIdentity"
   ]
 }
