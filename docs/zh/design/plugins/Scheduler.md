@@ -428,6 +428,10 @@ Settings 在边界处应用这些默认值并校验外部文档一次。非法�
 
 模型用 `loop` 工具的 `start` 动作把第一轮安排在 60–3600 秒之后（§12.4）。loop 的绝对时间单次模式、首次到期时刻和睡眠后的补发规则由 [#2388](https://github.com/arcships/dim/issues/2388) 决定。
 
+### 10.1 升级兼容性
+
+Scheduler 忽略旧的 `scheduler/wakeups.json` 并保留文件原字节，待执行记录不会产生输入。带有 `<dim-scheduler kind="wakeup">` 标记的已投递提醒，以及已保存的 `wakeup` 调用和结果，仍可通过 CLI 和 Web 的常规 Session 历史查看。升级测试使用原文件名、标记和工具名来验证这些行为。
+
 ## 11. 客户端变更通知
 
 ### 11.1 Session 通知

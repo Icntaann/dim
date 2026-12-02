@@ -471,6 +471,10 @@ Creating the job requests `persistent_configuration`. With the default tool rule
 
 The `loop` tool’s `start` action schedules its first round 60–3600 seconds ahead (§12.4). An absolute one-shot loop, its first deadline and catch-up after sleep are decisions for [#2388](https://github.com/arcships/dim/issues/2388).
 
+### 10.1 Upgrade compatibility
+
+Scheduler ignores the legacy `scheduler/wakeups.json` store and preserves its bytes. Pending records produce no input. Previously delivered reminders with the `<dim-scheduler kind="wakeup">` marker and saved `wakeup` calls and results remain readable through ordinary Session history in CLI and Web. Upgrade fixtures use the original filename, marker, and tool name to verify this behavior.
+
 ## 11. Client change notices
 
 ### 11.1 Session notices

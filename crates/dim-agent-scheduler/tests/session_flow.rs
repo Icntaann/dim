@@ -232,6 +232,48 @@ async fn a_session_job_writes_one_input_to_its_branch_and_no_report() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_leaves_a_due_legacy_reminder_untouched() {
+    let home = home();
+    let model = Arc::new(Script::default());
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path(), true).await;
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let file = home.path().join("scheduler/wakeups.json");
+    let due = clock(home.path())
+        .now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let legacy = json!({"version": 1, "wakeups": [{
+        "wakeup_id": "pre-upgrade", "session_id": session, "branch_id": "main",
+        "at": due, "created_at": due, "prompt": "Old reminder", "state": "scheduled"
+    }]});
+    let envelope = json!({"version": 1, "text": legacy.to_string()}).to_string();
+    std::fs::write(&file, &envelope).unwrap();
+
+    let server = start(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    step(home.path(), 2).await;
+    let events = branch_events(&mut client, &session).await;
+    assert!(
+        !events.iter().any(|event| {
+            event["type"] == "input"
+                && event["name"] == "message"
+                && !event["data"]["user"].is_null()
+        }),
+        "a legacy reminder must not write an input: {events:?}"
+    );
+    assert_eq!(model.count(), 0, "a legacy reminder must not start a turn");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), envelope.as_bytes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pending_block_presence_distinguishes_a_delivery_without_changing_its_execution() {
     let home = home();
     let model = Arc::new(Script::default());
