@@ -1286,8 +1286,7 @@ async fn a_relative_cwd_is_rejected_by_management_calls() {
             .filter(|component| matches!(component, std::path::Component::Normal(_)))
             .count(),
     );
-    let relative = std::path::PathBuf::from(ups)
-        .join(home.path().strip_prefix("/").unwrap());
+    let relative = std::path::PathBuf::from(ups).join(home.path().strip_prefix("/").unwrap());
     assert!(relative.is_relative(), "{relative:?} is a relative input");
     assert_eq!(
         std::fs::canonicalize(&relative).unwrap(),
