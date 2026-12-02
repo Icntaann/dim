@@ -2237,7 +2237,8 @@ impl ManagedProvider for RelayProvider {
                 "displayName": model_id,
                 "status": "active",
                 "capabilities": {"modalities":["text","image"],"toolCalling":false,"streaming":true,
-                    "structuredOutput":false,"vision":true,"audio":false,"reasoning":false},
+                    "structuredOutput":false,"vision":true,"audio":false,"reasoning":false,
+                    "contextWindow":131072,"maxOutputTokens":8192},
                 "metadata": {"raw": {"modalityCapabilities": capabilities}},
             }))
             .unwrap();
