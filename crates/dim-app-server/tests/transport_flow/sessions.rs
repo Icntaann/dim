@@ -1333,7 +1333,10 @@ async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
         .await;
     let withdraw = |input: &Value, reason: Option<&str>| {
         let mut request = at.clone();
-        request["inputId"] = input["id"].clone();
+        request["inputId"] = input
+            .get("inputId")
+            .cloned()
+            .unwrap_or_else(|| input["id"].clone());
         if let Some(reason) = reason {
             request["reason"] = json!(reason);
         }
@@ -1358,7 +1361,7 @@ async fn a_consumer_launches_writes_waits_and_withdraws_by_input_id() {
     let mut no_branch = withdraw(&held, None);
     no_branch["branchId"] = json!("missing");
     for (request, code) in [
-        (withdraw(&json!({"inputId":""}), None), "bad-argument"),
+        (withdraw(&json!({"inputId":""}), None), "InvalidInput"),
         (withdraw(&held, Some(&"x".repeat(4096))), "InvalidInput"),
         (no_branch, "no_line"),
     ] {
@@ -3392,7 +3395,10 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
     let at = json!({"sessionId":session.id(),"branchId":"main"});
     let ask = |input: &Value| {
         let mut request = at.clone();
-        request["inputId"] = input["id"].clone();
+        request["inputId"] = input
+            .get("inputId")
+            .cloned()
+            .unwrap_or_else(|| input["id"].clone());
         request
     };
 

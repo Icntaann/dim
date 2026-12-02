@@ -8,7 +8,7 @@
 
 > **离线资源节点。** 关于资源节点离线的各行描述的是 P3 多节点行为。#5 已撤回（rutis 是外部依赖，链接断开时会撤掉导入的服务），这些行在 P3 按总览 §6.3 重新设计：节点服务在每次调用时按 Session 的资源节点查找，该字段在 P3 加入 `SessionConfig`（[A.3](#a3-sessionconfig-字段)）。P1/P2 中每个 Session 都使用控制节点。
 
-进程插件以 Collaboration 已有的方式访问 Session：通过 Agents 和公共的 Session 接口。本文把这种访问定义为语言中立的进程服务 `sessions`（ADR 002 D5），由 Agents 提供，因此 TypeScript 或 Python 进程插件（Scheduler、Workflow）可以按名称使用它。其方法为 `launch`、`exists`、`history`、`withdraw`、`delete` 和 `call`；线上的输入、查找、停止与空闲是该线自己的操作，经 `call` 到达，请求与回复均为数据（[A.1](#a1-sessions-服务)）。在 Rust 中，它是 `AgentIndex` 加上 `Session` 门面（[附录 E](#附录-e-rust-绑定)）。本文不增加任何宿主或门面插件。Agents 从不会重载的目录部分提供它，因此 Agents 重载只让进行中的调用失败，从不让调用方重载（D3，#35）；绑定、生命周期及其依据的 spike 见 [sessions 服务](../appserver/sessions-service.md)设计。
+进程插件以 Collaboration 已有的方式访问 Session：通过 Agents 和公共的 Session 接口。本文把这种访问定义为语言中立的进程服务 `sessions`（ADR 002 D5），由 Agents 提供，因此 TypeScript 或 Python 进程插件（Scheduler、Workflow）可以按名称使用它。其方法为 `launch`、`exists`、`history`、`delete` 和 `call`；线上的输入、查找、停止、空闲与撤回是该线自己的操作，经 `call` 到达，请求与回复均为数据（[A.1](#a1-sessions-服务)）。在 Rust 中，它是 `AgentIndex` 加上 `Session` 门面（[附录 E](#附录-e-rust-绑定)）。本文不增加任何宿主或门面插件。Agents 从不会重载的目录部分提供它，因此 Agents 重载只让进行中的调用失败，从不让调用方重载（D3，#35）；绑定、生命周期及其依据的 spike 见 [sessions 服务](../appserver/sessions-service.md)设计。
 
 | 补充 | 所有者 | 使用方 |
 | --- | --- | --- |
@@ -385,6 +385,8 @@ InputQueue 仍是拥有决定的分支 Capability；InputMethods 仍是 Session 
 | `publication_unknown` | 已提交（一条 `input`，或 `withdraw` 写下的 `input/deleted`），发布失败；恢复后重新提交、`lookup` 或 `history` |
 | `node_unavailable` | 不由 `sessions` 返回：对离线资源节点的调用在该 Session 的工具内部失败 |
 | `failed` | Session 故障、存储、模型解析、项目授权或 Session 构建 |
+
+经 `sessions.call`（`service: "inputQueue"`、`method: "withdraw"`）的撤回走 `call` 的选择码：`no_line`、`no_session`、`session_reloading`、`reloading`；owner 的失败以 `routed` 过桥并带 `owner_code`（`InvalidInput`、`PublicationUnknown` 等）。上表的直接 `sessions` 错误码不描述这条路由路径。
 
 **input 生命周期：** 按 [S2 §6.2](../appserver/sessions-service.md#62-input)，input 准入前的索引停止或调用 row 已停止回复 `reloading` 且未写入。准入后，类型化 Rust 和具名调用都跨索引重载等待任务自身结果。调用方自身的生命周期与写入无关：调用的 row 重载时不等待它，回复丢失是可接受的损失。下一代以同一 `submissionId` 重新提交，得到同一回执，第一次写入尚未发布时也是如此。
 

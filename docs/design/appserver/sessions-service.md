@@ -454,19 +454,22 @@ the same turn. Errors: `session_closed`, `branch_missing`, `reloading`, and `fai
 Agents routes the call to the branch's `inputQueue.withdraw` data face and returns its decision; it does not take
 the InputQueue object. S1 replies once it has written
 `input/deleted`, which is then committed but not necessarily published, so for `deleted` Agents waits for that
-publication before replying, as `input` does (D8); a branch that closes or fails first replies `publication_unknown`.
+publication before replying, as `input` does (D8); an owner failure that leaves publication unconfirmed crosses the call as `routed` with `owner_code: "PublicationUnknown"`.
 S2 adds no semantics: no ownership check, since a caller withdraws by the `input_id` it received (contract §9.3), no
 retry and no event of its own. S1 owns the command, the decision, the result fact and the format decision
 ([A.4](../contracts/session-access.md#a4-withdrawal)); §14.1 records what it delivered.
 
-Errors: `rejected` (S1's validation: an empty `inputId`, a `reason` over 2048 bytes), `session_closed`,
-`branch_missing`, `reloading`, `publication_unknown`. §9 lists where `reloading` comes from. After the command was
-written, only an index unload during the call replies it, and the outcome is InputQueue's: an index unload does not end
+Errors: the routed call follows A.1's selection codes: `no_line` for a missing branch, `no_session` once the
+Session starts closing, `session_reloading` for an index being replaced, and `reloading` for an index unload during
+the call. An empty `inputId` or a `reason` over 2048 bytes is the owner's failure, `routed` with
+`owner_code: "InvalidInput"`; a null argument is the bridge's `bad-argument`. If publication of `input/deleted` is
+uncertain, the call is `routed` with `owner_code: "PublicationUnknown"`; reconcile with `history`. After the command
+was written, only an index unload during the call replies `reloading`, and the outcome is InputQueue's: an index unload does not end
 the branch's queue, so in the same Session, once dispatch reaches the command, that queue decides it `deleted` with
 the deletion's sequence or `notHeld`, with no Session load. A close that starts after the command was written replies
-neither `reloading` nor `session_closed`: the command is committed, and the close's branch `stop/interrupt` is written
+neither `reloading` nor `no_session`: the command is committed, and the close's branch `stop/interrupt` is written
 after it, so dispatch reaches the command first and InputQueue decides it the same way. The command stays in history,
-so a Session loaded again after the close reads its outcome from there. A retry after the close fails `session_closed`.
+so a Session loaded again after the close reads its outcome from there. A retry after the close fails `no_session`.
 Once dispatch has passed the command, which every later `idle` cutoff has, history holds exactly one of `input/applied`
 and `input/deleted` for an input the caller wrote.
 
@@ -647,6 +650,8 @@ job every five minutes adds about 288 a day. So the consumers delete them (D14):
 | `reloading` | All | The Agents index, the model-selection host, the starter's Permission or S1's withdrawal service is not active, or the index unloaded during the call. For `input`, resubmit with the same `submissionId`; for `withdraw` the outcome is uncertain: `history` first. A `delete` fails `reloading` only before it starts (§6.8) | true |
 | `future_sequence` | `history` | `atLeast` or `through` beyond the published head | false |
 | `ambiguous` | `input`, `lookup` | More than one input has that `submissionId`, written before branches accepted each id once; nothing written | false |
+
+`withdraw` is reached through `sessions.call` to `inputQueue.withdraw`, not as a `sessions` method: it uses A.1's selection codes (`no_line`, `no_session`, `session_reloading`, `reloading`) and reports the owner's failure as `routed` with its `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The `reloading` row's withdrawal sentence applies to that routed operation.
 | `publication_unknown` | `input`, `withdraw` | Committed, publication not confirmed; resubmit, `lookup` or `history` after recovery | true |
 | `failed` | All | Session fault, storage, model resolution, project authorization, Session build, [managed-worktree creation](../worktree-management.md#3-创建); for `delete`, the Session's command output or rows could not be removed (§6.8) | false |
 

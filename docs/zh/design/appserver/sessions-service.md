@@ -302,9 +302,9 @@ AcpGateway、RemoteGateway、Attachments 与 Hooks 的设计在 `session.input_l
 `sessions.call({sessionId, lineId, service: "inputQueue", method: "withdraw", args: [{input_id, reason?}]})`
 → `{status: "deleted", sequence}` 或 `{status: "notHeld"}`。
 
-Agents 把调用路由到分支的 `inputQueue.withdraw` 数据面并返回它的决定，不抓取 InputQueue 对象。S1 在写入 `input/deleted` 后就回复，此时该事件已提交但不一定已发布，因此对 `deleted`，Agents 与 `input` 一样等它发布后才回复（D8）；分支先关闭或失败时回复 `publication_unknown`。S2 不增加语义：不检查归属，因为调用方凭写入时拿到的 `input_id` 撤回（合同 §9.3）；不重试，也不写自己的事件。指令、决定、结果事实与格式决定都归 S1（[A.4](../contracts/session-access.md#a4-撤回)）；§14.1 记录了 S1 交付的内容。
+Agents 把调用路由到分支的 `inputQueue.withdraw` 数据面并返回它的决定，不抓取 InputQueue 对象。S1 在写入 `input/deleted` 后就回复，此时该事件已提交但不一定已发布，因此对 `deleted`，Agents 与 `input` 一样等它发布后才回复（D8）；发布未确认的 owner 失败以 `routed` 过桥，`owner_code` 为 `PublicationUnknown`。S2 不增加语义：不检查归属，因为调用方凭写入时拿到的 `input_id` 撤回（合同 §9.3）；不重试，也不写自己的事件。指令、决定、结果事实与格式决定都归 S1（[A.4](../contracts/session-access.md#a4-撤回)）；§14.1 记录了 S1 交付的内容。
 
-错误：`rejected`（S1 的校验：`inputId` 为空、`reason` 超过 2048 字节）、`session_closed`、`branch_missing`、`reloading`、`publication_unknown`。`reloading` 的来源见 §9。指令写入之后，只有调用期间索引卸载才回复它，结果仍归 InputQueue：索引卸载不会结束该分支的队列，因此在同一个 Session 里，分发越过这条指令时，由这个队列作出决定——`deleted` 并带删除的序号，或 `notHeld`，不需要装载 Session。指令写入后才开始的关闭既不回复 `reloading`，也不回复 `session_closed`：指令已提交，而关闭的分支 `stop/interrupt` 写在它之后，因此分发先越过这条指令，由 InputQueue 作出同样的决定。指令留在历史中，因此关闭之后再次装载的 Session 从历史读到它的结果。之后重试会以 `session_closed` 失败。分发越过该指令之后（之后任何 `idle` 截止点都已越过），历史中对调用方写入的输入恰好有 `input/applied` 与 `input/deleted` 之一。
+错误：路由调用走 A.1 的选择码：分支不存在为 `no_line`，Session 开始关闭后为 `no_session`，索引被替换为 `session_reloading`，调用期间索引卸载为 `reloading`。`inputId` 为空或 `reason` 超过 2048 字节是 owner 的失败，`routed` 且 `owner_code` 为 `InvalidInput`；参数为 null 是桥的 `bad-argument`。`input/deleted` 的发布不确定时，调用为 `routed`，`owner_code` 为 `PublicationUnknown`，用 `history` 核对。指令写入之后，只有调用期间索引卸载才回复 `reloading`，结果仍归 InputQueue：索引卸载不会结束该分支的队列，因此在同一个 Session 里，分发越过这条指令时，由这个队列作出决定——`deleted` 并带删除的序号，或 `notHeld`，不需要装载 Session。指令写入后才开始的关闭既不回复 `reloading`，也不回复 `no_session`：指令已提交，而关闭的分支 `stop/interrupt` 写在它之后，因此分发先越过这条指令，由 InputQueue 作出同样的决定。指令留在历史中，因此关闭之后再次装载的 Session 从历史读到它的结果。之后重试会以 `no_session` 失败。分发越过该指令之后（之后任何 `idle` 截止点都已越过），历史中对调用方写入的输入恰好有 `input/applied` 与 `input/deleted` 之一。
 
 ### 6.7 history
 
@@ -422,6 +422,8 @@ S2 不需要为此改动。每次调用都持有租约，`sessions` 不在已装
 | `ambiguous` | `input`、`lookup` | 不止一条输入使用该 `submissionId`，写于分支只接受一次之前；未写入 | false |
 | `publication_unknown` | `input`、`withdraw` | 已提交，发布未确认；恢复后重新提交、`lookup` 或 `history` | true |
 | `failed` | 全部 | Session 故障、存储、模型解析、项目授权、Session 构建、[托管 worktree 创建](../../../design/worktree-management.md#3-创建)；对 `delete` 指 Session 的命令输出或行无法删除（§6.8） | false |
+
+`withdraw` 经 `sessions.call` 调 `inputQueue.withdraw`，不是 `sessions` 方法：它走 A.1 的选择码（`no_line`、`no_session`、`session_reloading`、`reloading`），owner 的失败以 `routed` 过桥并带 `owner_code`（`InvalidInput`、`PublicationUnknown` 等）。上表 `reloading` 行中关于 `withdraw` 的句子适用于这条路由操作。
 
 ## 10. 时序与冲突
 

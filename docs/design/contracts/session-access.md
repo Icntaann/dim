@@ -8,7 +8,7 @@ Status: Draft. Overall design: [overview §3 integration](../overview.md#3-integ
 
 > **Offline resource nodes.** Rows about an offline resource node describe P3 multi-node behaviour. #5 is withdrawn (rutis is an external dependency, and it withdraws imported services when a link drops), so these rows are redesigned in P3 following overview §6.3: node services are looked up on each call by the Session's resource node, which P3 adds to `SessionConfig` ([A.3](#a3-sessionconfig-fields)). In P1/P2 every Session uses the control node.
 
-Process plugins reach Sessions the way Collaboration already does: through Agents and the public Session interface. This document defines that access as the language-neutral process service `sessions` (ADR 002 D5), provided by Agents, so a TypeScript or Python process plugin (Scheduler, Workflow) uses it by name. Its methods are `launch`, `exists`, `history`, `withdraw`, `delete` and `call`; a line's input, lookup, stop and idle are that line's own operations, reached through `call`, with request and reply as data ([A.1](#a1-the-sessions-service)). In Rust it is `AgentIndex` plus the `Session` facade ([Appendix E](#appendix-e-rust-binding)). It adds no host or facade plugin. Agents provides it from its directory part, which does not reload, so an Agents reload ends cancellable calls, retains own-outcome calls, and never reloads a caller (D3, #35); the binding, the lifecycle and the spike behind them are in the [sessions service](../appserver/sessions-service.md) design.
+Process plugins reach Sessions the way Collaboration already does: through Agents and the public Session interface. This document defines that access as the language-neutral process service `sessions` (ADR 002 D5), provided by Agents, so a TypeScript or Python process plugin (Scheduler, Workflow) uses it by name. Its methods are `launch`, `exists`, `history`, `delete` and `call`; a line's input, lookup, stop, idle and withdrawal are that line's own operations, reached through `call`, with request and reply as data ([A.1](#a1-the-sessions-service)). In Rust it is `AgentIndex` plus the `Session` facade ([Appendix E](#appendix-e-rust-binding)). It adds no host or facade plugin. Agents provides it from its directory part, which does not reload, so an Agents reload ends cancellable calls, retains own-outcome calls, and never reloads a caller (D3, #35); the binding, the lifecycle and the spike behind them are in the [sessions service](../appserver/sessions-service.md) design.
 
 | Supplement | Owner | Used by |
 | --- | --- | --- |
@@ -445,9 +445,11 @@ previous wire shape, and the frozen v1 projection remains unchanged.
 | `rejected` | Param shape and the method's boundary checks (input validation, a history cursor inside a batch, the withdrawal service's checks); nothing written |
 | `future_sequence` | Fixed-prefix read beyond the published head |
 | `ambiguous` | More than one input has the `submissionId`, written before branches accepted each once; `input` writes nothing |
-| `publication_unknown` | Committed (an `input`, or the `input/deleted` of a `withdraw`), publication failed; resubmit, `lookup` or `history` after recovery |
+| `publication_unknown` | Committed (an `input`), publication failed; resubmit, `lookup` or `history` after recovery. A withdrawal reached through `sessions.call` reports an uncertain deletion as `routed` with `owner_code: "PublicationUnknown"` |
 | `node_unavailable` | Not returned by `sessions`: calls on an offline resource node fail inside the Session's tools |
 | `failed` | Session fault, storage, model resolution, project authorization or Session build |
+
+A withdrawal reached through `sessions.call` (`service: "inputQueue"`, `method: "withdraw"`) follows the `call` selection codes: `no_line`, `no_session`, `session_reloading`, `reloading`; its owner failures cross as `routed` with `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The direct `sessions` codes above do not describe that routed path.
 
 **Input lifetime.** Under [S2 §6.2](../appserver/sessions-service.md#62-input),
 `reloading` caused by index stop, or by the calling row having stopped, before input

@@ -246,7 +246,7 @@ fn unix_millis() -> i64 {
 }
 
 /// One Session named by its id: `exists` (§6.9) and `defaultBranchId`
-/// (§6.11).
+/// (§6.10).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRequest {
@@ -257,7 +257,7 @@ pub struct SessionRequest {
 pub struct ExistsReply {
     pub exists: bool,
 }
-/// The line the Session's conversation is on (§6.11).
+/// The line the Session's conversation is on (§6.10).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DefaultBranchReply {
@@ -776,7 +776,7 @@ impl AgentIndex {
         .await
     }
 
-    /// The line the Session's conversation is on (§6.11): the tree's current
+    /// The line the Session's conversation is on (§6.10): the tree's current
     /// default, read from the tree owner and not from history. Like every
     /// method except `launch`, `delete` and `exists`, it acquires the Session,
     /// so an idle-unloaded one is restored for the answer.
