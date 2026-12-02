@@ -11,9 +11,7 @@ use rusqlite::{
 };
 use rutis::Ctx;
 use rutis::host::CtxHost;
-use rutis_bridge::session::{Error, HostDispatch, Reply, Value as RpcValue};
-use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio_util::task::TaskTracker;
 
@@ -95,15 +93,6 @@ pub enum MetadataError {
     NotFound,
     #[error("{0}")]
     Storage(String),
-}
-impl MetadataError {
-    fn code(&self) -> &'static str {
-        match self {
-            Self::Conflict => "conflict",
-            Self::NotFound => "not_found",
-            Self::Storage(_) => "storage",
-        }
-    }
 }
 impl From<AgentError> for MetadataError {
     fn from(error: AgentError) -> Self {
@@ -284,51 +273,6 @@ fn write(
     Ok(revision)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ReadRequest {
-    session_id: String,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SetTitleRequest {
-    session_id: String,
-    expected_revision: u64,
-    /// Required: `null` clears, and an omitted title is refused rather than
-    /// read as a clear.
-    #[serde(deserialize_with = "present")]
-    title: Option<Title>,
-}
-fn present<'de, D: Deserializer<'de>>(value: D) -> Result<Option<Title>, D::Error> {
-    Option::deserialize(value)
-}
-/// One request object; anything else is the caller's programming error.
-fn request<T: DeserializeOwned>(args: RpcValue) -> Result<T, Error> {
-    let invalid = |detail: String| {
-        Error::value(format!(
-            "expected one sessionMetadata request object: {detail}"
-        ))
-    };
-    let Value::Array(args) = args.json()? else {
-        return Err(invalid("not an argument list".into()));
-    };
-    let [request] = <[Value; 1]>::try_from(args)
-        .map_err(|args| invalid(format!("{} arguments", args.len())))?;
-    serde_json::from_value(request).map_err(|error| invalid(error.to_string()))
-}
-/// `{ok: true, value}` or `{ok: false, error: {code, message}}`, as `settings`.
-fn envelope(result: Result<impl Serialize, MetadataError>) -> RpcValue {
-    match result {
-        Ok(value) => json!({"ok": true, "value": value}),
-        Err(error) => {
-            json!({"ok": false, "error": {"code": error.code(), "message": error.to_string()}})
-        }
-    }
-    .into()
-}
-
-/// Holds a title write for race flow tests. Feature `testing` only;
-/// production builds have no hook.
 #[cfg(feature = "testing")]
 pub mod testing {
     use std::sync::Mutex;

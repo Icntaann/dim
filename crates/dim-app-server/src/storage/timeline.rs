@@ -5,7 +5,7 @@ use super::{
         WireEvent,
     },
     files,
-    metadata::{self, Titles},
+    metadata::Titles,
     sqlite::{LaunchKeyInput, error, record_launch_key},
 };
 use crate::protocol::SessionOrigin;

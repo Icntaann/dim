@@ -1,6 +1,4 @@
-use super::{
-    PreparedWorktree, SessionStore, Title, WorktreeCreation, WorktreeDirectory, WorktreeOrigin,
-};
+use super::{PreparedWorktree, SessionStore, Title, WorktreeDirectory, WorktreeOrigin};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
@@ -8,12 +6,9 @@ use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{WorktreeDirectoryRecord, WorktreeUsage};
-use dim_agent_runtime::{QueryPage, QueryResult, QuerySpec, Result, TimelineReadScope};
-use dim_agent_types::grant::SessionGrant;
+use dim_agent_runtime::Result;
 use rutis::host::BoxFuture;
-use std::{path::PathBuf, sync::Arc};
-use tokio_util::sync::CancellationToken;
+use std::path::PathBuf;
 
 #[derive(Deserialize)]
 #[serde(tag = "method", content = "request", rename_all = "camelCase")]
