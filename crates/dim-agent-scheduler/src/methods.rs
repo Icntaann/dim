@@ -18,7 +18,7 @@ use dim_agent_types::{InputMode, PermissionPreset};
 use dim_app_server::{
     ProcessActivity,
     methods::ManagementMethods,
-    plugin_files::FileScope,
+    plugin_files::PluginFiles,
     settings::{BusinessDocument, SettingsError, SettingsService},
 };
 use jiff::{SignedDuration, Timestamp};
@@ -110,7 +110,7 @@ impl DynPlugin for SchedulerPlugin {
                 ))
             })?);
             let settings = ctx.require_at(&self.settings)?;
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
+            let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
             settings.register::<crate::document::ScheduleDocument>(ctx)?;
@@ -332,7 +332,7 @@ pub(crate) struct Shared {
     pub(crate) deliveries: DeliveryHolds,
     pub(crate) sessions: Arc<dyn HostDispatch>,
     pub(crate) settings: Arc<SettingsService>,
-    pub(crate) files: Arc<FileScope>,
+    pub(crate) files: Arc<PluginFiles>,
     /// Serializes retention passes, so a pass never deletes what another reads.
     pub(crate) pruning: tokio::sync::Mutex<()>,
     /// Serializes lookup passes over `delivering` records (A.6).

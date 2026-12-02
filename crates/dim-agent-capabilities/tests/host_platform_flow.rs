@@ -131,23 +131,14 @@ fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
             return false;
         }
         let fd = file.as_raw_fd();
-        let mut set = unsafe { std::mem::zeroed::<libc::fd_set>() };
-        // SAFETY: FD_SET writes into the set and the descriptor is open.
-        unsafe { libc::FD_SET(fd, &mut set) };
-        let mut timeout = libc::timeval {
-            tv_sec: remaining.as_secs() as libc::time_t,
-            tv_usec: remaining.subsec_micros() as libc::suseconds_t,
+        let mut polled = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
         };
-        // SAFETY: select only reads the descriptor set and the timeout.
-        let ready = unsafe {
-            libc::select(
-                fd + 1,
-                &mut set,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut timeout,
-            )
-        };
+        let millis = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: poll reads one descriptor entry and does not retain it.
+        let ready = unsafe { libc::poll(&mut polled, 1, millis) };
         if ready > 0 {
             return true;
         }
@@ -156,7 +147,7 @@ fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
             assert_eq!(
                 error.kind(),
                 std::io::ErrorKind::Interrupted,
-                "select the health channel: {error}"
+                "poll the health channel: {error}"
             );
         }
     }
