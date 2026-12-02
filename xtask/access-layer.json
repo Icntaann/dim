@@ -452,11 +452,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/storage/face.rs",
-      "item": "Store"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/storage/metadata.rs",
       "item": "SessionMetadata"
     },

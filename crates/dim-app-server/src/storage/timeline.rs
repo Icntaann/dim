@@ -1417,6 +1417,7 @@ pub struct TurnWindow {
 
 /// Session directory service; Agent hosting owns the profile and owner meaning.
 #[derive(Clone)]
+#[derive(Clone)]
 pub struct SessionStore {
     pub(super) timeline: Arc<SqliteTimelineStore>,
     binding: Arc<TimelineStoreBinding>,
@@ -2597,9 +2598,10 @@ impl DynPlugin for SessionStorePlugin {
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
-            let binding = Arc::new(super::Store(store.clone()));
-            ctx.provide_as::<super::Store>(binding.clone())?;
-            ctx.provide_at(host_key("store"), binding as Arc<dyn HostDispatch>)?;
+            ctx.provide_at(
+                host_key("store"),
+                Arc::new((*store).clone()) as Arc<dyn HostDispatch>,
+            )?;
             let associations = store.clone();
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations::new(Arc::new(
                 move |request: WorktreeAssociation| {

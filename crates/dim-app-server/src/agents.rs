@@ -5,7 +5,7 @@ use crate::{
     settings::SettingsService,
     storage::{
         LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
-        SqliteStorage, Store,
+        SessionStore, SqliteStorage,
     },
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
@@ -587,7 +587,7 @@ pub struct AgentIndex {
     loader: OnceLock<(Loader, Ctx)>,
     startup_timeout: Duration,
     records: Option<Arc<SqliteStorage>>,
-    session_store: Option<Arc<Store>>,
+    session_store: Option<Arc<SessionStore>>,
     session_metadata: Option<Arc<SessionMetadataService>>,
     settings: Option<Arc<SettingsService>>,
     stopping: CancellationToken,
@@ -2913,7 +2913,7 @@ impl AgentIndex {
 }
 
 type StoredKeys = (
-    Key<Store>,
+    Key<SessionStore>,
     Key<SessionStore>,
     Key<SqliteStorage>,
     Key<SessionMetadataService>,
@@ -3041,9 +3041,9 @@ impl DynPlugin for AgentsPlugin {
             )?;
             let mut builder = self.builder.clone();
             let (records, session_store, session_metadata) = match stored {
-                Some((store, native, storage, metadata)) => {
+                Some((store, native, records, metadata)) => {
                     builder.timeline_store(native.timeline_store());
-                    (Some(storage), Some(store), Some(metadata))
+                    (Some(records), Some(store), Some(metadata))
                 }
                 None => (None, None, None),
             };
