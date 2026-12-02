@@ -293,7 +293,8 @@ async fn obsolete_queue_nodes_do_not_override_current_business_facts() {
             .unwrap();
         assert_eq!(
             restored
-                .get::<InputSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<InputSnapshot>())
                 .unwrap()
                 .unwrap()
                 .queued,
@@ -469,7 +470,8 @@ async fn obsolete_queue_result_versions_do_not_control_recovery() {
         .unwrap();
     assert_eq!(
         restored
-            .get::<InputSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<InputSnapshot>())
             .unwrap()
             .unwrap()
             .queued,

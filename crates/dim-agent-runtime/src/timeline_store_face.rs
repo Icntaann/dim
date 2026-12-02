@@ -321,6 +321,12 @@ pub struct StoreFault {
     pub message: String,
 }
 
+impl std::fmt::Display for StoreFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
 impl From<CommitFailure> for StoreFault {
     fn from(failure: CommitFailure) -> Self {
         Self {

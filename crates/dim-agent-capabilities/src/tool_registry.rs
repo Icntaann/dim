@@ -61,7 +61,7 @@ pub enum ToolConcurrency {
 #[derive(Clone, Default)]
 pub struct ToolCallPublication(watch::Sender<Option<BatchPosition>>);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct BatchPosition {
     sequence: u64,
     timeline: dim_agent_runtime::Timeline,
@@ -86,10 +86,10 @@ impl ToolCallPublication {
     /// Resolves at this batch's publication, or returns false if its Timeline closes first.
     pub async fn published(&self) -> bool {
         let mut assigned = self.0.subscribe();
-        let Ok(position) = assigned.wait_for(Option::is_some).await else {
-            return false;
+        let batch = match assigned.wait_for(Option::is_some).await {
+            Ok(position) => position.clone().expect("assigned batch"),
+            Err(_) => return false,
         };
-        let batch = position.clone().expect("assigned batch");
         batch.timeline.published(batch.sequence).await.is_ok()
     }
 }

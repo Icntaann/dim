@@ -270,7 +270,7 @@ impl DynPlugin for Probe {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             self.seen.timelines.lock().unwrap().push((
-                identity.branch_id().clone(),
+                identity.identity().branch_id.clone(),
                 timeline.clone(),
                 ctx.clone(),
             ));
@@ -2040,7 +2040,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     for task in ["exec-orphan", "exec-lost"] {
         assert!(matches!(
             restored
-                .service::<BackgroundExec>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<BackgroundExec>())
                 .unwrap()
                 .output(task.to_owned())
                 .await,
@@ -2063,7 +2064,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     // recovery terminal has no `outputTruncated` flag, so truncation comes
     // from the file's size there: this file is small.
     let page = restored
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .output_page("exec-orphan".into(), 0, 64)
         .await
@@ -2077,7 +2079,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     // carries no `nextCursor` rather than indexing past the read.
     std::fs::write(&orphan_path, [0xe2, 0x82]).unwrap();
     let partial = restored
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .output_page("exec-orphan".into(), 0, 64)
         .await
@@ -2088,7 +2091,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     // A task whose registered file is gone answers the read's own error.
     assert!(matches!(
         restored
-            .service::<BackgroundExec>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<BackgroundExec>())
             .unwrap()
             .output_page("exec-lost".into(), 0, 64)
             .await,
@@ -2104,7 +2108,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
     expected.sort();
     assert_eq!(woken, expected);
     let settled = restored
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .stop("exec-orphan".into())
         .await
@@ -2412,7 +2417,8 @@ async fn a_new_generation_can_start_its_first_background_task_after_an_old_close
     let task = task_of(&results(&events)[0]);
     assert_eq!(
         restored
-            .service::<BackgroundExec>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<BackgroundExec>())
             .unwrap()
             .stop(task.clone())
             .await
@@ -3268,7 +3274,10 @@ async fn background_exec_face_answers_as_the_typed_service() {
         .await
         .unwrap();
     restored.idle("main").await.unwrap();
-    let background = restored.service::<BackgroundExec>("main").unwrap();
+    let background = restored
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     let ctx = harness.seen.ctx("main");
     let instance = group_instance(&restored.branch_diagnostics("main").unwrap(), "BranchScope");
     let terminal = serde_json::to_value(&typed).unwrap();

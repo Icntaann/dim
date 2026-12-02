@@ -1853,7 +1853,7 @@ impl DynPlugin for BranchGuideProbeOwner {
             let identity = ctx.require_at(&self.identity)?;
             let table = ctx.require_at(&self.key)?;
             self.tables.lock().unwrap().push(table.clone());
-            let branch = identity.branch_id().clone();
+            let branch = identity.identity().branch_id.clone();
             let view = mount_active(
                 ctx,
                 BranchGuideProbe {

@@ -265,7 +265,8 @@ async fn concurrent_discovery_is_shared_caller_cancellation_is_local_and_cache_i
         .unwrap();
     assert_eq!(
         other
-            .service::<Permission>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
             .unwrap()
             .decide(
                 &probes.call("other.txt"),
@@ -400,7 +401,10 @@ async fn git_unavailability_timeout_reload_and_session_close_do_not_publish_perm
         .restore_session(session.id().to_owned(), Default::default())
         .await
         .unwrap();
-    let permission = restored.service::<Permission>("main").unwrap();
+    let permission = restored
+        .line("main")
+        .and_then(|owner| owner.service::<Permission>())
+        .unwrap();
     let calls = probes.count();
     let pending = {
         let permission = permission.clone();

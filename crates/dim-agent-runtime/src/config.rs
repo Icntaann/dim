@@ -1,5 +1,6 @@
 use dim_agent_types::ModelSelection;
 pub use dim_agent_types::{ModelId, ToolMode};
+use rutis::host::CtxHost;
 use rutis::service;
 use serde::{Deserialize, Serialize};
 use std::sync::{

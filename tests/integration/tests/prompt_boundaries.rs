@@ -302,8 +302,8 @@ impl DynPlugin for EndScopeBeforeAdoption {
                 Arc::new(move |_| {
                     let timeline = timeline.clone();
                     let scope = scope.clone();
-                    Box::pin(
-                        async move {
+                    Box::pin(async move {
+                        let result: std::result::Result<(), AgentError> = async move {
                             timeline.append(
                                 EventKind::ContextScope(ContextScopeData {
                                     scope,
@@ -313,8 +313,9 @@ impl DynPlugin for EndScopeBeforeAdoption {
                             )?;
                             Ok(())
                         }
-                        .map_err(Into::into),
-                    )
+                        .await;
+                        result.map_err(Into::into)
+                    })
                 }),
             )?;
             Ok(Effect::Done)
@@ -536,7 +537,8 @@ async fn scope_retirement_rejects_inconsistent_before_batches_and_retries_after_
         restored.idle("main").await.unwrap();
         assert!(
             !restored
-                .get::<PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .entries

@@ -154,6 +154,10 @@ impl DispatchProgress {
         }
     }
 
+    pub(crate) fn notify(&self) {
+        self.state.send_modify(|_| {});
+    }
+
     pub(crate) async fn changed(&self) {
         let _ = self.watch().changed().await;
     }
@@ -276,6 +280,10 @@ impl Dispatcher {
     /// operation in any language, and the first report wins.
     pub fn fail(&self, fault: crate::SessionFault) {
         self.progress.fail(fault.into());
+    }
+    /// Wakes every observer of this line's dispatch progress.
+    pub fn notify(&self) {
+        self.progress.notify();
     }
     /// How far dispatch reached and the failure that stopped it.
     pub fn dispatch(&self) -> DispatchSnapshot {

@@ -27,7 +27,10 @@ pub use assembly::*;
 pub use branch::*;
 pub use config::*;
 pub use contracts::*;
-pub use core::{ContextHistory, Dispatcher, Timeline, TimelineTrace, TraceStep};
+pub use core::{
+    ContextHistory, DispatchSnapshot, DispatchState, Dispatcher, Publication, PublicationState,
+    Timeline, TimelineTrace, TraceStep,
+};
 pub use dim_agent_types::{PermissionPolicy, PermissionPreset};
 pub use error::*;
 pub use event_property::{event_property, event_property_present, project_property};

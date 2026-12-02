@@ -1238,7 +1238,7 @@ impl DynPlugin for ContextPreparationPlugin {
                                         .and_then(|result| result);
                                 if let Err(error) = result {
                                     worker.errors.lock().unwrap().push(error.clone());
-                                    failures.fail(error);
+                                    failures.fail(error.into());
                                 }
                             });
                             Ok(())
