@@ -1026,11 +1026,19 @@ async fn call(
             reply(json!({}))
         }
         "call" => {
-            let request = request(args)?;
-            index
-                .until_unloaded(async { index.call(request, row).await.map_err(routed_error) })
-                .await
-                .map(call_reply)
+            let request: CallRequest = request(args)?;
+            // Only the operations this PR migrated to InputQueue race the
+            // index generation: an admitted `timelineContext.idle` wait and
+            // the other routed reads belong to the Session and must finish
+            // across an Agents reload.
+            let migrated = request.service == "inputQueue";
+            let operation = async { index.call(request, row).await.map_err(routed_error) };
+            let result = if migrated {
+                index.until_unloaded(operation).await
+            } else {
+                operation.await
+            };
+            result.map(call_reply)
         }
         _ => Err(SessionsError::rejected(format!(
             "unknown sessions method {method}"
