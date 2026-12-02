@@ -2839,7 +2839,7 @@ async fn read_config(
         .map_err(failed)?;
     match reply.data {
         None => Ok(None),
-        Some(data) => data.decode().map(Some).map_err(|error| failed(error)),
+        Some(data) => data.decode().map(Some).map_err(failed),
     }
 }
 

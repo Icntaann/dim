@@ -308,9 +308,9 @@ impl Source {
             let path = snapshot.clone();
             let (db, mut tables) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let (connection, tables) = read_database(path)?;
-                for (table, columns) in [(
-                    "sessions",
-                    &[
+                {
+                    let table = "sessions";
+                    let columns: &[&str] = &[
                         "sessionId",
                         "cwd",
                         "title",
@@ -321,8 +321,7 @@ impl Source {
                         "sessionMode",
                         "cursor",
                         "compactionSegments",
-                    ][..],
-                )] {
+                    ];
                     if !tables.contains_key(table) {
                         return Err(Error::Source(format!(
                             "Legacy database lacks required table {table}"
