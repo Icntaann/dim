@@ -1,7 +1,7 @@
 use super::*;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
-use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
+use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFilesHost};
 use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
     CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
@@ -138,7 +138,7 @@ impl Connection {
                     }
                     let files = rpc
                         .ctx
-                        .get::<SessionFiles>()
+                        .get::<SessionFilesHost>()
                         .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
                     let bytes = files
                         .0

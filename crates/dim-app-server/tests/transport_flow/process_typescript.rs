@@ -1288,7 +1288,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_files_reuses_native_storage_and_ownership() {
     use base64::{Engine, engine::general_purpose::STANDARD};
-    use dim_agent_capabilities::host::{SessionFiles, StoredSessionFile};
+    use dim_agent_capabilities::host::{SessionFilesHost, StoredSessionFile};
     let home = std::fs::canonicalize("/tmp")
         .unwrap()
         .join(format!("dsf-{}", uuid::Uuid::new_v4()));
@@ -1329,7 +1329,7 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     assert_eq!(std::fs::read(&put.path).unwrap(), b"wire text");
     assert_eq!(imported.bytes, bytes.len() as u64);
     assert_eq!(std::fs::read(&imported.path).unwrap(), bytes);
-    let files = server.service::<SessionFiles>().unwrap();
+    let files = server.service::<SessionFilesHost>().unwrap();
     let chunk = files
         .0
         .read(
@@ -1673,7 +1673,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
     assert_eq!(std::fs::read(&pending).unwrap(), b"pending bytes");
     assert!(
         server
-            .service::<dim_agent_capabilities::host::SessionFiles>()
+            .service::<dim_agent_capabilities::host::SessionFilesHost>()
             .unwrap()
             .0
             .owned_paths("wire-source".to_owned())

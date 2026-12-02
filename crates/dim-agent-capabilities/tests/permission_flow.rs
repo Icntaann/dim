@@ -133,7 +133,7 @@ impl TestFiles {
         self.fails.store(fails, Ordering::SeqCst);
     }
 }
-impl SessionFilesService for TestFiles {
+impl SessionFileHost for TestFiles {
     fn put(
         &self,
         _: String,
@@ -353,7 +353,7 @@ async fn granted_agent_with(
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
         .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
         .session_value(Arc::new(SessionGrantsHost(grants)))
-        .process_value(Arc::new(SessionFiles(files)))
+        .process_value(Arc::new(SessionFilesHost::new(files)))
         .process_value(Arc::new(platform));
     if let Some(associations) = associations {
         builder.process_value(Arc::new(associations));

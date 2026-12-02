@@ -2,7 +2,7 @@
 //! native store (session-files design §16).
 use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
-    host::{SessionFileErrorCode, SessionFiles, StoredSessionFile},
+    host::{SessionFileErrorCode, SessionFilesHost, StoredSessionFile},
 };
 use dim_agent_runtime::SessionConfig;
 use dim_agent_runtime::SessionLines;
@@ -67,9 +67,9 @@ impl Drop for Home {
 }
 
 /// A process-scope consumer, as Attachments' enclosing-scope dependency is.
-struct Consumer(Arc<OnceLock<(Arc<SessionFiles>, Arc<SessionStore>)>>);
+struct Consumer(Arc<OnceLock<(Arc<SessionFilesHost>, Arc<SessionStore>)>>);
 impl Plugin for Consumer {
-    type Deps = (Arc<SessionFiles>, Arc<SessionStore>);
+    type Deps = (Arc<SessionFilesHost>, Arc<SessionStore>);
     fn name(&self) -> &str {
         "test.session-files-consumer"
     }
@@ -82,7 +82,7 @@ impl Plugin for Consumer {
 struct Store {
     root: Ctx,
     consumer: rutis::host::FiberView,
-    files: Arc<SessionFiles>,
+    files: Arc<SessionFilesHost>,
     sessions: Arc<SessionStore>,
 }
 impl Store {
