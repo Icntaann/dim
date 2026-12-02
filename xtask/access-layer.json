@@ -437,11 +437,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/plugin_files.rs",
-      "item": "PluginFiles"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/settings/declared.rs",
       "item": "Settings"
     },

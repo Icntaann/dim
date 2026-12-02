@@ -1,9 +1,9 @@
 //! The delivery history file `scheduler/runs.json` (A.1, A.7): one inner v1
 //! JSON document inside the host's `{version, text}` envelope, which
-//! [`FileScope`] reads and writes.
+//! [`PluginFiles`] reads and writes.
 use crate::document::{canonical_instant, format_instant};
 use dim_agent_types::PermissionPolicy;
-use dim_app_server::plugin_files::{FileScope, PluginFileError};
+use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
@@ -347,31 +347,87 @@ fn encode(runs: Vec<Delivery>) -> String {
 
 /// Reads the history. A file that is not valid v1 is an error, not an empty
 /// history.
-pub async fn read(files: &FileScope) -> Result<Vec<Delivery>, SchedulerError> {
-    files
-        .with_lock(RUNS_FILE, |current| (None, decode(current)))
-        .await?
+pub async fn read(files: &PluginFiles) -> Result<Vec<Delivery>, SchedulerError> {
+    let value = files
+        .with_lock(
+            WithLock {
+                name: RUNS_FILE.into(),
+            },
+            move |current| {
+                Box::pin(async move {
+                    match decode(current.as_deref()) {
+                        Ok(runs) => Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::to_value(runs)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "scheduler".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
+}
+
+fn scheduler_error(error: PluginFileError) -> SchedulerError {
+    match error {
+        PluginFileError::Rejected { message, .. } => SchedulerError::invalid_data(message),
+        PluginFileError::InvalidData => {
+            SchedulerError::invalid_data("the delivery history is not a version 1 record")
+        }
+        other => SchedulerError::invalid_data(other.to_string()),
+    }
 }
 
 /// Applies `change` to the history under the file lock. `change` returns
 /// whether it modified the runs; an unmodified history is not written back.
-pub async fn update<R: Send + 'static>(
-    files: &FileScope,
+pub async fn update<R: Send + Serialize + serde::de::DeserializeOwned + 'static>(
+    files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Delivery>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
-    files
-        .with_lock(RUNS_FILE, move |current| {
-            let mut runs = match decode(current) {
-                Ok(runs) => runs,
-                Err(error) => return (None, Err(error)),
-            };
-            match change(&mut runs) {
-                Ok((true, value)) => (Some(encode(runs)), Ok(value)),
-                Ok((false, value)) => (None, Ok(value)),
-                Err(error) => (None, Err(error)),
-            }
-        })
-        .await?
+    let value = files
+        .with_lock(
+            WithLock {
+                name: RUNS_FILE.into(),
+            },
+            move |current| {
+                Box::pin(async move {
+                    let mut runs = match decode(current.as_deref()) {
+                        Ok(runs) => runs,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    match change(&mut runs) {
+                        Ok((true, value)) => Ok(Some(WithLockChange {
+                            text: Some(encode(runs)),
+                            value: serde_json::to_value(value)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Ok((false, value)) => Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::to_value(value)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "scheduler".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
+        .await
+        .map_err(scheduler_error)?;
+    serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
 }
 
 /// Marks the named records released: each keeps its place, its fields and the
