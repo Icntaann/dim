@@ -225,9 +225,19 @@ jobs:
             Get-Command clang-cl -ErrorAction Stop
             'CC_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
             'CXX_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          } else {
-            Get-Command nasm -ErrorAction Stop
           }
+      - name: Provision portable Windows x64 build tools
+        if: matrix.platform == 'windows-x64'
+        shell: powershell
+        env:
+          CMAKE_VERSION: '3.31.6'
+          CMAKE_SHA256: 'd163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836'
+          NASM_VERSION: '2.16.03'
+          NASM_SHA256: '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'ci-windows-native-tools.ps1'
+          Invoke-WebRequest -UseBasicParsing -OutFile $script -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-windows-native-tools.ps1"
+          & $script
       - name: Stamp the build checkout with the allocated alpha version
         if: needs.preflight.outputs.stamp == 'true'
         env:
