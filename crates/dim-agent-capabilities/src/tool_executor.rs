@@ -663,7 +663,7 @@ impl DynPlugin for ToolExecutorPlugin {
                             }
                             if let Err(error) = AgentError::aggregate(errors) {
                                 worker.errors.lock().unwrap().push(error.clone());
-                                faults.fail(error);
+                                faults.fail(error.into());
                             }
                             faults.notify();
                         });

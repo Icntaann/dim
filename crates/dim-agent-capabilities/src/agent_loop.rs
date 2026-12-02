@@ -1333,7 +1333,7 @@ impl AgentLoop {
                     return;
                 }
             };
-            let submitted = (|| {
+            let submitted: std::result::Result<(), AgentError> = (|| {
                 let mut slot = owner.turn.lock().unwrap();
                 let Some(turn) = slot
                     .as_mut()
@@ -1389,7 +1389,9 @@ impl AgentLoop {
                 Ok(())
             })();
             if let Err(error) = submitted {
-                owner.dispatcher.fail(error.into());
+                owner
+                    .dispatcher
+                    .fail(dim_agent_runtime::SessionFault::from(error));
             }
         });
         result_cancel

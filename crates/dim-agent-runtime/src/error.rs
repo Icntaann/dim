@@ -53,7 +53,7 @@ pub enum AgentError {
 }
 
 /// A failure reported to a Session. Framework failures carry their diagnostic text.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionFault {
     InvalidInput(String),
@@ -298,12 +298,11 @@ impl From<Arc<rutis::host::ErrorKind>> for AgentError {
     }
 }
 
-/// A subscriber handler's failure reaches the event bus as the framework's
-/// plugin failure, which carries the runtime's message as its detail.
-impl From<AgentError> for rutis::Error {
-    fn from(error: AgentError) -> Self {
-        rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
-            error.to_string().into(),
-        ))
+/// A failure reported to a Session, readable where the runtime carries its
+/// own error: the framework converts a `Display` failure at its boundary.
+impl std::fmt::Display for SessionFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let error = AgentError::from(self.clone());
+        write!(f, "{error}")
     }
 }

@@ -251,36 +251,38 @@ impl Reports {
             .transpose()?;
         let token = CancellationToken::new();
         let caller_id = caller.id().to_owned();
-        let mut drafts = self.drafts.lock().unwrap();
-        let mut ended: Vec<u64> = drafts
-            .iter()
-            .filter(|(_, draft)| draft.expires <= Instant::now())
-            .filter_map(|(_, draft)| draft.hold)
-            .collect::<Vec<_>>();
-        ended.extend(drafts.get(&caller_id).and_then(|draft| draft.hold));
-        drafts.retain(|_, draft| draft.expires > Instant::now());
-        if drafts.len() >= DRAFT_LIMIT && !drafts.contains_key(&caller_id) {
-            return Err(RpcError::service("report_busy", "Too many open reports"));
-        }
-        if drafts
-            .get(&caller_id)
-            .is_some_and(|draft| draft.running.is_some())
-        {
-            return Err(busy());
-        }
-        drafts.insert(
-            caller_id.clone(),
-            Draft {
-                id,
-                snapshot,
-                plan: Some(plan),
-                running: None,
-                expires,
-                _drop: token.clone().drop_guard(),
-                hold,
-            },
-        );
-        drop(drafts);
+        let ended = {
+            let mut drafts = self.drafts.lock().unwrap();
+            let mut ended: Vec<u64> = drafts
+                .iter()
+                .filter(|(_, draft)| draft.expires <= Instant::now())
+                .filter_map(|(_, draft)| draft.hold)
+                .collect::<Vec<_>>();
+            ended.extend(drafts.get(&caller_id).and_then(|draft| draft.hold));
+            drafts.retain(|_, draft| draft.expires > Instant::now());
+            if drafts.len() >= DRAFT_LIMIT && !drafts.contains_key(&caller_id) {
+                return Err(RpcError::service("report_busy", "Too many open reports"));
+            }
+            if drafts
+                .get(&caller_id)
+                .is_some_and(|draft| draft.running.is_some())
+            {
+                return Err(busy());
+            }
+            drafts.insert(
+                caller_id.clone(),
+                Draft {
+                    id,
+                    snapshot,
+                    plan: Some(plan),
+                    running: None,
+                    expires,
+                    _drop: token.clone().drop_guard(),
+                    hold,
+                },
+            );
+            ended
+        };
         for id in ended {
             self.release(Some(id)).await;
         }
@@ -388,18 +390,20 @@ impl Reports {
             plan
         };
         let response = plan.evidence.generate();
-        let mut drafts = self.drafts.lock().unwrap();
-        let draft = get(&mut drafts, caller, request.report_id)?;
-        let run = draft
-            .running
-            .take()
-            .expect("the running report owns this draft");
-        if run.cancelled {
-            return Err(cancelled());
-        }
+        let (run, ended) = {
+            let mut drafts = self.drafts.lock().unwrap();
+            let draft = get(&mut drafts, caller, request.report_id)?;
+            let run = draft
+                .running
+                .take()
+                .expect("the running report owns this draft");
+            if run.cancelled {
+                return Err(cancelled());
+            }
+            (run, drafts.remove(caller).and_then(|draft| draft.hold))
+        };
+        let _ = run;
         let response = response?;
-        let ended = drafts.remove(caller).and_then(|draft| draft.hold);
-        drop(drafts);
         self.release(ended).await;
         Ok(response)
     }

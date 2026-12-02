@@ -8749,7 +8749,7 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         let cut = events(&leader).await.last().unwrap().sequence;
         let child = leader.branch("main".into(), cut, dim_agent_runtime::BranchOptions { prompt: "Review on a separate line".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-child".into() } }).await.unwrap();
         leader.idle(&child).await.unwrap();
-        leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
+        leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         assert_ok(&client.rpc("session.submit", json!({"sessionId":lead,"branchId":child,"text":tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":"tool:danger {\"command\":\"child action\"}"})),"mode":"queue"})).await);
         let request = client.notice("approval.request").await;
         let request_id = request["params"]["requestId"].as_str().unwrap();
@@ -8770,8 +8770,8 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
             ("read-only", "tool:danger {\"reject\":true}", 3),
             ("full-access", "tool:danger {\"noDecision\":true}", 3),
         ].into_iter().enumerate() {
-            let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
-            leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":preset,"allowedTools":["agent"]})).unwrap()).await.unwrap();
+            let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
+            leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":preset,"allowedTools":["agent"]})).unwrap()).await.unwrap();
             say(&mut client, lead, tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":prompt})), "queue").await;
             returned(&mut client, lead, &leader, offset + 6).await;
             assert_eq!(runs.load(Ordering::SeqCst), expected, "preset={preset}, prompt={prompt}, leader events={:?}", events(&leader).await);
@@ -8781,8 +8781,8 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
             _ => None,
         }).unwrap();
         assert!(unanswered.contains("denied"), "ending the consuming turn without a decision denies the original member ask: {unanswered}");
-        let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
-        leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["agent"]})).unwrap()).await.unwrap();
+        let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
+        leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["agent"]})).unwrap()).await.unwrap();
         say(&mut client, lead, tool(json!({"action":"request","agentId":agent_id,"sessionId":member_id,"prompt":"tool:danger {\"command\":\"must not run after reload\"}"})), "queue").await;
         let pending = client.notice("approval.request").await;
         let pending_id = pending["params"]["requestId"].as_str().unwrap();
@@ -8949,10 +8949,10 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
         assert_ok(&client.rpc("session.attach", json!({"sessionId":lead})).await);
         let control = leader.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "Control cancellation from another branch".into(), source: dim_agent_types::BranchSource::Host { operation_id: "approval-control".into() } }).await.unwrap();
         leader.idle(&control).await.unwrap();
-        leader.service::<dim_agent_capabilities::permission::Permission>(&control).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
+        leader.line(&control).and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(0, serde_json::from_value(json!({"preset":"full-access"})).unwrap()).await.unwrap();
         for (index, action) in ["leader_stop", "cancel", "close", "leader_readonly", "member_readonly"].into_iter().enumerate() {
-            let permission = leader.service::<dim_agent_capabilities::permission::Permission>("main").unwrap();
-            let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
+            let permission = leader.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap();
+            let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
             permission.update(state.version, serde_json::from_value(json!({"preset":"workspace-write","allowedTools":["agent"]})).unwrap()).await.unwrap();
             say(&mut client, lead, tool(json!({"action":"request","agentId":worker_agent,"prompt":"tool:danger {\"command\":\"must not execute\"}"})), "queue").await;
             let request = client.notice("approval.request").await;
@@ -8984,7 +8984,8 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                     let branch = member.branch("main".into(), 0, dim_agent_runtime::BranchOptions { prompt: "tool:danger {\"command\":\"child must not execute\"}".into(), source: dim_agent_types::BranchSource::Host { operation_id: "member-child-approval".into() } }).await.unwrap();
                     poll("member child awaits approval", async || {
                         let approval = member
-                            .service::<dim_agent_capabilities::approval::Approval>(&branch)
+.line(&branch)
+                            .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
                             .ok()?;
                         let mut pending = false;
                         approval.replay(|_| pending = true);
@@ -8995,12 +8996,12 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
                     leader.idle(&control).await.unwrap();
                 }
                 "leader_readonly" => {
-                    let state = leader.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
+                    let state = leader.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
                     permission.update(state.version, serde_json::from_value(json!({"preset":"read-only","allowedTools":["agent"]})).unwrap()).await.unwrap();
                 }
                 "member_readonly" => {
-                    let state = member.get::<dim_agent_capabilities::permission::PermissionState>("main").unwrap().unwrap();
-                    member.service::<dim_agent_capabilities::permission::Permission>("main").unwrap().update(state.version, serde_json::from_value(json!({"preset":"read-only"})).unwrap()).await.unwrap();
+                    let state = member.line("main").map(|owner| owner.get::<dim_agent_capabilities::permission::PermissionState>()).unwrap().unwrap();
+                    member.line("main").and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>()).unwrap().update(state.version, serde_json::from_value(json!({"preset":"read-only"})).unwrap()).await.unwrap();
                 }
                 _ => unreachable!(),
             }

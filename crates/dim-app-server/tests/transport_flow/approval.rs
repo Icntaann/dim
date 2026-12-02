@@ -1197,7 +1197,10 @@ async fn dispatcher_failure_releases_an_accepted_response_waiter() {
             .await;
         wait_events(&session, "approval/respond", 1).await;
         probe.dispatcher.lock().unwrap().as_ref().unwrap().fail(
-            dim_agent_runtime::AgentError::fault("approval test", "dispatch failed"),
+            dim_agent_runtime::SessionFault::from(dim_agent_runtime::AgentError::fault(
+                "approval test",
+                "dispatch failed",
+            )),
         );
         probe.release.notify_one();
         assert!(client.response(response).await.get("error").is_some());

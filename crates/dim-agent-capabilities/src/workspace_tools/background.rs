@@ -370,9 +370,7 @@ impl BackgroundExec {
                         task_id: host_task_id,
                     })
                     .await;
-                if let Some(hold) = hold {
-                    let _ = owner.scope.release(&owner.ctx, hold).await;
-                }
+                let _ = owner.scope.release(&owner.ctx, hold).await;
                 if let Ok(event) = &ended {
                     let published = owner.timeline.published(event.sequence).await.is_ok()
                         || owner.timeline.publication_state().published >= event.sequence;

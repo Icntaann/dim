@@ -233,7 +233,10 @@ impl DynPlugin for CaptureHistory {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             self.histories.lock().unwrap().insert(
-                (identity.session_id().clone(), identity.branch_id().clone()),
+                (
+                    identity.identity().session_id.clone(),
+                    identity.identity().branch_id.clone(),
+                ),
                 ctx.require_at(&self.timeline)?,
             );
             Ok(Effect::Done)

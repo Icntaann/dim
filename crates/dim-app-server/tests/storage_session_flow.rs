@@ -50,7 +50,7 @@ impl DynPlugin for CaptureTimeline {
             self.timelines
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id().clone(), timeline.as_ref().clone());
+                .insert(identity.identity().branch_id, timeline.as_ref().clone());
             Ok(Effect::Done)
         })
     }
@@ -92,7 +92,7 @@ impl DynPlugin for GenericCleanupFault {
             let identity = ctx.require_at(&self.identity)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let tree = ctx.require_at(&self.commands)?;
-            if identity.branch_id() != "main" {
+            if identity.identity().branch_id != "main" {
                 return Ok(Effect::Done);
             }
             *self.tree.lock().unwrap() = Some(tree);
@@ -103,17 +103,21 @@ impl DynPlugin for GenericCleanupFault {
                 Arc::new(|event| {
                     let event = Arc::new(event);
                     Box::pin(async move {
-                    if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
-                        data.user.as_ref().map(|user| user.content.as_slice()),
-                        Some([ContentBlock::Text { text }]) if text == "generic cleanup fault"
-                    )) {
-                        return Err(AgentError::fault(
-                            "cleanup fixture",
-                            "first generic failure",
-                        ));
-                    }
-                    Ok(())
-                }.map_err(Into::into))
+                        let result: std::result::Result<(), AgentError> = async move {
+                            if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
+                                data.user.as_ref().map(|user| user.content.as_slice()),
+                                Some([ContentBlock::Text { text }]) if text == "generic cleanup fault"
+                            )) {
+                                return Err(AgentError::fault(
+                                    "cleanup fixture",
+                                    "first generic failure",
+                                ));
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        result.map_err(Into::into)
+                    })
                 }),
             )?;
             ctx.effect(|| async move {

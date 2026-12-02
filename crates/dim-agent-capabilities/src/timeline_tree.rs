@@ -3434,7 +3434,7 @@ impl DynPlugin for TreeTimelinePlugin {
                             .map(|tree| tree.on_turn_end(branch, event.sequence)),
                         _ => Ok(()),
                     };
-                    Box::pin(async move { result }.map_err(Into::into))
+                    Box::pin(async move { result.map_err(Into::into) })
                 }),
             )?;
             Ok(Effect::Done)
@@ -3499,8 +3499,7 @@ impl DynPlugin for TimelineTreePlugin {
                     text: PARENT_ENTRY.into(),
                 },
             )?;
-            let tree =
-                TimelineTree::new(factory, store, lifecycle.identity().session_id, ctx.clone());
+            let tree = TimelineTree::new(factory, store, lifecycle.session_id(), ctx.clone());
             let owner = tree.clone();
             ctx.effect(move || async move { owner.close().await.map_err(Into::into) })?;
             ctx.provide_at(self.tree.clone(), tree.clone())?;

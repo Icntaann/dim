@@ -2721,7 +2721,8 @@ impl CollaborationSession {
                 .into(),
             );
         }
-        if let Some(request) = self.state.lock().unwrap().requests.remove(member) {
+        let ended = self.state.lock().unwrap().requests.remove(member);
+        if let Some(request) = ended {
             let _ = self.scope.release(&self.ctx, request.hold).await;
             request.done.send_replace(true);
         }

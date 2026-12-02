@@ -1441,6 +1441,7 @@ impl Prompt {
             return Err(self
                 .timeline
                 .failure()
+                .map(AgentError::from)
                 .or_else(|| self.dispatcher.dispatch().failure.map(AgentError::from))
                 .unwrap_or(error));
         }

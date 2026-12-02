@@ -565,7 +565,7 @@ impl DynPlugin for ToolBindingPlugin {
                             let _ = reply.send(result);
                         });
                     }
-                    Box::pin(async move { registered }.map_err(Into::into))
+                    Box::pin(async move { registered.map_err(Into::into) })
                 }),
             )?;
             binding.reconcile(&prompt, &timeline, &lifecycle).await?;

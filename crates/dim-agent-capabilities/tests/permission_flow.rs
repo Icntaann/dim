@@ -1258,7 +1258,7 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
         drop(session);
         let restored = agent.restore_session(id, Default::default()).await.unwrap();
         assert_eq!(
-            restored.get::<PermissionState>("main").unwrap().unwrap(),
+            restored.line("main").map(|owner| owner.get::<PermissionState>()).unwrap().unwrap(),
             current
         );
         restored.close().await.unwrap();

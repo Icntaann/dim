@@ -562,11 +562,7 @@ impl BranchRuntime {
         else {
             return Ok(None);
         };
-        let _ = self
-            .timeline
-            .watch()
-            .wait_for(|&(published, closed)| published >= input.sequence || closed)
-            .await;
+        let _ = self.timeline.published(input.sequence).await;
         if self.timeline.sequence() < input.sequence {
             return Err(self
                 .timeline

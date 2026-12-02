@@ -1124,7 +1124,8 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
             .await,
     );
     let adopted = source
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -1188,7 +1189,8 @@ async fn forks_and_new_sessions_retain_the_adopted_connection_after_the_source_c
         .unwrap()
         .to_owned();
     let adopted = source
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap()
         .configuration
@@ -2157,7 +2159,8 @@ async fn chat_availability_follows_the_configured_fireworks_route() {
     let ordinary_id = ordinary["result"]["sessionId"].as_str().unwrap().to_owned();
     let ordinary_session = server.agent().unwrap().get_session(&ordinary_id).unwrap();
     let ordinary_state = ordinary_session
-        .get::<PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert!(

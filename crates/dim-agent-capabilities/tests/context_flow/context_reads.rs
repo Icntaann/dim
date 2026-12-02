@@ -977,7 +977,10 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             .await
             .unwrap();
         let usage = restored
-            .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| {
+                owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            })
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -1033,7 +1036,10 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             .await
             .unwrap();
         let usage = restored
-            .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| {
+                owner.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            })
             .unwrap()
             .usage(CancellationToken::new())
             .await;
@@ -3612,7 +3618,8 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
     let agent = MinimalHost::start(&profile).await.unwrap();
     let restored = agent.restore_session(id, Default::default()).await.unwrap();
     let reading = restored
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
         .usage(CancellationToken::new())
         .await

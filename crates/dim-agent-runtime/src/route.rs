@@ -571,6 +571,13 @@ impl Line {
     pub async fn batch_end(&self, sequence: u64) -> crate::Result<()> {
         self.0.timeline().batch_end(sequence).await
     }
+    /// The flow-test fixture's observation of this line's dispatch.
+    #[cfg(feature = "testing")]
+    pub(crate) fn dispatch_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<crate::core::DispatchState> {
+        self.0.dispatch_watch()
+    }
     /// The line's Timeline, for the capability reads that are defined on it
     /// (`validate_context_boundary_at`). The handle itself offers no write;
     /// this is the one escape, kept for those reads' own contract.

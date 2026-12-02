@@ -1176,15 +1176,12 @@ impl rutis::host::DynPlugin for FailInterrupt {
                 "transport-test.fail-interrupt".to_owned(),
                 vec!["stop/interrupt".to_owned()],
                 Arc::new(|_| {
-                    Box::pin(
-                        async {
-                            Err(dim_agent_runtime::AgentError::fault(
-                                "transport-test.fail-interrupt",
-                                "interrupt handler failed",
-                            ))
-                        }
-                        .map_err(Into::into),
-                    )
+                    Box::pin(async {
+                        Err(rutis::Error::from(dim_agent_runtime::AgentError::fault(
+                            "transport-test.fail-interrupt",
+                            "interrupt handler failed",
+                        )))
+                    })
                 }),
             )?;
             Ok(rutis::host::Effect::Done)

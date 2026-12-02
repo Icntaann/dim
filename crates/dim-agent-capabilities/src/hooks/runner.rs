@@ -1044,7 +1044,7 @@ impl DynPlugin for HooksSessionPlugin {
                 platform,
                 host,
                 config,
-                session_id: lifecycle.identity().session_id,
+                session_id: lifecycle.session_id(),
                 cancel: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
             });
