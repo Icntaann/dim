@@ -125,7 +125,6 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .node-version
-          architecture: ${{ matrix.platform == 'darwin-x64' && 'x64' || runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           package-manager-cache: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -161,19 +160,23 @@ jobs:
       - name: Package and check installed version
         shell: bash
         env:
-          PLATFORM: ${{ matrix.platform }}
+          DIM_BUILD_PLATFORM: ${{ matrix.platform }}
           SOURCE: ${{ needs.prepare.outputs.sha }}
           NIGHTLY_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          [[ $(node -p 'process.platform + "-" + process.arch') == "$PLATFORM" ]]
+          host=$DIM_BUILD_PLATFORM
+          if [[ "$host" == darwin-x64 ]]; then host=darwin-arm64; fi
+          [[ $(node -p 'process.platform + "-" + process.arch') == "$host" ]]
           version=${NIGHTLY_TAG#v}
-          node scripts/stage-plugins.mjs staging/plugins
+          npm_config_cpu="${DIM_BUILD_PLATFORM##*-}" node scripts/stage-plugins.mjs staging/plugins
           node scripts/stage-release.mjs "$DIM_BIN_DIR" staging/package "$version" "$SOURCE" --account --plugins staging/plugins --rust-notices rust-notices.txt
-          archive="dimcode-$PLATFORM-$version.tar.gz"
+          archive="dimcode-$DIM_BUILD_PLATFORM-$version.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C staging/package .
-          mkdir staging/check
-          tar -xzf "$archive" -C staging/check
-          [[ $(staging/check/bin/dimcode --version) == "dimcode $version" ]]
+          if [[ "$DIM_BUILD_PLATFORM" != darwin-x64 ]]; then
+            mkdir staging/check
+            tar -xzf "$archive" -C staging/check
+            [[ $(staging/check/bin/dimcode --version) == "dimcode $version" ]]
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.platform }}

@@ -181,21 +181,28 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .node-version
-          architecture: ${{ matrix.platform == 'darwin-x64' && 'x64' || runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           package-manager-cache: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         if: hashFiles('runtime/native-sharing/go.mod') != ''
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache-dependency-path: runtime/native-sharing/go.sum
-      - name: Check packaging architecture and disk space
+      - name: Locate Git Bash on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $bin = (Resolve-Path (Join-Path (git --exec-path) "../../../bin")).Path
+          if (!(Test-Path (Join-Path $bin "bash.exe"))) { throw "Missing Git Bash in $bin" }
+          $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check build host and disk space
         shell: bash
         run: |
           node --input-type=module <<'NODEJS'
           import assert from 'node:assert/strict';
           import { statfsSync } from 'node:fs';
           const os = process.platform === 'win32' ? 'windows' : process.platform;
-          assert.equal(os + '-' + process.arch, process.env.DIM_BUILD_PLATFORM, 'Expected Node to match the package architecture');
+          const platform = process.env.DIM_BUILD_PLATFORM;
+          assert.equal(os + '-' + process.arch, platform === 'darwin-x64' ? 'darwin-arm64' : platform);
           const { bavail, bsize } = statfsSync('.');
           const gib = bavail * bsize / 2 ** 30;
           console.log(`Available disk: ${gib.toFixed(1)} GiB`);
@@ -298,7 +305,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RUNNER_OS" == Windows ]]; then export PATH="$(cygpath -u "$WINDIR")/System32:$PATH"; fi
-          node scripts/stage-plugins.mjs "staging/plugins-$DIM_BUILD_PLATFORM"
+          npm_config_cpu="${DIM_BUILD_PLATFORM##*-}" node scripts/stage-plugins.mjs "staging/plugins-$DIM_BUILD_PLATFORM"
           sharing=()
           if [[ -f runtime/native-sharing/go.mod ]]; then
             node scripts/build-sharing.mjs "$DIM_NATIVE_DIR"
