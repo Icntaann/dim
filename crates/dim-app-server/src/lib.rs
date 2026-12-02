@@ -1706,6 +1706,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "managedSearch",
         "auxiliaryModel",
         "settings",
+        "executionSettings",
         "ocrHelper",
     ] {
         catalog.register_shared(name);

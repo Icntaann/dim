@@ -8,7 +8,7 @@ and tree-supervision primitives to local tools.
 
 | Service | Purpose |
 | --- | --- |
-| `P:ExecutionSettingsHost` | Read the user's `Sandbox`/`Network` switches at each process preparation. Required. |
+| `P:executionSettings` | Read the user's `Sandbox`/`Network` switches at each process preparation. Required. |
 | `P:ToolchainSourceHost` | The downloaded runtimes installed under the plan in effect, each with the bin directory appended to a started child's `PATH` and the archive directory granted to a confined one. Required; an assembly that installs no runtimes provides `ToolchainSourceHost::fixed(vec![])`. |
 | `P:FileStorage` | Read the configured exec shell; enabled only when `exec_shell_file` is configured. |
 
@@ -159,7 +159,7 @@ or `Unavailable` with that reason. On Linux it uses the same captured-`PATH` bub
 as preparation. The App Server's `ExecutionBackend` part exposes it as `host.execution.backend`;
 the TUI's `Process isolation` control and the legacy Web Execution rows display the reason. The availability report does not replace
 the preparation failure. The method is a separate part because `ExecutionSettings` provides the
-`ExecutionSettingsHost` port that `HostPlatform` reads; adding `HostPlatform` to
+`executionSettings` port that `HostPlatform` reads; adding `HostPlatform` to
 `ExecutionSettings` would close a dependency cycle.
 There is no policy file, no tier and no fallback. Ordinary user ShellInput does not call this
 operation. No process, task, lock, watcher or Timeline fact is added by preparation.

@@ -9,7 +9,7 @@ pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, Tr
 use dim_agent_capabilities::{
     defaults,
     environment_clients::{SessionClientsHost, SessionPresences},
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettingsRead, Switches, fixed, from_read},
     history::HistoryRenderer,
     host::*,
     host_platform::{
@@ -120,7 +120,7 @@ pub fn platform(home: &Path) -> HostFacts {
     facts.arch = "x64".into();
     facts.timezone = Some("Asia/Shanghai".into());
     facts.env.clear();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(fixed(Switches::default()));
     facts
 }
 
@@ -619,10 +619,10 @@ pub struct Options {
     pub require_without_install: bool,
     /// A client-presence source, provided at the root when present.
     pub clients: Option<SessionPresences>,
-    /// The `executionSettingsHost` face, provided to HostPlatform and the root
+    /// The `executionSettings` read, provided to HostPlatform and the root
     /// when present; the settings tool and snapshot parts are registered with
     /// it.
-    pub execution: Option<Arc<ExecutionSettingsHost>>,
+    pub execution: Option<Arc<dyn ExecutionSettingsRead>>,
     /// The host's user override of `dim/base`, provided at the root when
     /// present.
     pub base_prompt: Option<Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings>>,
@@ -852,7 +852,7 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             root.provide_as::<SessionClientsHost>(Arc::new(SessionClientsHost::new(clients)))?;
         }
         if let Some(execution) = execution {
-            root.provide_as::<ExecutionSettingsHost>(execution)?;
+            root.provide_at::<dyn ExecutionSettingsRead>(Key::of(), execution)?;
         }
         Ok(())
     })

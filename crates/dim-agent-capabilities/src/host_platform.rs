@@ -4,7 +4,7 @@
 //! Shell resolution copies ADR 020 and TS `packages/agent/src/exec-shell.ts`.
 //! Process facts are captured at apply; exec shell preferences are read at use
 //! time. Shell problems are returned as data, never raised during assembly.
-use crate::execution_settings::ExecutionSettingsHost;
+use crate::execution_settings::{ExecutionSettingsRead, Switches};
 use crate::file_storage::{FileStorage, FileStorageError};
 use crate::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -261,7 +261,7 @@ pub struct HostFacts {
     pub platform_roots: Vec<PathBuf>,
     pub shell: ShellStatus,
     /// The switches a started process reads; absent when the platform has none.
-    pub execution: Option<ExecutionSettingsHost>,
+    pub execution: Option<Arc<dyn ExecutionSettingsRead>>,
     /// The installed runtimes a started process finds at the end of its PATH.
     pub toolchain: Option<ToolchainSourceHost>,
 }
@@ -316,7 +316,7 @@ pub struct HostPlatform {
     stopping: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     shell: Arc<Mutex<ResolvedShell>>,
     shell_file: Option<(Arc<FileStorage>, usize, PathBuf)>,
-    execution: Option<Arc<ExecutionSettingsHost>>,
+    execution: Option<Arc<dyn ExecutionSettingsRead>>,
     /// The installed runtimes a started process finds at the end of its
     /// `PATH`; `None` is a host that installs none.
     toolchain: Option<Arc<ToolchainSourceHost>>,
@@ -901,7 +901,7 @@ impl HostPlatform {
             command_shutdown: CancellationToken::new(),
             command_workers: tokio_util::task::TaskTracker::new(),
             stopping: Arc::default(),
-            execution: facts.execution.map(Arc::new),
+            execution: facts.execution.clone(),
             toolchain: facts.toolchain.map(Arc::new),
         })
     }
@@ -1146,7 +1146,7 @@ impl HostPlatform {
     /// without the port fails here rather than running unsandboxed.
     pub(crate) async fn execution_settings(
         &self,
-    ) -> Result<crate::execution_settings::ExecutionSettings, ProcessSpecError> {
+    ) -> Result<Switches, ProcessSpecError> {
         let source = self.execution.as_ref().ok_or_else(|| ProcessSpecError {
             code: "isolation_config_invalid",
             reason:
@@ -2703,9 +2703,9 @@ impl Drop for ProcessTree {
 
 #[derive(Debug, Clone)]
 pub struct HostPlatformConfig {
-    /// The execution switches, provided by the App Server's `ExecutionSettings`
-    /// part. Every assembly that starts processes declares it (ADR 011 D1).
-    pub execution: Key<ExecutionSettingsHost>,
+    /// The execution switches, provided by the App Server's `executionSettings`
+    /// owner. Every assembly that starts processes declares it (ADR 011 D1).
+    pub execution: Key<dyn ExecutionSettingsRead>,
     /// The installed runtimes, provided by the App Server's `ToolchainSource`
     /// part. An assembly that installs none declares a fixed source with no
     /// directories.
@@ -2724,7 +2724,7 @@ pub struct HostPlatformPlugin {
     config: HostPlatformConfig,
     /// File storage only when a local configuration source is configured.
     storage: Option<Key<FileStorage>>,
-    execution: Key<ExecutionSettingsHost>,
+    execution: Key<dyn ExecutionSettingsRead>,
     toolchain: Key<ToolchainSourceHost>,
 }
 impl HostPlatformPlugin {
@@ -5694,7 +5694,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_confined_command_reads_the_installed_runtimes_directory() {
-        use crate::execution_settings::ExecutionSettings;
+        use crate::execution_settings::{Switches, fixed};
         use std::os::unix::fs::PermissionsExt;
         let base = std::env::temp_dir().join(format!(
             "dim-toolchain-confined-{}",
@@ -5716,7 +5716,7 @@ mod tests {
         }))
         .unwrap();
         facts.env = vec![];
-        facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings {
+        facts.execution = Some(fixed(Switches {
             sandbox: true,
             network: false,
         }));

@@ -7,7 +7,7 @@ use crate::local_support;
 use dim_agent_capabilities::{
     approval::Approval,
     defaults,
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettingsRead, Switches, fixed, from_read},
     history::HistoryRenderer,
     host::*,
     host_platform::{
@@ -41,7 +41,7 @@ async fn product(dirs: &Dirs) -> Product {
     }))
     .unwrap();
     facts.home = dirs.home.clone();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(fixed(Switches::default()));
     let platform = testing::platform_with(facts);
     let model = Arc::new(ScriptedModel::default());
     let mut builder = AgentBuilder::new(AgentConfig::default());

@@ -2,7 +2,7 @@
 //! (`docs/design/plugins/Hooks.md`, appendix D).
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettingsHost,
+    execution_settings::Switches,
     history::HistoryRenderer,
     hooks::{
         HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
@@ -555,7 +555,7 @@ impl Env {
         }))
         .unwrap();
         facts.home = dir.join("home");
-        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        facts.execution = Some(fixed(Default::default()));
         let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));

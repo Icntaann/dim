@@ -7,7 +7,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettings, ExecutionSettingsHost},
+    execution_settings::{ExecutionSettingsRead, Switches, fixed, from_read},
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
@@ -157,7 +157,7 @@ async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
     let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(fixed(Switches::default()));
     facts.env.extend(
         extra
             .iter()
@@ -239,8 +239,8 @@ impl Harness {
             root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
                 MemorySkillSettings::default(),
             ))))?;
-            root.provide_as::<ExecutionSettingsHost>(Arc::new(ExecutionSettingsHost::fixed(
-                ExecutionSettings::default(),
+            root.provide_at::<dyn ExecutionSettingsRead>(Key::of(), Arc::clone(&fixed(
+                Switches::default(),
             )))?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
@@ -1293,7 +1293,7 @@ fn zsh_platform() -> Option<HostFacts> {
         output_encoding: OutputEncoding::Utf8,
     };
     let mut facts = HostFacts::from_process(ShellStatus::Available(runtime)).unwrap();
-    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.execution = Some(fixed(Switches::default()));
     Some(facts)
 }
 

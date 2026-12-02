@@ -22,11 +22,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/execution_settings.rs",
-      "item": "ExecutionSettingsHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/file_storage/face.rs",
       "item": "FsHost"
     },

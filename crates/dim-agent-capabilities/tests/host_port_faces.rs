@@ -2,13 +2,10 @@
 //! catalogue: the switches, the installed runtimes and the two model ports.
 //! Each face is served under its own name for any language, the documented
 //! request object is `{}`, and the Rust binding calls the same operations.
-//! These tests pin that the binding and the wire answer the same, that a
-//! cancelled or abandoned call ends the owner's read, and that a failure
-//! keeps the code its caller acts on
+//! These tests pin that the binding and the wire answer the same, and that a
+//! failure keeps the code its caller acts on
 //! ([service faces §4.10](../../../docs/design/service-faces.md#410-宿主读取端口与-provider-选择)).
-use dim_agent_capabilities::execution_settings::{
-    ExecutionSettings, ExecutionSettingsError, ExecutionSettingsHost,
-};
+use dim_agent_capabilities::execution_settings::ExecutionSettingsError;
 use dim_agent_capabilities::file_storage::{FileStorage, FileStoragePlugin};
 use dim_agent_capabilities::host::{
     HostError, ModalityModelsReply, ModelPortError, ModelSelectionHost, ModelSelectionRequest,
@@ -87,38 +84,6 @@ async fn wire_without_request<T: DeserializeOwned>(root: &Ctx, name: &str, metho
             .unwrap_or_else(|error| panic!("{name}.{method}: {error}")),
     };
     serde_json::from_value(reply).unwrap_or_else(|error| panic!("{name}.{method}: {error}"))
-}
-
-#[tokio::test]
-async fn the_execution_switches_answer_the_same_through_the_binding_and_the_face() {
-    let root = Ctx::root().unwrap();
-    let switches = ExecutionSettings {
-        sandbox: true,
-        network: false,
-    };
-    dim_agent_capabilities::execution_settings::provide(
-        &root,
-        &ExecutionSettingsHost::fixed(switches),
-    )
-    .unwrap();
-    let binding = root.get::<ExecutionSettingsHost>().unwrap();
-    let cancel = CancellationToken::new();
-    assert_eq!(
-        binding
-            .read(cancel.clone())
-            .now_or_never()
-            .expect("a ready native read needs no bridge task")
-            .unwrap(),
-        wire::<ExecutionSettings>(&root, "executionSettingsHost", "read").await
-    );
-    assert_eq!(
-        wire::<ExecutionSettings>(&root, "executionSettingsHost", "read").await,
-        switches
-    );
-    assert!(
-        !cancel.is_cancelled(),
-        "a completed read preserves its caller's token"
-    );
 }
 
 #[tokio::test]
@@ -339,95 +304,6 @@ async fn a_host_failure_keeps_the_code_its_caller_acts_on() {
 /// A switch read that runs on its own worker, as an owner's catalog read does:
 /// the worker holds the call's token, so it observes a cancellation that drops
 /// the call's future.
-fn watched(
-    started: Arc<tokio::sync::Notify>,
-    cancelled: Arc<Mutex<Option<bool>>>,
-    settled: Arc<tokio::sync::Notify>,
-) -> ExecutionSettingsHost {
-    ExecutionSettingsHost::new(Arc::new(move |cancel: CancellationToken| {
-        let started = started.clone();
-        let cancelled = cancelled.clone();
-        let settled = settled.clone();
-        Box::pin(async move {
-            let worker = cancel.clone();
-            tokio::spawn(async move {
-                worker.cancelled().await;
-                *cancelled.lock().unwrap() = Some(true);
-                settled.notify_one();
-            });
-            started.notify_one();
-            std::future::pending::<()>().await;
-            unreachable!("the call's own future never answers")
-        })
-    }))
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_native_and_abandoned_native_or_wire_reads_settle_the_owner() {
-    for mode in ["wire_drop", "native_drop", "native_cancel"] {
-        let root = Ctx::root().unwrap();
-        let started = Arc::new(tokio::sync::Notify::new());
-        let cancelled = Arc::new(Mutex::new(None));
-        let settled = Arc::new(tokio::sync::Notify::new());
-        dim_agent_capabilities::execution_settings::provide(
-            &root,
-            &watched(started.clone(), cancelled.clone(), settled.clone()),
-        )
-        .unwrap();
-        let caller = CancellationToken::new();
-        let entered = started.notified();
-        let held = if mode == "wire_drop" {
-            let reply = face(&root, "executionSettingsHost")
-                .invoke("read", RpcValue::List(vec![json!({}).into()]))
-                .unwrap();
-            let RpcValue::Reference(wait) = reply else {
-                panic!("the face answers a future");
-            };
-            tokio::spawn(async move {
-                wait.wait_async()
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            })
-        } else {
-            let binding = root.get::<ExecutionSettingsHost>().unwrap();
-            let cancel = caller.clone();
-            tokio::spawn(async move {
-                binding
-                    .read(cancel)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered)
-            .await
-            .expect("the owner's read starts once its wait does");
-        if mode == "native_cancel" {
-            caller.cancel();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(5), held)
-                .await
-                .expect("cancelling the caller ends its read")
-                .unwrap();
-            assert!(
-                result.is_err(),
-                "{mode}: cancellation is not a successful read"
-            );
-        } else {
-            held.abort();
-            let _ = held.await;
-            assert!(
-                !caller.is_cancelled(),
-                "{mode}: dropping a read preserves its caller's token"
-            );
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(5), settled.notified())
-            .await
-            .expect("ending the call cancels the owner's worker");
-        assert_eq!(*cancelled.lock().unwrap(), Some(true), "{mode}");
-    }
-}
-
 #[test]
 fn the_port_errors_cross_as_code_and_message() {
     let cancelled = serde_json::to_value(ModelPortError::Cancelled {
