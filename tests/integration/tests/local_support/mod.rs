@@ -338,6 +338,8 @@ pub struct LifecycleProbe {
     pub events: Mutex<Vec<(String, &'static str)>>,
     pub recorded: Notify,
     lifecycles: Mutex<std::collections::HashMap<String, Arc<SessionLifecycle>>>,
+    scopes: Mutex<std::collections::HashMap<String, Arc<SessionScope>>>,
+    rows: Mutex<std::collections::HashMap<String, rutis::Ctx>>,
     trees: Mutex<std::collections::HashMap<String, Arc<TimelineTree>>>,
     hold_close: std::sync::atomic::AtomicBool,
     pub close_held: Notify,
@@ -351,6 +353,21 @@ impl LifecycleProbe {
     /// detached work uses it.
     pub fn lifecycle(&self, session: &str) -> Arc<SessionLifecycle> {
         self.lifecycles.lock().unwrap()[session].clone()
+    }
+    /// Takes an activity hold on `session` as an owner of accepted detached
+    /// work does: the probe's row owns it until [`Self::release`] or unload.
+    pub fn hold(&self, session: &str) -> Option<u64> {
+        self.scope(session).hold(&self.row(session))
+    }
+    /// Releases a hold [`Self::hold`] took.
+    pub async fn release(&self, session: &str, hold: u64) {
+        let _ = self.scope(session).release(&self.row(session), hold).await;
+    }
+    fn scope(&self, session: &str) -> Arc<SessionScope> {
+        self.scopes.lock().unwrap()[session].clone()
+    }
+    fn row(&self, session: &str) -> rutis::Ctx {
+        self.rows.lock().unwrap()[session].clone()
     }
     /// The branch tree commands a part of `session` injects, which reach each
     /// published branch's own operations.
@@ -422,6 +439,12 @@ impl DynPlugin for LifecycleProbePlugin {
                 .lock()
                 .unwrap()
                 .insert(id.clone(), lifecycle.clone());
+            probe
+                .scopes
+                .lock()
+                .unwrap()
+                .insert(id.clone(), identity.clone());
+            probe.rows.lock().unwrap().insert(id.clone(), ctx.clone());
             probe.trees.lock().unwrap().insert(id.clone(), tree);
             probe.record(&id, "applied");
             let task = tokio::spawn(async move {

@@ -616,6 +616,29 @@ impl SessionScope {
             session.activity.faults().report(fault.into());
         }
     }
+
+    /// An activity hold for accepted detached work: while any hold exists, an
+    /// idle release refuses. `hold` belongs to the calling row, so it lasts
+    /// until [`Self::release`] releases it or the row unloads; `None` once the
+    /// Session is closing or its idle release is decided. A hold reports and
+    /// cancels nothing, and never delays or refuses a close.
+    pub fn hold(&self, caller: &Ctx) -> Option<u64> {
+        self.session.upgrade()?.activity.hold(caller)
+    }
+
+    /// Releases a hold [`Self::hold`] returned to this row. A hold another row
+    /// took answers `invalid`, an id already gone answers `false`.
+    pub async fn release(
+        &self,
+        caller: &Ctx,
+        id: u64,
+    ) -> std::result::Result<bool, crate::AgentError> {
+        let session = self
+            .session
+            .upgrade()
+            .ok_or_else(|| crate::AgentError::Closed(self.session_id.clone()))?;
+        session.activity.release(caller, id).await
+    }
     /// This Session as its own scope describes it: identity, whether it was
     /// restored, the configuration it was created with, and the Agent that owns
     /// it. The values are the ones the Session was assembled from, so a part
