@@ -1205,7 +1205,7 @@ impl Owner {
         // The pause is the fact that makes the evaluations unwanted, so their
         // lines end only once it committed (Pursuit §13 E2).
         for branch in evaluations {
-            if self.session.phase() >= dim_agent_runtime::SessionPhase::Closing {
+            if self.scope.phase() >= dim_agent_runtime::SessionPhase::Closing {
                 break;
             }
             match self

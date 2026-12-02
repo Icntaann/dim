@@ -449,29 +449,124 @@ impl BranchLifecycle {
     }
 }
 
+/// One Session's own activity: its phase, the token its close follows, the
+/// faults its work reported and the holds accepted detached work took. It is
+/// the owner state the runtime and the `sessionScope` face both read, so it
+/// offers no service block: the face is [`crate::SessionScope`], whose `phase`,
+/// `reportFault` and `hold` operations are the only cross-scope reach.
+///
+/// Its Agent publishes it (`Active`) and the runtime records `Closed` after
+/// close or failed assembly. Closing follows the Session's close admission:
+/// [`Self::phase`] is `Closing` from the moment the closing token is cancelled,
+/// by `Session::close`, by `Agent::close` or during assembly, so no observer
+/// sees a closing Session as active.
+#[derive(Clone)]
+pub(crate) struct SessionActivity {
+    phases: Phases<SessionPhase>,
+    closing: tokio_util::sync::CancellationToken,
+    faults: crate::FaultReporter,
+    /// Live holds, with [`RELEASING`] set once an idle release is decided.
+    holds: Arc<AtomicUsize>,
+}
+
+impl SessionActivity {
+    pub(crate) fn new(closing: tokio_util::sync::CancellationToken) -> Self {
+        Self {
+            phases: Phases::new(),
+            closing,
+            faults: crate::FaultReporter::default(),
+            holds: Arc::default(),
+        }
+    }
+
+    pub(crate) fn phase(&self) -> SessionPhase {
+        let phase = self.phases.get();
+        if phase < SessionPhase::Closing && self.closing.is_cancelled() {
+            SessionPhase::Closing
+        } else {
+            phase
+        }
+    }
+
+    /// Waits until the Session is published or starts closing: true only when
+    /// it was published and is not closing.
+    pub(crate) async fn activated(&self) -> bool {
+        tokio::select! {
+            phase = self.phases.reach(|phase| *phase != SessionPhase::Loading) => {
+                phase == Some(SessionPhase::Active) && !self.closing.is_cancelled()
+            }
+            _ = self.closing.cancelled() => false,
+        }
+    }
+
+    /// Waits until the Session starts closing; background work ends then,
+    /// without waiting for its capability to unload.
+    pub(crate) async fn closing(&self) {
+        tokio::select! {
+            _ = self.phases.reach(|phase| *phase >= SessionPhase::Closing) => {}
+            _ = self.closing.cancelled() => {}
+        }
+    }
+
+    pub(crate) fn advance(&self, next: SessionPhase) {
+        self.phases.advance(next);
+    }
+
+    /// The faults this Session's work reported; `sessionScope.reportFault`
+    /// reports one and [`SessionLifecycle::failure`] reads it.
+    pub(crate) fn faults(&self) -> &crate::FaultReporter {
+        &self.faults
+    }
+
+    /// Takes an activity hold for one piece of accepted detached work: while
+    /// any hold exists, [`crate::Session::unload_if_idle`] refuses. Take it
+    /// while the turn or lease that admitted the work still keeps the Session
+    /// loaded, and drop it once the work's last fact is committed. `None` once
+    /// the Session is closing or an idle release has been decided. A hold
+    /// reports and cancels nothing, and never delays or refuses a close.
+    #[must_use = "dropping the hold releases it"]
+    pub(crate) fn take_hold(&self) -> Option<SessionHold> {
+        if self.phase() >= SessionPhase::Closing {
+            return None;
+        }
+        self.holds
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |holds| {
+                (holds & RELEASING == 0).then_some(holds + 1)
+            })
+            .ok()?;
+        Some(SessionHold(self.holds.clone()))
+    }
+
+    /// True while a hold exists or once a release has been decided.
+    pub(crate) fn held(&self) -> bool {
+        self.holds.load(Ordering::Acquire) != 0
+    }
+
+    /// The idle release decision: true only while no hold exists, and then
+    /// every later hold is `None`.
+    pub(crate) fn refuse_holds(&self) -> bool {
+        self.holds
+            .compare_exchange(0, RELEASING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(crate) fn resume_holds(&self) {
+        self.holds.store(0, Ordering::Release);
+    }
+}
+
 /// Lifecycle of one Session, provided by its scope. Session capabilities that
 /// spawn background work in `apply`, such as replacing Session-owned instances
 /// or contacting external services, wait for [`Self::activated`] and end that
 /// work when [`Self::closing`] returns. A Session whose assembly fails never
 /// activates, and readiness of its assembly never depends on that work.
 ///
-/// Its Agent publishes it (`Active`) and the runtime records `Closed` after
-/// close or failed assembly. Closing follows the Session's close admission:
-/// the phase is `Closing` from the moment its closing token is cancelled, by
-/// `Session::close`, by `Agent::close` or during assembly, so no observer sees
-/// a closing Session as active.
-///
-/// Owners of accepted detached work take a [`SessionHold`] with
-/// [`Self::take_hold`], which keeps an idle release from ending that work;
-/// parts in other languages use [`Self::hold`].
+/// It reads the Session's [`SessionActivity`]: the phase, the faults and the
+/// holds belong to the Session, and this face serves the waits and the report.
 #[derive(Clone)]
 pub struct SessionLifecycle {
-    pub(crate) faults: crate::FaultReporter,
-    phases: Phases<SessionPhase>,
-    closing: tokio_util::sync::CancellationToken,
+    activity: SessionActivity,
     unloading: tokio_util::sync::CancellationToken,
-    /// Live holds, with [`RELEASING`] set once an idle release is decided.
-    holds: Arc<AtomicUsize>,
     foreign: Arc<Mutex<ForeignResources>>,
 }
 #[derive(Serialize, Deserialize)]
@@ -492,15 +587,12 @@ const RELEASING: usize = 1 << (usize::BITS - 1);
 #[service]
 impl SessionLifecycle {
     pub(crate) fn new(
-        closing: tokio_util::sync::CancellationToken,
+        activity: SessionActivity,
         unloading: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
-            phases: Phases::new(),
-            faults: crate::FaultReporter::default(),
-            closing,
+            activity,
             unloading,
-            holds: Arc::default(),
             foreign: Arc::default(),
         }
     }
@@ -510,68 +602,34 @@ impl SessionLifecycle {
         self.unloading.is_cancelled()
     }
     pub fn report_fault(&self, error: crate::SessionFault) {
-        self.faults.report(error.into());
+        self.activity.faults().report(error.into());
     }
     pub fn failure(&self, _request: FaultQuery) -> Option<crate::SessionFault> {
-        self.faults.failure().map(crate::SessionFault::from)
-    }
-    #[service(skip)]
-    pub fn phase(&self) -> SessionPhase {
-        let phase = self.phases.get();
-        if phase < SessionPhase::Closing && self.closing.is_cancelled() {
-            SessionPhase::Closing
-        } else {
-            phase
-        }
+        self.activity
+            .faults()
+            .failure()
+            .map(crate::SessionFault::from)
     }
     /// Waits until the Session is published or starts closing: true only when
     /// it was published and is not closing.
     pub async fn activated(&self) -> bool {
-        tokio::select! {
-            phase = self.phases.reach(|phase| *phase != SessionPhase::Loading) => {
-                phase == Some(SessionPhase::Active) && !self.closing.is_cancelled()
-            }
-            _ = self.closing.cancelled() => false,
-        }
+        self.activity.activated().await
     }
     /// Waits until the Session starts closing; background work ends then,
     /// without waiting for its capability to unload.
     pub async fn closing(&self) {
-        tokio::select! {
-            _ = self.phases.reach(|phase| *phase >= SessionPhase::Closing) => {}
-            _ = self.closing.cancelled() => {}
-        }
+        self.activity.closing().await
     }
     pub(crate) fn advance(&self, next: SessionPhase) {
-        self.phases.advance(next);
+        self.activity.advance(next);
     }
-    /// Takes an activity hold for one piece of accepted detached work: while
-    /// any hold exists, [`crate::Session::unload_if_idle`] refuses. Take it
-    /// while the turn or lease that admitted the work still keeps the Session
-    /// loaded, and drop it once the work's last fact is committed. `None` once
-    /// the Session is closing or an idle release has been decided. A hold
-    /// reports and cancels nothing, and never delays or refuses a close.
-    #[must_use = "dropping the hold releases it"]
-    #[service(skip)]
-    pub fn take_hold(&self) -> Option<SessionHold> {
-        if self.phase() >= SessionPhase::Closing {
-            return None;
-        }
-        self.holds
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |holds| {
-                (holds & RELEASING == 0).then_some(holds + 1)
-            })
-            .ok()?;
-        Some(SessionHold(self.holds.clone()))
-    }
-    /// An activity hold for parts in other languages, as [`Self::take_hold`]
-    /// takes one: the id of a hold the calling row owns. It lasts until
-    /// [`Self::release`] releases it or the calling row unloads, which
-    /// releases every hold the row still has. No hold (`None`, `null` in
-    /// TypeScript) once the Session is closing or its idle release is
-    /// decided.
+    /// An activity hold for parts in other languages: the id of a hold the
+    /// calling row owns. It lasts until [`Self::release`] releases it or the
+    /// calling row unloads, which releases every hold the row still has. No
+    /// hold (`None`, `null` in TypeScript) once the Session is closing or its
+    /// idle release is decided.
     pub fn hold(&self, ctx: &rutis::Ctx) -> Option<u64> {
-        self.own(ctx, self.take_hold()?).ok()
+        self.own(ctx, self.activity.take_hold()?).ok()
     }
 
     /// Observes the current failure and subsequent reports until release or caller unload.
@@ -582,7 +640,7 @@ impl SessionLifecycle {
     ) -> Result<u64, rutis::Error> {
         let stop = tokio_util::sync::CancellationToken::new();
         let id = self.own(ctx, stop.clone().drop_guard())?;
-        let mut faults = self.faults.watch();
+        let mut faults = self.activity.faults().watch();
         tokio::spawn(async move {
             tokio::select! {
                 _ = stop.cancelled() => {}
@@ -612,25 +670,20 @@ impl SessionLifecycle {
     }
     /// True while a hold exists or once a release has been decided.
     pub(crate) fn held(&self) -> bool {
-        self.holds.load(Ordering::Acquire) != 0
+        self.activity.held()
     }
     /// The idle release decision: true only while no hold exists, and then
-    /// every later [`Self::take_hold`] is `None`.
+    /// every later hold is `None`.
     pub(crate) fn refuse_holds(&self) -> bool {
-        self.holds
-            .compare_exchange(0, RELEASING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        self.activity.refuse_holds()
     }
 
     pub(crate) fn resume_holds(&self) {
-        self.holds.store(0, Ordering::Release);
+        self.activity.resume_holds();
     }
 }
 
 impl SessionLifecycle {
-    pub fn report_native_fault(&self, error: crate::AgentError) {
-        self.faults.report(error);
-    }
     fn own<T: Send + 'static>(&self, ctx: &rutis::Ctx, resource: T) -> Result<u64, rutis::Error> {
         let mut foreign = self.foreign.lock().unwrap();
         foreign.next += 1;
@@ -647,8 +700,8 @@ impl SessionLifecycle {
         Ok(id)
     }
 }
-/// An activity hold from [`SessionLifecycle::take_hold`]; dropping it releases it.
-/// It carries no identity, result or cancellation.
+/// An activity hold from [`SessionActivity::take_hold`]; dropping it releases
+/// it. It carries no identity, result or cancellation.
 pub struct SessionHold(Arc<AtomicUsize>);
 impl Drop for SessionHold {
     fn drop(&mut self) {

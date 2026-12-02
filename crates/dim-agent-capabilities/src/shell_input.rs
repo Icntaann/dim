@@ -282,7 +282,7 @@ impl ShellInput {
         if self.generation.is_cancelled() {
             return Err(RpcError::reloading());
         }
-        if self.lifecycle.phase() >= SessionPhase::Closing {
+        if self.identity.phase() >= SessionPhase::Closing {
             return Err(RpcError::closed());
         }
         if registry.running.is_some() {
@@ -302,7 +302,7 @@ impl ShellInput {
 
     /// The Session part is ending: a run then writes nothing.
     fn ending(&self) -> bool {
-        self.generation.is_cancelled() || self.lifecycle.phase() >= SessionPhase::Closing
+        self.generation.is_cancelled() || self.identity.phase() >= SessionPhase::Closing
     }
 
     /// Completes when this generation unloads or its Session starts closing,

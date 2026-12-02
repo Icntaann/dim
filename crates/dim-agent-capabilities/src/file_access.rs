@@ -263,11 +263,13 @@ impl DynPlugin for FileAccessFactsPlugin {
                     .config,
             );
             let platform = ctx.require_at(&self.platform)?;
+            let identity = ctx.require_at(&self.identity)?;
             let worktrees = Worktrees::new(
                 ctx.clone(),
                 platform.clone(),
                 ctx.require_at(&self.lifecycle)?,
-                ctx.require_at(&self.identity)?.session_id().clone(),
+                identity.clone(),
+                identity.session_id().clone(),
                 PathBuf::from(&config.cwd),
             );
             let owner = worktrees.clone();
@@ -321,6 +323,7 @@ struct Worktrees {
     ctx: Ctx,
     platform: Arc<HostPlatform>,
     lifecycle: Arc<SessionLifecycle>,
+    scope: Arc<SessionScope>,
     session: String,
     workspace: PathBuf,
     source: Mutex<Option<(WorktreeDirectory, PathBuf)>>,
@@ -333,6 +336,7 @@ impl Worktrees {
         ctx: Ctx,
         platform: Arc<HostPlatform>,
         lifecycle: Arc<SessionLifecycle>,
+        scope: Arc<SessionScope>,
         session: String,
         workspace: PathBuf,
     ) -> Arc<Self> {
@@ -341,6 +345,7 @@ impl Worktrees {
             ctx,
             platform,
             lifecycle,
+            scope,
             session,
             workspace,
             source: Mutex::new(None),
@@ -376,7 +381,7 @@ impl Worktrees {
     }
 
     async fn confirm(self: &Arc<Self>, path: PathBuf) -> Result<bool, HostError> {
-        if self.lifecycle.phase() != SessionPhase::Active {
+        if self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let mut state = self.state.lock().await;
@@ -437,7 +442,7 @@ impl Worktrees {
         if !blocking(move || Ok(check.valid())).await? {
             return Ok(false);
         }
-        if self.stopping.is_cancelled() || self.lifecycle.phase() != SessionPhase::Active {
+        if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let request = association(&self.session, &root)?;
@@ -445,7 +450,7 @@ impl Worktrees {
             .associate(request)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
-        if self.stopping.is_cancelled() || self.lifecycle.phase() != SessionPhase::Active {
+        if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let check = root.clone();
@@ -617,7 +622,7 @@ impl Worktrees {
     }
 
     async fn git_path(&self, cwd: &Path, option: &str) -> Result<Option<PathBuf>, HostError> {
-        if self.stopping.is_cancelled() || self.lifecycle.phase() != SessionPhase::Active {
+        if self.stopping.is_cancelled() || self.scope.phase() != SessionPhase::Active {
             return Err(cancelled());
         }
         let cwd_text = cwd.to_string_lossy().into_owned();

@@ -597,6 +597,26 @@ impl SessionScope {
     pub fn session_id(&self) -> String {
         self.session_id.clone()
     }
+    /// This Session's phase: `Loading` until its Agent publishes it, `Active`
+    /// while it runs, `Closing` from the moment its close starts, and `Closed`
+    /// once the runtime settled it. A Session whose instance is gone reads
+    /// `Closed`.
+    pub fn phase(&self) -> crate::SessionPhase {
+        self.session
+            .upgrade()
+            .map_or(crate::SessionPhase::Closed, |session| {
+                session.activity.phase()
+            })
+    }
+
+    /// Reports a failure of this Session's own work. The Session's supervisor
+    /// closes it afterwards; a report that arrives once it closed changes
+    /// nothing.
+    pub fn report_fault(&self, fault: crate::SessionFault) {
+        if let Some(session) = self.session.upgrade() {
+            session.activity.faults().report(fault.into());
+        }
+    }
     /// This Session as its own scope describes it: identity, whether it was
     /// restored, the configuration it was created with, and the Agent that owns
     /// it. The values are the ones the Session was assembled from, so a part

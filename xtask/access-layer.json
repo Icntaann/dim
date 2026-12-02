@@ -226,21 +226,6 @@
       "item": "BranchLifecycle::watch"
     },
     {
-      "kind": "rust-only-field",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::faults"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::phase"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::report_native_fault"
-    },
-    {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/config.rs",
       "item": "SessionLifecycle::take_hold"
