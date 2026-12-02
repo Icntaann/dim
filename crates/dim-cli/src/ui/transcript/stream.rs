@@ -1706,7 +1706,7 @@ mod tests {
             base: 0,
             revision: 1,
         };
-        frame(&[retracted.clone()], &[], &mut written);
+        frame(std::slice::from_ref(&retracted), &[], &mut written);
         frame(&[], &[retracted], &mut written);
         for needle in ["alpha", "beta", "gamma"] {
             let count = written.iter().filter(|line| line.contains(needle)).count();
@@ -1778,7 +1778,7 @@ mod tests {
             base: 0,
             revision: 1,
         };
-        frame(&[regrown.clone()], &[], &mut written);
+        frame(std::slice::from_ref(&regrown), &[], &mut written);
         frame(&[], &[regrown], &mut written);
         for line in written.iter() {
             assert!(

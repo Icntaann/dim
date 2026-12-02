@@ -23063,10 +23063,12 @@ mod tests {
     /// wrong bytes at wrong positions.
     #[test]
     fn an_unsignaled_shrink_restarts_the_input_state() {
-        let mut stream = ThoughtStream::default();
-        stream.input = "sanitized tail".to_owned();
-        stream.base = 42;
-        stream.raw_fed = 128;
+        let mut stream = ThoughtStream {
+            input: "sanitized tail".to_owned(),
+            base: 42,
+            raw_fed: 128,
+            ..Default::default()
+        };
         stream.sanitizer.extend(&mut stream.input, "more");
         stream.restart_input();
         assert!(
