@@ -1022,7 +1022,10 @@ async fn a_detached_job_keeps_its_exit_code() {
     );
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let stopped = stop.stop(task_id.clone()).await.unwrap();
     let stopped_fields = stopped.result.structured_content.as_ref().unwrap();
@@ -1060,7 +1063,10 @@ async fn stop_background_task() {
     let pid = pid_in(&pid_file).await;
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let ended = stop.stop(task_id.clone()).await.unwrap();
     assert_eq!(ended.status, ExecStatus::Cancelled);
@@ -1093,7 +1099,10 @@ async fn stop_an_occupying_command_returns_and_the_shell_keeps_working() {
     let task_id = task_of(&results(&events)[0]);
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(10), stop.stop(task_id.clone()))
         .await
@@ -1147,7 +1156,10 @@ async fn stopping_a_command_that_ignores_the_interrupt_leaves_no_process() {
     let pid = pid_in(&pid_file).await;
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(10), stop.stop(task_id.clone()))
         .await
