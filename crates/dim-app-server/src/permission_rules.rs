@@ -5,11 +5,10 @@ use crate::{
     protocol::Empty,
     settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
-use dim_agent_capabilities::host::CancelledFn;
 use dim_agent_capabilities::{
     host::{HostError, HostFuture},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
-    permission::{CommandRules, ReadCommandRules},
+    permission::ReadCommandRules,
 };
 use dim_agent_runtime::{AgentBuilder, Names};
 use dim_agent_types::{COMMAND_SEPARATORS, CommandRule};
@@ -49,7 +48,7 @@ impl BusinessDocument for PermissionSettings {
 pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
     builder.require_feature(
-        dim_agent_runtime::Feature::new("PermissionRules")
+        dim_agent_runtime::Feature::new("PermissionRulesSession")
             .session("PermissionRulesSession", |names| {
                 Ok(Box::new(PermissionRulesSession::new(names)?))
             }),
@@ -82,11 +81,13 @@ impl ReadCommandRules for SettingsRules {
 /// decision reads, until this generation unloads.
 struct PermissionRulesSession {
     settings: Key<Settings>,
+    rules: Key<dyn ReadCommandRules>,
 }
 impl PermissionRulesSession {
     fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
             settings: names.key()?,
+            rules: names.key()?,
         })
     }
 }
@@ -101,7 +102,7 @@ impl DynPlugin for PermissionRulesSession {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let rules: Arc<dyn ReadCommandRules> = Arc::new(SettingsRules(settings));
-            ctx.provide_at(Key::<dyn ReadCommandRules>::of(), rules)?;
+            ctx.provide_at(self.rules.clone(), rules)?;
             Ok(Effect::Done)
         })
     }
@@ -135,7 +136,7 @@ impl SettingsRules {
         _cancelled: dim_agent_capabilities::host::CancelledFn,
     ) -> std::result::Result<Rules, PermissionRulesError> {
         let cancel = CancellationToken::new();
-        crate::permission_rules_read(&self.0, &cancel)
+        permission_rules_read(&self.0, &cancel)
             .await
             .map(|rules| Rules { rules })
     }

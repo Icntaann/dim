@@ -5,10 +5,10 @@
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{DeclaredSource, Read, ReplaceUser, Settings, SettingsError},
+    settings::{DeclaredSource, ReadUser, ReplaceUser, Settings, SettingsError},
 };
 use dim_agent_capabilities::{
-    file_storage::FileStorageError,
+    file_storage::FileError,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
 };
 use dim_agent_runtime::Names;
@@ -103,7 +103,7 @@ fn wire(error: SettingsError) -> RpcError {
         SettingsError::Cancelled => "operation_interrupted",
         SettingsError::UnknownSource => "settings_unknown_source",
         SettingsError::Conflict => "settings_conflict",
-        SettingsError::Storage(FileStorageError::Unsynced(_)) => "settings_unsynced",
+        SettingsError::Storage(FileError::Unsynced { .. }) => "settings_unsynced",
         _ => "settings_failed",
     };
     RpcError::app(-32000, kind, error.to_string())
@@ -153,7 +153,7 @@ impl DynPlugin for SettingsMethodsPlugin {
                     Box::pin(async move {
                         match method.as_str() {
                             "settings.read" => {
-                                let Read { source, scope } = params(value)?;
+                                let ReadUser { source, scope } = params(value)?;
                                 reply(
                                     crate::settings::read_user(&service, &source, scope, &stopping)
                                         .await

@@ -115,7 +115,9 @@ impl DynPlugin for ProjectSource {
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            ctx.require_at(&self.0)?.register_declared(
+            let settings = ctx.require_at(&self.0)?;
+            dim_app_server::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: "example".into(),

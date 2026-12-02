@@ -9,7 +9,7 @@ use dim_agent_capabilities::execution_settings::prompt::{
     BRANCH_PART as SETTINGS_BRANCH_PART, SESSION_PART,
 };
 use dim_agent_capabilities::execution_settings::{
-    ExecutionSettingsRead, Switches, fixed, from_read, prompt::SNAPSHOT_SOURCE,
+    ExecutionSettingsRead, Switches, from_read, prompt::SNAPSHOT_SOURCE,
 };
 use dim_agent_capabilities::host_platform::{HostPlatform, testing};
 use dim_agent_runtime::Session;
@@ -537,7 +537,7 @@ async fn env_with_store(
     execution: Arc<dyn ExecutionSettingsRead>,
 ) -> MinimalHost {
     let mut facts = platform(&dirs.home);
-    facts.execution = Some((*execution).clone());
+    facts.execution = Some(execution.clone());
     let platform = testing::platform_with(facts);
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_agent_capabilities::defaults::mock_hosts(&mut builder);
@@ -580,14 +580,7 @@ async fn a_line_opens_with_both_snapshots_while_a_later_batch_is_unpublished() {
     )])));
     let store = Arc::new(SnapshotHoldStore::default());
     let execution = from_read(|_| Box::pin(async { Ok(Switches::default()) }));
-    let host = env_with_store(
-        &dirs,
-        store.clone(),
-        None,
-        presence.host(),
-        Arc::new(execution),
-    )
-    .await;
+    let host = env_with_store(&dirs, store.clone(), None, presence.host(), execution).await;
     let opener = host.agent().clone();
     let creation = opener.create_session(
         SessionConfig {
@@ -802,7 +795,7 @@ async fn a_held_opening_fact_read_does_not_hold_a_line_open() {
         store.clone(),
         Some(Duration::from_millis(500)),
         presence.host(),
-        Arc::new(execution),
+        execution,
     )
     .await;
     let session = host

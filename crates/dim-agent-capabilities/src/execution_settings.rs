@@ -32,10 +32,7 @@ pub enum ExecutionSettingsError {
 /// App Server: the owner serves the same read on the wire. The caller's
 /// cancellation is the call's own token, and a read changes nothing.
 pub trait ExecutionSettingsRead: Send + Sync + 'static {
-    fn read(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, std::result::Result<Switches, ExecutionSettingsError>>;
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches>;
 }
 
 /// The read an assembly with no stored source serves: the switches it was
@@ -43,10 +40,7 @@ pub trait ExecutionSettingsRead: Send + Sync + 'static {
 pub fn fixed(switches: Switches) -> Arc<dyn ExecutionSettingsRead> {
     struct Fixed(Switches);
     impl ExecutionSettingsRead for Fixed {
-        fn read(
-            &self,
-            _: CancellationToken,
-        ) -> HostFuture<'_, std::result::Result<Switches, ExecutionSettingsError>> {
+        fn read(&self, _: CancellationToken) -> HostFuture<'_, Switches> {
             let switches = self.0;
             Box::pin(async move { Ok(switches) })
         }
@@ -60,7 +54,7 @@ pub fn from_read<F>(read: F) -> Arc<dyn ExecutionSettingsRead>
 where
     F: Fn(
             CancellationToken,
-        ) -> BoxFuture<'static, std::result::Result<Switches, ExecutionSettingsError>>
+        ) -> BoxFuture<'static, std::result::Result<Switches, crate::host::HostError>>
         + Send
         + Sync
         + 'static,
@@ -71,15 +65,12 @@ where
         F: Fn(
                 CancellationToken,
             )
-                -> BoxFuture<'static, std::result::Result<Switches, ExecutionSettingsError>>
+                -> BoxFuture<'static, std::result::Result<Switches, crate::host::HostError>>
             + Send
             + Sync
             + 'static,
     {
-        fn read(
-            &self,
-            cancel: CancellationToken,
-        ) -> HostFuture<'_, std::result::Result<Switches, ExecutionSettingsError>> {
+        fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
             (self.0)(cancel)
         }
     }

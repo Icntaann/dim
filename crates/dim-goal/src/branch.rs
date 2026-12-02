@@ -231,11 +231,12 @@ impl DynPlugin for GoalBranch {
             let (stepped, _) = watch::channel(0);
             let (ready, _) = watch::channel(false);
             let (write_status, _) = watch::channel(Ok(()));
+            let identity = lifecycle.identity();
             let owner = Arc::new(Owner {
                 scope,
-                branch_id: lifecycle.branch_id().clone(),
+                branch_id: identity.branch_id.clone(),
                 #[cfg(feature = "testing")]
-                session_id: lifecycle.session_id().clone(),
+                session_id: identity.session_id.clone(),
                 timeline,
                 dispatcher: dispatcher.clone(),
                 tree,
@@ -254,8 +255,8 @@ impl DynPlugin for GoalBranch {
                 write: tokio::sync::Mutex::new(()),
             });
             let key = TimelineKey {
-                session_id: lifecycle.session_id().clone(),
-                branch_id: lifecycle.branch_id().clone(),
+                session_id: identity.session_id,
+                branch_id: identity.branch_id,
             };
             let registered = self.changes.register(key.clone(), &owner);
             let cleanup = owner.clone();
@@ -280,7 +281,7 @@ impl DynPlugin for GoalBranch {
                         closing.work.close();
                         closing.work.wait().await;
                         if let Err(error) = closing.pause_closing().await {
-                            closing.dispatcher.fail(error);
+                            closing.dispatcher.fail(error.into());
                         }
                     },
                     _ = closing.stop.cancelled() => {},
@@ -961,7 +962,7 @@ impl Owner {
                 if let Err(error) = result
                     && !matches!(error, AgentError::BranchEnded(_))
                 {
-                    previous.dispatcher.fail(error);
+                    previous.dispatcher.fail(error.into());
                     return;
                 }
             }
@@ -973,30 +974,24 @@ impl Owner {
     }
 
     async fn publication(&self, through: u64) -> Result<(), AgentError> {
-        let mut published = self.timeline.watch();
-        while published.borrow_and_update().0 < through {
-            if let Some(error) = self.timeline.failure() {
-                return Err(error);
-            }
-            published
-                .changed()
-                .await
-                .map_err(|_| AgentError::Closed("Goal".into()))?;
-        }
-        Ok(())
+        self.timeline
+            .published(through)
+            .await
+            .map_err(AgentError::from)
     }
 
     pub(super) async fn current(&self) -> Result<GoalRead, AgentError> {
         self.await_ready().await?;
         self.await_fold().await?;
         let through = self.timeline.committed();
-        let mut dispatched = self.dispatcher.watch();
         let mut write_status = self.write_status.subscribe();
         loop {
             if let Some(error) = self
                 .dispatcher
-                .failure()
-                .or_else(|| self.timeline.failure())
+                .dispatch()
+                .failure
+                .map(AgentError::from)
+                .or_else(|| self.timeline.failure().map(AgentError::from))
             {
                 return Err(error);
             }
@@ -1009,7 +1004,7 @@ impl Owner {
                 ));
             }
             tokio::select! {
-                result=dispatched.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,
+                result=self.dispatcher.reached(through)=>result.map_err(AgentError::from)?,
                 result=write_status.changed()=>result.map_err(|_|AgentError::Closed("Goal".into()))?,
                 _=self.stop.cancelled()=>return Err(AgentError::Closed("Goal".into())),
             }
@@ -1208,7 +1203,7 @@ impl Owner {
         // The pause is the fact that makes the evaluations unwanted, so their
         // lines end only once it committed (Pursuit §13 E2).
         for branch in evaluations {
-            if self.session.phase() >= dim_agent_runtime::SessionPhase::Closing {
+            if self.scope.phase() >= dim_agent_runtime::SessionPhase::Closing {
                 break;
             }
             match self
@@ -1777,17 +1772,12 @@ impl Owner {
             return Ok((self.dispatcher.sequence() >= through).then_some(through));
         }
         let through = self.timeline.committed();
-        let mut dispatched = self.dispatcher.watch();
         let stepped = async {
-            while self.dispatcher.sequence() < through {
-                if let Some(error) = self.dispatcher.failure() {
-                    return Err(error);
-                }
-                if dispatched.changed().await.is_err() {
-                    return Ok(None);
-                }
+            match self.dispatcher.reached(through).await {
+                Ok(()) => Ok((self.timeline.committed() == through).then_some(through)),
+                Err(dim_agent_runtime::SessionFault::Closed(_)) => Ok(None),
+                Err(fault) => Err(fault.into()),
             }
-            Ok((self.timeline.committed() == through).then_some(through))
         };
         let result = tokio::time::timeout(CLOSING_GRACE, stepped)
             .await

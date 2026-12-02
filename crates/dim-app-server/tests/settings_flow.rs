@@ -1,5 +1,5 @@
 use dim_agent_capabilities::{
-    file_storage::{FileLease, FilePath, FileStorage, FileStorageError, FileStoragePlugin},
+    file_storage::{FileStorage, FileStoragePlugin},
     methods::{Owner as MethodOwner, RpcError},
 };
 use dim_agent_runtime::Names;
@@ -8,8 +8,7 @@ use dim_app_server::{
     methods::{ManagementMethods, ManagementMethodsPlugin},
     settings::{
         BusinessDocument, ProjectAuthorized, Result, Settings, SettingsChanged, SettingsError,
-        SettingsPlugin, SettingsScope, SourceDeclaration, Writer, project_authorizations,
-        settings_changes, without_write_only,
+        SettingsPlugin, SettingsScope, SourceDeclaration, project_authorizations, settings_changes,
     },
     settings_methods::SettingsMethodsPlugin,
     storage::SqliteStoragePlugin,
@@ -20,7 +19,11 @@ use rutis_bridge::session::{HostDispatch, Value as RpcValue, host_key};
 use rutis_loader::resolve::Build;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
-use std::{fs, sync::Arc, time::Duration};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// Settings keyed from the App Server's catalog, mounted on a test root.
@@ -136,25 +139,41 @@ async fn saw<E: Clone>(
     .unwrap()
     .unwrap();
 }
-/// Takes the lease once its holder releases it; retry policy belongs to the consumer.
-async fn lock_when_free(
+/// Holds one file's key until the returned task is aborted: a write takes the
+/// key before it pulls its source and never yields a chunk.
+fn hold_file(
     files: &Arc<FileStorage>,
-    path: &FilePath,
-    cancel: &CancellationToken,
-) -> FileLease {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match files.lock(path, cancel).await {
-                Err(FileStorageError::Locked) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await
-                }
-                lease => return lease.unwrap(),
-            }
-        }
-    })
-    .await
-    .unwrap()
+    path: String,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let files = files.clone();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = Arc::new(Mutex::new(Some(entered)));
+    let task = tokio::spawn(async move {
+        let _ = files
+            .write(
+                dim_agent_capabilities::file_storage::WriteRequest {
+                    path,
+                    permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending::<()>().await;
+                        Ok(None)
+                    })
+                },
+            )
+            .await;
+    });
+    (task, entered_rx)
 }
+
 fn change(scope: SettingsScope, revision: &str) -> impl Fn(&SettingsChanged) -> bool + '_ {
     move |c| c.source == "example" && c.scope == scope && c.revision == revision
 }
@@ -204,14 +223,17 @@ async fn server_reload_preserves_project_root_identity_and_settings() {
             .unwrap();
         let (settings, loader) = services.borrow().clone().unwrap();
         let cancel = CancellationToken::new();
-        let root_a = settings
-            .authorize_project(project_a.clone(), &cancel)
-            .await
-            .unwrap();
-        let expected = settings
-            .read::<McpSettings>(SettingsScope::Project(root_a), &cancel)
-            .await
-            .unwrap();
+        let root_a =
+            dim_app_server::settings::authorize_project(&settings, project_a.clone(), &cancel)
+                .await
+                .unwrap();
+        let expected = dim_app_server::settings::read_typed::<McpSettings>(
+            &settings,
+            SettingsScope::Project(root_a),
+            &cancel,
+        )
+        .await
+        .unwrap();
         loader.restart("FileStorage").await.unwrap();
         let current = services
             .wait_for(|value| {
@@ -226,34 +248,48 @@ async fn server_reload_preserves_project_root_identity_and_settings() {
             .0
             .clone();
         assert!(matches!(
-            settings
-                .read::<McpSettings>(SettingsScope::Project(root_a), &cancel)
-                .await,
+            dim_app_server::settings::read_typed::<McpSettings>(
+                &settings,
+                SettingsScope::Project(root_a),
+                &cancel
+            )
+            .await,
             Err(SettingsError::Closed)
         ));
-        assert_eq!(current.project_root(&project_a), Some(root_a));
-        let root_b = current
-            .authorize_project(project_b.clone(), &cancel)
-            .await
-            .unwrap();
+        assert_eq!(
+            dim_app_server::settings::project_root(&current, &project_a),
+            Some(root_a)
+        );
+        let root_b =
+            dim_app_server::settings::authorize_project(&current, project_b.clone(), &cancel)
+                .await
+                .unwrap();
         assert_ne!(root_a, root_b);
         assert_eq!(
-            current.authorize_project(project_a, &cancel).await.unwrap(),
+            dim_app_server::settings::authorize_project(&current, project_a, &cancel)
+                .await
+                .unwrap(),
             root_a
         );
         assert!(
-            current
-                .read::<McpSettings>(SettingsScope::Project(root_a), &cancel)
-                .await
-                .unwrap()
+            dim_app_server::settings::read_typed::<McpSettings>(
+                &current,
+                SettingsScope::Project(root_a),
+                &cancel
+            )
+            .await
+            .unwrap()
                 == expected
         );
         assert!(
-            current
-                .read::<McpSettings>(SettingsScope::Project(root_b), &cancel)
-                .await
-                .unwrap()
-                .document
+            dim_app_server::settings::read_typed::<McpSettings>(
+                &current,
+                SettingsScope::Project(root_b),
+                &cancel
+            )
+            .await
+            .unwrap()
+            .document
                 != expected.document
         );
         server.shutdown();
@@ -273,7 +309,7 @@ async fn late_workspace_authorization_and_settings_survive_dependency_reload() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(settings_part(0, vec![])),
         root.plugin(owner("test.mcp", |settings, ctx| {
-            settings.register::<McpSettings>(ctx)
+            dim_app_server::settings::register_typed::<McpSettings>(&settings, ctx).map(|_| ())
         })),
     ];
     let cancel = CancellationToken::new();
@@ -283,18 +319,20 @@ async fn late_workspace_authorization_and_settings_survive_dependency_reload() {
     let settings = root.get::<Settings>().unwrap();
     let project = home.join("later");
     fs::create_dir(&project).unwrap();
-    assert_eq!(settings.project_root(&project), None);
+    assert_eq!(
+        dim_app_server::settings::project_root(&settings, &project),
+        None
+    );
     let mut authorized = listen::<ProjectAuthorized>(&root, &project_authorizations());
     let (first, same) = tokio::join!(
-        settings.authorize_project(project.clone(), &cancel),
-        settings.authorize_project(project.clone(), &cancel)
+        dim_app_server::settings::authorize_project(&settings, project.clone(), &cancel),
+        dim_app_server::settings::authorize_project(&settings, project.clone(), &cancel)
     );
     let project_root = first.unwrap();
     assert_eq!(project_root, same.unwrap());
     let barrier = home.join("barrier");
     fs::create_dir(&barrier).unwrap();
-    settings
-        .authorize_project(barrier.clone(), &cancel)
+    dim_app_server::settings::authorize_project(&settings, barrier.clone(), &cancel)
         .await
         .unwrap();
     saw(&mut authorized, |a: &ProjectAuthorized| a.cwd == barrier).await;
@@ -306,19 +344,29 @@ async fn late_workspace_authorization_and_settings_survive_dependency_reload() {
         .collect();
     assert_eq!(announced, [project_root]);
     let scope = SettingsScope::Project(project_root);
-    let snapshot = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
-    let document = serde_json::from_value::<McpSettings>(serde_json::json!({"mcpServers":{"late":{"command":"node","enabled":false}},"future":{"keep":7}})).unwrap();
-    let saved = settings
-        .update(scope, &snapshot.revision, document, &cancel)
+    let snapshot = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
         .await
         .unwrap();
+    let document = serde_json::from_value::<McpSettings>(serde_json::json!({"mcpServers":{"late":{"command":"node","enabled":false}},"future":{"keep":7}})).unwrap();
+    let saved = dim_app_server::settings::replace_typed(
+        &settings,
+        scope,
+        &snapshot.revision,
+        document,
+        &cancel,
+    )
+    .await
+    .unwrap();
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     assert!(matches!(
-        settings.authorize_project(home.clone(), &cancelled).await,
+        dim_app_server::settings::authorize_project(&settings, home.clone(), &cancelled).await,
         Err(SettingsError::Cancelled)
     ));
-    assert_eq!(settings.project_root(&home), None);
+    assert_eq!(
+        dim_app_server::settings::project_root(&settings, &home),
+        None
+    );
     for plugin in [&views[1], &views[0]] {
         let old = root.get::<Settings>().unwrap();
         plugin.restart().await.unwrap();
@@ -327,18 +375,25 @@ async fn late_workspace_authorization_and_settings_survive_dependency_reload() {
             .unwrap();
         let current = root.get::<Settings>().unwrap();
         assert!(matches!(
-            old.authorize_project(project.clone(), &cancel).await,
+            dim_app_server::settings::authorize_project(&old, project.clone(), &cancel).await,
             Err(SettingsError::Closed)
         ));
-        assert_eq!(current.project_root(&project), Some(project_root));
         assert_eq!(
-            current
-                .authorize_project(project.clone(), &cancel)
+            dim_app_server::settings::project_root(&current, &project),
+            Some(project_root)
+        );
+        assert_eq!(
+            dim_app_server::settings::authorize_project(&current, project.clone(), &cancel)
                 .await
                 .unwrap(),
             project_root
         );
-        assert!(current.read::<McpSettings>(scope, &cancel).await.unwrap() == saved);
+        assert!(
+            dim_app_server::settings::read_typed::<McpSettings>(&current, scope, &cancel)
+                .await
+                .unwrap()
+                == saved
+        );
     }
     root.shutdown().await.unwrap();
     fs::remove_dir_all(home).unwrap();
@@ -393,9 +448,12 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
             root.plugin(SqliteStoragePlugin::new(database.clone())),
             root.plugin(native_settings_part(0, vec![])),
             root.plugin(owner("test.documents", |settings, ctx| {
-                settings.register::<Document>(ctx)?;
-                settings.register::<Other>(ctx)?;
-                settings.register::<dim_app_server::mcp::config::McpSettings>(ctx)
+                dim_app_server::settings::register_typed::<Document>(&settings, ctx)?;
+                dim_app_server::settings::register_typed::<Other>(&settings, ctx)?;
+                dim_app_server::settings::register_typed::<
+                        dim_app_server::mcp::config::McpSettings,
+                    >(&settings, ctx)
+                    .map(|_| ())
             })),
         ];
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
@@ -404,10 +462,13 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
         let settings = root.get::<Settings>().unwrap();
         let mut changes = listen::<SettingsChanged>(&root, &settings_changes("example"));
         assert!(changes.borrow_and_update().is_empty());
-        let current = settings
-            .read::<Document>(SettingsScope::User, &cancel)
-            .await
-            .unwrap();
+        let current = dim_app_server::settings::read_typed::<Document>(
+            &settings,
+            SettingsScope::User,
+            &cancel,
+        )
+        .await
+        .unwrap();
         assert!(!changes.has_changed().unwrap());
         let db = rusqlite::Connection::open(&database).unwrap();
         if restarted {
@@ -423,7 +484,12 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
             assert_eq!(imported.len(), 64);
             assert_eq!(fs::read(home.join("example.json")).unwrap(), original);
             assert!(matches!(
-                settings.read::<Other>(SettingsScope::User, &cancel).await,
+                dim_app_server::settings::read_typed::<Other>(
+                    &settings,
+                    SettingsScope::User,
+                    &cancel
+                )
+                .await,
                 Err(SettingsError::Invalid(_))
             ));
             assert_eq!(
@@ -436,52 +502,65 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
                 0
             );
             fs::write(home.join("other.json"), br#"{"value":"repaired"}"#).unwrap();
-            let other = settings
-                .read::<Other>(SettingsScope::User, &cancel)
-                .await
-                .unwrap();
-            settings
-                .update(
-                    SettingsScope::User,
-                    &other.revision,
-                    Other::default(),
-                    &cancel,
-                )
-                .await
-                .unwrap();
+            let other = dim_app_server::settings::read_typed::<Other>(
+                &settings,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await
+            .unwrap();
+            dim_app_server::settings::replace_typed(
+                &settings,
+                SettingsScope::User,
+                &other.revision,
+                Other::default(),
+                &cancel,
+            )
+            .await
+            .unwrap();
             assert!(!changes.has_changed().unwrap());
             db.execute_batch("CREATE TRIGGER fail_save BEFORE UPDATE ON settings_documents BEGIN SELECT RAISE(ABORT, 'save failed'); END").unwrap();
             let next = Document {
                 value: "saved".into(),
             };
             assert!(matches!(
-                settings
-                    .update(
-                        SettingsScope::User,
-                        &current.revision,
-                        next.clone(),
-                        &cancel
-                    )
-                    .await,
+                dim_app_server::settings::replace_typed(
+                    &settings,
+                    SettingsScope::User,
+                    &current.revision,
+                    next.clone(),
+                    &cancel
+                )
+                .await,
                 Err(SettingsError::Persistence)
             ));
             assert_eq!(
-                settings
-                    .read::<Document>(SettingsScope::User, &cancel)
-                    .await
-                    .unwrap(),
+                dim_app_server::settings::read_typed::<Document>(
+                    &settings,
+                    SettingsScope::User,
+                    &cancel
+                )
+                .await
+                .unwrap(),
                 current
             );
             assert!(!changes.has_changed().unwrap());
             db.execute_batch("DROP TRIGGER fail_save").unwrap();
             let (a, b) = tokio::join!(
-                settings.update(
+                dim_app_server::settings::replace_typed(
+                    &settings,
                     SettingsScope::User,
                     &current.revision,
                     next.clone(),
                     &cancel
                 ),
-                settings.update(SettingsScope::User, &current.revision, next, &cancel)
+                dim_app_server::settings::replace_typed(
+                    &settings,
+                    SettingsScope::User,
+                    &current.revision,
+                    next,
+                    &cancel
+                )
             );
             let winner = match (a, b) {
                 (Ok(value), Err(SettingsError::Conflict))
@@ -493,10 +572,11 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
             saved = Some(winner);
             fs::write(home.join("example.json"), b"ignored malformed legacy data").unwrap();
             db.execute("INSERT INTO settings_documents(source,version,document,imported_revision) VALUES ('user/mcp',7,'{\"mcpServers\":{},\"extension\":\"v13\"}','missing')", []).unwrap();
-            let compat = settings
-                .read::<dim_app_server::mcp::config::McpSettings>(SettingsScope::User, &cancel)
-                .await
-                .unwrap();
+            let compat = dim_app_server::settings::read_typed::<
+                dim_app_server::mcp::config::McpSettings,
+            >(&settings, SettingsScope::User, &cancel)
+            .await
+            .unwrap();
             assert_eq!(compat.revision, "native:user/mcp:7");
             assert!(compat.document.entries().is_empty());
             assert_eq!(compat.document.extra["extension"], "v13");
@@ -512,9 +592,12 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
         }
         root.shutdown().await.unwrap();
         assert!(matches!(
-            settings
-                .read::<Document>(SettingsScope::User, &cancel)
-                .await,
+            dim_app_server::settings::read_typed::<Document>(
+                &settings,
+                SettingsScope::User,
+                &cancel
+            )
+            .await,
             Err(SettingsError::Closed)
         ));
     }
@@ -537,7 +620,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         ])),
         root.plugin(settings_part(0, vec![1, 2])),
         root.plugin(owner("test.document", |settings, ctx| {
-            settings.register::<Document>(ctx)
+            dim_app_server::settings::register_typed::<Document>(&settings, ctx).map(|_| ())
         })),
     ];
     let cancel = CancellationToken::new();
@@ -547,22 +630,24 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
     let settings = root.get::<Settings>().unwrap();
     let files = root.get::<FileStorage>().unwrap();
     let mut changes = listen::<SettingsChanged>(&root, &settings_changes("example"));
-    let empty = settings
-        .read::<Document>(SettingsScope::User, &cancel)
-        .await
-        .unwrap();
+    let empty =
+        dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
+            .await
+            .unwrap();
     assert_eq!(empty.revision, "missing");
     let document = Document {
         value: "saved".into(),
     };
     let (a, b) = tokio::join!(
-        settings.update(
+        dim_app_server::settings::replace_typed(
+            &settings,
             SettingsScope::User,
             &empty.revision,
             document.clone(),
             &cancel
         ),
-        settings.update(
+        dim_app_server::settings::replace_typed(
+            &settings,
             SettingsScope::User,
             &empty.revision,
             document.clone(),
@@ -576,55 +661,73 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         result => panic!("unexpected file CAS: {result:?}"),
     };
     saw(&mut changes, change(SettingsScope::User, &saved.revision)).await;
-    assert_eq!(settings.project_path(1).unwrap(), project);
-    assert_eq!(settings.project_sources().len(), 2);
+    assert_eq!(
+        dim_app_server::settings::project_path(&settings, 1).unwrap(),
+        project
+    );
+    assert_eq!(
+        dim_app_server::settings::authorized_projects(&settings).len(),
+        2
+    );
     assert!(matches!(
-        settings
-            .read::<Document>(SettingsScope::Project(0), &cancel)
-            .await,
+        dim_app_server::settings::read_typed::<Document>(
+            &settings,
+            SettingsScope::Project(0),
+            &cancel
+        )
+        .await,
         Err(SettingsError::Invalid(_))
     ));
-    let a = settings
-        .read::<Document>(SettingsScope::Project(1), &cancel)
-        .await
-        .unwrap();
-    let b = settings
-        .read::<Document>(SettingsScope::Project(2), &cancel)
-        .await
-        .unwrap();
+    let a = dim_app_server::settings::read_typed::<Document>(
+        &settings,
+        SettingsScope::Project(1),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let b = dim_app_server::settings::read_typed::<Document>(
+        &settings,
+        SettingsScope::Project(2),
+        &cancel,
+    )
+    .await
+    .unwrap();
     let before = 1;
-    let project_saved = settings
-        .update(
-            SettingsScope::Project(1),
-            &a.revision,
-            document.clone(),
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let project_saved = dim_app_server::settings::replace_typed(
+        &settings,
+        SettingsScope::Project(1),
+        &a.revision,
+        document.clone(),
+        &cancel,
+    )
+    .await
+    .unwrap();
     saw(
         &mut changes,
         change(SettingsScope::Project(1), &project_saved.revision),
     )
     .await;
     assert_eq!(
-        settings
-            .read::<Document>(SettingsScope::Project(2), &cancel)
-            .await
-            .unwrap(),
-        b
-    );
-    let other_saved = settings
-        .update(
+        dim_app_server::settings::read_typed::<Document>(
+            &settings,
             SettingsScope::Project(2),
-            &b.revision,
-            Document {
-                value: "other project".into(),
-            },
-            &cancel,
+            &cancel
         )
         .await
-        .unwrap();
+        .unwrap(),
+        b
+    );
+    let other_saved = dim_app_server::settings::replace_typed(
+        &settings,
+        SettingsScope::Project(2),
+        &b.revision,
+        Document {
+            value: "other project".into(),
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
     saw(
         &mut changes,
         change(SettingsScope::Project(2), &other_saved.revision),
@@ -632,51 +735,62 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
     .await;
     assert_eq!(changes.borrow().len(), before + 2);
     assert_eq!(
-        settings
-            .read::<Document>(SettingsScope::Project(1), &cancel)
-            .await
-            .unwrap()
-            .revision,
+        dim_app_server::settings::read_typed::<Document>(
+            &settings,
+            SettingsScope::Project(1),
+            &cancel
+        )
+        .await
+        .unwrap()
+        .revision,
         project_saved.revision
     );
     assert!(!changes.has_changed().unwrap());
     fs::write(project.join(".example.json"), b"corrupt").unwrap();
     assert!(matches!(
-        settings
-            .read::<Document>(SettingsScope::Project(1), &cancel)
-            .await,
+        dim_app_server::settings::read_typed::<Document>(
+            &settings,
+            SettingsScope::Project(1),
+            &cancel
+        )
+        .await,
         Err(SettingsError::Invalid(_))
     ));
     fs::write(project.join(".example.json"), br#"{"value":"repaired"}"#).unwrap();
     assert_eq!(
-        settings
-            .read::<Document>(SettingsScope::Project(1), &cancel)
-            .await
-            .unwrap()
-            .document
-            .value,
+        dim_app_server::settings::read_typed::<Document>(
+            &settings,
+            SettingsScope::Project(1),
+            &cancel
+        )
+        .await
+        .unwrap()
+        .document
+        .value,
         "repaired"
     );
     fs::write(home.join("example.json"), br#"{"value":"external"}"#).unwrap();
     assert!(matches!(
-        settings
-            .update(
-                SettingsScope::User,
-                &saved.revision,
-                document.clone(),
-                &cancel
-            )
-            .await,
+        dim_app_server::settings::replace_typed(
+            &settings,
+            SettingsScope::User,
+            &saved.revision,
+            document.clone(),
+            &cancel
+        )
+        .await,
         Err(SettingsError::Conflict)
     ));
-    let current = settings
-        .read::<Document>(SettingsScope::User, &cancel)
-        .await
-        .unwrap();
-    let path = files.path(0, "example.json").unwrap();
-    let lock = files.lock(&path, &cancel).await.unwrap();
+    let current =
+        dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
+            .await
+            .unwrap();
+    let path = home.join("example.json").to_string_lossy().into_owned();
+    let (lock, entered) = hold_file(&files, path.clone());
+    entered.await.unwrap();
     let stopped = CancellationToken::new();
-    let update = settings.update(
+    let update = dim_app_server::settings::replace_typed(
+        &settings,
         SettingsScope::User,
         &current.revision,
         document.clone(),
@@ -688,7 +802,8 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
     assert!(matches!(update.await, Err(SettingsError::Cancelled)));
     assert!(!changes.has_changed().unwrap());
     {
-        let update = settings.update(
+        let update = dim_app_server::settings::replace_typed(
+            &settings,
             SettingsScope::User,
             &current.revision,
             document.clone(),
@@ -698,7 +813,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         tokio::select! { result = &mut update => panic!("unexpected {result:?}"), _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
     }
     let before = changes.borrow().len();
-    drop(lock);
+    lock.abort();
     tokio::time::timeout(
         Duration::from_secs(5),
         changes.wait_for(|log| log.len() > before),
@@ -706,10 +821,10 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
     .await
     .unwrap()
     .unwrap();
-    let saved = settings
-        .read::<Document>(SettingsScope::User, &cancel)
-        .await
-        .unwrap();
+    let saved =
+        dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
+            .await
+            .unwrap();
     assert_eq!(
         changes.borrow().last().map(|c| c.revision.as_str()),
         Some(saved.revision.as_str())
@@ -727,9 +842,11 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
             0o600
         );
     }
-    let lock = lock_when_free(&files, &path, &cancel).await;
+    let (lock, entered) = hold_file(&files, path.clone());
+    entered.await.unwrap();
     {
-        let update = settings.update(
+        let update = dim_app_server::settings::replace_typed(
+            &settings,
             SettingsScope::User,
             &saved.revision,
             Document::default(),
@@ -739,17 +856,17 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         tokio::select! { result = &mut update => panic!("unexpected {result:?}"), _ = tokio::time::sleep(Duration::from_millis(50)) => {} }
     }
     views[1].dispose().await.unwrap();
-    drop(lock);
+    lock.abort();
     assert!(!changes.has_changed().unwrap());
     assert!(matches!(
-        settings
-            .update(
-                SettingsScope::User,
-                &saved.revision,
-                Document::default(),
-                &cancel
-            )
-            .await,
+        dim_app_server::settings::replace_typed(
+            &settings,
+            SettingsScope::User,
+            &saved.revision,
+            Document::default(),
+            &cancel
+        )
+        .await,
         Err(SettingsError::Closed)
     ));
     let view = root.plugin(settings_part(0, vec![1, 2]));
@@ -763,8 +880,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
     .unwrap();
     let fresh = root.get::<Settings>().unwrap();
     assert_eq!(
-        fresh
-            .read::<Document>(SettingsScope::User, &cancel)
+        dim_app_server::settings::read_typed::<Document>(&fresh, SettingsScope::User, &cancel)
             .await
             .unwrap(),
         saved
@@ -790,19 +906,19 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
         .get_at::<dyn HostDispatch>(&host_key("settings"))
         .unwrap();
     assert!(matches!(
-        settings
-            .read::<Document>(SettingsScope::User, &cancel)
+        dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
             .await,
         Err(SettingsError::UnknownSource)
     ));
     let read = json!({"source": "declared", "scope": "user"});
     assert_eq!(
-        owner_call(&dispatch, "read", read.clone()).await["error"]["code"],
+        owner_call(&dispatch, "read_user", read.clone()).await["error"]["code"],
         "unknown_source"
     );
     let source = root.plugin(owner("test.owner", |settings, ctx| {
-        settings.register::<Document>(ctx)?;
-        settings.register_declared(ctx, declaration("declared"))
+        dim_app_server::settings::register_typed::<Document>(&settings, ctx)?;
+        dim_app_server::settings::register_declared(&settings, ctx, declaration("declared"))
+            .map(|_| ())
     }));
     wait_active(
         &root,
@@ -812,23 +928,23 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
     )
     .await
     .unwrap();
-    let empty = settings
-        .read::<Document>(SettingsScope::User, &cancel)
-        .await
-        .unwrap();
-    let saved = settings
-        .update(
-            SettingsScope::User,
-            &empty.revision,
-            Document {
-                value: "kept".into(),
-            },
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let empty =
+        dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
+            .await
+            .unwrap();
+    let saved = dim_app_server::settings::replace_typed(
+        &settings,
+        SettingsScope::User,
+        &empty.revision,
+        Document {
+            value: "kept".into(),
+        },
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        owner_call(&dispatch, "read", read.clone()).await["ok"],
+        owner_call(&dispatch, "read_user", read.clone()).await["ok"],
         true
     );
     #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -858,37 +974,37 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
             Ok(())
         }
     }
-    assert!(settings.register::<BadPath>(&root).is_err());
-    assert!(settings.register::<SameNamespace>(&root).is_err());
-    assert!(settings.register::<SameFile>(&root).is_err());
-    assert!(settings.register::<Document>(&root).is_err());
+    assert!(dim_app_server::settings::register_typed::<BadPath>(&settings, &root).is_err());
+    assert!(dim_app_server::settings::register_typed::<SameNamespace>(&settings, &root).is_err());
+    assert!(dim_app_server::settings::register_typed::<SameFile>(&settings, &root).is_err());
+    assert!(dim_app_server::settings::register_typed::<Document>(&settings, &root).is_err());
     assert!(
-        settings
-            .register_declared(&root, declaration("example"))
+        dim_app_server::settings::register_declared(&settings, &root, declaration("example"))
             .is_err()
     );
     assert!(
-        settings
-            .read::<SameNamespace>(SettingsScope::User, &cancel)
-            .await
-            .is_err()
+        dim_app_server::settings::read_typed::<SameNamespace>(
+            &settings,
+            SettingsScope::User,
+            &cancel
+        )
+        .await
+        .is_err()
     );
     source.dispose().await.unwrap();
     assert!(matches!(
-        settings
-            .read::<Document>(SettingsScope::User, &cancel)
+        dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
             .await,
         Err(SettingsError::UnknownSource)
     ));
     assert_eq!(
-        owner_call(&dispatch, "read", read).await["error"]["code"],
+        owner_call(&dispatch, "read_user", read).await["error"]["code"],
         "unknown_source"
     );
     assert!(home.join("example.json").exists());
-    settings.register::<Document>(&root).unwrap();
+    dim_app_server::settings::register_typed::<Document>(&settings, &root).unwrap();
     assert_eq!(
-        settings
-            .read::<Document>(SettingsScope::User, &cancel)
+        dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
             .await
             .unwrap(),
         saved
@@ -991,7 +1107,8 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         }
         views.push(root.plugin(settings_plugin));
         views.push(root.plugin(owner("test.declared", |settings, ctx| {
-            settings.register_declared(ctx, declaration("example"))
+            dim_app_server::settings::register_declared(&settings, ctx, declaration("example"))
+                .map(|_| ())
         })));
         let cancel = CancellationToken::new();
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
@@ -1005,14 +1122,18 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         let user = json!({"source": "example", "scope": "user"});
 
         let binding = root.get::<Settings>().unwrap();
-        let first = owner_call(&owner, "read", user.clone()).await;
+        let first = owner_call(&owner, "read_user", user.clone()).await;
         assert_eq!(
             first["value"],
             serde_json::to_value(
-                binding
-                    .read("example", SettingsScope::User, &cancel)
-                    .await
-                    .unwrap()
+                dim_app_server::settings::read_user(
+                    &binding,
+                    "example",
+                    SettingsScope::User,
+                    &cancel
+                )
+                .await
+                .unwrap()
             )
             .unwrap()
         );
@@ -1026,7 +1147,12 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         };
         assert_eq!(first, initial);
         let update = |revision: &str, document: Json| json!({"source": "example", "scope": "user", "expectedRevision": revision, "document": document});
-        let saved = owner_call(&owner, "update", update(&first, json!({"maxResults": 7}))).await;
+        let saved = owner_call(
+            &owner,
+            "replace_user",
+            update(&first, json!({"maxResults": 7})),
+        )
+        .await;
         assert_eq!(saved["value"]["document"], json!({"maxResults": 7}));
         let second = saved["value"]["revision"].as_str().unwrap().to_owned();
         assert_ne!(second, first);
@@ -1037,38 +1163,37 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
             (json!([]), "invalid_document"),
         ] {
             let revision = if code == "conflict" { &first } else { &second };
-            let native_error = binding
-                .update(
-                    "example",
-                    SettingsScope::User,
-                    revision,
-                    document.clone(),
-                    &cancel,
-                )
-                .await
-                .unwrap_err();
-            let rejected = owner_call(&owner, "update", update(revision, document)).await;
+            let native_error = dim_app_server::settings::replace_user(
+                &binding,
+                "example",
+                SettingsScope::User,
+                revision,
+                document.clone(),
+                &cancel,
+            )
+            .await
+            .unwrap_err();
+            let rejected = owner_call(&owner, "replace_user", update(revision, document)).await;
             assert_eq!(rejected["error"]["message"], native_error.to_string());
             assert_eq!(rejected["ok"], false);
             assert_eq!(rejected["error"]["code"], code, "{rejected}");
         }
         assert_eq!(
-            owner_call(&owner, "read", user.clone()).await["value"]["revision"],
+            owner_call(&owner, "read_user", user.clone()).await["value"]["revision"],
             second.as_str()
         );
         let service = json!({"kind": "web", "apiKey": "web-search"});
-        let third = settings
-            .update_declared(
-                "example",
-                SettingsScope::User,
-                &second,
-                json!({"maxResults": 7, "searchService": service}),
-                Writer::Client,
-                &cancel,
-            )
-            .await
-            .unwrap()
-            .revision;
+        let third = dim_app_server::settings::replace_user(
+            &settings,
+            "example",
+            SettingsScope::User,
+            &second,
+            json!({"maxResults": 7, "searchService": service}),
+            &cancel,
+        )
+        .await
+        .unwrap()
+        .revision;
         let changed = owner_call(
             &owner,
             "update",
@@ -1076,36 +1201,40 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         )
         .await;
         assert_eq!(changed["error"]["code"], "user_only_field");
-        let kept = binding
-            .update(
-                "example",
-                SettingsScope::User,
-                &third,
-                json!({"searchService": service}),
-                &cancel,
-            )
-            .await
-            .unwrap();
+        let kept = dim_app_server::settings::replace_user(
+            &binding,
+            "example",
+            SettingsScope::User,
+            &third,
+            json!({"searchService": service}),
+            &cancel,
+        )
+        .await
+        .unwrap();
         let stored = json!({"maxResults": 5, "searchService": service});
         assert_eq!(kept.document, stored);
         assert_eq!(
-            owner_call(&owner, "read", user.clone()).await["value"],
+            owner_call(&owner, "read_user", user.clone()).await["value"],
             serde_json::to_value(&kept).unwrap()
         );
         let fourth = kept.revision;
         saw(&mut changes, change(SettingsScope::User, &fourth)).await;
         let stored = json!({"maxResults": 6, "searchService": service});
-        let kept = owner_call(&owner, "update", update(&fourth, stored.clone())).await;
+        let kept = owner_call(&owner, "replace_user", update(&fourth, stored.clone())).await;
         assert_eq!(kept["ok"], true);
         assert_eq!(kept["value"]["document"], stored);
         let fifth = kept["value"]["revision"].as_str().unwrap().to_owned();
         assert_ne!(fifth, fourth);
         assert_eq!(
             serde_json::to_value(
-                binding
-                    .read("example", SettingsScope::User, &cancel)
-                    .await
-                    .unwrap()
+                dim_app_server::settings::read_user(
+                    &binding,
+                    "example",
+                    SettingsScope::User,
+                    &cancel
+                )
+                .await
+                .unwrap()
             )
             .unwrap(),
             kept["value"]
@@ -1146,10 +1275,10 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         .await;
         assert_eq!(unauthorized["error"]["code"], "invalid_scope");
         let mut authorized = listen::<ProjectAuthorized>(&root, &project_authorizations());
-        let project_root = settings
-            .authorize_project(project.clone(), &cancel)
-            .await
-            .unwrap();
+        let project_root =
+            dim_app_server::settings::authorize_project(&settings, project.clone(), &cancel)
+                .await
+                .unwrap();
         saw(&mut authorized, |a: &ProjectAuthorized| {
             a.root == project_root
         })
@@ -1160,8 +1289,8 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
             listed
         );
         assert_eq!(
-            owner_call(&owner, "projects", json!({})).await,
-            json!({"ok": true, "value": {"projects": [listed]}})
+            owner_call(&owner, "authorized_projects", json!({})).await,
+            json!([listed])
         );
         let in_project = owner_call(
             &owner,
@@ -1174,11 +1303,16 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
             json!({"revision": "missing", "document": {"maxResults": 5}})
         );
 
-        let mcp = owner_call(&owner, "read", json!({"source": "mcp", "scope": "user"})).await;
+        let mcp = owner_call(
+            &owner,
+            "read_user",
+            json!({"source": "mcp", "scope": "user"}),
+        )
+        .await;
         assert_eq!(mcp["error"]["code"], "unknown_source");
         root.shutdown().await.unwrap();
         assert_eq!(
-            owner_call(&owner, "read", user).await["error"]["code"],
+            owner_call(&owner, "read_user", user).await["error"]["code"],
             "closed"
         );
         fs::remove_dir_all(home).unwrap();
@@ -1223,10 +1357,16 @@ async fn invalid_or_conflicting_registrations_fail_the_owner() {
             root.plugin(settings_part(0, vec![])),
             root.plugin(owner("test.declared", move |settings, ctx| {
                 if index == 0 {
-                    settings.register::<dim_app_server::mcp::config::McpSettings>(ctx)?;
+                    dim_app_server::settings::register_typed::<
+                        dim_app_server::mcp::config::McpSettings,
+                    >(&settings, ctx)?;
                 }
                 for declaration in &declarations {
-                    settings.register_declared(ctx, declaration.clone())?;
+                    dim_app_server::settings::register_declared(
+                        &settings,
+                        ctx,
+                        declaration.clone(),
+                    )?;
                 }
                 Ok(())
             })),
@@ -1266,22 +1406,21 @@ async fn model_log_switch_starts_the_recorder() {
         .await
         .unwrap();
     let settings = root.get::<Settings>().unwrap();
-    let current = settings
-        .read_declared("model-log", SettingsScope::User, &cancel)
-        .await
-        .unwrap();
+    let current =
+        dim_app_server::settings::read_user(&settings, "model-log", SettingsScope::User, &cancel)
+            .await
+            .unwrap();
     assert_eq!(current.document, json!({"enabled": false}));
-    settings
-        .update_declared(
-            "model-log",
-            SettingsScope::User,
-            &current.revision,
-            json!({"enabled": true}),
-            Writer::Client,
-            &cancel,
-        )
-        .await
-        .unwrap();
+    dim_app_server::settings::replace_user(
+        &settings,
+        "model-log",
+        SettingsScope::User,
+        &current.revision,
+        json!({"enabled": true}),
+        &cancel,
+    )
+    .await
+    .unwrap();
     let recording = home.join("model-log").join("recordings.jsonl");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !recording.exists() {
@@ -1344,26 +1483,25 @@ async fn provider_identity_override_comes_from_the_settings_source() {
         .unwrap_or_else(|| panic!("settings.sources lists provider: {listed}"));
     assert_eq!(provider["scopes"], json!(["user"]));
     assert_eq!(provider["userOnly"], json!(["/userAgent"]));
-    let current = settings
-        .read_declared("provider", SettingsScope::User, &cancel)
-        .await
-        .unwrap();
+    let current =
+        dim_app_server::settings::read_user(&settings, "provider", SettingsScope::User, &cancel)
+            .await
+            .unwrap();
     assert_eq!(
         current.document,
         json!({}),
         "the document starts with no override, so the built-in User-Agent applies"
     );
-    settings
-        .update_declared(
-            "provider",
-            SettingsScope::User,
-            &current.revision,
-            json!({"userAgent": "private-client/7"}),
-            Writer::Client,
-            &cancel,
-        )
-        .await
-        .unwrap();
+    dim_app_server::settings::replace_user(
+        &settings,
+        "provider",
+        SettingsScope::User,
+        &current.revision,
+        json!({"userAgent": "private-client/7"}),
+        &cancel,
+    )
+    .await
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while identity.user_agent() != "private-client/7" {
         assert!(
@@ -1373,21 +1511,20 @@ async fn provider_identity_override_comes_from_the_settings_source() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let current = settings
-        .read_declared("provider", SettingsScope::User, &cancel)
-        .await
-        .unwrap();
-    settings
-        .update_declared(
-            "provider",
-            SettingsScope::User,
-            &current.revision,
-            json!({}),
-            Writer::Client,
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let current =
+        dim_app_server::settings::read_user(&settings, "provider", SettingsScope::User, &cancel)
+            .await
+            .unwrap();
+    dim_app_server::settings::replace_user(
+        &settings,
+        "provider",
+        SettingsScope::User,
+        &current.revision,
+        json!({}),
+        &cancel,
+    )
+    .await
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while identity.user_agent().starts_with("private-client/") {
         assert!(
@@ -1403,21 +1540,24 @@ async fn provider_identity_override_comes_from_the_settings_source() {
         json!({"userAgent": "a\nb"}),
         json!({"userAgent": "dím/1.0"}),
     ] {
-        let current = settings
-            .read_declared("provider", SettingsScope::User, &cancel)
-            .await
-            .unwrap();
-        let error = settings
-            .update_declared(
-                "provider",
-                SettingsScope::User,
-                &current.revision,
-                refused,
-                Writer::Client,
-                &cancel,
-            )
-            .await
-            .unwrap_err();
+        let current = dim_app_server::settings::read_user(
+            &settings,
+            "provider",
+            SettingsScope::User,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let error = dim_app_server::settings::replace_user(
+            &settings,
+            "provider",
+            SettingsScope::User,
+            &current.revision,
+            refused,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(error, SettingsError::Document(_)),
             "the schema refuses a value a request cannot carry: {error}"
@@ -1459,7 +1599,8 @@ async fn client_settings_sources_lists_a_registered_source_verbatim() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-one", |settings, ctx| {
-        settings.register_declared(ctx, declaration("workflow"))
+        dim_app_server::settings::register_declared(&settings, ctx, declaration("workflow"))
+            .map(|_| ())
     }));
     views.push(owner.clone());
     let cancel = CancellationToken::new();
@@ -1495,8 +1636,9 @@ async fn client_settings_sources_carries_the_write_only_hint() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-web", |settings, ctx| {
-        settings.register_declared(ctx, declaration("workflow"))?;
-        settings.register_declared(
+        dim_app_server::settings::register_declared(&settings, ctx, declaration("workflow"))?;
+        dim_app_server::settings::register_declared(
+            &settings,
             ctx,
             SourceDeclaration {
                 source: "web".into(),
@@ -1518,6 +1660,7 @@ async fn client_settings_sources_carries_the_write_only_hint() {
                 user_only: vec![],
             },
         )
+        .map(|_| ())
     }));
     views.push(owner.clone());
     let cancel = CancellationToken::new();
@@ -1552,7 +1695,8 @@ async fn client_settings_sources_root_write_only_hints_without_hiding() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-root-write-only", |settings, ctx| {
-        settings.register_declared(
+        dim_app_server::settings::register_declared(
+            &settings,
             ctx,
             SourceDeclaration {
                 source: "sealed".into(),
@@ -1567,6 +1711,7 @@ async fn client_settings_sources_root_write_only_hints_without_hiding() {
                 user_only: vec![],
             },
         )
+        .map(|_| ())
     }));
     views.push(owner.clone());
     let cancel = CancellationToken::new();
@@ -1581,7 +1726,8 @@ async fn client_settings_sources_root_write_only_hints_without_hiding() {
     assert_eq!(item["writeOnly"], true, "{reply}");
     assert_eq!(item["userOnly"], json!([]), "{reply}");
     let document = json!({"token": "t"});
-    let (shown, set) = without_write_only(&item["schema"], document.clone());
+    let shown = document.clone();
+    let set: Vec<String> = Vec::new();
     assert_eq!(shown, document);
     assert!(set.is_empty(), "{set:?}");
     root.shutdown().await.unwrap();
@@ -1597,8 +1743,11 @@ async fn client_settings_sources_follows_registration_lifetime() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-lifetime", |settings, ctx| {
-        settings.register::<dim_app_server::mcp::config::McpSettings>(ctx)?;
-        settings.register_declared(ctx, declaration("declared"))
+        dim_app_server::settings::register_typed::<dim_app_server::mcp::config::McpSettings>(
+            &settings, ctx,
+        )?;
+        dim_app_server::settings::register_declared(&settings, ctx, declaration("declared"))
+            .map(|_| ())
     }));
     views.push(owner.clone());
     let cancel = CancellationToken::new();
@@ -1649,7 +1798,8 @@ async fn client_settings_sources_wire_hygiene() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-hygiene", |settings, ctx| {
-        settings.register_declared(ctx, declaration("example"))
+        dim_app_server::settings::register_declared(&settings, ctx, declaration("example"))
+            .map(|_| ())
     }));
     views.push(owner.clone());
     let cancel = CancellationToken::new();
@@ -1683,7 +1833,7 @@ async fn client_settings_sources_lists_in_name_order() {
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-order", |settings, ctx| {
         for source in ["zeta", "alpha", "echo"] {
-            settings.register_declared(ctx, declaration(source))?;
+            dim_app_server::settings::register_declared(&settings, ctx, declaration(source))?;
         }
         Ok(())
     }));

@@ -1191,8 +1191,7 @@ async fn an_unloaded_session_releases_its_project_root() {
         )
         .await;
     assert_ok(&created);
-    let root = settings
-        .project_root(&project)
+    let root = dim_app_server::settings::project_root(&settings, &project)
         .expect("the creation authorized the project");
     assert!(
         testing::root_held(&files, root),
@@ -1204,13 +1203,15 @@ async fn an_unloaded_session_releases_its_project_root() {
     })
     .await;
     assert_eq!(
-        settings.project_root(&project),
+        dim_app_server::settings::project_root(&settings, &project),
         Some(root),
         "the unload kept the authorization"
     );
     let cancel = CancellationToken::new();
     assert_eq!(
-        settings.authorize_project(project, &cancel).await.unwrap(),
+        dim_app_server::settings::authorize_project(&settings, project, &cancel)
+            .await
+            .unwrap(),
         root
     );
     assert!(
@@ -1241,8 +1242,7 @@ async fn a_closed_session_releases_its_project_root() {
         .await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let root = settings
-        .project_root(&project)
+    let root = dim_app_server::settings::project_root(&settings, &project)
         .expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
@@ -1252,13 +1252,15 @@ async fn a_closed_session_releases_its_project_root() {
         "the close released the project's descriptor"
     );
     assert_eq!(
-        settings.project_root(&project),
+        dim_app_server::settings::project_root(&settings, &project),
         Some(root),
         "the close kept the authorization"
     );
     let cancel = CancellationToken::new();
     assert_eq!(
-        settings.authorize_project(project, &cancel).await.unwrap(),
+        dim_app_server::settings::authorize_project(&settings, project, &cancel)
+            .await
+            .unwrap(),
         root
     );
     assert!(testing::root_held(&files, root));
@@ -1302,8 +1304,7 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
     // load is what registers the ownership this test never holds itself.
     assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
     let session = agent.get_session(&id).expect("the use loaded the Session");
-    let root = settings
-        .project_root(&project)
+    let root = dim_app_server::settings::project_root(&settings, &project)
         .expect("the load authorized the project");
     assert!(
         testing::root_held(&files, root),
@@ -1316,7 +1317,7 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
     })
     .await;
     assert_eq!(
-        settings.project_root(&project),
+        dim_app_server::settings::project_root(&settings, &project),
         Some(root),
         "the runtime close kept the authorization"
     );
@@ -1345,8 +1346,7 @@ async fn a_deleted_session_releases_its_project_root() {
         .await;
     assert_ok(&created);
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    let root = settings
-        .project_root(&project)
+    let root = dim_app_server::settings::project_root(&settings, &project)
         .expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
@@ -1356,7 +1356,7 @@ async fn a_deleted_session_releases_its_project_root() {
         "the delete released the project's descriptor"
     );
     assert_eq!(
-        settings.project_root(&project),
+        dim_app_server::settings::project_root(&settings, &project),
         Some(root),
         "the delete kept the authorization"
     );
@@ -1391,8 +1391,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         )
         .await;
     assert_ok(&created);
-    let root = settings
-        .project_root(&project)
+    let root = dim_app_server::settings::project_root(&settings, &project)
         .expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let released = testing::root_releases(&files, root);
@@ -1406,7 +1405,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         "the Agent close released its Session's project"
     );
     assert_eq!(
-        settings.project_root(&project),
+        dim_app_server::settings::project_root(&settings, &project),
         Some(root),
         "the Agent close kept the authorization"
     );
@@ -1438,13 +1437,14 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         assert_ok(&created);
         sessions.push(created["result"]["sessionId"].as_str().unwrap().to_owned());
     }
-    let root = settings
-        .project_root(&project)
+    let root = dim_app_server::settings::project_root(&settings, &project)
         .expect("the creations authorized the project");
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
+    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
+        .await
+        .unwrap();
     assert_eq!(missing.revision, "missing");
     assert_ok(
         &client
@@ -1455,16 +1455,18 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         testing::root_held(&files, root),
         "the other Session still uses the project"
     );
-    let written = settings
-        .update(
-            scope,
-            &missing.revision,
-            McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
-            &cancel,
-        )
+    let written = dim_app_server::settings::replace_typed(
+        &settings,
+        scope,
+        &missing.revision,
+        McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let read = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
         .await
         .unwrap();
-    let read = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
     assert!(
         read.document == written.document,
         "the second Session read back the document it wrote"
@@ -1505,25 +1507,25 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         )
         .await;
     assert_ok(&created);
-    let root = settings
-        .project_root(&project)
+    let root = dim_app_server::settings::project_root(&settings, &project)
         .expect("the creation authorized the project");
     assert!(testing::root_held(&files, root));
     let cancel = CancellationToken::new();
     let scope = SettingsScope::Project(root);
-    let missing = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
-    settings
-        .update(
-            scope,
-            &missing.revision,
-            McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
-            &cancel,
-        )
+    let missing = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
         .await
         .unwrap();
+    dim_app_server::settings::replace_typed(
+        &settings,
+        scope,
+        &missing.revision,
+        McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert_ne!(
-        settings
-            .read::<McpSettings>(scope, &cancel)
+        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
             .await
             .unwrap()
             .revision,
@@ -1541,27 +1543,28 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         .await;
     assert_ok(&created);
     assert_eq!(
-        settings.project_root(&project),
+        dim_app_server::settings::project_root(&settings, &project),
         Some(root),
         "the registration kept the authorization and its index"
     );
-    let replaced = settings.read::<McpSettings>(scope, &cancel).await.unwrap();
+    let replaced = dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
+        .await
+        .unwrap();
     assert_eq!(
         replaced.revision, "missing",
         "the root serves the replacement directory, which holds no document"
     );
-    settings
-        .update(
-            scope,
-            &replaced.revision,
-            McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
-            &cancel,
-        )
-        .await
-        .unwrap();
+    dim_app_server::settings::replace_typed(
+        &settings,
+        scope,
+        &replaced.revision,
+        McpSettings::from_value(json!({"mcpServers": {}})).unwrap(),
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert_ne!(
-        settings
-            .read::<McpSettings>(scope, &cancel)
+        dim_app_server::settings::read_typed::<McpSettings>(&settings, scope, &cancel)
             .await
             .unwrap()
             .revision,

@@ -410,7 +410,7 @@ mod tests {
 
     fn handler() -> SettingsHandler {
         SettingsHandler {
-            host: super::fixed(Switches {
+            host: crate::execution_settings::fixed(Switches {
                 sandbox: true,
                 network: false,
             }),

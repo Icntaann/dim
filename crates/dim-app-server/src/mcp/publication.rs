@@ -12,7 +12,7 @@ use crate::settings::{Settings, SettingsScope};
 use dim_agent_capabilities::host::CredentialVariablesHost;
 use dim_agent_runtime::{
     Modules, Names, SessionInstance, SessionInstanceDefinition, SessionInstanceError,
-    SessionLifecycle, SessionLoader, SessionPhase, StateCell, names::ServiceCatalog, register_part,
+    SessionLoader, SessionPhase, SessionScope, StateCell, names::ServiceCatalog, register_part,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Plugin};
@@ -40,7 +40,7 @@ pub struct McpOwner {
     loader: Arc<SessionLoader>,
     scope: rutis::host::InstanceId,
     closed: CancellationToken,
-    session: Option<SessionLifecycle>,
+    session: Option<Arc<SessionScope>>,
 }
 impl McpOwner {
     pub fn new(ctx: Ctx, loader: Loader) -> Self {
@@ -65,7 +65,7 @@ impl McpOwner {
         ctx: Ctx,
         loader: Arc<SessionLoader>,
         instance: rutis::host::InstanceId,
-        session: SessionLifecycle,
+        session: Arc<SessionScope>,
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),

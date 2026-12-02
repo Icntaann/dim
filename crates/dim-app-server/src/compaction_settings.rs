@@ -76,7 +76,7 @@ impl DynPlugin for CompactionSettingsPlugin {
                     }),
                     user_only: Vec::new(),
                 },
-                Some(check),
+                check,
             )?;
             self.cell
                 .set(CompactionSettingsHost(Arc::new(move |cancel| {

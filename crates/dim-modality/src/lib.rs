@@ -1235,7 +1235,6 @@ pub struct ModalityPlugin {
     selection: Key<ModelSelectionHost>,
     selectable: Key<SelectableModelsHost>,
     files: Key<dim_app_server::plugin_files::PluginFiles>,
-    fs: Key<dim_agent_capabilities::file_storage::FsHost>,
     options: InstallOptions,
 }
 impl ModalityPlugin {
@@ -1246,7 +1245,6 @@ impl ModalityPlugin {
             selection: names.key()?,
             selectable: names.key()?,
             files: names.key()?,
-            fs: names.key()?,
             options,
         })
     }
@@ -1262,7 +1260,6 @@ impl DynPlugin for ModalityPlugin {
             self.selection.erase(),
             self.selectable.erase(),
             self.files.erase(),
-            self.fs.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -1271,13 +1268,12 @@ impl DynPlugin for ModalityPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let selection = ctx.require_at(&self.selection)?;
             let selectable = ctx.require_at(&self.selectable)?;
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
+            let files = ctx.require_at(&self.files)?;
             dim_app_server::settings::register_typed::<ModalitySettings>(&settings, ctx)?;
             // The task layer: one state for the methods, the scheduler and
             // `modalityTasks` (A.3, A.6).
             let shared = Arc::new(engine::Shared::new(
                 files,
-                ctx.require_at(&self.fs)?,
                 settings.clone(),
                 selection.clone(),
                 selectable.clone(),

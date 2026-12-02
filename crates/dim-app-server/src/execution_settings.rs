@@ -9,7 +9,7 @@ use crate::settings::{Settings, SettingsScope, SourceDeclaration};
 use dim_agent_capabilities::execution_settings::{
     ExecutionSettingsError, ExecutionSettingsRead, SOURCE, Switches,
 };
-use dim_agent_capabilities::host::{CancelledFn, HostFuture, call_until_cancelled};
+use dim_agent_capabilities::host::{CancelledFn, HostError, HostFuture, call_until_cancelled};
 use dim_agent_capabilities::host_platform::{HostPlatform, SandboxBackend};
 use dim_agent_capabilities::methods::{Interruption, MethodCall, MethodDecl, params, reply};
 use dim_agent_runtime::PublicService;
@@ -98,11 +98,12 @@ impl ExecutionSettingsOwner {
 }
 
 impl ExecutionSettingsRead for ExecutionSettingsOwner {
-    fn read(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, std::result::Result<Switches, ExecutionSettingsError>> {
-        Box::pin(async move { self.read_switches(&cancel).await })
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, Switches> {
+        Box::pin(async move {
+            self.read_switches(&cancel)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
     }
 }
 

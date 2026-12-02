@@ -13,8 +13,8 @@
 //! is off.
 use crate::history::fold_output_parts;
 use crate::host::{
-    HostError, ModelChunk, ModelConnection, ModelHost, ModelStream, ProviderConnectionResolver,
-    ResolvedModelConnection,
+    HostError, HostFuture, ModelChunk, ModelConnection, ModelHost, ModelStream,
+    ProviderConnectionResolver, ResolvedModelConnection,
 };
 use crate::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply,
@@ -85,10 +85,7 @@ pub enum PromptSuggestionSettingsError {
 /// outside the App Server: the owner serves the same read on the wire. The
 /// caller's cancellation is the call's own token, and a read changes nothing.
 pub trait PromptSuggestionSettingsRead: Send + Sync + 'static {
-    fn read(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, Result<PromptSuggestionSettings, PromptSuggestionSettingsError>>;
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionSettings>;
 }
 
 /// Installs PromptSuggestion in every Session, resolving each request's

@@ -8,11 +8,14 @@ pub use workflow_files::WorkflowFiles;
 pub(crate) use workflow_files::WorkflowPackages;
 
 use crate::storage::SqliteStorage;
-use dim_agent_capabilities::file_storage::{FilePath, FileStorage, FileStorageError};
+use dim_agent_capabilities::file_storage::{
+    AddRoot, Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
+};
 use dim_agent_runtime::{Names, Registrations};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
 use rutis::{Ctx, Event};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     any::TypeId,
@@ -26,14 +29,14 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use declared::Declared;
 pub use declared::{
     AgentDocument, AgentSet, AuthorizeProject, Change, ChangeRejection, DeclaredSource,
-    DeclaredSources, DocumentChange, DocumentCheck, Read, ReadUser, ReplaceUser, Settings,
-    SourceDeclaration, SourceId,
+    DeclaredSources, DocumentChange, DocumentCheck, LocalChange, Read, ReadUser, ReplaceUser,
+    Settings, SourceDeclaration, SourceId,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
     #[error(transparent)]
-    Storage(FileStorageError),
+    Storage(FileError),
     #[error("invalid settings: {0}")]
     Invalid(&'static str),
     /// No source of this name and kind is registered now.
@@ -69,21 +72,22 @@ pub enum SettingsError {
     Worker(#[from] tokio::task::JoinError),
     /// A source cannot be registered: its declaration is invalid, or its
     /// name or file is registered already.
-    #[error("settings source {source}: {reason}")]
-    Registration { source: String, reason: String },
+    #[error("settings source {namespace}: {reason}")]
+    Registration { namespace: String, reason: String },
     /// A source id names another row's registration.
     #[error("invalid settings source id")]
     InvalidSource,
     /// The owner's change refused the document. `code` is the owner's own
     /// reason and crosses as the wire `reason`.
-    #[error("settings changed refused: {reason}")]
+    #[error("settings change was refused: {reason}")]
     Rejected { reason: String, message: String },
 }
-impl From<FileStorageError> for SettingsError {
-    fn from(error: FileStorageError) -> Self {
+impl From<FileError> for SettingsError {
+    fn from(error: FileError) -> Self {
         match error {
-            FileStorageError::Cancelled => Self::Cancelled,
-            FileStorageError::Closed => Self::Closed,
+            FileError::Cancelled { .. } => Self::Cancelled,
+            FileError::Closed { .. } => Self::Closed,
+            FileError::Rejected { ref reason, .. } if reason == "conflict" => Self::Conflict,
             error => Self::Storage(error),
         }
     }
@@ -115,6 +119,27 @@ impl SettingsError {
     }
 }
 pub type Result<T> = std::result::Result<T, SettingsError>;
+impl SettingsError {
+    /// The wire code of a failure (§6), for callers that forward it.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::UnknownSource => "unknown_source",
+            Self::InvalidSource => "invalid",
+            Self::InvalidScope(_) => "invalid_scope",
+            Self::Document(_)
+            | Self::DocumentShape { .. }
+            | Self::Invalid(_)
+            | Self::Registration { .. } => "invalid_document",
+            Self::UserOnlyField(_) => "user_only",
+            Self::Conflict => "conflict",
+            Self::Rejected { .. } => "rejected",
+            Self::Storage(FileError::Unsynced { .. }) => "unsynced",
+            Self::Closed => "closed",
+            Self::Cancelled => "cancelled",
+            Self::Storage(_) | Self::Persistence | Self::Worker(_) => "storage",
+        }
+    }
+}
 
 /// Declared in the capabilities crate, so listeners in any crate share the type.
 pub use dim_agent_capabilities::settings::{SettingsChanged, SettingsScope, settings_changes};
@@ -203,9 +228,9 @@ enum Kind {
 /// and the cwd → project-root table. `Settings` is the only way in.
 pub(crate) struct SettingsEngine {
     files: Arc<FileStorage>,
+    home: PathBuf,
     database: Option<Arc<SqliteStorage>>,
     native_publication: tokio::sync::Mutex<()>,
-    home_root: usize,
     projects: Arc<Mutex<BTreeMap<PathBuf, usize>>>,
     stopping: CancellationToken,
     gate: Mutex<()>,
@@ -223,7 +248,7 @@ impl SettingsEngine {
     /// `ctx` is loaded. A source name or file registered already fails.
     pub(crate) fn register<D: BusinessDocument>(&self, ctx: &Ctx) -> Result<SourceId> {
         let failed = |error: SettingsError| SettingsError::Registration {
-            source: D::NAMESPACE.to_owned(),
+            namespace: D::NAMESPACE.to_owned(),
             reason: error.to_string(),
         };
         validate_namespace(D::NAMESPACE).map_err(failed)?;
@@ -256,7 +281,7 @@ impl SettingsEngine {
         let source = declaration.source.clone();
         let declared = Declared::compile(declaration, check).map_err(|reason| {
             SettingsError::Registration {
-                source: source.clone(),
+                namespace: source.clone(),
                 reason,
             }
         })?;
@@ -282,7 +307,7 @@ impl SettingsEngine {
                         && other.value.project_file == source.project_file)
             });
         let refused = |reason: String| SettingsError::Registration {
-            source: name.to_owned(),
+            namespace: name.to_owned(),
             reason,
         };
         if taken {
@@ -310,7 +335,13 @@ impl SettingsEngine {
             let owner = self.clone();
             let cancel = cancel.clone();
             self.updates.spawn(async move {
-                let root = owner.files.register_root(cwd.clone(), &cancel).await?;
+                let root = owner
+                    .files
+                    .add_root(AddRoot {
+                        path: cwd.to_string_lossy().into_owned(),
+                    })
+                    .await?
+                    .root;
                 let _guard = owner.gate.lock().unwrap();
                 owner.check_open(&cancel)?;
                 if owner.projects.lock().unwrap().insert(cwd.clone(), root) != Some(root) {
@@ -355,7 +386,7 @@ impl SettingsEngine {
     pub(crate) fn release_project(&self, cwd: &Path) {
         let root = self.projects.lock().unwrap().get(cwd).copied();
         if let Some(root) = root {
-            self.files.release_root(root);
+            dim_agent_capabilities::file_storage::release_root(&self.files, root);
         }
     }
     /// Announces a committed write on the source's channel. Callers hold the
@@ -376,7 +407,7 @@ impl SettingsEngine {
             tracing::warn!(event = name, %error, "Settings change was not announced");
         }
     }
-    fn path<D: BusinessDocument>(&self, scope: SettingsScope) -> Result<FilePath> {
+    fn path<D: BusinessDocument>(&self, scope: SettingsScope) -> Result<String> {
         let Some(registered) = self.sources.get(D::NAMESPACE) else {
             return Err(SettingsError::UnknownSource);
         };
@@ -391,18 +422,17 @@ impl SettingsEngine {
         user_file: &str,
         project_file: Option<&str>,
         scope: SettingsScope,
-    ) -> Result<FilePath> {
-        let (root, file) = match scope {
-            SettingsScope::User => (self.home_root, user_file),
+    ) -> Result<String> {
+        let (directory, file) = match scope {
+            SettingsScope::User => (self.home.clone(), user_file),
             SettingsScope::Project(root) => {
-                self.project_path(root)?;
-                (
-                    root,
-                    project_file.ok_or(SettingsError::Invalid("document has no project source"))?,
-                )
+                let directory = self.project_path(root)?;
+                let file =
+                    project_file.ok_or(SettingsError::Invalid("document has no project source"))?;
+                (directory, file)
             }
         };
-        Ok(self.files.path(root, file)?)
+        Ok(directory.join(file).to_string_lossy().into_owned())
     }
     fn check_open(&self, cancel: &CancellationToken) -> Result<()> {
         if self.stopping.is_cancelled() {
@@ -448,7 +478,7 @@ impl SettingsEngine {
     /// Applies `change` to the stored document and writes the result: the
     /// callback runs outside the commit order, and is run again when the
     /// stored document moved meanwhile, so an owner states a change and never
-    /// a revision. `change` is only reached when `Settings` answers for it.
+    /// a revision.
     pub(crate) async fn change<D: BusinessDocument>(
         self: &Arc<Self>,
         scope: SettingsScope,
@@ -485,7 +515,7 @@ impl SettingsEngine {
     async fn read_source<F: Format>(
         &self,
         format: Arc<F>,
-        path: FilePath,
+        path: String,
         scope: SettingsScope,
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<F::Document>> {
@@ -495,7 +525,19 @@ impl SettingsEngine {
                 .await
                 .map(|(_, snapshot)| snapshot);
         }
-        snapshot(&*format, self.files.read(&path, cancel).await)
+        let reply = self
+            .files
+            .read(ReadRequest {
+                path,
+                offset: None,
+                length: None,
+            })
+            .await?;
+        let bytes = match reply.data {
+            None => None,
+            Some(data) => Some(data.decode()?),
+        };
+        snapshot(&*format, bytes.as_deref())
     }
     /// CAS on the revision. `check` sees the current and the new document
     /// under the file lease or at the expected native revision.
@@ -506,7 +548,7 @@ impl SettingsEngine {
     async fn replace<F: Format>(
         self: &Arc<Self>,
         format: Arc<F>,
-        path: FilePath,
+        path: String,
         scope: SettingsScope,
         expected: &str,
         document: F::Document,
@@ -525,49 +567,121 @@ impl SettingsEngine {
                         .native_replace(format, path, expected, document, check, &cancel)
                         .await;
                 }
-                let mut lease = owner.lease(&path, &cancel).await?;
-                let current = snapshot(&*format, lease.read(&cancel).await)?;
-                if current.revision != expected {
-                    return Err(SettingsError::Conflict);
-                }
-                check(&current.document, &document)?;
-                let mut bytes = serde_json::to_vec_pretty(&document)
-                    .map_err(|_| SettingsError::Invalid("cannot encode settings"))?;
-                bytes.push(b'\n');
-                let revision = revision(Some(&bytes));
-                match lease.replace(bytes, private_permissions(), &cancel).await {
-                    Ok(()) => {}
-                    Err(FileStorageError::Unsynced(error)) => {
-                        owner.publish(format.source(), scope, &revision);
-                        return Err(FileStorageError::Unsynced(error).into());
+                let stopping = owner.stopping.clone();
+                let file = async move {
+                    let check = std::sync::Mutex::new(Some(check));
+                    let changed = format.clone();
+                    let expected_for_change = expected.clone();
+                    let document = std::sync::Mutex::new(Some(document));
+                    let value = Arc::new(std::sync::Mutex::new(None));
+                    let observed = value.clone();
+                    let document_slot = Arc::new(std::sync::Mutex::new(None));
+                    let written_document = document_slot.clone();
+                    let outcome = owner
+                        .files
+                        .update(
+                            UpdateRequest {
+                                path,
+                                claim_id: None,
+                            },
+                            move |current| {
+                                let format = changed.clone();
+                                let expected = expected_for_change.clone();
+                                let document = document
+                                    .lock()
+                                    .unwrap()
+                                    .take()
+                                    .expect("the settings document is written once");
+                                let check = check
+                                    .lock()
+                                    .unwrap()
+                                    .take()
+                                    .expect("the settings change runs once");
+                                let value = value.clone();
+                                let written_document = written_document.clone();
+                                Box::pin(async move {
+                                    let bytes = match current {
+                                        None => None,
+                                        Some(data) => Some(data.decode().map_err(|error| {
+                                            FileError::rejected("invalid", error.to_string())
+                                        })?),
+                                    };
+                                    let current =
+                                        snapshot(&*format, bytes.as_deref()).map_err(|error| {
+                                            FileError::rejected("invalid", error.to_string())
+                                        })?;
+                                    if current.revision != expected {
+                                        return Err(FileError::rejected(
+                                            "conflict",
+                                            "settings changed before the update",
+                                        ));
+                                    }
+                                    check(&current.document, &document).map_err(
+                                        |error| match error {
+                                            SettingsError::UserOnlyField(field) => {
+                                                FileError::rejected("user_only_field", field)
+                                            }
+                                            error => {
+                                                FileError::rejected("invalid", error.to_string())
+                                            }
+                                        },
+                                    )?;
+                                    let mut bytes =
+                                        serde_json::to_vec_pretty(&document).map_err(|_| {
+                                            FileError::rejected("invalid", "cannot encode settings")
+                                        })?;
+                                    bytes.push(b'\n');
+                                    *value.lock().unwrap() = Some(revision(Some(&bytes)));
+                                    *written_document.lock().unwrap() = Some(document);
+                                    Ok(Some(Bytes::new(bytes)))
+                                })
+                            },
+                        )
+                        .await;
+                    let revision = observed
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .unwrap_or_else(|| expected.clone());
+                    match outcome {
+                        Ok(_) => {
+                            let document = document_slot
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("a written settings document");
+                            owner.publish(format.source(), scope, &revision);
+                            Ok(SettingsSnapshot { revision, document })
+                        }
+                        Err(FileError::Unsynced { .. }) => {
+                            owner.publish(format.source(), scope, &revision);
+                            Err(SettingsError::Storage(FileError::Unsynced {
+                                message: "settings changed but durability could not be confirmed"
+                                    .into(),
+                            }))
+                        }
+                        Err(FileError::Rejected { reason, message })
+                            if reason == "user_only_field" =>
+                        {
+                            Err(SettingsError::UserOnlyField(message))
+                        }
+                        Err(error) => Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
+                };
+                tokio::select! {
+                    biased;
+                    _ = stopping.cancelled() => Err(SettingsError::Closed),
+                    _ = cancel.cancelled() => Err(SettingsError::Cancelled),
+                    result = file => result,
                 }
-                owner.publish(format.source(), scope, &revision);
-                Ok(SettingsSnapshot { revision, document })
             })
         };
         task.await?
     }
-    async fn lease(
-        &self,
-        path: &FilePath,
-        cancel: &CancellationToken,
-    ) -> Result<dim_agent_capabilities::file_storage::FileLease> {
-        loop {
-            self.check_open(cancel)?;
-            match self.files.lock(path, cancel).await {
-                Ok(lease) => return Ok(lease),
-                Err(FileStorageError::Locked) => tokio::select! {
-                    _ = self.stopping.cancelled() => return Err(SettingsError::Closed),
-                    _ = cancel.cancelled() => return Err(SettingsError::Cancelled),
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {},
-                },
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
 }
+/// How many times a `change` re-runs after the stored document moved before
+/// the owner sees a conflict.
+const CHANGE_ATTEMPTS: usize = 4;
 
 /// The Rust spelling of a `BusinessDocument` source's `register`
 /// (the contract appendix's `register_typed`): the document type is the
@@ -623,17 +737,6 @@ pub async fn read_typed<D: BusinessDocument>(
     settings.0.read::<D>(scope, cancel).await
 }
 
-/// The owner's read of a declared source it registered in its `apply`, by the
-/// source name it declared.
-pub async fn read_declared(
-    settings: &Settings,
-    source: &str,
-    scope: SettingsScope,
-    cancel: &CancellationToken,
-) -> Result<SettingsSnapshot<Value>> {
-    settings.0.read_user(source, scope, cancel).await
-}
-
 /// A client's whole-document write of a typed source at the revision it read.
 pub async fn replace_typed<D: BusinessDocument>(
     settings: &Arc<Settings>,
@@ -648,6 +751,17 @@ pub async fn replace_typed<D: BusinessDocument>(
         .await
 }
 
+/// The owner's read of a declared source it registered in its `apply`, by the
+/// source name it declared.
+pub async fn read_declared(
+    settings: &Settings,
+    source: &str,
+    scope: SettingsScope,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<Value>> {
+    settings.0.read_user(source, scope, cancel).await
+}
+
 /// A client's draft read of a declared source, by name.
 pub async fn read_user(
     settings: &Settings,
@@ -658,7 +772,8 @@ pub async fn read_user(
     settings.0.read_user(source, scope, cancel).await
 }
 
-/// A client's whole-document write at the revision it read.
+/// A client's whole-document write of a declared source at the revision it
+/// read.
 pub async fn replace_user(
     settings: &Arc<Settings>,
     source: &str,
@@ -673,18 +788,30 @@ pub async fn replace_user(
         .await
 }
 
+/// The owner's one change of its typed document: `change` is the current
+/// document in, the next document out, and Settings serializes, validates and
+/// retries the write.
+pub async fn change_typed<D: BusinessDocument>(
+    settings: &Arc<Settings>,
+    scope: SettingsScope,
+    change: impl Fn(&D) -> Result<D>,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<D>> {
+    settings.0.change::<D>(scope, change, cancel).await
+}
+
 /// The owner's change of a declared source: `change` states the next document
 /// from the current one, and Settings serializes, validates and retries it.
 pub async fn change_declared(
     settings: &Arc<Settings>,
     source: &str,
     scope: SettingsScope,
-    change: Arc<dyn DocumentChange>,
+    change: impl Fn(&Value) -> std::result::Result<Value, ChangeRejection> + Send + Sync + 'static,
     cancel: &CancellationToken,
 ) -> Result<Value> {
     settings
         .0
-        .change_declared(source, scope, change, cancel)
+        .change_declared(source, scope, Arc::new(LocalChange(change)), cancel)
         .await
         .map(|snapshot| snapshot.document)
 }
@@ -696,16 +823,7 @@ pub async fn agent_read(
     scope: SettingsScope,
     cancel: &CancellationToken,
 ) -> Result<AgentDocument> {
-    settings.0.check_open(cancel)?;
-    let (declared, path) = settings.0.declared(source, scope)?;
-    let snapshot = settings
-        .0
-        .read_source(declared.clone(), path, scope, cancel)
-        .await?;
-    Ok(AgentDocument::redact(
-        declared.declaration(),
-        snapshot.document,
-    ))
+    settings.0.agent_read(source, scope, cancel).await
 }
 
 /// Sets one member as an agent; user-only and `writeOnly` members are refused.
@@ -766,18 +884,6 @@ pub fn project_path(settings: &Settings, root: usize) -> Result<PathBuf> {
     settings.0.project_path(root)
 }
 
-/// The owner's one change of its typed document: `change` is the current
-/// document in, the next document out, and Settings serializes, validates and
-/// retries the write.
-pub async fn change_typed<D: BusinessDocument>(
-    settings: &Arc<Settings>,
-    scope: SettingsScope,
-    change: impl Fn(&D) -> Result<D>,
-    cancel: &CancellationToken,
-) -> Result<SettingsSnapshot<D>> {
-    settings.0.change::<D>(scope, change, cancel).await
-}
-
 fn registration_failed(source: &str, reason: String) -> rutis::Error {
     rutis::Error::from(ErrorKind::PluginFailed(
         format!("settings source {source}: {reason}").into(),
@@ -804,41 +910,18 @@ fn validate_file(value: &str) -> Result<()> {
     }
     Ok(())
 }
-fn private_permissions() -> Option<std::fs::Permissions> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        Some(std::fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(unix))]
-    {
-        None
-    }
-}
 fn revision(bytes: Option<&[u8]>) -> String {
     bytes.map_or_else(
         || "missing".into(),
         |bytes| format!("{:x}", Sha256::digest(bytes)),
     )
 }
-fn snapshot<F: Format>(
-    format: &F,
-    read: std::result::Result<Vec<u8>, FileStorageError>,
-) -> Result<SettingsSnapshot<F::Document>> {
-    let bytes = match read {
-        Ok(bytes) => Some(bytes),
-        Err(FileStorageError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
+fn snapshot<F: Format>(format: &F, bytes: Option<&[u8]>) -> Result<SettingsSnapshot<F::Document>> {
     Ok(SettingsSnapshot {
-        document: format.decode(bytes.as_deref())?,
-        revision: revision(bytes.as_deref()),
+        document: format.decode(bytes)?,
+        revision: revision(bytes),
     })
 }
-
-/// How many times a `change` re-runs after the stored document moved before
-/// the owner sees a conflict.
-const CHANGE_ATTEMPTS: usize = 4;
 
 #[derive(Clone)]
 pub struct SettingsPlugin {
@@ -892,15 +975,28 @@ impl DynPlugin for SettingsPlugin {
             };
             for root in &self.project_roots {
                 let path = files
-                    .root_path(*root)
-                    .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?;
+                    .root_path(RootRef { root: *root })
+                    .await
+                    .map(|reply| PathBuf::from(reply.path))
+                    .map_err(|error| {
+                        rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
+                    })?;
                 self.projects.lock().unwrap().insert(path, *root);
             }
+            let home = files
+                .root_path(RootRef {
+                    root: self.home_root,
+                })
+                .await
+                .map(|reply| PathBuf::from(reply.path))
+                .map_err(|error| {
+                    rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
+                })?;
             let engine = Arc::new(SettingsEngine {
                 files,
+                home,
                 database,
                 native_publication: Default::default(),
-                home_root: self.home_root,
                 projects: self.projects.clone(),
                 stopping: CancellationToken::new(),
                 gate: Mutex::new(()),

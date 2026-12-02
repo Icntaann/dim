@@ -5,7 +5,7 @@
 //! Process facts are captured at apply; exec shell preferences are read at use
 //! time. Shell problems are returned as data, never raised during assembly.
 use crate::execution_settings::{ExecutionSettingsRead, Switches};
-use crate::file_storage::{FileStorage, FileStorageError};
+use crate::file_storage::{FileStorage, ReadRequest, RootRef};
 use crate::toolchain::{InstalledToolchain, ToolchainSourceHost};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::Names;
@@ -2813,17 +2813,31 @@ async fn read_config(
     root: usize,
     relative: &Path,
 ) -> Result<Option<Vec<u8>>, String> {
-    let failed = |error: FileStorageError| {
+    let failed = |error: crate::file_storage::FileError| {
         format!(
             "Failed to read exec shell config: {}: {error}",
             relative.display()
         )
     };
-    let path = storage.path(root, relative).map_err(failed)?;
-    match storage.read(&path, &CancellationToken::new()).await {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(FileStorageError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(failed(error)),
+    let base = storage
+        .root_path(RootRef { root })
+        .await
+        .map_err(failed)?
+        .path;
+    let reply = storage
+        .read(ReadRequest {
+            path: std::path::PathBuf::from(base)
+                .join(relative)
+                .to_string_lossy()
+                .into_owned(),
+            offset: None,
+            length: None,
+        })
+        .await
+        .map_err(failed)?;
+    match reply.data {
+        None => Ok(None),
+        Some(data) => data.decode().map(Some).map_err(failed),
     }
 }
 

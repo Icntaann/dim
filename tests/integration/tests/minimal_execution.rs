@@ -7,7 +7,7 @@ use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
-    execution_settings::{ExecutionSettingsRead, Switches, fixed, from_read},
+    execution_settings::{ExecutionSettingsRead, Switches, fixed},
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
@@ -16,7 +16,7 @@ use dim_agent_capabilities::{
         OutputEncoding, ShellEdition, ShellSource, ShellStatus, resolve_shell, testing,
     },
     model_provider::ModelProviderPlugin,
-    permission::{CommandRules, NoCommandRules},
+    permission::{NoCommandRules, ReadCommandRules},
     skill_settings::SkillSettingsHost,
     skills::{MemorySkillSettings, SkillsCatalogPlugin},
 };
@@ -221,7 +221,7 @@ impl Harness {
             .session_value(Arc::new(ContextModelHost(compacting.then(|| {
                 Arc::new(compaction_support::Window::default()) as Arc<dyn ResolveContextModel>
             }))))
-            .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+            .session_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)
             .session_value(Arc::new(CompactionStrategyHost(compacting.then(|| {
                 Arc::new(compaction_support::Window::default()) as Arc<dyn CompactionStrategy>
             }))))
@@ -240,8 +240,8 @@ impl Harness {
                 MemorySkillSettings::default(),
             ))))?;
             root.provide_at::<dyn ExecutionSettingsRead>(
-                Key::of(),
-                Arc::clone(&fixed(Switches::default())),
+                rutis::host::Key::of(),
+                fixed(Switches::default()),
             )?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
@@ -1023,7 +1023,10 @@ async fn a_detached_job_keeps_its_exit_code() {
     );
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let stopped = stop.stop(task_id.clone()).await.unwrap();
     let stopped_fields = stopped.result.structured_content.as_ref().unwrap();
@@ -1061,7 +1064,10 @@ async fn stop_background_task() {
     let pid = pid_in(&pid_file).await;
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let ended = stop.stop(task_id.clone()).await.unwrap();
     assert_eq!(ended.status, ExecStatus::Cancelled);
@@ -1094,7 +1100,10 @@ async fn stop_an_occupying_command_returns_and_the_shell_keeps_working() {
     let task_id = task_of(&results(&events)[0]);
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(10), stop.stop(task_id.clone()))
         .await
@@ -1148,7 +1157,10 @@ async fn stopping_a_command_that_ignores_the_interrupt_leaves_no_process() {
     let pid = pid_in(&pid_file).await;
 
     let stop = session
-        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>()
+        })
         .unwrap();
     let ended = tokio::time::timeout(Duration::from_secs(10), stop.stop(task_id.clone()))
         .await

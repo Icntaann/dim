@@ -7,7 +7,7 @@
 //! `PromptSuggestionSettingsRead` port at each decision
 //! ([PromptSuggestion](../../../docs/design/plugins/PromptSuggestion.md)).
 use crate::settings::{Settings, SettingsScope, SourceDeclaration};
-use dim_agent_capabilities::host::{CancelledFn, HostFuture, call_until_cancelled};
+use dim_agent_capabilities::host::{CancelledFn, HostError, HostFuture, call_until_cancelled};
 use dim_agent_capabilities::prompt_suggestion::{
     PromptSuggestionSettings, PromptSuggestionSettingsError, PromptSuggestionSettingsRead, SOURCE,
 };
@@ -47,11 +47,12 @@ impl PromptSuggestionSettingsOwner {
 }
 
 impl PromptSuggestionSettingsRead for PromptSuggestionSettingsOwner {
-    fn read(
-        &self,
-        cancel: CancellationToken,
-    ) -> HostFuture<'_, Result<PromptSuggestionSettings, PromptSuggestionSettingsError>> {
-        Box::pin(async move { self.read_document(&cancel).await })
+    fn read(&self, cancel: CancellationToken) -> HostFuture<'_, PromptSuggestionSettings> {
+        Box::pin(async move {
+            self.read_document(&cancel)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
     }
 }
 

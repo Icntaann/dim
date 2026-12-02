@@ -259,7 +259,62 @@ pub struct AuthorizeProject {
 /// when the stored document moved, so the callback sees the document it
 /// changes.
 pub trait DocumentChange: Send + Sync + 'static {
-    fn apply(&self, current: &Value) -> std::result::Result<Value, ChangeRejection>;
+    fn apply<'a>(
+        &'a self,
+        current: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, ChangeRejection>>;
+}
+
+/// A change the calling row states across the wire: the callback receives the
+/// current document and answers `{document}` or a refusal.
+struct RemoteChange(rutis_bridge::session::RemoteFunction);
+impl DocumentChange for RemoteChange {
+    fn apply<'a>(
+        &'a self,
+        current: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, ChangeRejection>> {
+        Box::pin(async move {
+            let reply = self
+                .0
+                .call_async(vec![Value::from(current.clone()).into()])
+                .await
+                .map_err(|error| ChangeRejection::new("failed", error.to_string()))?;
+            match serde_json::from_value::<ChangeReply>(
+                reply
+                    .json()
+                    .map_err(|error| ChangeRejection::new("failed", error.to_string()))?,
+            ) {
+                Ok(ChangeReply::Document { document }) => Ok(document),
+                Ok(ChangeReply::Rejected { code, message }) => {
+                    Err(ChangeRejection::new(code, message))
+                }
+                Err(error) => Err(ChangeRejection::new("failed", error.to_string())),
+            }
+        })
+    }
+}
+
+/// What a wire change callback answers.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum ChangeReply {
+    Document { document: Value },
+    Rejected { code: String, message: String },
+}
+
+/// The Rust spelling of a wire change callback: a closure over the current
+/// document.
+pub struct LocalChange<F>(pub F);
+impl<F> DocumentChange for LocalChange<F>
+where
+    F: Fn(&Value) -> std::result::Result<Value, ChangeRejection> + Send + Sync + 'static,
+{
+    fn apply<'a>(
+        &'a self,
+        current: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, ChangeRejection>> {
+        Box::pin(async move { (self.0)(current) })
+    }
 }
 
 /// A change its owner refuses. `code` is the owner's own machine-readable
@@ -354,7 +409,7 @@ impl From<SettingsError> for SettingsFaceError {
             SettingsError::UserOnlyField(pointer) => Self::UserOnly { pointer },
             SettingsError::Conflict => Self::Conflict,
             SettingsError::Rejected { reason, message } => Self::Rejected { reason, message },
-            SettingsError::Storage(FileStorageError::Unsynced(_)) => Self::Unsynced { message },
+            SettingsError::Storage(FileError::Unsynced { .. }) => Self::Unsynced { message },
             SettingsError::Closed => Self::Closed,
             SettingsError::Cancelled => Self::Cancelled,
             SettingsError::Storage(_) | SettingsError::Persistence | SettingsError::Worker(_) => {
@@ -377,16 +432,21 @@ struct SetMember {
     value: Value,
 }
 impl DocumentChange for SetMember {
-    fn apply(&self, current: &Value) -> std::result::Result<Value, ChangeRejection> {
-        let mut next = current.clone();
-        let Some(member) = next.pointer_mut(&self.pointer) else {
-            return Err(ChangeRejection::new(
-                "unknown_member",
-                format!("no member at {}", self.pointer),
-            ));
-        };
-        *member = self.value.clone();
-        Ok(next)
+    fn apply<'a>(
+        &'a self,
+        current: &'a Value,
+    ) -> BoxFuture<'a, std::result::Result<Value, ChangeRejection>> {
+        Box::pin(async move {
+            let mut next = current.clone();
+            let Some(member) = next.pointer_mut(&self.pointer) else {
+                return Err(ChangeRejection::new(
+                    "unknown_member",
+                    format!("no member at {}", self.pointer),
+                ));
+            };
+            *member = self.value.clone();
+            Ok(next)
+        })
     }
 }
 
@@ -430,14 +490,20 @@ impl Settings {
         &self,
         caller: &Ctx,
         request: Change,
-        change: Arc<dyn DocumentChange>,
+        change: rutis_bridge::session::RemoteFunction,
     ) -> std::result::Result<Value, SettingsFaceError> {
         let cancel = caller.cancellation_token().child_token();
         let _cancel = cancel.clone().drop_guard();
         let (declared, path) = self.0.declared_of(&request.source, request.scope)?;
         let snapshot = self
             .0
-            .change_declared_at(declared, path, request.scope, change, &cancel)
+            .change_declared_at(
+                declared,
+                path,
+                request.scope,
+                Arc::new(RemoteChange(change)),
+                &cancel,
+            )
             .await?;
         Ok(snapshot.document)
     }
@@ -547,7 +613,7 @@ impl SettingsEngine {
         &self,
         source: &str,
         scope: SettingsScope,
-    ) -> Result<(Arc<Declared>, FilePath)> {
+    ) -> Result<(Arc<Declared>, String)> {
         let declared = self
             .sources
             .get(source)
@@ -578,7 +644,7 @@ impl SettingsEngine {
         &self,
         id: &SourceId,
         scope: SettingsScope,
-    ) -> Result<(Arc<Declared>, FilePath)> {
+    ) -> Result<(Arc<Declared>, String)> {
         let registered = self
             .sources
             .get(&id.source)
@@ -645,7 +711,7 @@ impl SettingsEngine {
     pub(super) async fn change_declared_at(
         self: &Arc<Self>,
         declared: Arc<Declared>,
-        path: FilePath,
+        path: String,
         scope: SettingsScope,
         change: Arc<dyn DocumentChange>,
         cancel: &CancellationToken,
@@ -655,13 +721,12 @@ impl SettingsEngine {
             let current = self
                 .read_source(declared.clone(), path.clone(), scope, cancel)
                 .await?;
-            let next =
-                change
-                    .apply(&current.document)
-                    .map_err(|rejection| SettingsError::Rejected {
-                        reason: rejection.code,
-                        message: rejection.message,
-                    })?;
+            let next = change.apply(&current.document).await.map_err(|rejection| {
+                SettingsError::Rejected {
+                    reason: rejection.code,
+                    message: rejection.message,
+                }
+            })?;
             let next = declared.prepare(next).map_err(SettingsError::Document)?;
             let rules = declared.clone();
             let written = self

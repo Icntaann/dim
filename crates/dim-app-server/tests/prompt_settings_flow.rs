@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{
     ServerConfig, serve,
-    settings::{Settings, SettingsError, SettingsScope, Writer},
+    settings::{Settings, SettingsError, SettingsScope},
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -36,59 +36,55 @@ async fn the_prompts_source_serves_the_three_texts() {
     .unwrap();
     let settings = server.service::<Settings>().unwrap();
     let cancel = CancellationToken::new();
-    let initial = settings
-        .read_declared("prompts", SettingsScope::User, &cancel)
-        .await
-        .unwrap();
+    let initial =
+        dim_app_server::settings::read_user(&settings, "prompts", SettingsScope::User, &cancel)
+            .await
+            .unwrap();
     assert_eq!(initial.document, json!({}));
-    let updated = settings
-        .update_declared(
-            "prompts",
-            SettingsScope::User,
-            &initial.revision,
-            json!({"base": "B", "summary": "S", "skills": "K"}),
-            Writer::Client,
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let updated = dim_app_server::settings::replace_user(
+        &settings,
+        "prompts",
+        SettingsScope::User,
+        &initial.revision,
+        json!({"base": "B", "summary": "S", "skills": "K"}),
+        &cancel,
+    )
+    .await
+    .unwrap();
     assert_eq!(updated.document["base"], "B");
-    let refused = settings
-        .update_declared(
+    let refused = dim_app_server::settings::replace_user(
+        &settings,
+        "prompts",
+        SettingsScope::User,
+        &updated.revision,
+        json!({"base": ""}),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(refused, SettingsError::Document(_)), "{refused}");
+    for document in [json!({"unknown": "x"}), json!({"base": "   "})] {
+        let refused = dim_app_server::settings::replace_user(
+            &settings,
             "prompts",
             SettingsScope::User,
             &updated.revision,
-            json!({"base": ""}),
-            Writer::Client,
+            document,
             &cancel,
         )
         .await
         .unwrap_err();
-    assert!(matches!(refused, SettingsError::Document(_)), "{refused}");
-    for document in [json!({"unknown": "x"}), json!({"base": "   "})] {
-        let refused = settings
-            .update_declared(
-                "prompts",
-                SettingsScope::User,
-                &updated.revision,
-                document,
-                Writer::Client,
-                &cancel,
-            )
-            .await
-            .unwrap_err();
         assert!(matches!(refused, SettingsError::Document(_)), "{refused}");
     }
 
     let base = server.service::<dyn BasePromptSettings>().unwrap();
     assert_eq!(
-        base.0.base(cancel.child_token()).await.unwrap().as_deref(),
+        base.base(cancel.child_token()).await.unwrap().as_deref(),
         Some("B")
     );
     let instructions = server.service::<dyn SkillsInstructionsSettings>().unwrap();
     assert_eq!(
         instructions
-            .0
             .instructions(cancel.child_token())
             .await
             .unwrap()
@@ -98,7 +94,6 @@ async fn the_prompts_source_serves_the_three_texts() {
     let summary = server.service::<dyn SummaryPromptSettings>().unwrap();
     assert_eq!(
         summary
-            .0
             .system_prompt(cancel.child_token())
             .await
             .unwrap()
@@ -109,13 +104,12 @@ async fn the_prompts_source_serves_the_three_texts() {
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     for error in [
-        base.0.base(cancelled.clone()).await.unwrap_err(),
+        base.base(cancelled.clone()).await.unwrap_err(),
         instructions
-            .0
             .instructions(cancelled.clone())
             .await
             .unwrap_err(),
-        summary.0.system_prompt(cancelled).await.unwrap_err(),
+        summary.system_prompt(cancelled).await.unwrap_err(),
     ] {
         assert!(
             matches!(
@@ -126,17 +120,16 @@ async fn the_prompts_source_serves_the_three_texts() {
         );
     }
 
-    let owner = settings
-        .update_declared(
-            "prompts",
-            SettingsScope::User,
-            &updated.revision,
-            json!({"base": "OWNER", "summary": "S", "skills": "K"}),
-            Writer::Owner,
-            &cancel,
-        )
-        .await
-        .unwrap_err();
+    let owner = dim_app_server::settings::replace_user(
+        &settings,
+        "prompts",
+        SettingsScope::User,
+        &updated.revision,
+        json!({"base": "OWNER", "summary": "S", "skills": "K"}),
+        &cancel,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(owner, SettingsError::UserOnlyField(ref pointer) if pointer == "/base"),
         "{owner}"

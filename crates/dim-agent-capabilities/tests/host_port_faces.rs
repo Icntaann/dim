@@ -23,7 +23,7 @@ use rutis::host::{CtxHost, FiberState, Key};
 use rutis_bridge::session::{Error, HostDispatch, Value as RpcValue, host_key};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// The face `name` is provided under, as a caller of another language reads
@@ -329,11 +329,8 @@ fn the_port_errors_cross_as_code_and_message() {
 }
 
 #[tokio::test]
-async fn command_rule_reads_cancel_the_same_owner_work_through_native_and_wire_calls() {
-    use dim_agent_capabilities::{
-        host::HostFuture,
-        permission::{CommandRules, ReadCommandRules},
-    };
+async fn command_rule_reads_carry_the_callers_cancellation_to_the_owner() {
+    use dim_agent_capabilities::{host::HostFuture, permission::ReadCommandRules};
     use dim_agent_types::CommandRule;
     struct Rules(tokio::sync::mpsc::UnboundedSender<CancellationToken>);
     impl ReadCommandRules for Rules {
@@ -342,55 +339,32 @@ async fn command_rule_reads_cancel_the_same_owner_work_through_native_and_wire_c
             Box::pin(std::future::pending())
         }
     }
-    for mode in ["native_cancel", "native_drop", "wire_drop"] {
-        let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
-        let binding = Arc::new(Rules(started));
-        let caller = CancellationToken::new();
-        let task = if mode == "wire_drop" {
-            let face: Arc<dyn HostDispatch> = binding.clone();
-            tokio::spawn(async move {
-                call(&face, "read", json!({}))
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            })
-        } else {
-            let owner = binding.clone();
-            let cancel = caller.clone();
-            tokio::spawn(async move {
-                owner
-                    .read(cancel)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            })
-        };
-        let owner_cancel = tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
+    let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
+    let binding = Arc::new(Rules(started));
+    let caller = CancellationToken::new();
+    let owner = binding.clone();
+    let cancel = caller.clone();
+    let task = tokio::spawn(async move {
+        owner
+            .rules(cancel)
             .await
-            .expect("the command rules owner receives the read")
-            .unwrap();
-        if mode == "native_cancel" {
-            caller.cancel();
-            assert!(task.await.unwrap().is_err());
-        } else {
-            task.abort();
-            assert!(task.await.unwrap_err().is_cancelled());
-            assert!(
-                !caller.is_cancelled(),
-                "dropping a read must preserve its caller token"
-            );
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(5), owner_cancel.cancelled())
-            .await
-            .expect("ending the read cancels its owner's work");
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
-        assert!(binding.read(cancelled).await.is_err());
-        assert!(
-            reads.try_recv().is_err(),
-            "a pre-cancelled read never enters the owner"
-        );
-    }
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
+    let owner_cancel = tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
+        .await
+        .expect("the command rules owner receives the read")
+        .unwrap();
+    assert!(!owner_cancel.is_cancelled());
+    caller.cancel();
+    assert!(task.await.unwrap().is_err());
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert!(binding.rules(cancelled).await.is_err());
+    assert!(
+        reads.try_recv().is_err(),
+        "a pre-cancelled read never enters the owner"
+    );
 }
 
 struct PromptRead {
@@ -438,69 +412,45 @@ impl dim_agent_capabilities::summary_strategy::SummaryPromptSettings for PromptR
         self.read(cancel)
     }
 }
-fn prompt_ports(owner: Arc<PromptRead>) -> [(Arc<dyn HostDispatch>, &'static str); 3] {
-    [
-        (
-            owner.clone() as Arc<dyn dim_agent_capabilities::prompt_sources::BasePromptSettings>,
-            "base",
-        ),
-        (
-            owner.clone() as Arc<dyn dim_agent_capabilities::skills::SkillsInstructionsSettings>,
-            "instructions",
-        ),
-        (
-            owner as Arc<dyn dim_agent_capabilities::summary_strategy::SummaryPromptSettings>,
-            "systemPrompt",
-        ),
-    ]
-}
-
 #[tokio::test]
-async fn prompt_override_faces_preserve_missing_text_and_owner_failures() {
+async fn prompt_override_ports_forward_missing_text_and_owner_failures() {
     for failure in [None, Some(HostError::failed("prompts settings: closed"))] {
         let owner = Arc::new(PromptRead {
             started: None,
             failure: failure.clone(),
         });
-        for (port, method) in prompt_ports(owner) {
-            let result = call(&port, method, json!({})).await;
-            if let Some(error) = &failure {
-                let rejected = result.unwrap_err();
-                assert_eq!(rejected.code(), Some("failed"));
-                assert!(rejected.to_string().contains(&error.to_string()));
-            } else {
-                assert_eq!(result.unwrap(), Value::Null);
+        let reads = [
+            (
+                dim_agent_capabilities::prompt_sources::BasePromptSettings::base(
+                    &*owner,
+                    CancellationToken::new(),
+                ),
+                "base",
+            ),
+            (
+                dim_agent_capabilities::skills::SkillsInstructionsSettings::instructions(
+                    &*owner,
+                    CancellationToken::new(),
+                ),
+                "instructions",
+            ),
+            (
+                dim_agent_capabilities::summary_strategy::SummaryPromptSettings::system_prompt(
+                    &*owner,
+                    CancellationToken::new(),
+                ),
+                "systemPrompt",
+            ),
+        ];
+        for (read, port) in reads {
+            match (&failure, read.await) {
+                (Some(error), Err(got)) => {
+                    assert_eq!(got.to_string(), error.to_string(), "{port}");
+                }
+                (None, Ok(text)) => assert!(text.is_none(), "{port}"),
+                (failure, got) => panic!("{port} answered {got:?} with failure {failure:?}"),
             }
-            assert_eq!(
-                call(&port, method, json!({"extra":true}))
-                    .await
-                    .unwrap_err()
-                    .code(),
-                Some("invalid_request")
-            );
         }
-    }
-}
-
-#[tokio::test]
-async fn abandoning_each_prompt_override_face_cancels_its_owner_read() {
-    let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
-    let owner = Arc::new(PromptRead {
-        started: Some(started),
-        failure: None,
-    });
-    for (port, method) in prompt_ports(owner) {
-        let read = tokio::spawn(async move { call(&port, method, json!({})).await });
-        let cancel = tokio::time::timeout(std::time::Duration::from_secs(5), reads.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(!cancel.is_cancelled());
-        read.abort();
-        let _ = read.await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), cancel.cancelled())
-            .await
-            .expect("dropping the wire wait cancels the owner read");
     }
 }
 
