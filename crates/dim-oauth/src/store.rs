@@ -15,6 +15,7 @@ use rutis::Ctx;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -368,6 +369,7 @@ impl AuthFile {
         let mut bytes = serde_json::to_vec_pretty(doc).map_err(|_| ManagedError::InvalidStore)?;
         bytes.push(b'\n');
         let claim = self.claim;
+        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
         match self
             .files
             .update(
@@ -375,7 +377,10 @@ impl AuthFile {
                     path: self.path.clone(),
                     claim_id: Some(claim),
                 },
-                move |_| Box::pin(async move { Ok(Some(Bytes::new(bytes))) }),
+                move |_| {
+                    let bytes = bytes.clone();
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                },
             )
             .await
         {
@@ -481,7 +486,7 @@ impl AuthFile {
             .ok_or(ManagedError::StorageError)?
             .decode()
             .map_err(file_error)?;
-        let mut written = false;
+        let original = Arc::new(std::sync::Mutex::new(Some(original)));
         self.files
             .write(
                 WriteRequest {
@@ -489,9 +494,8 @@ impl AuthFile {
                     permissions: Permissions::Private,
                 },
                 move || {
-                    let bytes = (!written).then(|| original.clone());
-                    written = true;
-                    Box::pin(async move { Ok(bytes.map(Bytes::new)) })
+                    let original = original.clone();
+                    Box::pin(async move { Ok(original.lock().unwrap().take().map(Bytes::new)) })
                 },
             )
             .await
@@ -1041,7 +1045,7 @@ mod tests {
         )
         .unwrap();
         let (root, files) = storage(&home).await;
-        let store = Store::new(files, 0, Client::new());
+        let store = Store::new(files, root.clone(), 0, Client::new());
         assert_eq!(*store.account.borrow(), None);
         assert!(store.status().await.unwrap().account.is_some());
         assert_eq!(

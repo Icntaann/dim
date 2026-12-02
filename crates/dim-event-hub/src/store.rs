@@ -93,7 +93,8 @@ pub struct GuideRecord {
 }
 
 /// The file's contents as the part holds them (design §2.2).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Document {
     pub(crate) subscriptions: Vec<Subscription>,
     pub(crate) guides: Vec<GuideRecord>,
@@ -307,6 +308,7 @@ impl Store {
         R: Send + Serialize + serde::de::DeserializeOwned + 'static,
     {
         let _guard = self.state.change_lock().await;
+        let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
         let outcome = self
             .files
             .with_lock(
@@ -314,6 +316,11 @@ impl Store {
                     name: SUBSCRIPTIONS_FILE.into(),
                 },
                 move |current| {
+                    let change = change
+                        .lock()
+                        .unwrap()
+                        .take()
+                        .expect("one subscription change");
                     Box::pin(async move {
                         let mut document = match decode(current.as_deref()) {
                             Ok(document) => document,

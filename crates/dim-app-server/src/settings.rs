@@ -194,7 +194,6 @@ pub struct SettingsService {
     home: PathBuf,
     database: Option<Arc<SqliteStorage>>,
     native_publication: tokio::sync::Mutex<()>,
-    home_root: usize,
     projects: Arc<Mutex<BTreeMap<PathBuf, usize>>>,
     stopping: CancellationToken,
     gate: Mutex<()>,
@@ -314,7 +313,8 @@ impl SettingsService {
                     .add_root(AddRoot {
                         path: cwd.to_string_lossy().into_owned(),
                     })
-                    .await?;
+                    .await?
+                    .root;
                 let _guard = owner.gate.lock().unwrap();
                 owner.check_open(&cancel)?;
                 if owner.projects.lock().unwrap().insert(cwd.clone(), root) != Some(root) {
@@ -397,7 +397,7 @@ impl SettingsService {
         scope: SettingsScope,
     ) -> Result<String> {
         let (directory, file) = match scope {
-            SettingsScope::User => (&self.home, user_file),
+            SettingsScope::User => (self.home.clone(), user_file),
             SettingsScope::Project(root) => {
                 let directory = self.project_path(root)?;
                 let file =
@@ -507,6 +507,8 @@ impl SettingsService {
                 let document = std::sync::Mutex::new(Some(document));
                 let value = Arc::new(std::sync::Mutex::new(None));
                 let observed = value.clone();
+                let document_slot = Arc::new(std::sync::Mutex::new(None));
+                let written_document = document_slot.clone();
                 let outcome = owner
                     .files
                     .update(
@@ -528,6 +530,7 @@ impl SettingsService {
                                 .take()
                                 .expect("the settings change runs once");
                             let value = value.clone();
+                            let written_document = written_document.clone();
                             Box::pin(async move {
                                 let bytes = match current {
                                     None => None,
@@ -554,6 +557,7 @@ impl SettingsService {
                                     })?;
                                 bytes.push(b'\n');
                                 *value.lock().unwrap() = Some(revision(Some(&bytes)));
+                                *written_document.lock().unwrap() = Some(document);
                                 Ok(Some(Bytes::new(bytes)))
                             })
                         },
@@ -564,6 +568,11 @@ impl SettingsService {
                     .unwrap()
                     .take()
                     .unwrap_or_else(|| expected.clone());
+                let document = document_slot
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("the settings document is written once");
                 match outcome {
                     Ok(_) => {
                         owner.publish(format.source(), scope, &revision);
@@ -676,7 +685,7 @@ impl DynPlugin for SettingsPlugin {
                 let path = files
                     .root_path(RootRef { root: *root })
                     .await
-                    .map(PathBuf::from)
+                    .map(|reply| PathBuf::from(reply.path))
                     .map_err(|error| {
                         rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
                     })?;
@@ -687,7 +696,7 @@ impl DynPlugin for SettingsPlugin {
                     root: self.home_root,
                 })
                 .await
-                .map(PathBuf::from)
+                .map(|reply| PathBuf::from(reply.path))
                 .map_err(|error| {
                     rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
                 })?;
@@ -696,7 +705,6 @@ impl DynPlugin for SettingsPlugin {
                 home,
                 database,
                 native_publication: Default::default(),
-                home_root: self.home_root,
                 projects: self.projects.clone(),
                 stopping: CancellationToken::new(),
                 gate: Mutex::new(()),

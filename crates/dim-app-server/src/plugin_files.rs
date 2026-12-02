@@ -138,6 +138,13 @@ impl From<rutis::host::CallError> for PluginFileError {
     }
 }
 
+fn to_file_error(error: PluginFileError) -> FileError {
+    match error {
+        PluginFileError::Rejected { reason, message } => FileError::Rejected { reason, message },
+        other => FileError::rejected("plugin_files", other.to_string()),
+    }
+}
+
 fn file_error(error: FileError) -> PluginFileError {
     match error {
         FileError::Closed { .. } => PluginFileError::Closed,
@@ -318,7 +325,7 @@ impl PluginFiles {
                                     })?)
                                 }
                             };
-                            let Some(mut next) = change(text).await? else {
+                            let Some(mut next) = change(text).await.map_err(to_file_error)? else {
                                 return Ok(None);
                             };
                             *slot.lock().unwrap() = next.value;
@@ -391,7 +398,7 @@ impl PluginFiles {
             return Err(PluginFileError::InvalidData);
         }
         self.run(move |files| async move {
-            let mut sent = false;
+            let bytes = Arc::new(Mutex::new(Some(bytes)));
             files
                 .storage
                 .write(
@@ -400,9 +407,8 @@ impl PluginFiles {
                         permissions: Permissions::Private,
                     },
                     move || {
-                        let bytes = (!sent).then(|| bytes.clone());
-                        sent = true;
-                        Box::pin(async move { Ok(bytes.map(Bytes::new)) })
+                        let bytes = Arc::new(bytes.clone());
+                        Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
                     },
                 )
                 .await
@@ -420,7 +426,7 @@ impl PluginFiles {
     {
         let path = self.path(&request.name).await?;
         self.run(move |files| async move {
-            let mut source = source;
+            let source = source;
             files
                 .storage
                 .write(

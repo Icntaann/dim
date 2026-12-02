@@ -86,7 +86,7 @@ impl From<PluginFileError> for WorkflowError {
     fn from(error: PluginFileError) -> Self {
         match error {
             PluginFileError::InvalidData => Self::new("invalid_data", error.to_string()),
-            PluginFileError::Rejected { reason, message } => Self::new("invalid_data", message),
+            PluginFileError::Rejected { message, .. } => Self::new("invalid_data", message),
             PluginFileError::Unsynced(_) => Self::new("unsynced", error.to_string()),
             PluginFileError::Cancelled => Self::new("cancelled", error.to_string()),
             PluginFileError::Io(_) => Self::new("io", error.to_string()),
@@ -541,24 +541,30 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 pub async fn read_store(shared: &Shared) -> Result<RunStore, WorkflowError> {
-    let value = shared
+    let result: std::sync::Arc<std::sync::Mutex<Option<RunStore>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    shared
         .store
         .with_lock(
             WithLock {
                 name: STORE_FILE.into(),
             },
-            |text| {
+            move |text| {
+                let slot = slot.clone();
                 Box::pin(async move {
                     let runs = match text {
                         None => Ok(RunStore { runs: Vec::new() }),
                         Some(text) => RunStore::decode(text.as_bytes()),
                     };
                     match runs {
-                        Ok(runs) => Ok(Some(WithLockChange {
-                            text: None,
-                            value: serde_json::to_value(&runs)
-                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
-                        })),
+                        Ok(runs) => {
+                            *slot.lock().unwrap() = Some(runs);
+                            Ok(Some(WithLockChange {
+                                text: None,
+                                value: serde_json::Value::Null,
+                            }))
+                        }
                         Err(error) => Err(PluginFileError::Rejected {
                             reason: "workflow".into(),
                             message: error.to_string(),
@@ -569,8 +575,7 @@ pub async fn read_store(shared: &Shared) -> Result<RunStore, WorkflowError> {
         )
         .await
         .map_err(WorkflowError::from)?;
-    serde_json::from_value(value)
-        .map_err(|error| WorkflowError::new("invalid_data", error.to_string()))
+    Ok(result.lock().unwrap().take().expect("one store read"))
 }
 
 pub async fn read_token(shared: &Shared) -> Result<String, WorkflowError> {
@@ -594,18 +599,24 @@ pub async fn read_token(shared: &Shared) -> Result<String, WorkflowError> {
     Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
-pub async fn update_store<T: Send + Serialize + serde::de::DeserializeOwned + 'static>(
+pub async fn update_store<T: Send + 'static>(
     shared: &Shared,
     change: impl FnOnce(&mut RunStore) -> Result<T, WorkflowError> + Send + 'static,
 ) -> Result<T, WorkflowError> {
     let token = uuid::Uuid::new_v4().to_string();
-    let result = shared
+    let result: std::sync::Arc<std::sync::Mutex<Option<T>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
+    let written = shared
         .store
         .with_lock(
             WithLock {
                 name: STORE_FILE.into(),
             },
             move |text| {
+                let slot = slot.clone();
+                let change = change.lock().unwrap().take().expect("one store change");
                 Box::pin(async move {
                     let mut store = match text {
                         None => RunStore { runs: Vec::new() },
@@ -628,11 +639,11 @@ pub async fn update_store<T: Send + Serialize + serde::de::DeserializeOwned + 's
                             });
                         }
                     };
+                    *slot.lock().unwrap() = Some(value);
                     match store.encode() {
                         Ok(text) => Ok(Some(WithLockChange {
                             text: Some(text),
-                            value: serde_json::to_value(value)
-                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                            value: serde_json::Value::Null,
                         })),
                         Err(error) => Err(PluginFileError::Rejected {
                             reason: "workflow".into(),
@@ -643,33 +654,23 @@ pub async fn update_store<T: Send + Serialize + serde::de::DeserializeOwned + 's
             },
         )
         .await;
-    let value = match result {
-        Ok(value) => value,
-        Err(error) => {
-            let error = WorkflowError::from(error);
-            shared.fail(error.message.clone()).await;
-            return Err(error);
-        }
-    };
-    let token = serde_json::Value::String(token);
+    if let Err(error) = written {
+        let error = WorkflowError::from(error);
+        shared.fail(error.message.clone()).await;
+        return Err(error);
+    }
+    let token = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        dim_agent_capabilities::file_storage::Bytes::new(token),
+    )));
     let written = shared
         .store
         .write(
             dim_app_server::plugin_files::NameRequest {
                 name: CHANGE_TOKEN_FILE.into(),
             },
-            {
+            move || {
                 let token = token.clone();
-                let mut sent = false;
-                move || {
-                    let value = (!sent).then(|| {
-                        dim_agent_capabilities::file_storage::Bytes::new(
-                            token.as_str().unwrap_or_default(),
-                        )
-                    });
-                    sent = true;
-                    Box::pin(async move { Ok(value) })
-                }
+                Box::pin(async move { Ok(token.lock().unwrap().take()) })
             },
         )
         .await;
@@ -678,8 +679,11 @@ pub async fn update_store<T: Send + Serialize + serde::de::DeserializeOwned + 's
         shared.fail(error.message.clone()).await;
         return Err(error);
     }
-    serde_json::from_value(value)
-        .map_err(|error| WorkflowError::new("invalid_data", error.to_string()))
+    Ok(result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("one store change value"))
 }
 
 pub fn now() -> String {

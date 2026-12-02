@@ -342,7 +342,8 @@ async fn registration(migrate_legacy: bool) {
         .with_state(fixture.clone());
     let serve = tokio::spawn(async move { axum::serve(listener, endpoints).await.unwrap() });
     let make_owner = || {
-        let mut owner = ChatGpt::new(files.clone(), 0).unwrap();
+        let ctx = rutis::Ctx::root().unwrap();
+        let mut owner = ChatGpt::new(files.clone(), ctx, 0).unwrap();
         let config = Arc::get_mut(&mut owner).unwrap();
         config.issuer = Url::parse(&fixture.issuer).unwrap();
         config.api = config.issuer.join("/v1/").unwrap();
@@ -576,14 +577,15 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
         }),
     );
     let serve = tokio::spawn(async move { axum::serve(listener, endpoints).await.unwrap() });
-    let mut owner = ChatGpt::new(files.clone(), 0).unwrap();
+    let ctx = rutis::Ctx::root().unwrap();
+    let mut owner = ChatGpt::new(files.clone(), ctx, 0).unwrap();
     let config = Arc::get_mut(&mut owner).unwrap();
     config.issuer = Url::parse(&issuer).unwrap();
     config.api = config.issuer.join("/v1/").unwrap();
     let cancel = CancellationToken::new();
-    let mut lease = owner.lock(&cancel).await.unwrap();
-    write(&mut lease, &signed_in_store(now())).await.unwrap();
-    drop(lease);
+    let held = owner.hold(&cancel).await.unwrap();
+    held.write(&signed_in_store(now())).await.unwrap();
+    drop(held);
     let catalog = owner.catalog(&cancel).await.unwrap();
     assert_eq!(catalog.models.len(), 3);
     let rich = catalog.models[0].entry.clone();

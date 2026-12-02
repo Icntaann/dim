@@ -4,13 +4,13 @@ use dim_agent_capabilities::file_storage::{
     UpdateRequest,
 };
 use reqwest::{Client, StatusCode};
+use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     future::Future,
-    io,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -563,6 +563,7 @@ impl Service {
         tokens: Option<&Tokens>,
         new_account: bool,
     ) -> Result<AccountState> {
+        let expected = record.document.clone();
         let mut doc = record.document;
         let mut state = record.state.unwrap_or(AccountState {
             schema_version: 1,
@@ -598,7 +599,7 @@ impl Service {
         let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc))
             .map_err(|_| OAuthError::InvalidStore("cannot encode"))?;
         bytes.push(b'\n');
-        let expected = record.document;
+        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
         match self
             .files
             .update(
@@ -607,6 +608,8 @@ impl Service {
                     claim_id: Some(claim_id),
                 },
                 move |current| {
+                    let bytes = bytes.clone();
+                    let expected = expected.clone();
                     Box::pin(async move {
                         let current = match current {
                             None => Map::new(),
@@ -628,7 +631,7 @@ impl Service {
                                 "the account record changed while signing in",
                             ));
                         }
-                        Ok(Some(Bytes::new(bytes)))
+                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
                     })
                 },
             )

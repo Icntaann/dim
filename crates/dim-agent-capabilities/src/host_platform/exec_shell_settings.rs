@@ -160,7 +160,7 @@ impl ExecShellSettingsHost {
             .storage
             .as_ref()
             .ok_or(ExecShellSettingsError::Unavailable)?;
-        let (cancel, _waiter) = Self::cancelled(cancelled);
+        let (_cancel, _waiter) = Self::cancelled(cancelled);
         let base = storage.root_path(RootRef { root: *root }).await?;
         let bytes = optional_bytes(
             storage
@@ -206,7 +206,7 @@ impl ExecShellSettingsHost {
                 return Err(ExecShellSettingsError::Invalid { message: reason });
             }
         }
-        let (cancel, _waiter) = Self::cancelled(cancelled);
+        let (_cancel, _waiter) = Self::cancelled(cancelled);
         let base = storage.root_path(RootRef { root: *root }).await?;
         let path = PathBuf::from(base.path)
             .join(relative)

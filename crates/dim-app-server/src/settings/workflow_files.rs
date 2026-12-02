@@ -274,7 +274,7 @@ impl WorkflowFiles {
             .to_string_lossy()
             .into_owned();
         let bytes: Vec<u8> = request.bytes.into();
-        let mut sent = false;
+        let bytes = std::sync::Arc::new(std::sync::Mutex::new(Some(bytes)));
         self.0
             .files
             .write(
@@ -283,9 +283,14 @@ impl WorkflowFiles {
                     permissions: Permissions::Preserve,
                 },
                 move || {
-                    let bytes = (!sent).then(|| bytes.clone());
-                    sent = true;
-                    Box::pin(async move { Ok(bytes.map(|bytes| FileBytes::new(bytes))) })
+                    let bytes = bytes.clone();
+                    Box::pin(async move {
+                        Ok(bytes
+                            .lock()
+                            .unwrap()
+                            .take()
+                            .map(|bytes| FileBytes::new(bytes)))
+                    })
                 },
             )
             .await?;

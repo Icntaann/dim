@@ -789,7 +789,7 @@ impl Files {
             match content {
                 ImportContent::Bytes(content) => {
                     let bytes = content.len() as u64;
-                    let mut sent = false;
+                    let content = std::sync::Arc::new(std::sync::Mutex::new(Some(content)));
                     storage
                         .write(
                             WriteRequest {
@@ -797,11 +797,10 @@ impl Files {
                                 permissions: Permissions::PrivateReadOnly,
                             },
                             move || {
-                                let content = (!sent).then(|| content.clone());
-                                sent = true;
-                                Box::pin(
-                                    async move { Ok(content.map(|content| Bytes::new(content))) },
-                                )
+                                let content = content.clone();
+                                Box::pin(async move {
+                                    Ok(content.lock().unwrap().take().map(Bytes::new))
+                                })
                             },
                         )
                         .await?;
@@ -945,14 +944,10 @@ impl Files {
             }
         }
 
-        let directory = PathBuf::from(
-            storage
-                .root_path(RootRef { root: self.root })
-                .await
-                .ok()?
-                .path,
-        )
-        .join(&self.directory);
+        let directory = match storage.root_path(RootRef { root: self.root }).await {
+            Ok(reply) => PathBuf::from(reply.path).join(&self.directory),
+            Err(_) => return false,
+        };
         let entries = match storage
             .list(PathRequest {
                 path: directory.to_string_lossy().into_owned(),
@@ -1018,7 +1013,7 @@ impl Files {
         &self,
         storage: &Arc<FileStorage>,
         name: &Path,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> ControlFlow<()> {
         let base = match storage.root_path(RootRef { root: self.root }).await {
             Ok(reply) => PathBuf::from(reply.path),
