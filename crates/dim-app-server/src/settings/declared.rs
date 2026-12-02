@@ -543,7 +543,11 @@ impl Settings {
 }
 
 impl SettingsEngine {
-    fn declared(&self, source: &str, scope: SettingsScope) -> Result<(Arc<Declared>, FilePath)> {
+    pub(super) fn declared(
+        &self,
+        source: &str,
+        scope: SettingsScope,
+    ) -> Result<(Arc<Declared>, FilePath)> {
         let declared = self
             .sources
             .get(source)
@@ -570,7 +574,7 @@ impl SettingsEngine {
     /// The same lookup for a source id: an id that names another row's
     /// registration is invalid, so an owner cannot reach a document it did not
     /// register.
-    fn declared_of(
+    pub(super) fn declared_of(
         &self,
         id: &SourceId,
         scope: SettingsScope,
@@ -586,7 +590,7 @@ impl SettingsEngine {
     }
     /// A client's draft read of a declared source; a missing file is the
     /// default document.
-    async fn read_user(
+    pub(super) async fn read_user(
         &self,
         source: &str,
         scope: SettingsScope,
@@ -598,7 +602,7 @@ impl SettingsEngine {
     }
     /// A client's draft replace of a declared source if `expected` is its
     /// current revision, returning the stored document (with defaults).
-    async fn replace_user(
+    pub(super) async fn replace_user(
         self: &Arc<Self>,
         source: &str,
         scope: SettingsScope,
@@ -626,7 +630,7 @@ impl SettingsEngine {
     /// `current → next`, Settings fills defaults and checks the schema on each
     /// attempt, and a write that lost the document's revision re-reads and runs
     /// the callback again. User-only members stay the user's on this path.
-    async fn change_declared(
+    pub(super) async fn change_declared(
         self: &Arc<Self>,
         source: &str,
         scope: SettingsScope,
@@ -638,7 +642,7 @@ impl SettingsEngine {
         self.change_declared_at(declared, path, scope, change, cancel)
             .await
     }
-    async fn change_declared_at(
+    pub(super) async fn change_declared_at(
         self: &Arc<Self>,
         declared: Arc<Declared>,
         path: FilePath,
@@ -679,7 +683,7 @@ impl SettingsEngine {
     }
     /// The document an agent may read: every `writeOnly` member is hidden and
     /// its pointer listed.
-    async fn agent_read(
+    pub(super) async fn agent_read(
         &self,
         source: &str,
         scope: SettingsScope,
@@ -697,7 +701,7 @@ impl SettingsEngine {
     }
     /// Sets one member as an agent: user-only and `writeOnly` members are
     /// refused, and the answer is the document as `agent_read` returns it.
-    async fn agent_set(
+    pub(super) async fn agent_set(
         self: &Arc<Self>,
         source: &str,
         scope: SettingsScope,
@@ -726,7 +730,7 @@ impl SettingsEngine {
         Ok(AgentDocument::redact(&declaration, snapshot.document))
     }
     /// One row's declared sources, or every row's when `instance` is none.
-    fn declared_sources(&self, instance: Option<&str>) -> Vec<DeclaredSource> {
+    pub(super) fn declared_sources(&self, instance: Option<&str>) -> Vec<DeclaredSource> {
         self.sources
             .all()
             .iter()
