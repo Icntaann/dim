@@ -128,7 +128,7 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
         )
         .await
         .unwrap();
-    assert_eq!(written.size, 6);
+    assert_eq!(written.size, 7);
 
     let whole_document = storage
         .read(ReadRequest {
@@ -138,7 +138,7 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
         })
         .await
         .unwrap();
-    assert_eq!(whole_document.size, 6);
+    assert_eq!(whole_document.size, 7);
     assert!(whole_document.eof);
     assert_eq!(whole_document.data.unwrap().decode().unwrap(), b"{\"a\":1}");
 
@@ -149,12 +149,12 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
         .await
         .unwrap();
     assert_eq!(stat.kind, StatKind::File);
-    assert_eq!(stat.size, 6);
+    assert_eq!(stat.size, 7);
 
     let page = storage
         .read(ReadRequest {
             path: text(&document),
-            offset: Some(4),
+            offset: Some(5),
             length: Some(2),
         })
         .await
@@ -164,7 +164,7 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
     let empty = storage
         .read(ReadRequest {
             path: text(&document),
-            offset: Some(6),
+            offset: Some(7),
             length: Some(2),
         })
         .await
@@ -175,7 +175,7 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
         storage
             .read(ReadRequest {
                 path: text(&document),
-                offset: Some(7),
+                offset: Some(8),
                 length: Some(1),
             })
             .await,
