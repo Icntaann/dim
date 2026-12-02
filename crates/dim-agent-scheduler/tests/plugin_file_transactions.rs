@@ -131,8 +131,8 @@ async fn typed_transactions_write_the_host_envelope_and_refuse_invalid_bytes() {
     })
     .await
     .expect("the probe reports");
-    assert_eq!(report["created"], "Ok(None)", "{report}");
-    assert_eq!(report["read"], "Ok(Some(\"first\"))", "{report}");
+    assert_eq!(report["created"], "Ok(Null)", "{report}");
+    assert_eq!(report["read"], "Ok(String(\"first\"))", "{report}");
     assert_eq!(report["refused"], "Err(InvalidData)", "{report}");
     assert_eq!(
         std::fs::read(home.path().join("scheduler/runs.json")).unwrap(),
