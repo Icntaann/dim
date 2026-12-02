@@ -1122,9 +1122,18 @@ impl RuntimeService {
     async fn acquire(&self, kind: Kind) -> Result<String, String> {
         let runtimes = self.runtimes.lock().unwrap().clone();
         let plan = self.plans.lock().unwrap()[Self::index(kind)].clone();
+        let with_recovery = |reason| match plan.source {
+            Source::Download => reason,
+            Source::System => format!(
+                "{reason}\nTo use a managed download, run `dimcode runtime config {} --source download` or select Download in your client's Runtime settings.",
+                kind.name()
+            ),
+        };
         let version = match plan.source {
             Source::Download => plan.version.clone(),
-            Source::System => check_system(kind, &plan.interpreter).await?,
+            Source::System => check_system(kind, &plan.interpreter)
+                .await
+                .map_err(with_recovery)?,
         };
         let marker = (kind == Kind::Python)
             .then(|| externally_managed(&plan))
@@ -1187,10 +1196,11 @@ impl RuntimeService {
             && !packages.is_dir()
         {
             match kind {
-                Kind::Node => npm_ci(&plan, packages).await?,
-                Kind::Python => pip_install(&plan, packages).await?,
+                Kind::Node => npm_ci(&plan, packages).await,
+                Kind::Python => pip_install(&plan, packages).await,
                 Kind::Uv => unreachable!("a tool has no packages"),
             }
+            .map_err(with_recovery)?;
         }
         // A Python directory that was already unpacked when this started gets
         // the marker here, before the record marks it installed.

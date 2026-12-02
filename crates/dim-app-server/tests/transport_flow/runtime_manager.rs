@@ -427,6 +427,61 @@ async fn runtime_defaults_preserve_explicit_user_and_preset_choices() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_defaults_report_how_to_recover_from_system_acquisition_failures() {
+    let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/default-plugins.json");
+    let home = tempfile::tempdir().unwrap();
+    let search = home.path().join("bin");
+    std::fs::create_dir(&search).unwrap();
+    write_script(&search, "node", "echo v24.0.0");
+    write_script(&search, "python3", "echo 3.10.0");
+    write_script(&search, "uv", "echo uv 0.13.7");
+    let runtimes = load_runtimes(
+        home.path(),
+        &defaults,
+        Some(environment(search.clone().into_os_string())),
+    );
+    let server = serve(home.path(), runtimes).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    for (index, name, diagnostic) in [
+        (0, "node", "has no bundled npm at"),
+        (1, "python", "3.10.0, 3.12 or later is required"),
+        (2, "uv", "has no uvx at"),
+    ] {
+        let install = client.rpc("runtime.install", json!({"name": name})).await;
+        assert_ok(&install);
+        let failed = status(&mut client, index, "failed").await;
+        assert_eq!(failed["source"], "system", "{failed}");
+        let reason = failed["reason"].as_str().unwrap();
+        assert!(reason.contains(diagnostic), "{failed}");
+        assert!(
+            reason.contains(&format!("dimcode runtime config {name} --source download")),
+            "{failed}"
+        );
+    }
+    write_script(
+        &search,
+        "python3",
+        "if [ \"$1\" = -c ]; then echo 3.12.0; else echo 'No module named pip' >&2; exit 1; fi",
+    );
+    let install = client
+        .rpc("runtime.install", json!({"name": "python"}))
+        .await;
+    assert_ok(&install);
+    let failed = status(&mut client, 1, "failed").await;
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(reason.contains("No module named pip"), "{failed}");
+    assert!(
+        reason.contains("dimcode runtime config python --source download"),
+        "{failed}"
+    );
+    assert!(!home.path().join("runtimes/config.json").exists());
+    assert!(!home.path().join("runtimes/runtimes.json").exists());
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// `runtime.list` shows the uv tool, off until it is installed, after the two
 /// runtimes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
