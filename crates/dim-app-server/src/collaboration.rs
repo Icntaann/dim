@@ -2450,15 +2450,18 @@ impl CollaborationSession {
         let working = line_status(self.collaboration.sessions.as_ref(), &peer.session, &line)
             .await
             .is_some_and(|state| state.running);
+        let busy = {
+            let state = self.state.lock().unwrap();
+            !new && (state.requests.contains_key(&member)
+                || state.stopping.contains_key(&member)
+                || working)
+        };
+        if busy {
+            let _ = self.scope.release(&self.ctx, hold).await;
+            return Err(Refusal::Busy.into());
+        }
         {
             let mut state = self.state.lock().unwrap();
-            if !new
-                && (state.requests.contains_key(&member)
-                    || state.stopping.contains_key(&member)
-                    || working)
-            {
-                return Err(Refusal::Busy.into());
-            }
             state.requests.insert(
                 member.clone(),
                 Request {

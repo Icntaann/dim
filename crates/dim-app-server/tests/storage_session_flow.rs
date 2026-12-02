@@ -101,7 +101,6 @@ impl DynPlugin for GenericCleanupFault {
                 self.name().to_owned(),
                 vec!["input/message".to_owned()],
                 Arc::new(|event| {
-                    let event = Arc::new(event);
                     Box::pin(async move {
                         let result: std::result::Result<(), AgentError> = async move {
                             if matches!(&event.kind, EventKind::InputMessage(data) if matches!(

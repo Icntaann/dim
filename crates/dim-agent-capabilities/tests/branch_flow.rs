@@ -354,7 +354,6 @@ impl DynPlugin for ProbePlugin {
                 "pause before create".to_owned(),
                 vec!["input/message".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let probe = probe.clone();
                     Box::pin(async move {
                         if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
@@ -10242,16 +10241,13 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .json()
         .unwrap();
     let native_records = native.read_page(&key, 0, 1, 2).await.unwrap();
+    assert_eq!(reply, serde_json::to_value(&native_records).unwrap());
     assert_eq!(
-        reply["events"],
-        serde_json::to_value(&native_records).unwrap()
-    );
-    assert_eq!(
-        reply["events"].as_array().unwrap().len(),
+        reply.as_array().unwrap().len(),
         2,
         "the event target cannot split an atomic batch"
     );
-    assert_eq!(reply["events"][1]["event"]["id"], batch[1].id);
+    assert_eq!(reply[1]["event"]["id"], batch[1].id);
     let segments = wire
         .invoke(
             "readSegments",
@@ -10270,7 +10266,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .json()
         .unwrap();
     assert_eq!(
-        segments["segments"],
+        segments,
         json!([
             native.read(&key, 1..=2).await.unwrap(),
             native.read(&key, 2..=2).await.unwrap(),
@@ -10289,7 +10285,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(boundary, json!({"sequence":2}));
+    assert_eq!(boundary, json!(2));
     let invalid = wire
         .invoke(
             "batchEnd",
@@ -10310,8 +10306,8 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         native.batch_end(&key, 1).await.unwrap_err().to_string()
     );
     assert!(
-        wire.invoke("head", json!([["parity", "main"]]).into())
-            .is_err()
+        wire.invoke("head", json!(["not a key"]).into()).is_err(),
+        "a malformed call is refused"
     );
     let mut local = native_records[1].clone();
     let event = Arc::make_mut(&mut local.event);
@@ -10329,7 +10325,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(admitted, json!({"accepted":true}));
+    assert_eq!(admitted, serde_json::Value::Null);
     assert_eq!(native.head(&key).await.unwrap(), 3);
     wire.invoke("releaseSession", json!([{"sessionId":"parity"}]).into())
         .unwrap()

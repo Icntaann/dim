@@ -92,7 +92,6 @@ impl DynPlugin for ExternalWorkPlugin {
                 "ExternalWork".to_owned(),
                 vec!["input/message".to_owned(), "stop/interrupt".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     match &event.kind {
                         EventKind::InputMessage(_) if !once.swap(true, Ordering::AcqRel) => {
                             let probe = probe.clone();
@@ -148,7 +147,6 @@ impl DynPlugin for LaterSubscriber {
                 "LaterSubscriber".to_owned(),
                 vec!["stop/interrupt".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     seen.send_replace(Some(event.sequence));
                     Box::pin(async { Ok(()) })
                 }),

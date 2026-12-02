@@ -6914,7 +6914,6 @@ impl rutis::host::DynPlugin for DispatchGatePlugin {
                 "collaboration-test.dispatch-gate".to_owned(),
                 vec!["*".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let held = (gate.leader.get() == Some(&session))
                         .then(|| (gate.hold)(timeline.clone(), event));
                     Box::pin(async move {

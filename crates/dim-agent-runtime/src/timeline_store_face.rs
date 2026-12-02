@@ -312,41 +312,66 @@ pub struct CommitNotice {
     pub failure: Option<StoreFault>,
 }
 
-/// A store failure as data: the code a caller matches and the message the
+/// A store failure as data: the variant a caller matches and the message the
 /// owner wrote.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct StoreFault {
-    pub code: String,
-    pub message: String,
+pub enum StoreFault {
+    Invalid(String),
+    Closed(String),
+    Cancelled(String),
+    Storage(String),
+}
+
+impl StoreFault {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Invalid(message)
+            | Self::Closed(message)
+            | Self::Cancelled(message)
+            | Self::Storage(message) => message,
+        }
+    }
 }
 
 impl std::fmt::Display for StoreFault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.code, self.message)
+        f.write_str(self.message())
     }
 }
 
 impl From<CommitFailure> for StoreFault {
     fn from(failure: CommitFailure) -> Self {
-        Self {
-            code: failure.code,
-            message: failure.message,
-        }
+        Self::Storage(failure.message)
+    }
+}
+
+impl From<rutis_bridge::session::Error> for StoreFault {
+    fn from(error: rutis_bridge::session::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<rutis::Error> for StoreFault {
+    fn from(error: rutis::Error) -> Self {
+        Self::Storage(error.to_string())
+    }
+}
+
+impl From<Arc<rutis::host::ErrorKind>> for StoreFault {
+    fn from(error: Arc<rutis::host::ErrorKind>) -> Self {
+        Self::Storage(error.to_string())
     }
 }
 
 impl From<AgentError> for StoreFault {
     fn from(error: AgentError) -> Self {
-        let code = match &error {
-            AgentError::InvalidInput(_) => "invalid",
-            AgentError::Closed(_) => "closed",
-            AgentError::Cancelled(_) => "cancelled",
-            _ => "storage",
-        };
-        Self {
-            code: code.into(),
-            message: error.to_string(),
+        let message = error.to_string();
+        match error {
+            AgentError::InvalidInput(_) => Self::Invalid(message),
+            AgentError::Closed(_) => Self::Closed(message),
+            AgentError::Cancelled(_) => Self::Cancelled(message),
+            _ => Self::Storage(message),
         }
     }
 }
@@ -438,10 +463,7 @@ impl TimelineStoreFace {
                     Ok(None)
                 }
             })
-            .map_err(|error| StoreFault {
-                code: "storage".into(),
-                message: error.to_string(),
-            })?;
+            .map_err(StoreFault::from)?;
         self.binding
             .0
             .subscriptions
@@ -456,10 +478,7 @@ impl TimelineStoreFace {
             }
             Ok(())
         })
-        .map_err(|error| StoreFault {
-            code: "storage".into(),
-            message: error.to_string(),
-        })?;
+        .map_err(StoreFault::from)?;
         Ok(CommitSubscription {
             subscription_id: id,
         })
@@ -478,10 +497,7 @@ impl TimelineStoreFace {
             .unwrap()
             .remove(&request.subscription_id);
         if let Some(disposer) = disposer {
-            disposer.dispose().await.map_err(|error| StoreFault {
-                code: "storage".into(),
-                message: error.to_string(),
-            })?;
+            disposer.dispose().await.map_err(StoreFault::from)?;
         }
         Ok(())
     }
