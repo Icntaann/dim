@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -241,6 +241,7 @@ pub struct Service {
     fail_client_build: std::sync::atomic::AtomicBool,
     stopping: CancellationToken,
     attempts: Mutex<HashMap<Uuid, Attempt>>,
+    claims: std::sync::Mutex<HashSet<Uuid>>,
     tasks: TaskTracker,
     admission: std::sync::Mutex<()>,
 }
@@ -274,6 +275,10 @@ impl Service {
             }
         }
         self.tasks.wait().await;
+        let claims: Vec<_> = self.claims.lock().unwrap().drain().collect();
+        for claim_id in claims {
+            let _ = self.files.release(ReleaseRequest { claim_id }).await;
+        }
     }
     pub(crate) async fn status(self: &Arc<Self>, c: &CancellationToken) -> Result<AuthStatus> {
         self.owned(c, |s, c| async move { s.status_inner(&c).await })
@@ -384,6 +389,7 @@ impl Service {
             fail_client_build: std::sync::atomic::AtomicBool::new(false),
             stopping: CancellationToken::new(),
             attempts: Mutex::new(HashMap::new()),
+            claims: std::sync::Mutex::new(HashSet::new()),
             tasks: TaskTracker::new(),
             admission: std::sync::Mutex::new(()),
         }))
@@ -444,10 +450,13 @@ impl Service {
             _ = cancel.cancelled() => return Err(OAuthError::Closed),
             claimed = self.files.claim(&self.ctx, ClaimRequest { path }) => claimed,
         };
-        Ok(claimed?.claim_id)
+        let claim_id = claimed?.claim_id;
+        self.claims.lock().unwrap().insert(claim_id);
+        Ok(claim_id)
     }
 
     async fn release(&self, claim_id: Uuid) {
+        self.claims.lock().unwrap().remove(&claim_id);
         let _ = self.files.release(ReleaseRequest { claim_id }).await;
     }
 

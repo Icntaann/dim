@@ -849,25 +849,13 @@ impl FileStorage {
             nonce,
             marker: std::sync::Mutex::new(Some(marker)),
             gate: tokio::sync::Mutex::new(()),
-            _release: std::sync::Mutex::new(None),
         });
         {
             let mut state = self.state.lock().unwrap();
             self.check(&cancel)?;
             state.claims.insert(id, claim.clone());
         }
-        let owner = self.owner()?;
-        let cleanup = claim.clone();
-        let release = caller
-            .effect(move || async move {
-                let _ = owner.release_claim(id).await;
-                drop(cleanup);
-                Ok(())
-            })
-            .map_err(|_| FileError::Closed {
-                message: "file storage is closed".into(),
-            })?;
-        *claim._release.lock().unwrap() = Some(release);
+        let _ = caller;
         Ok(Claimed { claim_id: id })
     }
 
@@ -904,7 +892,6 @@ impl FileStorage {
             }
         })
         .await??;
-        let existed = current.is_some();
         let current = current.map(Bytes::new);
         let next = change(current).await?;
         let Some(next) = next else { return Ok(None) };
@@ -917,9 +904,7 @@ impl FileStorage {
         let name = name.clone();
         let cancel = cancel.clone();
         #[cfg(unix)]
-        let mode = if existed {
-            ReplacementMode::Native(None)
-        } else {
+        let mode = {
             use std::os::unix::fs::PermissionsExt;
             ReplacementMode::Native(Some(std::fs::Permissions::from_mode(0o600)))
         };
@@ -969,11 +954,8 @@ async fn create_marker(
                     Ok::<_, FileStorageError>(Some(marker))
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if super::reclaim_account(&parent)? {
-                        Ok(None)
-                    } else {
-                        Err(FileStorageError::Locked)
-                    }
+                    let _ = super::reclaim_account(&parent)?;
+                    Ok(None)
                 }
                 Err(error) => Err(error.into()),
             }

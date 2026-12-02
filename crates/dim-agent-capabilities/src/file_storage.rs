@@ -173,7 +173,6 @@ struct Claim {
     nonce: Vec<u8>,
     marker: Mutex<Option<File>>,
     gate: tokio::sync::Mutex<()>,
-    _release: Mutex<Option<Disposer>>,
 }
 
 /// What this generation holds for one authorized root. A released slot holds

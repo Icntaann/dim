@@ -164,7 +164,7 @@ fn hold_file(
     let (entered, entered_rx) = tokio::sync::oneshot::channel();
     let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
     let task = tokio::spawn(async move {
-        let _ = files
+        let result = files
             .write(
                 dim_agent_capabilities::file_storage::WriteRequest {
                     path,
@@ -182,6 +182,7 @@ fn hold_file(
                 },
             )
             .await;
+        let _ = result;
     });
     (task, entered_rx)
 }
@@ -1006,13 +1007,17 @@ async fn framework_precancellation_closes_admission_before_dependent_cleanup_fin
 async fn admitted_writes_survive_dropped_waiters_and_stop_with_the_plugin() {
     let fixture = Fixture::new().await;
     let cancel = CancellationToken::new();
-    let path = fixture
-        .files
-        .root_path(dim_agent_capabilities::file_storage::RootRef { root: 0 })
-        .await
-        .unwrap()
-        .path
-        .to_owned();
+    let path = PathBuf::from(
+        fixture
+            .files
+            .root_path(dim_agent_capabilities::file_storage::RootRef { root: 0 })
+            .await
+            .unwrap()
+            .path,
+    )
+    .join("mcp.json")
+    .to_string_lossy()
+    .into_owned();
     let snapshot = fixture.mcp.catalog(None, &cancel).await.unwrap();
     let changed = Arc::new(tokio::sync::Notify::new());
     let ping = changed.clone();
