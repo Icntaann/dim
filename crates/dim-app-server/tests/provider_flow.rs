@@ -3447,7 +3447,7 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
         // The id rule stops at the image variants, which the output rule
         // recognizes as image models instead.
         undeclared(
-            "minimax-h3-image",
+            "minimax-h3-image-free",
             json!({"modalities":{"input":["text","image"],"output":["image"]}}),
         ),
         // An explicit declaration is the whole answer even when it is empty.
@@ -3579,7 +3579,7 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
         ("speech-transcription-kind", Some(&["speech.transcribe"])),
         ("stt-kind", Some(&["speech.transcribe"])),
         ("speech-kind-video-output", Some(&["speech.synthesize"])),
-        ("minimax-h3-image", Some(&["image.generate", "image.edit"])),
+        ("minimax-h3-image-free", Some(&["image.generate", "image.edit"])),
         ("declared-empty-video-kind", None),
         ("zenmux-malformed", None),
         ("audio-kind", None),
@@ -13073,6 +13073,37 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
     let selectable = root.get::<SelectableModelsHost>().unwrap();
     let cancel = CancellationToken::new();
 
+    let provider = root.get::<ProviderService>().unwrap();
+    for provider_id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        let version = provider
+            .management(provider_id.into(), None, &cancel)
+            .await
+            .unwrap()
+            .providers
+            .remove(0)
+            .info
+            .version
+            .unwrap();
+        provider
+            .update(
+                provider_id.into(),
+                version,
+                serde_json::from_value(json!({
+                    "credential": {"action": "set", "value": "mm-key"},
+                    "enabled": true
+                }))
+                .unwrap(),
+                &cancel,
+            )
+            .await
+            .unwrap();
+    }
+
     let modality = selectable
         .selectable_for_modality(cancel.clone())
         .await
@@ -13115,16 +13146,20 @@ async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
                 "{provider_id}/{model_id} declares the image operations alone"
             );
         }
-        // The legacy ids serve nothing the H3 route serves: the narrowing
-        // keeps them out of every generation list.
-        for model_id in ["image-01", "video-01"] {
-            assert!(
-                !operations_of(provider_id, model_id)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|operation| operation.starts_with("image.")
-                        || operation.starts_with("video.")),
-                "{provider_id}/{model_id} carries no generation operation"
+        // The legacy ids keep the declarations their entries carry — the
+        // catalog states what the model serves, and the binding narrowing
+        // that makes them unusable is pinned by the adapter and the
+        // capabilities tests.
+        if provider_id == "minimax" {
+            assert_eq!(
+                operations_of(provider_id, "image-01"),
+                Some(vec!["image.generate".to_owned()]),
+                "minimax/image-01 keeps its declared generation"
+            );
+            assert_eq!(
+                operations_of(provider_id, "video-01"),
+                Some(vec!["video.generate".to_owned()]),
+                "minimax/video-01 keeps its declared generation"
             );
         }
     }
