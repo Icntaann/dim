@@ -401,13 +401,9 @@ impl Seed {
     pub async fn finish(self) {
         for timeline in self.timelines.values() {
             let through = timeline.committed();
-            let mut published = timeline.watch();
-            let state = published
-                .wait_for(|(sequence, closed)| *sequence >= through || *closed)
-                .await
-                .expect("seed publication remains observable");
+            let _ = timeline.published(through).await;
             assert!(
-                state.0 >= through,
+                timeline.publication_state().published >= through,
                 "all seeded batches publish before restore"
             );
         }

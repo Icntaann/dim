@@ -64,14 +64,14 @@ pub struct ToolCallPublication(watch::Sender<Option<BatchPosition>>);
 #[derive(Clone, Debug)]
 struct BatchPosition {
     sequence: u64,
-    head: watch::Receiver<(u64, bool)>,
+    timeline: dim_agent_runtime::Timeline,
 }
 
 impl ToolCallPublication {
     pub(crate) fn assign(&self, timeline: &dim_agent_runtime::Timeline, sequence: u64) {
         let previous = self.0.send_replace(Some(BatchPosition {
             sequence,
-            head: timeline.watch(),
+            timeline: timeline.clone(),
         }));
         assert!(previous.is_none(), "a batch is assigned once");
     }
@@ -80,23 +80,17 @@ impl ToolCallPublication {
         self.0
             .borrow()
             .as_ref()
-            .is_some_and(|batch| batch.head.borrow().0 >= batch.sequence)
+            .is_some_and(|batch| batch.timeline.publication_state().published >= batch.sequence)
     }
 
     /// Resolves at this batch's publication, or returns false if its Timeline closes first.
     pub async fn published(&self) -> bool {
         let mut assigned = self.0.subscribe();
-        let mut batch = {
-            let Ok(position) = assigned.wait_for(Option::is_some).await else {
-                return false;
-            };
-            position.clone().expect("assigned batch")
+        let Ok(position) = assigned.wait_for(Option::is_some).await else {
+            return false;
         };
-        batch
-            .head
-            .wait_for(|(head, closed)| *head >= batch.sequence || *closed)
-            .await
-            .is_ok_and(|head| head.0 >= batch.sequence)
+        let batch = position.clone().expect("assigned batch");
+        batch.timeline.published(batch.sequence).await.is_ok()
     }
 }
 

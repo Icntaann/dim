@@ -1582,15 +1582,9 @@ pub(super) async fn migrate(timeline: &Timeline) -> Result<bool> {
         Ok(())
     })?;
     let sequence = events[0].sequence;
-    let mut published = timeline.watch();
-    while published.borrow_and_update().0 < sequence {
-        if let Some(error) = timeline.failure().map(AgentError::from) {
-            return Err(error);
-        }
-        published
-            .changed()
-            .await
-            .map_err(|_| AgentError::Closed("Prompt migration publication".into()))?;
-    }
+    timeline
+        .published(sequence)
+        .await
+        .map_err(AgentError::from)?;
     Ok(true)
 }

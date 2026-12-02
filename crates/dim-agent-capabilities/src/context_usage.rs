@@ -1266,16 +1266,10 @@ impl ContextUsage {
     }
 
     async fn publication(&self, sequence: u64) -> Result<()> {
-        let mut published = self.timeline.watch();
-        while published.borrow_and_update().0 < sequence {
-            if let Some(error) = self.timeline.failure().map(AgentError::from) {
-                return Err(error);
-            }
-            tokio::select! {
-                changed = published.changed() => changed.map_err(|_| fault("publication channel closed"))?,
-                _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
-                _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
-            }
+        tokio::select! {
+            result = self.timeline.published(sequence) => result.map_err(AgentError::from)?,
+            _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
+            _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
         }
         Ok(())
     }

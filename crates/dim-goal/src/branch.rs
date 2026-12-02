@@ -971,17 +971,10 @@ impl Owner {
     }
 
     async fn publication(&self, through: u64) -> Result<(), AgentError> {
-        let mut published = self.timeline.watch();
-        while published.borrow_and_update().0 < through {
-            if let Some(error) = self.timeline.failure().map(AgentError::from) {
-                return Err(error);
-            }
-            published
-                .changed()
-                .await
-                .map_err(|_| AgentError::Closed("Goal".into()))?;
-        }
-        Ok(())
+        self.timeline
+            .published(through)
+            .await
+            .map_err(AgentError::from)
     }
 
     pub(super) async fn current(&self) -> Result<GoalRead, AgentError> {

@@ -374,12 +374,9 @@ impl BackgroundExec {
                     let _ = owner.scope.release(&owner.ctx, hold).await;
                 }
                 if let Ok(event) = &ended {
-                    let mut publication = owner.timeline.watch();
-                    let _ = publication
-                        .wait_for(|(sequence, closed)| *sequence >= event.sequence || *closed)
-                        .await;
-                    let published = publication.borrow().0;
-                    if published < event.sequence
+                    let published = owner.timeline.published(event.sequence).await.is_ok()
+                        || owner.timeline.publication_state().published >= event.sequence;
+                    if !published
                         && let Some(error) = owner.timeline.failure().map(AgentError::from)
                     {
                         ended = Err(error);

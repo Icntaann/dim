@@ -921,8 +921,52 @@ impl Timeline {
         }
     }
     #[service(skip)]
-    pub fn watch(&self) -> watch::Receiver<(u64, bool)> {
+    fn watch(&self) -> watch::Receiver<(u64, bool)> {
         self.0.changed.subscribe()
+    }
+    /// This Timeline's publication progress: the published tail and whether it
+    /// closed.
+    pub fn publication_state(&self) -> PublicationState {
+        let data = self.0.data.lock().unwrap();
+        PublicationState {
+            published: data.published,
+            closed: data.closed,
+        }
+    }
+    /// Waits for the next publication change and answers the state after it;
+    /// a Timeline whose channel ended answers its last state.
+    pub async fn next_publication(&self) -> PublicationState {
+        let mut changed = self.watch();
+        let _ = changed.changed().await;
+        let state = *changed.borrow_and_update();
+        PublicationState {
+            published: state.0,
+            closed: state.1,
+        }
+    }
+    /// Waits until this Timeline published through `sequence`: every fact up to
+    /// it is durable. It answers the failure that stopped the Timeline, and
+    /// `Closed` once it closed before reaching the position.
+    pub async fn published(&self, sequence: u64) -> std::result::Result<(), crate::SessionFault> {
+        let mut changed = self.watch();
+        loop {
+            {
+                let (published, closed) = *changed.borrow_and_update();
+                if published >= sequence {
+                    return Ok(());
+                }
+                if closed {
+                    let error = self
+                        .failure()
+                        .map(AgentError::from)
+                        .unwrap_or_else(|| AgentError::Closed("timeline closed".into()));
+                    return Err(error.into());
+                }
+            }
+            if changed.changed().await.is_err() {
+                return Err(crate::AgentError::Closed("timeline publication".into()).into());
+            }
+        }
     }
     /// The published tail when the Timeline accepts appends: it is not
     /// closing or failed and every allocated event is published. A read that
@@ -1031,6 +1075,36 @@ impl Timeline {
         format!("dim/timeline/{}/before", self.0.instance)
     }
 }
+/// How far a Timeline's facts are durable, as a read answers it in any
+/// language.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationState {
+    pub published: u64,
+    pub closed: bool,
+}
+
+/// Read-only publication progress for durable receipt and lifecycle observation.
+#[derive(Clone)]
+pub struct Publication(pub(crate) Timeline);
+impl Publication {
+    pub fn sequence(&self) -> u64 {
+        self.0.sequence()
+    }
+    /// The publication progress channel, for the code that already holds the
+    /// publication state: it is the Timeline's own, so the accessor lives here
+    /// where the channel is private.
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<(u64, bool)> {
+        self.0.watch()
+    }
+    pub fn failure(&self) -> Option<AgentError> {
+        self.0.failure().map(AgentError::from)
+    }
+    pub fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+}
+
 /// The offline constructor: a caller that holds the store exclusively builds
 /// one without an owner, so it is not a service operation.
 impl Timeline {

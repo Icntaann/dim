@@ -221,11 +221,6 @@
       "item": "Timeline::checkpoint"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::watch"
-    },
-    {
       "kind": "rust-only-method",
       "file": "crates/dim-agent-runtime/src/parts.rs",
       "item": "PartRegistry::register"

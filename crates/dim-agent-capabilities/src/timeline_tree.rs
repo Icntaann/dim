@@ -2187,23 +2187,7 @@ impl TimelineTree {
     /// close takes here: it ends a publication channel that stops (design §5,
     /// §20.21).
     async fn published(timeline: &Timeline, sequence: u64) -> Result<()> {
-        let mut published = timeline.watch();
-        loop {
-            let (tail, closed) = *published.borrow_and_update();
-            if tail >= sequence {
-                return Ok(());
-            }
-            if let Some(error) = timeline.failure().map(AgentError::from) {
-                return Err(error);
-            }
-            if closed {
-                return Err(AgentError::Closed("branch/default publication".into()));
-            }
-            published
-                .changed()
-                .await
-                .map_err(|_| AgentError::Closed("branch/default publication".into()))?;
-        }
+        timeline.published(sequence).await.map_err(AgentError::from)
     }
     /// The move in force after its fact committed: the tree's answer, and the
     /// transition both participants owe a note, queued under the same lock that

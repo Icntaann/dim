@@ -1153,17 +1153,9 @@ async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
     // provider start the gate holds, so the fact must be durable before the
     // gate opens; publication is what the restore's replay reads.
     let change = pending_prompt_change(&timeline, "main");
-    let mut publication = timeline.watch();
-    if tokio::time::timeout(FLOW_GUARD, async {
-        while publication.borrow_and_update().0 < change.sequence {
-            publication
-                .changed()
-                .await
-                .expect("the line's publication feed");
-        }
-    })
-    .await
-    .is_err()
+    if tokio::time::timeout(FLOW_GUARD, timeline.published(change.sequence))
+        .await
+        .is_err()
     {
         gate.notify_one();
         held.release();
