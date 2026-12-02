@@ -78,7 +78,8 @@ part.
 
 For an unpinned call (`Permission::check`, `decide`, `Approval::admit`), `S:ToolRegistry` is looked up when
 the call is decided: it binds the call's name to the MCP identity whose legacy minted spelling a rule may
-carry (above). The admission of a call the executor has pinned a contribution for takes the legacy spelling
+carry (above). Without it the exact spelling alone matches, as it does for a name nothing registered.
+The admission of a call the executor has pinned a contribution for takes the legacy spelling
 once from that pinned contribution's metadata instead, and the initial decision, a pending approval's
 re-checks and the retries all use it without consulting the registry again.
 
