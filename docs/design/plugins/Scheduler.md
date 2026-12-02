@@ -6,7 +6,7 @@
 
 Status: Base design approved. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: Rust, native, with no Node dependency ([overview Appendix C](../overview.md#appendix-c-implementation-language)). The TypeScript package it replaces is removed with the migration; [Appendix G](#appendix-g-rust-binding) is the Rust binding.
 
-[#2388](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597) specifies the next model interface. The existing binding in §1.1 exposes `schedule` and `loop`. The first implementation delivers §5, §7, §10, §12 and A.2. A second implementation delivers the job pending-input check in §12.5. Both are needed to close the issue.
+The shipped Rust binding exposes `schedule` and `loop` to models (§1.1 and [Appendix G](#appendix-g-rust-binding)). The target contract in this document follows the [#2388 decision](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597) and exposes a single model tool, `loop`. The first implementation delivers §5, §7, §10, §12 and A.2. A second implementation delivers the job pending-input check in §12.5. Both are needed to close the issue.
 
 **A job is a delivery.** A job names a target and, on each due window, writes its saved prompt to that target as one ordinary branch input. The target is an existing Session and branch by default — the one that saved the job — or a new Session the job launches, a route only a management client can choose. Scheduler reads no Timeline and keeps no run outcome: it records what it delivered and what failed, and nothing else. The process part owns the jobs, the timer and the delivery records; the Session part offers the `loop` tool and the `session.loop` methods.
 
@@ -37,6 +37,8 @@ lookup bound do not change. Each wait also ends on this generation's stop token,
 unloading while waiting finishes the owned tasks without spending an attempt.
 
 ## 1. Structure
+
+The diagram and part table show the target assembly for #2388. §1.1 records the existing binding.
 
 ```mermaid
 flowchart LR
@@ -900,4 +902,4 @@ no `schedule.*` methods or `schedule` tool. The process part is added with
 | Optional row | `AgentBuilder::optional_plugin`: the host does not wait for the row, so missing dependencies or an unreadable delivery store fail only Scheduler (Appendix D item 14) |
 | Cron and time zones | `croner` and `chrono-tz`, checked by `deny.toml`. Scheduler skips an occurrence whose wall time falls in a DST gap and fires a repeated fall-back time once, at its earlier instant |
 | Clock and waits | One crate-local `Clock` trait (`src/clock.rs`) owns every instant the process part reads and every wait it crosses: `now()` and `wait_until(until, stop)`. `SystemClock` is the production seat: the product `install` path reads the system time and waits in real time. A test seats `ManualClock`, which reads real time plus an offset `advance` adds, so a flow that never advances runs in real time and a flow that advances moves only this Scheduler's deadlines. Behind feature `testing`. |
-| Tests | Public flows through the management methods, the `loop` tool and the CLI wire tests, with a scripted model that can hold a turn; private helper unit tests are not added (AGENTS.md Testing) |
+| Tests | Public flows through the management methods, the `schedule` and `loop` tools and the CLI wire tests, with a scripted model that can hold a turn; private helper unit tests are not added (AGENTS.md Testing) |

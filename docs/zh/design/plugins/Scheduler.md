@@ -6,7 +6,7 @@
 
 状态：基础设计已批准。总体设计：[overview §4](../overview.md#4-插件目录)；作用域：[ADR 002](../../adr/002-plugin-scope.md)(进程 + Session)。阶段：P2。语言：Rust，原生，无 Node 依赖([overview 附录 C](../overview.md#附录-c-实现语言))。TypeScript 包已随迁移移除；[附录 G](#附录-g-rust-绑定) 是 Rust 绑定。
 
-[#2388](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597) 定下了下一版模型接口。§1.1 的现有绑定暴露 `schedule` 和 `loop`。主体实现交付 §5、§7、§10、§12 和 A.2；第二个实现交付 §12.5 的持久任务输入检查。两项都合入后关闭 issue。
+已发布的 Rust 绑定向模型提供 `schedule` 和 `loop`（§1.1 和[附录 G](#附录-g-rust-绑定)）。本文的目标合同遵循 [#2388 的决定](https://github.com/arcships/dim/issues/2388#issuecomment-7352771597)，模型侧仅提供 `loop`。主体实现交付 §5、§7、§10、§12 和 A.2；第二个实现交付 §12.5 的持久任务输入检查。两项都合入后关闭 issue。
 
 **任务即一次投递。** 任务命名一个目标，并在每个到期窗口把保存的提示词作为一条普通分支输入写到该目标。目标默认是保存该任务的 Session 与分支，或者该任务启动的新 Session——后者只有管理客户端能选。Scheduler 不读 Timeline，也不保留运行结果：它只记录投递了什么、失败了什么，别的什么都不记。进程部分拥有任务、定时器与投递记录；Session 部分提供 `loop` 工具与 `session.loop` 方法。
 
@@ -19,6 +19,8 @@ Scheduler 还声明进程范围的 [`processActivity`](../../../../crates/dim-ap
 在宿主发布进程之前，Scheduler 不启动任何后台业务：启动投递与循环恢复、主定时器(任务窗口与循环)、启动保留期通道以及恢复的停止定时器，各自在自身任务中等待 `processActivity.activated()`。该操作在宿主于所有必需进程行 Active 后开放时完成为 `true`；启动失败或在观察到该状态之前开始关闭时为 `false`；行重载不会重置它。这样使第一次 `timelineContext.lookup` 不会发生在稳定门面因 `AgentIndex` 尚未发布而回答 `reloading` 的区间；A.6 的回答计数与查询上限不变。每次等待也会因本代次的停止令牌结束，因此等待期间卸载会结束自有任务且不消耗尝试。
 
 ## 1. 结构
+
+下图和部件表描述 #2388 的目标装配。§1.1 记录现有绑定。
 
 ```mermaid
 flowchart LR
@@ -849,4 +851,4 @@ Scheduler 是原生 Rust，无 TypeScript 包、Node 进程或回退。上面的
 | 可选行 | `AgentBuilder::optional_plugin`：宿主不等待该行，因此缺失依赖或不可读的投递存储只使 Scheduler 失败(附录 D 第 14 项) |
 | cron 与时区 | `croner` 与 `chrono-tz`，由 `deny.toml` 检查。Scheduler 跳过墙钟落在 DST 空档的发生，并把重复的秋季回溯时刻在较早的那一刻触发一次 |
 | 时钟与等待 | 一个 crate 内的 `Clock` trait(`src/clock.rs`)拥有进程部分读取的每个时刻与跨越的每次等待：`now()` 与 `wait_until(until, stop)`。`SystemClock` 是生产实现：产品 `install` 路径读取系统时间，并按真实时间等待。测试装入 `ManualClock`，它读真实时间加一个由 `advance` 加入的偏移，因此从不推进的流程按真实时间运行，而推进的流程只移动本 Scheduler 的截止时刻。位于 feature `testing` 之后。 |
-| 测试 | 经管理方法、`loop` 工具与 CLI 线上测试的公开流程，使用能保持回合的脚本化模型；不新增私有辅助单元测试(AGENTS.md Testing) |
+| 测试 | 经管理方法、`schedule` 和 `loop` 工具与 CLI 线上测试的公开流程，使用能保持回合的脚本化模型；不新增私有辅助单元测试(AGENTS.md Testing) |
