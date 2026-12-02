@@ -15,7 +15,7 @@
 use super::{SqliteStorage, sqlite::error};
 use dim_agent_capabilities::{
     file_storage::{FileStorage, FileStorageError},
-    host::{SessionFileError, SessionFileErrorCode, SessionFilesService, StoredSessionFile},
+    host::{SessionFileError, SessionFileErrorCode, SessionFileHost, StoredSessionFile},
     host_platform::{HostPlatform, HostPlatformError, RemoveOutputDirectoryRequest},
 };
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -566,7 +566,7 @@ impl SessionFiles {
     }
 }
 
-impl SessionFilesService for SessionFiles {
+impl SessionFileHost for SessionFiles {
     fn import(
         &self,
         session_id: String,

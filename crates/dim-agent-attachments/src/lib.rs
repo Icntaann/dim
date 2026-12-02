@@ -2,7 +2,7 @@
 //! Session attachment methods import files through SessionStore and return
 //! durable references. Reads verify the calling Session owns the file.
 use dim_agent_capabilities::{
-    host::{SessionFileError, SessionFileErrorCode, SessionFiles},
+    host::{SessionFileError, SessionFileErrorCode, SessionFilesHost},
     methods::{self, Interruption, MethodCall, MethodDecl, RpcError, SessionMethods},
 };
 use dim_agent_runtime::{AgentBuilder, Names, SessionScope};
@@ -115,7 +115,7 @@ fn prepare_image(path: String) -> Result<(tempfile::NamedTempFile, &'static str)
 
 pub struct AttachmentsPlugin {
     identity: Key<SessionScope>,
-    files: Key<SessionFiles>,
+    files: Key<SessionFilesHost>,
     methods: Key<SessionMethods>,
 }
 impl AttachmentsPlugin {

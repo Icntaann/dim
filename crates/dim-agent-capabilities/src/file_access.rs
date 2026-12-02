@@ -1,6 +1,6 @@
 //! Session file facts and on-demand worktree membership.
 use crate::{
-    host::{HostError, HostFuture, SessionFiles},
+    host::{HostError, HostFuture, SessionFilesHost},
     host_platform::{
         HostPlatform, HostPlatformError, OutputLimits, SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
@@ -140,7 +140,7 @@ pub fn install(builder: &mut AgentBuilder) {
 struct Facts {
     config: Arc<SessionConfig>,
     platform: Arc<HostPlatform>,
-    files: Arc<SessionFiles>,
+    files: Arc<SessionFilesHost>,
     grants: Arc<SessionGrantsHost>,
     worktrees: Arc<Worktrees>,
 }
@@ -218,7 +218,7 @@ impl ReadFileAccessFacts for Facts {
 struct FileAccessFactsPlugin {
     config: Key<SessionScope>,
     platform: Key<HostPlatform>,
-    files: Key<SessionFiles>,
+    files: Key<SessionFilesHost>,
     grants: Key<SessionGrantsHost>,
     identity: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,

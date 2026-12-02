@@ -10,7 +10,7 @@
 
 use crate::workspace_tools::background::{BackgroundExec, StartError, StartRequest, WaitError};
 use crate::{
-    host::{HostError, SessionFiles},
+    host::{HostError, SessionFilesHost},
     host_platform::{
         HostPlatform, HostPlatformError, OutputRequest, ShellCommandStart, ShellEdition,
         ShellJobStart, ShellRequest, ShellStatus, ShellWrite, TaskRequest, WaitReply, WaitRequest,
@@ -126,7 +126,7 @@ pub struct ShellSession {
     host: Arc<HostPlatform>,
     /// SessionStore's output ownership (ADR 013); absent in hosts without
     /// native storage, where shell output has no owner.
-    owner: Option<Arc<SessionFiles>>,
+    owner: Option<Arc<SessionFilesHost>>,
     session_id: String,
     /// Owns every shell task's terminal, notice and recovery.
     background: Arc<BackgroundExec>,
@@ -143,7 +143,7 @@ impl ShellSession {
     pub fn new(
         config: ShellSessionConfig,
         host: Arc<HostPlatform>,
-        owner: Option<Arc<SessionFiles>>,
+        owner: Option<Arc<SessionFilesHost>>,
         session_id: String,
         background: Arc<BackgroundExec>,
     ) -> Self {
@@ -1262,7 +1262,7 @@ impl DynPlugin for ShellSessionPlugin {
                     .config,
             );
             let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
-            let owner = ctx.get::<SessionFiles>();
+            let owner = ctx.get::<SessionFilesHost>();
             let home = host
                 .info()
                 .await

@@ -1347,8 +1347,8 @@ async fn node_session_files_reuses_native_storage_and_ownership() {
     );
     assert_eq!(reply["end"], json!({"data":"","eof":true}));
     assert_eq!(reply["owned"], json!({"owned":true}));
-    assert!(files.0.owns(owner.into(), output.clone()).await.unwrap());
-    let native_paths = files.0.owned_paths(owner.into()).await.unwrap();
+    assert!(files.owns(owner.into(), output.clone()).await.unwrap());
+    let native_paths = files.owned_paths(owner.into()).await.unwrap();
     assert_eq!(reply["paths"], json!({"paths":native_paths}));
     assert_eq!(reply["foreignError"], "not_found");
     let denied = files
