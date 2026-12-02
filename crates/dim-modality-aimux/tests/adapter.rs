@@ -3239,10 +3239,26 @@ async fn the_minimax_rows_refuse_the_legacy_ids_on_submit_and_wait_with_no_outbo
             AdapterErrorCode::Unavailable,
             "minimax/{model_id} submit is refused: {error}"
         );
+        // A wait that resolves the record's own model (the recovery path)
+        // reads the same narrowing: the legacy id is refused there too.
+        let handle = serde_json::to_string(&json!({
+            "operation": {"id": "mm-refused"},
+            "job": {
+                "task_id": "legacy-wait",
+                "category": category,
+                "operation": operation,
+                "model": {"providerId": "minimax", "modelId": model_id},
+                "params": {"prompt": "a cat"},
+                "files": [],
+                "work_dir": dir.to_string_lossy(),
+            },
+            "started_at": 1,
+        }))
+        .unwrap();
         let error = adapter
             .wait(
-                "no-such-task",
-                None,
+                "legacy-wait",
+                Some(&handle),
                 connection("https://api.minimax.io/v1", model_id),
                 ProgressSink::none(),
                 CancellationToken::new(),

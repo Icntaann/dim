@@ -2422,23 +2422,27 @@ async fn the_relay_serves_a_seedance_video_on_the_ark_route() {
         task["result"]["files"]
     );
 
-    let requests = stub.requests.lock().unwrap();
-    let create = requests
-        .iter()
-        .find(|request| request.method == "POST" && request.path == "/contents/generations/tasks")
-        .expect("the stub saw the Ark task creation");
-    let body: Value = serde_json::from_slice(&create.body).unwrap();
-    assert_eq!(body["model"], "seedance-2.0");
-    ark_shape_assertions(&body, &first, &last);
-    assert!(
-        requests.iter().any(|request| request.method == "GET"
-            && request.path == "/contents/generations/tasks/ark-task-1"),
-        "the task id polls the Ark status route"
-    );
-    assert!(
-        requests.iter().any(|request| request.path == "/video.mp4"),
-        "the result downloads from the task's video_url"
-    );
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "seedance-2.0");
+        ark_shape_assertions(&body, &first, &last);
+        assert!(
+            requests.iter().any(|request| request.method == "GET"
+                && request.path == "/contents/generations/tasks/ark-task-1"),
+            "the task id polls the Ark status route"
+        );
+        assert!(
+            requests.iter().any(|request| request.path == "/video.mp4"),
+            "the result downloads from the task's video_url"
+        );
+    }
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2481,19 +2485,23 @@ async fn the_bytedance_row_serves_a_seedance_video_on_the_ark_route() {
         task["result"]["files"]
     );
 
-    let requests = stub.requests.lock().unwrap();
-    let create = requests
-        .iter()
-        .find(|request| request.method == "POST" && request.path == "/contents/generations/tasks")
-        .expect("the stub saw the Ark task creation");
-    assert_eq!(
-        create.header("authorization"),
-        Some("Bearer test-credential"),
-        "the row's Authorization credential reaches the endpoint"
-    );
-    let body: Value = serde_json::from_slice(&create.body).unwrap();
-    assert_eq!(body["model"], "doubao-seedance-1-0-pro-250528");
-    ark_shape_assertions(&body, &first, &last);
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        assert_eq!(
+            create.header("authorization"),
+            Some("Bearer test-credential"),
+            "the row's Authorization credential reaches the endpoint"
+        );
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "doubao-seedance-1-0-pro-250528");
+        ark_shape_assertions(&body, &first, &last);
+    }
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2537,56 +2545,58 @@ async fn the_minimax_row_serves_an_h3_video_on_its_native_route() {
         task["result"]["files"]
     );
 
-    let requests = stub.requests.lock().unwrap();
-    let create = requests
-        .iter()
-        .find(|request| request.method == "POST" && request.path == "/v2/video_generation")
-        .expect("the stub saw the MiniMax task creation");
-    assert_eq!(
-        create.header("authorization"),
-        Some("Bearer test-credential"),
-        "the catalog's x-api-key credential bridges onto the Bearer scheme"
-    );
-    assert_eq!(
-        create.header("x-api-key"),
-        None,
-        "the custom spelling leaves the wire once bridged"
-    );
-    let body: Value = serde_json::from_slice(&create.body).unwrap();
-    assert_eq!(body["model"], "MiniMax-H3");
-    assert_eq!(
-        body["content"][0]["type"], "text",
-        "the prompt leads: {body}"
-    );
-    assert_eq!(
-        body["resolution"], "768P",
-        "the top-level resolution maps into the MiniMax wire key: {body}"
-    );
-    assert_eq!(
-        body["duration"], 4,
-        "durationSeconds is the wire duration: {body}"
-    );
-    assert_eq!(
-        body["ratio"], "adaptive",
-        "the adaptive ratio travels the provider options: {body}"
-    );
-    let last_frame = body["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["role"] == "last_frame")
-        .unwrap_or_else(|| panic!("no last_frame content item: {body}"));
-    assert!(
-        last_frame["image_url"]["url"]
-            .as_str()
-            .is_some_and(|url| url.starts_with("data:image/png;base64,")),
-        "the last frame travels as a data URI: {body}"
-    );
-    assert!(
-        requests.iter().any(|request| request.method == "GET"
-            && request.path == "/v2/query/video_generation/mm-task-1"),
-        "the task id polls the MiniMax status route"
-    );
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/v2/video_generation")
+            .expect("the stub saw the MiniMax task creation");
+        assert_eq!(
+            create.header("authorization"),
+            Some("Bearer test-credential"),
+            "the catalog's x-api-key credential bridges onto the Bearer scheme"
+        );
+        assert_eq!(
+            create.header("x-api-key"),
+            None,
+            "the custom spelling leaves the wire once bridged"
+        );
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "MiniMax-H3");
+        assert_eq!(
+            body["content"][0]["type"], "text",
+            "the prompt leads: {body}"
+        );
+        assert_eq!(
+            body["resolution"], "768P",
+            "the top-level resolution maps into the MiniMax wire key: {body}"
+        );
+        assert_eq!(
+            body["duration"], 4,
+            "durationSeconds is the wire duration: {body}"
+        );
+        assert_eq!(
+            body["ratio"], "adaptive",
+            "the adaptive ratio travels the provider options: {body}"
+        );
+        let last_frame = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["role"] == "last_frame")
+            .unwrap_or_else(|| panic!("no last_frame content item: {body}"));
+        assert!(
+            last_frame["image_url"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("data:image/png;base64,")),
+            "the last frame travels as a data URI: {body}"
+        );
+        assert!(
+            requests.iter().any(|request| request.method == "GET"
+                && request.path == "/v2/query/video_generation/mm-task-1"),
+            "the task id polls the MiniMax status route"
+        );
+    }
 
     // The per-model tier gates the duration before anything reaches the
     // endpoint: MiniMax-H3 takes four seconds or more, MiniMax-H3-Max five.
@@ -2606,7 +2616,9 @@ async fn the_minimax_row_serves_an_h3_video_on_its_native_route() {
         );
     }
     assert_eq!(
-        requests
+        stub.requests
+            .lock()
+            .unwrap()
             .iter()
             .filter(|request| request.method == "POST" && request.path == "/v2/video_generation")
             .count(),
@@ -2644,21 +2656,23 @@ async fn the_bytedance_row_serves_a_seedream_image_and_downloads_it() {
     assert_eq!(task["result"]["files"][0]["media_type"], "image/png");
     assert_eq!(task["result"]["files"][0]["sha256"], sha256(PNG));
 
-    let requests = stub.requests.lock().unwrap();
-    let create = requests
-        .iter()
-        .find(|request| request.method == "POST" && request.path == "/images/generations")
-        .expect("the stub saw the image generation");
-    assert_eq!(
-        create.header("authorization"),
-        Some("Bearer test-credential")
-    );
-    let body: Value = serde_json::from_slice(&create.body).unwrap();
-    assert_eq!(body["model"], "doubao-seedream-4-0-250828");
-    assert!(
-        requests.iter().any(|request| request.path == "/image.png"),
-        "the package downloads the URL the endpoint answered"
-    );
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/images/generations")
+            .expect("the stub saw the image generation");
+        assert_eq!(
+            create.header("authorization"),
+            Some("Bearer test-credential")
+        );
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "doubao-seedream-4-0-250828");
+        assert!(
+            requests.iter().any(|request| request.path == "/image.png"),
+            "the package downloads the URL the endpoint answered"
+        );
+    }
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2789,16 +2803,18 @@ async fn the_adaptive_ratio_reaches_the_minimax_wire_through_the_provider_option
     let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
     assert_eq!(state_of(&task), "succeeded", "{task}");
 
-    let requests = stub.requests.lock().unwrap();
-    let create = requests
-        .iter()
-        .find(|request| request.method == "POST" && request.path == "/v2/video_generation")
-        .expect("the stub saw the MiniMax task creation");
-    let body: Value = serde_json::from_slice(&create.body).unwrap();
-    assert_eq!(
-        body["ratio"], "adaptive",
-        "the adaptive ratio travels the provider options onto the wire: {body}"
-    );
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/v2/video_generation")
+            .expect("the stub saw the MiniMax task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(
+            body["ratio"], "adaptive",
+            "the adaptive ratio travels the provider options onto the wire: {body}"
+        );
+    }
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2834,10 +2850,9 @@ async fn the_adaptive_ratio_reaches_the_ark_wire_verbatim() {
         let requests = stub.requests.lock().unwrap();
         let create = requests
             .iter()
-            .filter(|request| {
+            .rfind(|request| {
                 request.method == "POST" && request.path == "/contents/generations/tasks"
             })
-            .last()
             .expect("the stub saw the creation");
         let body: Value = serde_json::from_slice(&create.body).unwrap();
         assert_eq!(
@@ -2877,33 +2892,37 @@ async fn the_last_frame_names_a_url_and_consumes_no_file() {
     let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
     assert_eq!(state_of(&task), "succeeded", "{task}");
 
-    let requests = stub.requests.lock().unwrap();
-    let create = requests
-        .iter()
-        .find(|request| request.method == "POST" && request.path == "/contents/generations/tasks")
-        .expect("the stub saw the Ark task creation");
-    let body: Value = serde_json::from_slice(&create.body).unwrap();
-    let last_frame = body["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["role"] == "last_frame")
-        .unwrap_or_else(|| panic!("no last_frame content item: {body}"));
-    assert_eq!(
-        last_frame["image_url"]["url"], url,
-        "the URL travels as itself, never downloaded: {body}"
-    );
-    let images: Vec<&Value> = body["content"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|item| item["type"] == "image_url")
-        .collect();
-    assert_eq!(
-        images.len(),
-        2,
-        "exactly the first frame and the URL last frame travel: {body}"
-    );
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        let last_frame = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["role"] == "last_frame")
+            .unwrap_or_else(|| panic!("no last_frame content item: {body}"));
+        assert_eq!(
+            last_frame["image_url"]["url"], url,
+            "the URL travels as itself, never downloaded: {body}"
+        );
+        let images: Vec<&Value> = body["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "image_url")
+            .collect();
+        assert_eq!(
+            images.len(),
+            2,
+            "exactly the first frame and the URL last frame travel: {body}"
+        );
+    }
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2963,9 +2982,11 @@ async fn capabilities_list_the_h3_models_available_and_the_legacy_ids_unavailabl
     // #1928: the end-to-end counterpart of the narrowing pin — the catalog
     // entries declare the H3 operations, the vendor rows bind them, and the
     // legacy ids carry their declaration yet resolve to no binding.
+    let stub = stub(0).await;
     let home = home("h3-capabilities");
     let server = start_in(home.clone()).await;
     let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.base_url).await;
 
     let capabilities = client.rpc("modality.capabilities", json!({})).await;
     assert_ok(&capabilities);
