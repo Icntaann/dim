@@ -123,6 +123,21 @@ pub enum PluginFileError {
     Io(String),
 }
 
+impl From<rutis::host::CallError> for PluginFileError {
+    fn from(error: rutis::host::CallError) -> Self {
+        let reason = error
+            .raw()
+            .and_then(|raw| raw.downcast_ref::<rutis_bridge::session::Error>())
+            .and_then(|thrown| thrown.code())
+            .unwrap_or("Error")
+            .to_owned();
+        Self::Rejected {
+            reason,
+            message: error.message().to_owned(),
+        }
+    }
+}
+
 fn file_error(error: FileError) -> PluginFileError {
     match error {
         FileError::Closed { .. } => PluginFileError::Closed,
