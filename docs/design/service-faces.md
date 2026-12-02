@@ -269,7 +269,7 @@ managedSearch.search {query, count}
 
 ### 4.7 `wakeups`
 
-现行实现提供 `wakeups.create/list/cancel`。[Scheduler §10](plugins/Scheduler.md#10-session-scoped-wakeup) 规定随 Session 方法一起退役进程目录中的 `wakeups` 及原生绑定。升级后的目录不提供此名称。
+`wakeups` 进程数据面、原生绑定及对应 Session 方法已一并退役。遗留记录和历史输入的兼容合同见 [Scheduler §10](plugins/Scheduler.md#10-session-scoped-wakeup)。
 
 ### 4.7b `loops`
 

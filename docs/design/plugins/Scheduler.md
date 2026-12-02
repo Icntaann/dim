@@ -4,7 +4,7 @@
 `sessions.call({ sessionId, lineId, service: "timelineContext", method, args })`
 ([ADR 027](../../adr/027-cross-scope-access-by-id.md)).
 
-Status: Base design approved. This document describes the target interfaces from the §10 retirement. The current implementation still provides `wakeup`. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: Rust, native, with no Node dependency ([overview Appendix C](../overview.md#appendix-c-implementation-language)). The TypeScript package it replaces is removed with the migration; [Appendix G](#appendix-g-rust-binding) is the Rust binding.
+Status: Base design approved. Overall design: [overview §4](../overview.md#4-plugin-catalog); scope: [ADR 002](../../adr/002-plugin-scope.md) (process + Session). Phase: P2. Language: Rust, native, with no Node dependency ([overview Appendix C](../overview.md#appendix-c-implementation-language)). The TypeScript package it replaces is removed with the migration; [Appendix G](#appendix-g-rust-binding) is the Rust binding.
 
 **A job is a delivery.** A job names a target and, on each due window, writes its saved prompt to that target as one ordinary branch input. The target is an existing Session and branch by default — the one that saved the job — or a new Session the job launches, a route only a management client can choose. Scheduler reads no Timeline and keeps no run outcome: it records what it delivered and what failed, and nothing else. The process part owns the jobs, the timer and the delivery records; the Session part offers the `schedule` and `loop` tools and the `session.loop` methods.
 
@@ -461,7 +461,7 @@ The runtime assembly entries the binding uses (`AgentBuilder::optional_plugin`, 
 
 ## 10. Session-scoped wakeup
 
-The existing implementation registers `wakeup`, but its process timer can miss a reminder during daemon downtime or machine sleep. The retirement in [#2457](https://github.com/arcships/dim/issues/2457#issuecomment-7334921114) removes the following surfaces together in the subsequent implementation.
+The former `wakeup` timer could miss reminders during daemon downtime or machine sleep. The model tool, Session methods, process service and notification were retired together under [#2457](https://github.com/arcships/dim/issues/2457#issuecomment-7334921114).
 
 | Boundary | Contract after upgrade |
 | --- | --- |

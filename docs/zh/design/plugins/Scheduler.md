@@ -4,7 +4,7 @@
 `sessions.call({ sessionId, lineId, service: "timelineContext", method, args })` 到达
 （[ADR 027](../../adr/027-cross-scope-access-by-id.md)）。
 
-状态：基础设计已批准。本文按 §10 的退役方案描述目标接口，当前实现仍提供 `wakeup`。总体设计：[overview §4](../overview.md#4-插件目录)；作用域：[ADR 002](../../adr/002-plugin-scope.md)(进程 + Session)。阶段：P2。语言：Rust，原生，无 Node 依赖([overview 附录 C](../overview.md#附录-c-实现语言))。TypeScript 包已随迁移移除；[附录 G](#附录-g-rust-绑定) 是 Rust 绑定。
+状态：基础设计已批准。总体设计：[overview §4](../overview.md#4-插件目录)；作用域：[ADR 002](../../adr/002-plugin-scope.md)(进程 + Session)。阶段：P2。语言：Rust，原生，无 Node 依赖([overview 附录 C](../overview.md#附录-c-实现语言))。TypeScript 包已随迁移移除；[附录 G](#附录-g-rust-绑定) 是 Rust 绑定。
 
 **任务即一次投递。** 任务命名一个目标，并在每个到期窗口把保存的提示词作为一条普通分支输入写到该目标。目标默认是保存该任务的 Session 与分支，或者该任务启动的新 Session——后者只有管理客户端能选。Scheduler 不读 Timeline，也不保留运行结果：它只记录投递了什么、失败了什么，别的什么都不记。进程部分拥有任务、定时器与投递记录；Session 部分提供 `schedule`、`loop` 工具与 `session.loop` 方法。
 
@@ -418,7 +418,7 @@ Settings 在边界处应用这些默认值并校验外部文档一次。非法�
 
 ## 10. Session 作用域的一次性唤醒
 
-当前实现注册了 `wakeup`，守护进程停止或机器睡眠都可能让进程内定时器错过提醒。[#2457 的决定](https://github.com/arcships/dim/issues/2457#issuecomment-7334921114)要求后续实现在一次变更中退役以下各面。
+原 `wakeup` 定时器会在守护进程停机或机器睡眠时错过提醒。模型工具、Session 方法、进程服务和通知已按 [#2457 的决定](https://github.com/arcships/dim/issues/2457#issuecomment-7334921114) 一并退役。
 
 | 边界 | 升级后的契约 |
 | --- | --- |
