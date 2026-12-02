@@ -27,11 +27,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/file_storage/face.rs",
-      "item": "FsHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/host.rs",
       "item": "ModelSelectionHost"
     },
