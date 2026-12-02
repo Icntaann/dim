@@ -142,6 +142,11 @@
     },
     {
       "kind": "host-dispatch",
+      "file": "crates/dim-agent-capabilities/src/session_files.rs",
+      "item": "SessionFilesHost"
+    },
+    {
+      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/skills/face.rs",
       "item": "SkillsCatalog"
     },
