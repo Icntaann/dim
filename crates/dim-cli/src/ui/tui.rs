@@ -19423,6 +19423,13 @@ mod tests {
             let mut emu = crate::ui::render::testterm::Emu::new(cols as usize, 40);
             let frame = drawn.app.frame(drawn.size);
             emu.feed(&screen.render(&frame, drawn.size, &drawn.app.palette, &drawn.app));
+            assert!(
+                emu.rows_text()
+                    .iter()
+                    .any(|row| row.trim_start().starts_with('│') && row.contains("Read callers.")),
+                "fullscreen={cols}: the streaming expanded thought draws its rail: {:?}",
+                emu.rows_text()
+            );
             let body_row = emu
                 .rows_text()
                 .iter()
@@ -19443,6 +19450,10 @@ mod tests {
             else {
                 panic!("live body must defer its collapse gesture");
             };
+            assert!(
+                drawn.app.has_detail_rail(None, row),
+                "fullscreen={cols}: a live streaming thought row belongs to the detail rail"
+            );
             assert!(drawn.app.click(None, row, cols as usize));
             let frame = drawn.app.frame(drawn.size);
             let visible = strip_escapes(&frame.live.join("\n"));
@@ -22633,6 +22644,13 @@ mod tests {
             assert!(transcript.contains('甲'), "{tail:?}: {transcript}");
             assert!(transcript.contains('丙'), "{tail:?}: {transcript}");
             assert!(transcript.contains('乙'), "{tail:?}: {transcript}");
+            assert!(
+                transcript.lines().any(|row| {
+                    let row = row.trim_start();
+                    row.starts_with('│') && row.contains('甲')
+                }),
+                "{tail:?}: the streaming thought draws its rail: {transcript}"
+            );
             settle_thinking(&mut projection);
             show(&mut drawn, projection.snapshot().rows);
             for _ in 0..2 {
@@ -22671,6 +22689,13 @@ mod tests {
                 !transcript.contains('丁'),
                 "{tail:?}: retracted progress must not reach scrollback: {transcript}"
             );
+            assert!(
+                transcript.lines().any(|row| {
+                    let row = row.trim_start();
+                    row.starts_with('│') && row.contains('甲')
+                }),
+                "{tail:?}: the settled thought keeps drawing its rail: {transcript}"
+            );
             // A real scrollback rewrite at new widths, the way a resize
             // drives it: the committed copy survives in the retained history
             // block both ways, the retracted tail never comes back, and the
@@ -22689,6 +22714,13 @@ mod tests {
                 drawn.emu.feed(&bytes);
                 drawn.draw();
                 let transcript = drawn.transcript();
+                assert!(
+                    transcript.lines().any(|row| {
+                        let row = row.trim_start();
+                        row.starts_with('│') && row.contains('甲')
+                    }),
+                    "{tail:?} at {cols} cols: the reflow redraws the rail: {transcript}"
+                );
                 assert_eq!(
                     transcript.matches("Thought for").count(),
                     1,
@@ -22787,6 +22819,13 @@ mod tests {
             transcript.matches("Thought for").count(),
             1,
             "one footer: {transcript}"
+        );
+        assert!(
+            transcript.lines().any(|row| {
+                let row = row.trim_start();
+                row.starts_with('│') && row.contains("fn fence_line_00()")
+            }),
+            "the settled fence thought draws its rail: {transcript}"
         );
     }
 
