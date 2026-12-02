@@ -36,6 +36,11 @@ fn committed_name(instance: InstanceId) -> String {
 }
 
 type Handler = dyn Fn(Arc<AgentEvent>) -> BoxFuture<'static, Result<()>> + Send + Sync;
+/// A listener another language hands over: it receives the committed event the
+/// timeline wrote and reports its own failure.
+pub type Listener = Arc<
+    dyn Fn(Arc<AgentEvent>) -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync,
+>;
 
 /// Forwards committed events to one subscriber: unmatched keys are skipped,
 /// handler errors become an explicit dispatcher failure, and handler panics
@@ -254,11 +259,7 @@ impl Dispatcher {
         ctx: &Ctx,
         name: String,
         keys: Vec<String>,
-        handler: Arc<
-            dyn Fn(Arc<AgentEvent>) -> BoxFuture<'static, std::result::Result<(), Error>>
-                + Send
-                + Sync,
-        >,
+        handler: Listener,
     ) -> Result<()> {
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         self.subscribe(ctx, name, &keys, move |event| {
