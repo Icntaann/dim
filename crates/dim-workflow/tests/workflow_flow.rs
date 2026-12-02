@@ -1271,3 +1271,103 @@ async fn a_symlinked_cwd_starts_a_run() {
 
     server.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relative_cwd_is_rejected_by_management_calls() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, home.path()).await;
+
+    let ups = "../".repeat(
+        std::env::current_dir()
+            .unwrap()
+            .components()
+            .filter(|component| matches!(component, std::path::Component::Normal(_)))
+            .count(),
+    );
+    let relative = std::path::PathBuf::from(ups)
+        .join(home.path().iter().skip(1).collect::<std::path::PathBuf>());
+    assert!(relative.is_relative(), "{relative:?} is a relative input");
+    assert_eq!(
+        std::fs::canonicalize(&relative).unwrap(),
+        std::fs::canonicalize(home.path()).unwrap(),
+        "{relative:?} resolves to the authorized project"
+    );
+
+    let definition = json!({
+        "schema": "dim.workflow/v1",
+        "name": "review",
+        "description": "Review",
+        "steps": [{"stage": {"id": "analyze", "prompt": "Analyze"}}]
+    });
+    let text = serde_json::to_string(&definition).unwrap();
+    let saved: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "project", "cwd": home.path(), "document": text}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["name"], json!("review"));
+    let written = home.path().join(".dimcode/workflows/review.yaml");
+    assert!(written.exists());
+
+    let assert_rejected = |error: dim_client::Error, method: &str| {
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("definition_source_failed"),
+            "{method}: {error:?}"
+        );
+        assert!(
+            format!("{error:?}").contains("unauthorized project"),
+            "{method}: {error:?}"
+        );
+    };
+
+    let error = client
+        .typed::<Value>("workflow.list", json!({"cwd": &relative}))
+        .await
+        .unwrap_err();
+    assert_rejected(error, "workflow.list");
+
+    let error = client
+        .typed::<Value>(
+            "workflow.save",
+            json!({"source": "project", "cwd": &relative, "document": text}),
+        )
+        .await
+        .unwrap_err();
+    assert_rejected(error, "workflow.save");
+
+    let error = client
+        .typed::<Value>(
+            "workflow.start",
+            json!({"name": "review", "cwd": &relative, "params": {}}),
+        )
+        .await
+        .unwrap_err();
+    assert_rejected(error, "workflow.start");
+
+    let statuses: Value = client
+        .typed("workflow.status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(statuses, json!([]), "no run starts from a relative cwd");
+
+    let listed: Value = client
+        .typed("workflow.list", json!({"cwd": home.path()}))
+        .await
+        .unwrap();
+    assert!(
+        listed["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["name"] == json!("review")
+                && entry["source"] == json!("project")),
+        "the authorized project itself stays intact and still lists through the absolute spelling"
+    );
+
+    server.shutdown();
+}

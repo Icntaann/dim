@@ -650,6 +650,9 @@ fn handler(shared: Arc<Shared>) -> Handler {
 }
 
 async fn canonical_cwd(cwd: String) -> String {
+    if !std::path::Path::new(&cwd).is_absolute() {
+        return cwd;
+    }
     match tokio::fs::canonicalize(&cwd).await {
         Ok(path) => path.into_os_string().into_string().unwrap_or(cwd),
         Err(_) => cwd,
