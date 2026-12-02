@@ -1242,9 +1242,11 @@ impl DynPlugin for SessionScopePlugin {
                 scope.key::<dyn TimelineStore>(),
                 owner.assembly.store.clone(),
             )?;
-            ctx.provide_at::<dyn rutis_bridge::session::HostDispatch>(
-                rutis_bridge::session::host_key("timelineStore").instance(scope.instance),
-                owner.assembly.store.clone(),
+            ctx.provide_at(
+                scope.key::<crate::TimelineStoreFace>(),
+                Arc::new(crate::TimelineStoreFace::new(
+                    (*owner.assembly.store).clone(),
+                )),
             )?;
             for provide in &owner.assembly.values {
                 provide(ctx, &scope)?;

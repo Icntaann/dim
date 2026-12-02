@@ -96,7 +96,7 @@ pub fn catalog() -> ServiceCatalog {
     let session = Some(SESSION_GROUP);
     register::<SessionLifecycle>(&mut catalog, session);
     register::<TimelineFactory>(&mut catalog, session);
-    catalog.register_shared_instance("timelineStore", SESSION_GROUP);
+    catalog.register_instance::<crate::TimelineStoreFace>("timelineStore", SESSION_GROUP);
     register::<SessionLoader>(&mut catalog, session);
     register::<crate::SessionScope>(&mut catalog, session);
     let branch = Some(BRANCH_GROUP);
