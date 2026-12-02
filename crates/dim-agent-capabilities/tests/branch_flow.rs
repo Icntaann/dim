@@ -4501,7 +4501,7 @@ async fn open_line_from(session: &Session, opener: &str, purpose: &str) -> Strin
     let before = line_ids(session);
     let call = serde_json::json!({"action": "create", "prompt": purpose}).to_string();
     let result = tool_call(session, opener, &call).await;
-    assert_eq!(result.is_error, None, "{:?}", result.content);
+    assert_eq!(result.is_error, None, "{purpose}: {:?}", result.content);
     wait_new_line(session, &before).await
 }
 

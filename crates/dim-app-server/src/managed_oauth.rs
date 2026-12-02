@@ -22,6 +22,7 @@ use uuid::Uuid;
 const FRESH_MS: u64 = 30_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_ATTEMPTS: usize = 32;
+const AUTH_FILE: &str = "auth.json";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
@@ -423,12 +424,16 @@ impl Service {
             .as_millis() as u64
     }
     async fn path(&self) -> Result<String> {
-        Ok(self
+        let base = self
             .files
             .root_path(RootRef { root: self.root })
             .await
             .map_err(OAuthError::Storage)?
-            .path)
+            .path;
+        Ok(std::path::PathBuf::from(base)
+            .join(AUTH_FILE)
+            .to_string_lossy()
+            .into_owned())
     }
 
     /// Holds the account marker for this row; every write of the record runs
