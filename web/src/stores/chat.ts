@@ -130,7 +130,7 @@ type Channel = {
   syncing: boolean
   queued: Notification[]
   historyQueue: string[]
-  historyRunning: boolean
+  historyTask: Promise<void> | undefined
   /** The goal refresh running now; a caller that arrives meanwhile waits for its result. */
   goalTask: Promise<boolean> | undefined
   /** The lines a pending or running refresh still has to read, with the centre projection each read belongs to (none for a side line), oldest first. */
@@ -219,11 +219,10 @@ export const useChatStore = defineStore("chat", () => {
       syncing: false,
       queued: [],
       historyQueue: [],
-      historyRunning: false,
+      historyTask: undefined,
       goalTask: undefined, goalLines: [],
       publishTimer: undefined,
     }
-    channel.main.opened = true
     channels.set(sessionId, channel)
     views[sessionId] = view
     void sync(channel)
@@ -264,6 +263,7 @@ export const useChatStore = defineStore("chat", () => {
     const move = channel.moves
     channel.syncing = true
     setStatus(channel, "loading")
+    if (channel.historyTask !== undefined) await channel.historyTask
     channel.states.clear()
     view.approvals = []
     channel.directoryRead = false
@@ -351,8 +351,6 @@ export const useChatStore = defineStore("chat", () => {
           view.error = ""
         }
       }
-      publish(channel)
-      if (view.status !== "closed") void pumpHistory(channel)
     } catch (error) {
       if (error instanceof RpcError && error.appError === "session_closed") setStatus(channel, "closed")
       else if (channel.moves === move && !closed(view) && !(error instanceof ConnectionLost)) {
@@ -364,6 +362,7 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.syncing = !channel.main.done || channel.main.error !== ""
       drainQueued(channel)
       publish(channel)
+      if (view.status === "ready") pumpHistory(channel)
     }
   }
 
@@ -418,10 +417,10 @@ export const useChatStore = defineStore("chat", () => {
       const projection = stream.projection
       void consumeLive(channel, centre).catch(error => {
         if (channel.main !== stream || stream.projection !== projection || !stream.done) return
-        failLive(channel, centre, error)
+        failLive(channel, centre, stream, error)
       })
       publish(channel)
-      void pumpHistory(channel)
+      pumpHistory(channel)
     } catch (error) {
       if (error instanceof RpcError && error.appError === "session_closed") setStatus(channel, "closed")
       else if (!(error instanceof ConnectionLost)) {
@@ -487,7 +486,7 @@ export const useChatStore = defineStore("chat", () => {
           // A failed centre is replaced by the retry's window: its events wait
           // there instead of being applied to a transcript that read replaces.
           // A side line's tab is not part of that read, so it keeps applying.
-          if (!(branchId === view.defaultBranchId && view.status === "failed")) void consumeLive(channel, branchId).catch(error => failLive(channel, branchId, error))
+          if (!(branchId === view.defaultBranchId && view.status === "failed")) void consumeLive(channel, branchId).catch(error => failLive(channel, branchId, stream, error))
         }
         break
       }
@@ -570,7 +569,7 @@ export const useChatStore = defineStore("chat", () => {
     changed(channel)
   }
 
-  async function hydrateTools(channel: Channel, branchId: string, projection: Projection, event: SessionEvent): Promise<void> {
+  async function hydrateTools(channel: Channel, branchId: string, projection: Projection, event: SessionEvent, stream?: BranchStream): Promise<void> {
     if (event.parentCallId !== undefined) return
     const content = event.content
     if (content.kind !== "tool-completed" && content.kind !== "tool-result") return
@@ -578,6 +577,7 @@ export const useChatStore = defineStore("chat", () => {
     for (const result of results) {
       if (projection.rows.some(row => row.kind === "tool" && row.callId === result.callId)) continue
       const call = await client().call("session.tool.get", { sessionId: channel.view.sessionId, branchId, requestId: content.requestId, callId: result.callId, through: event.sequence }, readTool)
+      if (stream !== undefined && (stream.syncing || stream.projection !== projection)) return
       if (call !== undefined) projection.rows.push({ kind: "tool", key: `tool-${call.callId}`, callId: call.callId, name: call.name, input: call.input, pending: false, result: result.result })
     }
   }
@@ -594,14 +594,15 @@ export const useChatStore = defineStore("chat", () => {
    * `retryCentre`; a side line says so on its own tab. A closed Session or a
    * lost connection is not a failed read: both replace the stream themselves.
    */
-  function failLive(channel: Channel, branchId: string, error: unknown): void {
+  function failLive(channel: Channel, branchId: string, branch: BranchStream, error: unknown): void {
     if (error instanceof ConnectionLost || (error instanceof RpcError && error.appError === "session_closed")) return
+    const view = channel.view
+    const centred = branchId === view.defaultBranchId
+    if ((centred ? channel.main : channel.branches.get(branchId)) !== branch) return
     const message = error instanceof Error ? error.message : String(error)
-    const branch = ensureBranch(channel, branchId)
     branch.error = message
     branch.syncing = true
-    const view = channel.view
-    if (branchId === view.defaultBranchId && !closed(view)) {
+    if (centred && !closed(view)) {
       setStatus(channel, "failed")
       view.error = message
     }
@@ -622,7 +623,7 @@ export const useChatStore = defineStore("chat", () => {
           continue
         }
         const event = item.event
-        if (event.sequence > projection.cursor) await hydrateTools(channel, branchId, projection, event)
+        if (event.sequence > projection.cursor) await hydrateTools(channel, branchId, projection, event, branch)
         if (branch.projection !== projection || branch.syncing) return
         branch.queued.shift()
         applyEvent(channel, branchId, event)
@@ -646,6 +647,8 @@ export const useChatStore = defineStore("chat", () => {
    * before the call, so the centre and its transcript change in one step.
    */
   function centre(channel: Channel, branchId: string, branch: BranchStream = stream()): void {
+    const outgoingId = channel.view.defaultBranchId
+    const outgoing = channel.main
     // The policy shown belonged to the line that is no longer the centre; the
     // new line's own read publishes its own (design §14).
     channel.view.permission = undefined
@@ -661,11 +664,17 @@ export const useChatStore = defineStore("chat", () => {
     useUiStore().followDefault(channel.view.sessionId, branchId)
     channel.branches.delete(branchId)
     branch.opened = true
-    // The outgoing centre's consumer, if it is suspended on that stream's queue,
-    // ends with the handover: its events belong to the line that left the role.
-    if (channel.main !== branch) channel.main.syncing = true
     channel.main = branch
+    if (outgoingId !== branchId && outgoing.opened) {
+      const suspended = outgoing.liveTask !== undefined
+      if (suspended) outgoing.syncing = true
+      channel.branches.set(outgoingId, suspended
+        ? { ...outgoing, liveTask: undefined, done: false, queued: [] }
+        : outgoing)
+      if ((suspended || channel.syncing) && !channel.historyQueue.includes(outgoingId)) channel.historyQueue.push(outgoingId)
+    }
     publish(channel)
+    pumpHistory(channel)
   }
 
   function ensureBranch(channel: Channel, branchId: string): BranchStream {
@@ -861,6 +870,7 @@ export const useChatStore = defineStore("chat", () => {
 
   async function loadHistory(channel: Channel, branchId: string): Promise<"ok" | "lost" | "failed"> {
     const branch = ensureBranch(channel, branchId)
+    branch.opened = true
     branch.syncing = true
     branch.error = ""
     branch.done = false
@@ -945,11 +955,10 @@ export const useChatStore = defineStore("chat", () => {
       && (error.appError === "branch_missing" || error.appError === "unknown_branch" || error.message.startsWith("unknown branch"))
   }
 
-  async function pumpHistory(channel: Channel): Promise<void> {
-    if (channel.historyRunning || channel.syncing) return
-    channel.historyRunning = true
-    try {
-      while (channel.historyQueue.length > 0) {
+  function pumpHistory(channel: Channel): void {
+    if (channel.historyTask !== undefined || channel.syncing || channel.historyQueue.length === 0) return
+    channel.historyTask = (async () => {
+      while (!channel.syncing && channel.historyQueue.length > 0) {
         const branchId = channel.historyQueue.shift()!
         const branch = channel.branches.get(branchId)
         if (branch === undefined) continue
@@ -957,10 +966,10 @@ export const useChatStore = defineStore("chat", () => {
           await adoptModel(channel, branchId, branch).catch(() => undefined)
         }
       }
-    } finally {
-      channel.historyRunning = false
+    })().finally(() => {
+      channel.historyTask = undefined
       publish(channel)
-    }
+    })
   }
 
   function retryLine(sessionId: string, branchId: string): void {
@@ -973,7 +982,7 @@ export const useChatStore = defineStore("chat", () => {
     branch.syncing = true
     if (!channel.historyQueue.includes(branchId)) channel.historyQueue.push(branchId)
     publish(channel)
-    void pumpHistory(channel)
+    pumpHistory(channel)
   }
 
   function stateOf(channel: Channel, branchId: string): { running: boolean; stopping: boolean } {
@@ -1042,14 +1051,14 @@ export const useChatStore = defineStore("chat", () => {
 
   function ensureLine(sessionId: string, branchId: string): void {
     const channel = channels.get(sessionId)
-    if (channel === undefined) return
+    if (channel === undefined || branchId === channel.view.defaultBranchId) return
     if (branchId !== ROOT_BRANCH_ID && !channel.lines.has(branchId)) return
     const branch = ensureBranch(channel, branchId)
     if (!branch.opened) {
       branch.opened = true
       branch.syncing = true
       if (!channel.historyQueue.includes(branchId)) channel.historyQueue.push(branchId)
-      void pumpHistory(channel)
+      pumpHistory(channel)
     }
     publish(channel)
   }
@@ -1361,6 +1370,7 @@ function uploadReason(body: string): string {
       view.error = ""
     }
     publish(channel)
+    if (view.status === "ready") pumpHistory(channel)
   }
 
   /**
