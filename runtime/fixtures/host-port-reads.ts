@@ -8,11 +8,11 @@ export default definePlugin({
   name: 'HostPortReadsFixture',
   provides: {},
   inject: ['managementMethods', 'executionSettingsHost', 'toolchainSourceHost',
-    'promptSuggestionSettingsHost', 'selectableModelsHost', 'modelSelectionHost'],
+    'promptSuggestionSettings', 'selectableModelsHost', 'modelSelectionHost'],
   async apply(ctx) {
     const execution = ctx.use<Read>('executionSettingsHost')
     const toolchains = ctx.use<{ list(request: {}): Promise<unknown> }>('toolchainSourceHost')
-    const suggestions = ctx.use<Read>('promptSuggestionSettingsHost')
+    const suggestions = ctx.use<Read>('promptSuggestionSettings')
     const models = ctx.use<{
       selectableModels(request: object): Promise<unknown>
       selectableForModality(request: object): Promise<unknown>

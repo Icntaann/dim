@@ -100,7 +100,7 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 | `worktreeAssociations` | `store.associateWorktree` | 形状见 §4.8。 |
 | `toolSourcesView` | `toolSourcesView.get/observe` | 同一 ToolRegistry owner 的独立只读观察面；贡献注册仍由 `toolRegistry` 负责，见 [工具贡献 §7.5](../architecture/rust-agent/tool-contributions.md#75-服务接口)。 |
 
-宿主读取端口的数据面（§4.10）包括 `executionSettingsHost`、`execShellSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettingsHost`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
+宿主读取端口的数据面（§4.10）包括 `executionSettingsHost`、`execShellSettingsHost`、`toolchainSourceHost`、`promptSuggestionSettings`。模型选择与列表统一由 `providerService` 提供；调用方和配置见[进程操作](contracts/process-owner-operations.md)；其余读取端口沿用现名。
 
 ### 3.3 所有者 API，已有数据兄弟
 
@@ -355,7 +355,7 @@ hostPlatform.stderrTail({taskId, limit?}) -> {data, truncated}
   -> error {code, message}
 toolchainSourceHost.list({}) -> {toolchains: [{bin, root}]}             # sync
   -> error {code: failed, message}
-promptSuggestionSettingsHost.read({}) -> {enabled, maxChars}
+promptSuggestionSettings.read({}) -> {enabled, maxChars}
   -> error {code: failed, message}
 providerService.selectableModels({}) -> {models: [ModelCapabilitySnapshot]}
 providerService.selectableForModality({}) -> {models: [ModalityModelSnapshot]}

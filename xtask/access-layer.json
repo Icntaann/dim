@@ -137,11 +137,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_suggestion.rs",
-      "item": "PromptSuggestionSettingsHost"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/session_files.rs",
       "item": "SessionFiles"
     },

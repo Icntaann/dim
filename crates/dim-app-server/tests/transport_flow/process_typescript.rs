@@ -1233,7 +1233,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
         execution_settings::ExecutionSettingsHost,
         host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost},
-        prompt_suggestion::PromptSuggestionSettingsHost,
+        prompt_suggestion::PromptSuggestionSettingsRead,
         toolchain::ToolchainSourceHost,
     };
     let home = home();
@@ -1273,7 +1273,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
         json!({
             "execution": server.service::<ExecutionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
             "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
-            "suggestions": server.service::<PromptSuggestionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "suggestions": server.service::<dyn PromptSuggestionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
             "models": models.selectable_models(cancel.clone()).await.unwrap(),
             "modalities": models.selectable_for_modality(cancel).await.unwrap()
         })

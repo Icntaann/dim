@@ -1161,11 +1161,12 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsRead,
+        >(builder.catalog_mut(), None);
         builder
             .catalog_mut()
-            .register_shared(dim_agent_runtime::names::name_of::<
-                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsHost,
-            >());
+            .register_shared("promptSuggestionSettings");
         builder
             .catalog_mut()
             .register_shared("basePromptSettingsHost");

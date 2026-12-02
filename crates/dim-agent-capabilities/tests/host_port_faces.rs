@@ -1,10 +1,10 @@
 //! The process host ports whose owner is a Settings source or a model
-//! catalogue: the switches, the installed runtimes, PromptSuggestion's
-//! document and the two model ports. Each face is served under its own name
-//! for any language, the documented request object is `{}`, and the Rust
-//! binding calls the same operations. These tests pin that the binding and the
-//! wire answer the same, that a cancelled or abandoned call ends the owner's
-//! read, and that a failure keeps the code its caller acts on
+//! catalogue: the switches, the installed runtimes and the two model ports.
+//! Each face is served under its own name for any language, the documented
+//! request object is `{}`, and the Rust binding calls the same operations.
+//! These tests pin that the binding and the wire answer the same, that a
+//! cancelled or abandoned call ends the owner's read, and that a failure
+//! keeps the code its caller acts on
 //! ([service faces §4.10](../../../docs/design/service-faces.md#410-宿主读取端口与-provider-选择)).
 use dim_agent_capabilities::execution_settings::{
     ExecutionSettings, ExecutionSettingsError, ExecutionSettingsHost,
@@ -15,9 +15,7 @@ use dim_agent_capabilities::host::{
     SelectableModelsHost, SelectableModelsReply,
 };
 use dim_agent_capabilities::host_platform::ExecShellSettingsHost;
-use dim_agent_capabilities::prompt_suggestion::{
-    PromptSuggestionSettings, PromptSuggestionSettingsError, PromptSuggestionSettingsHost,
-};
+use dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsError;
 use dim_agent_capabilities::toolchain::{
     InstalledToolchain, ToolchainSourceHost, ToolchainSourceReply, ToolchainView,
 };
@@ -192,33 +190,6 @@ async fn a_runtime_whose_path_cannot_cross_is_left_out_and_the_others_still_list
             root: "/home/runtimes/node".into(),
         }],
         "one unrepresentable entry does not remove the runtimes a child can use"
-    );
-}
-
-#[tokio::test]
-async fn the_prompt_suggestion_document_answers_the_same_through_the_binding_and_the_face() {
-    let root = Ctx::root().unwrap();
-    let document = PromptSuggestionSettings {
-        enabled: true,
-        max_chars: 120,
-    };
-    let read =
-        PromptSuggestionSettingsHost::new(Arc::new(move |_| Box::pin(async move { Ok(document) })));
-    dim_agent_capabilities::prompt_suggestion::provide_settings(&root, &read).unwrap();
-    let binding = root.get::<PromptSuggestionSettingsHost>().unwrap();
-    let over_the_wire =
-        wire::<PromptSuggestionSettings>(&root, "promptSuggestionSettingsHost", "read").await;
-    assert_eq!(
-        binding
-            .read(CancellationToken::new())
-            .now_or_never()
-            .expect("a ready native read needs no bridge task")
-            .unwrap(),
-        over_the_wire
-    );
-    assert_eq!(
-        over_the_wire, document,
-        "the document keeps its Settings spelling"
     );
 }
 
