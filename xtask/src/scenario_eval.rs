@@ -1880,11 +1880,15 @@ fn validate_roster(
 /// so the fold's shape and count and the roster's restoration are checked
 /// the way the writer guarantees them, and anything else is a view no
 /// renderer wrote. In folded-2 the roster is the same; the fold carries no
-/// mark, so a `foldedMessages` key is refused outright. `previous` is the
-/// restored messages length of the line's previous request on this branch.
+/// mark, so a `foldedMessages` key is refused outright. A core event's
+/// request never carries `addedMessages` or `messageCount` of its own —
+/// both are the renderer's own keys there — so neither may be rostered.
+/// `previous` is the restored messages length of the line's previous
+/// request on this branch.
 fn validate_folded_request(
     object: &serde_json::Map<String, Value>,
     current: bool,
+    core: bool,
     previous: Option<usize>,
     predecessor: Option<&std::collections::BTreeSet<String>>,
     nearest: Option<&std::collections::BTreeSet<String>>,
@@ -1930,15 +1934,18 @@ fn validate_folded_request(
         }
     }
     if let Some(roster) = object.get("unchangedFields") {
-        validate_roster(
-            roster,
-            object,
-            predecessor,
-            nearest,
-            &["messages", "foldedMessages", "unchangedFields"],
-            number,
-            path,
-        )?;
+        let reserved: &[&str] = if core {
+            &[
+                "messages",
+                "foldedMessages",
+                "unchangedFields",
+                "addedMessages",
+                "messageCount",
+            ]
+        } else {
+            &["messages", "foldedMessages", "unchangedFields"]
+        };
+        validate_roster(roster, object, predecessor, nearest, reserved, number, path)?;
     }
     Ok(())
 }
@@ -2047,6 +2054,7 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
                 validate_folded_request(
                     object,
                     current,
+                    core,
                     lengths.get(&branch).copied().flatten(),
                     carried.get(&branch),
                     nearest_carried.as_ref(),
@@ -2065,7 +2073,7 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
                     .keys()
                     .cloned()
                     .collect::<std::collections::BTreeSet<_>>();
-                let keys = object
+                let mut keys = object
                     .get("unchangedFields")
                     .and_then(Value::as_array)
                     .into_iter()
@@ -2074,6 +2082,15 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
                     .map(str::to_owned)
                     .chain(keys)
                     .collect::<std::collections::BTreeSet<_>>();
+                // A core event's request never carries either name: the
+                // renderer synthesizes the pair for its own message fold
+                // there, so a roster restoration never reads them as a
+                // predecessor's fields, the way RenderedRequest::read
+                // already drops them from a core request's keys.
+                if core {
+                    keys.remove("addedMessages");
+                    keys.remove("messageCount");
+                }
                 nearest_carried = Some(keys.clone());
                 carried.insert(branch.clone(), keys);
             }
@@ -2090,15 +2107,6 @@ fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)
                         path.display()
                     )
                     .into());
-                }
-            } else if !current {
-                if line["event"]["data"].get("unchangedFields").is_some() {
-                    return Err(view_refusal(
-                        path,
-                        number,
-                        "this event's data carries an unchangedFields key: the folded-2 renderer \
-                         rosters requests only, never an initialization event's data",
-                    ));
                 }
             } else {
                 let data = line["event"]["data"].as_object().unwrap();
@@ -17801,10 +17809,9 @@ mod tests {
 
     /// The export of the same-shape compare pair: a previous extension
     /// request `{"messages":["p"]}` and a next one whose shape `name` picks —
-    /// the extended list `{"messages":["p","q"]"}` or the literal extension
-    /// fields `{"addedMessages":["q"],"messageCount":2}`, the literal fields
-    /// beside a messages list of the request's own, or the literal
-    /// `foldedMessages` object whose shape is the writer's mark's own.
+    /// the extended list `{"messages":["p","q"]}`, the literal extension
+    /// fields `{"addedMessages":["q"],"messageCount":2}`, or the literal
+    /// fields beside a messages list of the request's own.
     fn compare_pair_export(name: &str) -> String {
         let user = |content: &str| json!({"role": "user", "content": content});
         let p = user("p");
@@ -18321,6 +18328,10 @@ mod tests {
                 error.contains(&format!("line {number}")),
                 "{label}: the refusal names the line: {error}"
             );
+            assert!(
+                error.contains("folded.judge-view.jsonl"),
+                "{label}: the refusal names the view file: {error}"
+            );
         }
     }
 
@@ -18406,6 +18417,10 @@ mod tests {
         assert!(
             error.contains("line 3"),
             "the refusal names the line: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl"),
+            "the refusal names the view file: {error}"
         );
         assert_eq!(
             fixture.judge().len(),
@@ -18505,10 +18520,10 @@ mod tests {
     /// renderer never rosters or a field the object carries, and every one
     /// restorable from the line's previous request — or, for system and tools
     /// alone, the nearest earlier request in the view. An initialization
-    /// event's data validates against the previous event of its own kind, a
-    /// folded-2 event carries no roster at all, and a legacy view refuses
-    /// literal `foldedMessages` keys, non-array rosters and roster names that
-    /// coexist with the fields they name.
+    /// event's data validates against the previous event of its own kind in
+    /// either format, and a legacy view refuses literal `foldedMessages`
+    /// keys, roster-shaped non-array rosters and roster names that coexist
+    /// with unambiguous fields of the request.
     #[test]
     fn a_rejudge_validates_the_unchanged_fields_roster() {
         let path = Path::new("roster.judge-view.jsonl");
@@ -18645,6 +18660,10 @@ mod tests {
                 error.contains("line 3"),
                 "{label}: the refusal names the line: {error}"
             );
+            assert!(
+                error.contains("roster.judge-view.jsonl"),
+                "{label}: the refusal names the view file: {error}"
+            );
         }
         // A branch's first request restoring system from no earlier request
         // at all is refused; the nearest rule restores it only when some
@@ -18664,8 +18683,8 @@ mod tests {
             "the refusal names the missing restoration source: {error}"
         );
         // An initialization event's roster validates against the previous
-        // event of its own kind; a folded-2 initialization event carries no
-        // roster at all.
+        // event of its own kind; a folded-2 initialization event's roster
+        // validates the same way.
         let inits = view(
             "folded-3",
             &[
@@ -18682,24 +18701,119 @@ mod tests {
             ],
         );
         view_to_judge(&inits, path).expect("the initialization rosters read");
-        let error = view_to_judge(
-            &view(
-                "folded-2",
-                &[init(
-                    ("prompt", "changed"),
-                    &json!({"unchangedFields": ["system"]}),
-                )],
+        // The malformed initialization rosters are refused, each naming its
+        // line: a non-array, an empty list, a duplicate entry, the roster
+        // key itself, a field the data object carries, a field no earlier
+        // event of the kind carries, and a field only an event of the other
+        // kind carries.
+        let init_malformed: Vec<(&str, Vec<String>, &str, usize)> = vec![
+            (
+                "not an array",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(("prompt", "changed"), &json!({"unchangedFields": "system"})),
+                ],
+                "is not a roster array",
+                3,
             ),
-            path,
-        )
-        .expect_err("a folded-2 initialization event carries no roster")
-        .to_string();
-        assert!(
-            error.contains("the folded-2 renderer rosters requests only"),
-            "the folded-2 event refusal names what the renderer rosters: {error}"
+            (
+                "empty",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(("prompt", "changed"), &json!({"unchangedFields": []})),
+                ],
+                "is not one the renderer could have written",
+                3,
+            ),
+            (
+                "a duplicate entry",
+                vec![
+                    init(("context", "configured"), &json!({"notes": "n"})),
+                    init(
+                        ("context", "configured"),
+                        &json!({"unchangedFields": ["notes", "notes"]}),
+                    ),
+                ],
+                "is not one the renderer could have written",
+                3,
+            ),
+            (
+                "the roster key itself",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(("prompt", "changed"), &json!({"unchangedFields": ["unchangedFields"]})),
+                ],
+                "is not one the renderer could have written",
+                3,
+            ),
+            (
+                "a field the data carries",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(
+                        ("prompt", "changed"),
+                        &json!({"system": "x", "unchangedFields": ["system"]}),
+                    ),
+                ],
+                "names a field the object carries",
+                3,
+            ),
+            (
+                "no earlier event of the kind carries the field",
+                vec![init(("prompt", "changed"), &json!({"unchangedFields": ["system"]}))],
+                "names a field no earlier request or event carries",
+                2,
+            ),
+            (
+                "only an event of the other kind carries the field",
+                vec![
+                    init(("context", "configured"), &json!({"system": "s"})),
+                    init(("prompt", "changed"), &json!({"unchangedFields": ["system"]})),
+                ],
+                "names a field no earlier request or event carries",
+                3,
+            ),
+        ];
+        for (label, lines, reason, number) in init_malformed {
+            let error = view_to_judge(&view("folded-3", &lines), path)
+                .expect_err(&format!("{label}: the counterfeit initialization roster is refused"))
+                .to_string();
+            assert!(
+                error.contains(reason),
+                "{label}: the refusal names the malformed shape: {error}"
+            );
+            assert!(
+                error.contains(&format!("line {number}")),
+                "{label}: the refusal names the line: {error}"
+            );
+            assert!(
+                error.contains("roster.judge-view.jsonl"),
+                "{label}: the refusal names the view file: {error}"
+            );
+        }
+        // A folded-2 initialization event's roster validates the same way:
+        // the prompt event's system restores from the previous event of its
+        // kind, and the view passes through byte for byte.
+        let folded2_inits = view(
+            "folded-2",
+            &[
+                init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
+                init(
+                    ("prompt", "changed"),
+                    &json!({"text": "b", "unchangedFields": ["system"]}),
+                ),
+            ],
         );
-        // A legacy view refuses a literal foldedMessages key, a non-array
-        // roster, and a roster name coexisting with the field it names.
+        let (converted, _) = view_to_judge(&folded2_inits, path)
+            .expect("a folded-2 initialization roster reads");
+        assert_eq!(
+            converted,
+            format!("{folded2_inits}\n"),
+            "the folded-2 initialization view passes through byte for byte"
+        );
+        // A legacy view refuses a literal foldedMessages key, a roster-shaped
+        // non-array roster, and a roster name coexisting with an unambiguous
+        // field of the request.
         let legacy = |lines: &[String]| {
             let mut all = vec![r#"{"kind":"header","export":1}"#.to_owned()];
             all.extend(lines.iter().cloned());
@@ -18747,6 +18861,177 @@ mod tests {
         assert!(
             error.contains("names a field the request carries"),
             "the legacy coexistence refusal names the field: {error}"
+        );
+    }
+
+    /// A core event's request — context/prepare or model/call — never carries
+    /// `addedMessages` or `messageCount` of its own: both names are the
+    /// renderer's own keys there, so a roster naming either is a view no
+    /// renderer wrote, in a folded-3 view as in a folded-2 one, and the
+    /// re-judge refuses it before judging.
+    #[test]
+    fn a_rejudge_refuses_a_core_roster_naming_the_renderer_keys() {
+        let path = Path::new("core-roster.judge-view.jsonl");
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let view = |format: &str, lines: &[String]| {
+            let mut all = vec![json!({"kind":"header","export":1,"viewFormat":format}).to_string()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        let core_line = |request: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":request}}})
+                .to_string()
+        };
+        // The first core line carries the bare pair the folded-2 renderer
+        // synthesizes for its fold — a shape a folded-3 view reads as the
+        // request's own data — so the rostered name has a same-branch
+        // carrier to restore from: the refusal cannot be the missing
+        // restoration source, only the reserved name.
+        let first = core_line(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}));
+        for format in ["folded-3", "folded-2"] {
+            for name in ["addedMessages", "messageCount"] {
+                let second = core_line(
+                    &json!({"messages": [user("p"), user("q")], "unchangedFields": [name]}),
+                );
+                let error = view_to_judge(&view(format, &[first.clone(), second]), path)
+                    .expect_err(&format!(
+                        "{format}: a core roster naming {name} is a view no renderer wrote"
+                    ))
+                    .to_string();
+                assert!(
+                    error.contains("is not one the renderer could have written"),
+                    "{format} {name}: the refusal names the reserved name: {error}"
+                );
+                assert!(
+                    error.contains("line 3"),
+                    "{format} {name}: the refusal names the line: {error}"
+                );
+                assert!(
+                    error.contains("core-roster.judge-view.jsonl"),
+                    "{format} {name}: the refusal names the view file: {error}"
+                );
+            }
+        }
+    }
+
+    /// A core folded line's `addedMessages` and `messageCount` are the
+    /// renderer's own synthesized keys, not a request field: a roster of a
+    /// later request on the same branch cannot restore them, in a folded-2
+    /// view — where the bare pair is the renderer's fold — as in a folded-3
+    /// one, and the re-judge refuses the counterfeit roster before judging.
+    /// An extension line's own pair is its data, so a later roster naming it
+    /// restores the way any other field does.
+    #[test]
+    fn a_rejudge_refuses_a_roster_naming_a_core_lines_synthesized_keys() {
+        let path = Path::new("synthesized-keys.judge-view.jsonl");
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let view = |format: &str, lines: &[String]| {
+            let mut all = vec![json!({"kind":"header","export":1,"viewFormat":format}).to_string()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        let core_line = |request: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":request}}})
+                .to_string()
+        };
+        let extension = |request: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":request}}})
+                .to_string()
+        };
+        for format in ["folded-3", "folded-2"] {
+            let first =
+                core_line(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}));
+            let second = extension(
+                &json!({"messages": [user("p"), user("q")], "unchangedFields": ["addedMessages"]}),
+            );
+            let error = view_to_judge(&view(format, &[first, second]), path)
+                .expect_err(&format!(
+                    "{format}: the core line's synthesized key is no restorable field"
+                ))
+                .to_string();
+            assert!(
+                error.contains("names a field no earlier request or event carries"),
+                "{format}: the refusal names the missing restoration source: {error}"
+            );
+            assert!(
+                error.contains("line 3"),
+                "{format}: the refusal names the line: {error}"
+            );
+            assert!(
+                error.contains("synthesized-keys.judge-view.jsonl"),
+                "{format}: the refusal names the view file: {error}"
+            );
+            // The same roster after an extension line carrying the pair as
+            // its own data restores it like any other field.
+            let reads = view(
+                format,
+                &[
+                    extension(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 3})),
+                    extension(
+                        &json!({"messages": [user("p"), user("q")], "unchangedFields": ["addedMessages"]}),
+                    ),
+                ],
+            );
+            view_to_judge(&reads, path).expect(&format!(
+                "{format}: the extension line's own pair restores like any field"
+            ));
+        }
+    }
+
+    /// A folded-2 initialization event's roster validates the same way a
+    /// folded-3 one's does: the folded-2 renderer rosters prompt/changed and
+    /// context/configured events against the previous event of their own
+    /// kind like any other object. A faithful roster reads through byte for
+    /// byte, and a malformed one is refused before judging.
+    #[test]
+    fn a_rejudge_reads_a_folded_2_initialization_roster() {
+        let path = Path::new("folded2-inits.judge-view.jsonl");
+        let init = |kind: (&str, &str), data: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":kind.0,"name":kind.1,"data":data}})
+                .to_string()
+        };
+        let view = |lines: &[String]| {
+            let mut all =
+                vec![json!({"kind":"header","export":1,"viewFormat":"folded-2"}).to_string()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        let faithful = view(&[
+            init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
+            init(
+                ("prompt", "changed"),
+                &json!({"text": "b", "unchangedFields": ["system"]}),
+            ),
+            init(("context", "configured"), &json!({"notes": "n"})),
+            init(
+                ("context", "configured"),
+                &json!({"unchangedFields": ["notes"]}),
+            ),
+        ]);
+        let (converted, _) =
+            view_to_judge(&faithful, path).expect("the folded-2 initialization rosters read");
+        assert_eq!(
+            converted,
+            format!("{faithful}\n"),
+            "the folded-2 initialization view passes through byte for byte"
+        );
+        let malformed = view(&[
+            init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
+            init(("prompt", "changed"), &json!({"text": "b", "unchangedFields": []})),
+        ]);
+        let error = view_to_judge(&malformed, path)
+            .expect_err("the malformed folded-2 initialization roster is refused")
+            .to_string();
+        assert!(
+            error.contains("is not one the renderer could have written"),
+            "the refusal names the malformed shape: {error}"
+        );
+        assert!(
+            error.contains("line 3"),
+            "the refusal names the line: {error}"
         );
     }
 
