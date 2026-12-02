@@ -309,7 +309,7 @@ async fn late_workspace_authorization_and_settings_survive_dependency_reload() {
         root.plugin(FileStoragePlugin::new(vec![home.clone()])),
         root.plugin(settings_part(0, vec![])),
         root.plugin(owner("test.mcp", |settings, ctx| {
-            dim_app_server::settings::register_typed::<McpSettings>(&settings, ctx).map(|_| ())
+            dim_app_server::settings::register_typed::<McpSettings>(settings, ctx).map(|_| ())
         })),
     ];
     let cancel = CancellationToken::new();
@@ -448,11 +448,11 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
             root.plugin(SqliteStoragePlugin::new(database.clone())),
             root.plugin(native_settings_part(0, vec![])),
             root.plugin(owner("test.documents", |settings, ctx| {
-                dim_app_server::settings::register_typed::<Document>(&settings, ctx)?;
-                dim_app_server::settings::register_typed::<Other>(&settings, ctx)?;
+                dim_app_server::settings::register_typed::<Document>(settings, ctx)?;
+                dim_app_server::settings::register_typed::<Other>(settings, ctx)?;
                 dim_app_server::settings::register_typed::<
                         dim_app_server::mcp::config::McpSettings,
-                    >(&settings, ctx)
+                    >(settings, ctx)
                     .map(|_| ())
             })),
         ];
@@ -620,7 +620,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
         ])),
         root.plugin(settings_part(0, vec![1, 2])),
         root.plugin(owner("test.document", |settings, ctx| {
-            dim_app_server::settings::register_typed::<Document>(&settings, ctx).map(|_| ())
+            dim_app_server::settings::register_typed::<Document>(settings, ctx).map(|_| ())
         })),
     ];
     let cancel = CancellationToken::new();
@@ -916,8 +916,8 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
         "unknown_source"
     );
     let source = root.plugin(owner("test.owner", |settings, ctx| {
-        dim_app_server::settings::register_typed::<Document>(&settings, ctx)?;
-        dim_app_server::settings::register_declared(&settings, ctx, declaration("declared"))
+        dim_app_server::settings::register_typed::<Document>(settings, ctx)?;
+        dim_app_server::settings::register_declared(settings, ctx, declaration("declared"))
             .map(|_| ())
     }));
     wait_active(
@@ -1107,7 +1107,7 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         }
         views.push(root.plugin(settings_plugin));
         views.push(root.plugin(owner("test.declared", |settings, ctx| {
-            dim_app_server::settings::register_declared(&settings, ctx, declaration("example"))
+            dim_app_server::settings::register_declared(settings, ctx, declaration("example"))
                 .map(|_| ())
         })));
         let cancel = CancellationToken::new();
@@ -1359,11 +1359,11 @@ async fn invalid_or_conflicting_registrations_fail_the_owner() {
                 if index == 0 {
                     dim_app_server::settings::register_typed::<
                         dim_app_server::mcp::config::McpSettings,
-                    >(&settings, ctx)?;
+                    >(settings, ctx)?;
                 }
                 for declaration in &declarations {
                     dim_app_server::settings::register_declared(
-                        &settings,
+                        settings,
                         ctx,
                         declaration.clone(),
                     )?;
@@ -1599,7 +1599,7 @@ async fn client_settings_sources_lists_a_registered_source_verbatim() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-one", |settings, ctx| {
-        dim_app_server::settings::register_declared(&settings, ctx, declaration("workflow"))
+        dim_app_server::settings::register_declared(settings, ctx, declaration("workflow"))
             .map(|_| ())
     }));
     views.push(owner.clone());
@@ -1636,9 +1636,9 @@ async fn client_settings_sources_carries_the_write_only_hint() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-web", |settings, ctx| {
-        dim_app_server::settings::register_declared(&settings, ctx, declaration("workflow"))?;
+        dim_app_server::settings::register_declared(settings, ctx, declaration("workflow"))?;
         dim_app_server::settings::register_declared(
-            &settings,
+            settings,
             ctx,
             SourceDeclaration {
                 source: "web".into(),
@@ -1696,7 +1696,7 @@ async fn client_settings_sources_root_write_only_hints_without_hiding() {
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-root-write-only", |settings, ctx| {
         dim_app_server::settings::register_declared(
-            &settings,
+            settings,
             ctx,
             SourceDeclaration {
                 source: "sealed".into(),
@@ -1744,9 +1744,9 @@ async fn client_settings_sources_follows_registration_lifetime() {
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-lifetime", |settings, ctx| {
         dim_app_server::settings::register_typed::<dim_app_server::mcp::config::McpSettings>(
-            &settings, ctx,
+            settings, ctx,
         )?;
-        dim_app_server::settings::register_declared(&settings, ctx, declaration("declared"))
+        dim_app_server::settings::register_declared(settings, ctx, declaration("declared"))
             .map(|_| ())
     }));
     views.push(owner.clone());
@@ -1798,7 +1798,7 @@ async fn client_settings_sources_wire_hygiene() {
     let root = Ctx::root().unwrap();
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-hygiene", |settings, ctx| {
-        dim_app_server::settings::register_declared(&settings, ctx, declaration("example"))
+        dim_app_server::settings::register_declared(settings, ctx, declaration("example"))
             .map(|_| ())
     }));
     views.push(owner.clone());
@@ -1833,7 +1833,7 @@ async fn client_settings_sources_lists_in_name_order() {
     let mut views = client_sources(&home, &root);
     let owner = root.plugin(owner("test.sources-order", |settings, ctx| {
         for source in ["zeta", "alpha", "echo"] {
-            dim_app_server::settings::register_declared(&settings, ctx, declaration(source))?;
+            dim_app_server::settings::register_declared(settings, ctx, declaration(source))?;
         }
         Ok(())
     }));

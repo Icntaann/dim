@@ -134,7 +134,7 @@ async fn apply(
     let _order = order.lock().await;
     let cancel = CancellationToken::new();
     let snapshot =
-        crate::settings::read_declared(&settings, SOURCE, SettingsScope::User, &cancel).await?;
+        crate::settings::read_declared(settings, SOURCE, SettingsScope::User, &cancel).await?;
     let document: Document = serde_json::from_value(snapshot.document)?;
     identity.set_configured(document.user_agent);
     Ok(())

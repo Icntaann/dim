@@ -276,7 +276,7 @@ impl DocumentChange for RemoteChange {
         Box::pin(async move {
             let reply = self
                 .0
-                .call_async(vec![Value::from(current.clone()).into()])
+                .call_async(vec![current.clone().into()])
                 .await
                 .map_err(|error| ChangeRejection::new("failed", error.to_string()))?;
             match serde_json::from_value::<ChangeReply>(

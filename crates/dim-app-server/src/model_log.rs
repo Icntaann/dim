@@ -119,7 +119,7 @@ async fn apply(
     let root = std::path::PathBuf::from(root.path);
     let cancel = CancellationToken::new();
     let snapshot =
-        crate::settings::read_declared(&settings, SOURCE, SettingsScope::User, &cancel).await?;
+        crate::settings::read_declared(settings, SOURCE, SettingsScope::User, &cancel).await?;
     let document: Document = serde_json::from_value(snapshot.document)?;
     let directory = document.enabled.then(|| root.join("model-log"));
     dim_agent_aimux::recording::set_request_recording(directory.as_deref())?;

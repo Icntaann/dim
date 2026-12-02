@@ -1375,7 +1375,7 @@ async fn enablement(
     match scope {
         SettingsScope::User => McpProjectEnablement::default(),
         SettingsScope::Project(_) => crate::settings::read_typed::<McpProjectEnablement>(
-            &settings,
+            settings,
             SettingsScope::User,
             cancel,
         )
@@ -1397,7 +1397,7 @@ async fn secret(
     };
     let workspace = config::workspace(settings, scope)?;
     let snapshot =
-        crate::settings::read_typed::<McpSecrets>(&settings, SettingsScope::User, cancel).await?;
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
     Ok(snapshot.document.get(&workspace, id).cloned())
 }
 
@@ -1430,7 +1430,7 @@ async fn write(
         // A disable does not need the project file, so an unreadable file
         // still withdraws the record. A readable file names a broken entry,
         // whose disable is refused.
-        let snapshot = crate::settings::read_typed::<McpSettings>(&settings, source, cancel).await;
+        let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await;
         if let Ok(snapshot) = &snapshot
             && let Some(error) = snapshot.document.invalid_error(&id)
         {
@@ -1443,7 +1443,7 @@ async fn write(
             entry_absent: false,
         });
     }
-    let snapshot = crate::settings::read_typed::<McpSettings>(&settings, source, cancel).await?;
+    let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await?;
     let overlays = overlays(settings, source, cancel).await?;
     if source_revision(source, &snapshot.revision, &overlays) != expected {
         return Err(SettingsError::Conflict.into());
@@ -1496,7 +1496,7 @@ async fn write(
     };
     let Some(present) = removed else {
         let written =
-            crate::settings::replace_typed(&settings, source, &snapshot.revision, document, cancel)
+            crate::settings::replace_typed(settings, source, &snapshot.revision, document, cancel)
                 .await?;
         return Ok(WriteOutcome {
             revision: Some(written.revision),
@@ -1508,7 +1508,7 @@ async fn write(
     // commit, so the cleanup cannot delete a replacement entry's record.
     let captured = overlays.get(&id).map(|secret| secret.generation.clone());
     let revision = if present {
-        crate::settings::replace_typed(&settings, source, &snapshot.revision, document, cancel)
+        crate::settings::replace_typed(settings, source, &snapshot.revision, document, cancel)
             .await?
             .revision
     } else {
@@ -1542,7 +1542,7 @@ async fn write_import(
     resolutions: BTreeMap<String, import::ImportResolution>,
     cancel: &CancellationToken,
 ) -> Result<String> {
-    let snapshot = crate::settings::read_typed::<McpSettings>(&settings, source, cancel).await?;
+    let snapshot = crate::settings::read_typed::<McpSettings>(settings, source, cancel).await?;
     let project = matches!(source, SettingsScope::Project(_));
     let overlays = overlays(settings, source, cancel).await?;
     if source_revision(source, &snapshot.revision, &overlays) != expected {
@@ -1564,7 +1564,7 @@ async fn write_import(
             target.insert(id, configuration);
         }
         let written =
-            crate::settings::replace_typed(&settings, source, &snapshot.revision, target, cancel)
+            crate::settings::replace_typed(settings, source, &snapshot.revision, target, cancel)
                 .await?;
         return Ok(source_revision(source, &written.revision, &overlays));
     }
@@ -1587,7 +1587,7 @@ async fn write_import(
         records.push((id, record));
     }
     let revision =
-        crate::settings::replace_typed(&settings, source, &snapshot.revision, target, cancel)
+        crate::settings::replace_typed(settings, source, &snapshot.revision, target, cancel)
             .await?
             .revision;
     #[cfg(feature = "testing")]
@@ -1615,7 +1615,7 @@ async fn write_import_secrets(
 ) -> Result<()> {
     loop {
         let snapshot =
-            crate::settings::read_typed::<McpSecrets>(&settings, SettingsScope::User, cancel)
+            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
                 .await?;
         let current = snapshot
             .document
@@ -1643,7 +1643,7 @@ async fn write_import_secrets(
             }
         }
         match crate::settings::replace_typed(
-            &settings,
+            settings,
             SettingsScope::User,
             &snapshot.revision,
             document,
@@ -1670,7 +1670,7 @@ async fn overlays(
     };
     let workspace = config::workspace(settings, source)?;
     Ok(
-        crate::settings::read_typed::<McpSecrets>(&settings, SettingsScope::User, cancel)
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
             .await?
             .document
             .overlays(&workspace),
@@ -1741,11 +1741,11 @@ async fn write_secret(
 ) -> Result<()> {
     secret.generation = uuid::Uuid::new_v4().to_string();
     let snapshot =
-        crate::settings::read_typed::<McpSecrets>(&settings, SettingsScope::User, cancel).await?;
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
     let mut document = snapshot.document;
     document.set(workspace, id, secret);
     crate::settings::replace_typed(
-        &settings,
+        settings,
         SettingsScope::User,
         &snapshot.revision,
         document,
@@ -1762,13 +1762,13 @@ async fn remove_secret(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let snapshot =
-        crate::settings::read_typed::<McpSecrets>(&settings, SettingsScope::User, cancel).await?;
+        crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel).await?;
     let mut document = snapshot.document;
     if !document.remove(workspace, id) {
         return Ok(());
     }
     crate::settings::replace_typed(
-        &settings,
+        settings,
         SettingsScope::User,
         &snapshot.revision,
         document,
@@ -1789,7 +1789,7 @@ async fn remove_secret_if(
 ) -> Result<()> {
     loop {
         let snapshot =
-            crate::settings::read_typed::<McpSecrets>(&settings, SettingsScope::User, cancel)
+            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
                 .await?;
         let Some(current) = snapshot.document.get(workspace, id) else {
             return Ok(());
@@ -1800,7 +1800,7 @@ async fn remove_secret_if(
         let mut document = snapshot.document;
         document.remove(workspace, id);
         match crate::settings::replace_typed(
-            &settings,
+            settings,
             SettingsScope::User,
             &snapshot.revision,
             document,
@@ -1828,7 +1828,7 @@ async fn set_project_enabled(
     let workspace = config::workspace(settings, source)?;
     loop {
         let current = crate::settings::read_typed::<McpProjectEnablement>(
-            &settings,
+            settings,
             SettingsScope::User,
             cancel,
         )
@@ -1838,7 +1838,7 @@ async fn set_project_enabled(
             return Ok(());
         }
         match crate::settings::replace_typed(
-            &settings,
+            settings,
             SettingsScope::User,
             &current.revision,
             record,

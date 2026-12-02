@@ -542,7 +542,7 @@ impl Collaboration {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
                 crate::settings::read_typed::<ModelPolicy>(
-                    &settings,
+                    settings,
                     SettingsScope::User,
                     &self.stop,
                 )

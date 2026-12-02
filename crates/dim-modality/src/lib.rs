@@ -1085,7 +1085,7 @@ pub(crate) async fn evaluate(
     ocr: OcrLookup,
 ) -> Result<(String, Evaluation), RpcError> {
     let snapshot = dim_app_server::settings::read_typed::<ModalitySettings>(
-        &settings,
+        settings,
         SettingsScope::User,
         cancel,
     )

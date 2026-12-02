@@ -264,7 +264,7 @@ async fn permission_rules_read(
     cancel: &CancellationToken,
 ) -> std::result::Result<Vec<CommandRule>, PermissionRulesError> {
     use crate::settings::{SettingsError, SettingsScope};
-    match crate::settings::read_typed::<PermissionSettings>(&settings, SettingsScope::User, cancel)
+    match crate::settings::read_typed::<PermissionSettings>(settings, SettingsScope::User, cancel)
         .await
     {
         Ok(snapshot) => Ok(snapshot.document.command_rules),

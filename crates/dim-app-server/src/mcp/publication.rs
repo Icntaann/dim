@@ -464,7 +464,7 @@ impl Projection {
             Ok(McpProjectEnablement::default())
         } else {
             crate::settings::read_typed::<McpProjectEnablement>(
-                &settings,
+                settings,
                 SettingsScope::User,
                 cancel,
             )
@@ -476,7 +476,7 @@ impl Projection {
         let secrets = if projects.is_empty() {
             Ok(McpSecrets::default())
         } else {
-            crate::settings::read_typed::<McpSecrets>(&settings, SettingsScope::User, cancel)
+            crate::settings::read_typed::<McpSecrets>(settings, SettingsScope::User, cancel)
                 .await
                 .map(|snapshot| snapshot.document)
         };
@@ -498,11 +498,11 @@ impl Projection {
                 continue;
             }
             let read = match source.scope() {
-                Some(scope) => crate::settings::read_typed::<McpSettings>(&settings, scope, cancel)
+                Some(scope) => crate::settings::read_typed::<McpSettings>(settings, scope, cancel)
                     .await
                     .map(|snapshot| (snapshot.revision, snapshot.document.into_parts().0)),
                 None => crate::settings::read_typed::<McpPluginServers>(
-                    &settings,
+                    settings,
                     SettingsScope::User,
                     cancel,
                 )
