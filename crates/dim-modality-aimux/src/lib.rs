@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
-use vendor::Operation;
+use vendor::{Binding, Operation, Package};
 
 /// How long a video job may run before its task fails.
 ///
@@ -143,20 +143,24 @@ impl ModalityAdapter for MediaAdapter {
         }];
         let provider_id = model.provider_id.as_str();
         if let Some(vendor) = vendor::vendor(provider_id) {
-            let binding = vendor.binding();
-            let edit = media::serves_edit(&binding, &model.model_id);
+            // The row's kinds decide which operations are enumerated at all;
+            // the same `vendor::binding` submit and wait resolve then decides
+            // each one per model, so a model the row does not serve — a
+            // minimax row's legacy ids — is never listed as available.
+            let edit =
+                match vendor::binding(provider_id, &model.model_id, protocol, Operation::Image) {
+                    Ok(binding) => media::serves_edit(&binding, &model.model_id),
+                    Err(_) => false,
+                };
             for (kind, category, operation) in vendor.statements(edit) {
-                let schema = match (kind, operation) {
-                    (Operation::Image, "edit") => image_edit_schema(),
-                    (Operation::Image, _) => image_generate_schema(),
-                    (Operation::Video, _) => video_schema(),
-                    (Operation::Speech, _) => speech_schema(),
-                    (Operation::Transcription, _) => transcription_schema(),
+                let Ok(binding) = vendor::binding(provider_id, &model.model_id, protocol, kind)
+                else {
+                    continue;
                 };
                 operations.push(AdapterOperation {
                     category: category.to_owned(),
                     operation: operation.to_owned(),
-                    params_schema: schema,
+                    params_schema: schema_for(&binding, &model.model_id, kind, operation),
                 });
             }
             return operations;
@@ -170,42 +174,54 @@ impl ModalityAdapter for MediaAdapter {
             operations.push(AdapterOperation {
                 category: "image".to_owned(),
                 operation: "generate".to_owned(),
-                params_schema: image_generate_schema(),
+                params_schema: schema_for(&binding, &model.model_id, Operation::Image, "generate"),
             });
             if media::serves_edit(&binding, &model.model_id) {
                 operations.push(AdapterOperation {
                     category: "image".to_owned(),
                     operation: "edit".to_owned(),
-                    params_schema: image_edit_schema(),
+                    params_schema: schema_for(&binding, &model.model_id, Operation::Image, "edit"),
                 });
             }
         }
-        if vendor::binding(provider_id, &model.model_id, protocol, Operation::Video).is_ok() {
+        if let Ok(binding) =
+            vendor::binding(provider_id, &model.model_id, protocol, Operation::Video)
+        {
             operations.push(AdapterOperation {
                 category: "video".to_owned(),
                 operation: "generate".to_owned(),
-                params_schema: video_schema(),
+                params_schema: schema_for(&binding, &model.model_id, Operation::Video, "generate"),
             });
         }
-        if vendor::binding(provider_id, &model.model_id, protocol, Operation::Speech).is_ok() {
+        if let Ok(binding) =
+            vendor::binding(provider_id, &model.model_id, protocol, Operation::Speech)
+        {
             operations.push(AdapterOperation {
                 category: "speech".to_owned(),
                 operation: "synthesize".to_owned(),
-                params_schema: speech_schema(),
+                params_schema: schema_for(
+                    &binding,
+                    &model.model_id,
+                    Operation::Speech,
+                    "synthesize",
+                ),
             });
         }
-        if vendor::binding(
+        if let Ok(binding) = vendor::binding(
             provider_id,
             &model.model_id,
             protocol,
             Operation::Transcription,
-        )
-        .is_ok()
-        {
+        ) {
             operations.push(AdapterOperation {
                 category: "speech".to_owned(),
                 operation: "transcribe".to_owned(),
-                params_schema: transcription_schema(),
+                params_schema: schema_for(
+                    &binding,
+                    &model.model_id,
+                    Operation::Transcription,
+                    "transcribe",
+                ),
             });
         }
         operations
@@ -766,6 +782,77 @@ fn video_schema() -> Value {
             "fps": {"type": "integer", "minimum": 1, "maximum": 60},
             "seed": {"type": "integer", "minimum": 0},
             "generateAudio": {"type": "boolean"},
+            "providerOptions": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
+/// The submission-time schema one resolved binding validates against. The
+/// two native video routes name their own parameters — tiered resolutions
+/// and an adaptive ratio neither the compatible family's pixel spellings
+/// nor its aspect ratio pattern can express — so the schema follows the
+/// package; everything else shares the generic shapes.
+fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &str) -> Value {
+    match (kind, operation) {
+        (Operation::Image, "edit") => image_edit_schema(),
+        (Operation::Image, _) => image_generate_schema(),
+        (Operation::Video, _) => match binding.package {
+            Package::Preset("bytedance") => seedance_video_schema(),
+            Package::Preset(
+                "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan",
+            ) => minimax_video_schema(model_id),
+            _ => video_schema(),
+        },
+        (Operation::Speech, _) => speech_schema(),
+        (Operation::Transcription, _) => transcription_schema(),
+    }
+}
+
+/// The submission-time schema of the bytedance video route. Seedance's own
+/// parameter bounds are the model's and not this build's to state, so the
+/// schema carries the documented enums and the generic numeric bounds, and
+/// the aimux package validates what the endpoint rejects before anything
+/// bills.
+fn seedance_video_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string"},
+            "aspectRatio": {"type": "string", "pattern": "^(?:[0-9]+:[0-9]+|adaptive)$"},
+            "resolution": {"type": "string", "enum": ["480p", "720p", "1080p"]},
+            "durationSeconds": {"type": "integer", "minimum": 1, "maximum": 60},
+            "fps": {"type": "integer", "minimum": 1, "maximum": 60},
+            "seed": {"type": "integer", "minimum": 0},
+            "generateAudio": {"type": "boolean"},
+            "lastFrame": {"type": "string"},
+            "providerOptions": {"type": "object"}
+        },
+        "additionalProperties": false
+    })
+}
+
+/// The submission-time schema of one MiniMax H3 video model, precise to the
+/// model's own tier table (`aimux-providers` `minimax/video_model.rs`
+/// MODELS): H3 alone reads the 2K tier, and H3-Max's minimum duration is
+/// five seconds where the other three take four. `fps` and `seed` are
+/// absent because the package answers them with a silent warning, and a
+/// schema refusal is the honest version of the same fact.
+fn minimax_video_schema(model_id: &str) -> Value {
+    let (resolutions, minimum) = match model_id {
+        "MiniMax-H3" => (json!(["768P", "2K"]), 4),
+        "MiniMax-H3-Max" => (json!(["480P", "768P"]), 5),
+        _ => (json!(["480P", "768P"]), 4),
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string"},
+            "aspectRatio": {"type": "string", "enum": ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16", "adaptive"]},
+            "resolution": {"type": "string", "enum": resolutions},
+            "durationSeconds": {"type": "integer", "minimum": minimum, "maximum": 15},
+            "generateAudio": {"type": "boolean"},
+            "lastFrame": {"type": "string"},
             "providerOptions": {"type": "object"}
         },
         "additionalProperties": false

@@ -13045,3 +13045,88 @@ mod indexed;
 
 #[path = "provider_flow/identity.rs"]
 mod identity;
+
+/// #1928: the bundled catalog's MiniMax H3 entries carry an explicit
+/// `modalityCapabilities` declaration, so the recognition reads it as the
+/// whole answer; the legacy media ids declare their own narrower list, and
+/// none of them gains an operation through the id or output guesses.
+#[tokio::test]
+async fn selectable_modality_models_read_the_minimax_h3_catalog_entries() {
+    let home = std::env::temp_dir().join(format!("provider-modality-h3-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let cancel = CancellationToken::new();
+
+    let modality = selectable
+        .selectable_for_modality(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let operations_of = |provider_id: &str, model_id: &str| -> Option<Vec<String>> {
+        modality
+            .iter()
+            .find(|model| {
+                model.target.provider_id == provider_id && model.target.model_id == model_id
+            })
+            .map(|model| model.operations.clone())
+    };
+    let video = ["video.generate".to_owned()];
+    // The H3 image models read no input file, so their entries declare
+    // generate alone and image.edit never joins the list.
+    let image = ["image.generate".to_owned()];
+    for provider_id in [
+        "minimax",
+        "minimax-cn",
+        "minimax-coding-plan",
+        "minimax-cn-coding-plan",
+    ] {
+        for model_id in [
+            "MiniMax-H3",
+            "MiniMax-H3-Highspeed",
+            "MiniMax-H3-Lite",
+            "MiniMax-H3-Max",
+        ] {
+            assert_eq!(
+                operations_of(provider_id, model_id),
+                Some(video.to_vec()),
+                "{provider_id}/{model_id} declares video.generate alone"
+            );
+        }
+        for model_id in ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"] {
+            assert_eq!(
+                operations_of(provider_id, model_id),
+                Some(image.to_vec()),
+                "{provider_id}/{model_id} declares the image operations alone"
+            );
+        }
+        // The legacy ids serve nothing the H3 route serves: the narrowing
+        // keeps them out of every generation list.
+        for model_id in ["image-01", "video-01"] {
+            assert!(
+                !operations_of(provider_id, model_id)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|operation| operation.starts_with("image.")
+                        || operation.starts_with("video.")),
+                "{provider_id}/{model_id} carries no generation operation"
+            );
+        }
+    }
+    cancel.cancel();
+}
