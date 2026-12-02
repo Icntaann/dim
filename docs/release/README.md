@@ -1,6 +1,6 @@
 # Release packaging
 
-The main PR checks use self-hosted runners; the separate code-layout workflow uses GitHub-hosted runners. Release preparation, packaging, npm publication and acceptance use standard GitHub-hosted runners. The [project release skill](../../.agents/skills/dim-release/SKILL.md) covers version preparation, PRs, tags, draft inspection and recovery. [Rust alpha release](alpha.html) covers the alpha channels and local publication alternative (Chinese).
+The main PR checks use self-hosted runners; the separate code-layout workflow uses GitHub-hosted runners. Release preparation, packaging, GitHub Release and GHCR publication, and installation checks use self-hosted runners. npm trusted publication and dist-tag writes run on GitHub-hosted Ubuntu. The [project release skill](../../.agents/skills/dim-release/SKILL.md) covers version preparation, PRs, tags, draft inspection and recovery. [Rust alpha release](alpha.html) covers the alpha channels and local publication alternative (Chinese).
 
 The source, including the Dim account plugin, uses MIT. An account-enabled distribution differs from the API-key one only by the OAuth client IDs compiled in from repository secrets.
 
@@ -100,7 +100,7 @@ Account-enabled distributions use an executable built with the Dim account provi
 
 The public host does not migrate or rewrite the account-owned `auth.json` when replacing the executable. Keep the same explicit home for the replacement account build; its provider owns reading the account format. The API-key-only executable leaves that account data in place but cannot supply its managed login or credentials. Existing Session TypeScript rows retain their separate App Server Node/runtime configuration; removing the embedded account runtime does not install a runtime for those rows.
 
-Release cloning supplies its Git authentication header through process-local Git environment configuration, with shell tracing disabled. The credential is absent from Git arguments and is unset before checkout and build commands. Each release job runs on a fresh GitHub-hosted VM.
+Release cloning supplies its Git authentication header through process-local Git environment configuration, with shell tracing disabled. The credential is absent from Git arguments and is unset before checkout and build commands. Release credentials are confined to the [release runner group](#runner-setup).
 
 ## Plugin configuration type compatibility
 
@@ -167,29 +167,22 @@ Updated clients disable Allow when the original action cannot be reviewed and ke
 
 ## Runner setup
 
-Release builds use the following [GitHub-hosted runner images](https://docs.github.com/en/actions/reference/runners/github-hosted-runners). Each platform stages its native executable after checking its reported release version.
+Production release jobs use the organization runner group `dim-release`. Register release-only machines or isolated VMs with GitHub's standard OS and CPU labels. The group requires the following capacity before enabling the workflows.
 
-| Platform | Rust target | Runner | RAM | Release LTO |
-| --- | --- | --- | --- | --- |
-| macOS ARM64 | `aarch64-apple-darwin` | `macos-15` | 7 GB | thin |
-| macOS Intel | `x86_64-apple-darwin` | `macos-15-intel` | 14 GB | fat |
-| Linux ARM64 | `aarch64-unknown-linux-gnu` | `ubuntu-22.04-arm` | 16 GB | thin |
-| Linux x64 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | 16 GB | fat |
-| Windows ARM64 | `aarch64-pc-windows-msvc` | `windows-11-arm` | 16 GB | fat |
-| Windows x64 | `x86_64-pc-windows-msvc` | `windows-2022` | 16 GB | fat |
+| Target | Compiler | Package execution | Alpha LTO |
+| --- | --- | --- | --- |
+| macOS ARM64 | macOS ARM64 | macOS ARM64 | thin |
+| macOS x64 | macOS ARM64, Rust target `x86_64-apple-darwin` | x64 Node under Rosetta for staging, then the packaged CLI on a macOS X64 runner | fat |
+| Linux ARM64 | Linux ARM64 | digest-pinned manylinux 2.28 arm64 container | thin |
+| Linux x64 | Linux X64 | digest-pinned manylinux 2.28 x86-64 container | fat |
+| Windows ARM64 | Windows ARM64 with native MSVC and clang-cl | Windows ARM64 | fat |
+| Windows x64 | Windows X64 with native MSVC and NASM | Windows X64 | fat |
 
-The RAM values are the public-repository specifications in the linked GitHub runner reference.
-Release builds cap Cargo at two jobs, including inside the Linux container. The shared fat-LTO
-profile has a measured Linux x64 single-process peak above 8 GiB; a jobs cap does not reduce that
-single-process requirement. macOS ARM64 therefore retains thin LTO until its full release build
-and runtime smoke checks establish that fat LTO fits the 7 GB runner. Linux ARM64 retains thin
-LTO for the same reason: release 0.1.0-alpha.26 was OOM-killed at the final `dimcode` link on the
-16 GB `ubuntu-22.04-arm` runner, so that target needs its own successful release-profile build
-and runtime validation before fat LTO is enabled there. Other targets still need their own
-release-profile build and runtime validation; Linux or macOS measurements do not establish their
-peak memory requirements.
+Linux x64 also handles release preflight, Web assembly, GitHub Releases, npm verification and installation checks. Container publication uses Docker Buildx and validates the published digest on both native Linux architectures. Provision Git, Rustup with the repository toolchain, Node/Go setup-action support and at least 15 GiB free per alpha builder. Linux release images need Bash, gh, jq, curl, standard GNU tools and Docker access for container jobs. Windows needs Git Bash, Windows PowerShell, the Windows SDK and system tar. Apple Silicon needs Xcode command-line tools and Rosetta for x64 Node. The two-job Cargo limit and per-target LTO settings apply equally to cold and warm builds.
 
-The Ubuntu preflight generates the Rust distribution notices once with the pinned prebuilt cargo-about 0.9.3 binary (verified by SHA-256) using the versioned checkout. All six targets download that artifact. Linux builds on each native host with GNU tools in a digest-pinned manylinux_2_28 container. The executable also runs in that glibc 2.28 environment. Windows uses native MSVC, clang-cl on ARM64, NASM on x64, and the Windows system tar to create ZIP archives. Actions installs Node from `.node-version` and Rust uses `rust-toolchain.toml`. Web and Release assembly run on hosted Ubuntu.
+Give each release runner its own OS account, workspace, toolchains and compiler caches, isolated from the PR runner pool. Restrict the group to this repository and approved release workflows at protected refs. For tag pushes allow the exact protected release tag ref or workflow SHA, or use the main-branch dispatch route. Restrict the release environments and release tag creation to trusted refs and maintainers. Labels alone do not enforce workflow access. Branch previews use the Default group with test account settings, read-only repository permissions and run-scoped artifacts. They need the same runner architectures for a six-target preview. Provision the complete release group before merging a routing change.
+
+The Apple Silicon alpha and nightly build jobs reuse per-runner Cargo targets outside the checkout. Keep those directories on the release runner's disk, budget space for both targets and evict them between jobs as needed. Artifacts and final package checks remain scoped to the current run. Rust distribution notices are generated once in Linux preflight. Linux builds keep their pinned manylinux 2.28 images and execute the CLI inside them.
 
 The separate PR workflow uses self-hosted macOS ARM64, Windows x64, and Linux x64 runners. Register self-hosted runners with the [OS and architecture labels](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/use-in-a-workflow). A Linux x64 runner that carries workspace verification also has the `dim-verify` label and bubblewrap installed. Keep PR runner credentials and private networks isolated as required by the [CI trust model](#ci-trust-model).
 
@@ -331,9 +324,9 @@ To release a merged release PR, dispatch the build from `main`:
 gh workflow run release.yml --ref main
 ```
 
-The preflight records the selected main SHA and both `dimcode-alpha` tags. It reads the Web and six native tarball manifests, verifies their registry integrity, source SHA and account-enabled native builds, and checks the wrapper's seven exact dependencies. Only a complete nightly for that SHA can be reused; an existing Git tag alone does not skip a build. A registry authentication, network or service error stops preflight rather than implying an absent version. Otherwise it increments the highest alpha across the registry packages and Git tags, including versions reserved for GitHub Releases awaiting npm publication. That number must equal the version committed on the dispatching `main` commit in `Cargo.toml`, `npm/package.json` and its exact optional dependencies, and both runtime files; a dispatch that disagrees stops with `Merge the release PR into main, then dispatch again` or, for recovery, `dispatch with -f tag=vVERSION`, and no checkout is stamped. All six hosted targets and the Web assembly then use that source SHA unchanged. After assembly, CI reserves an annotated `vX.Y.Z-alpha.N` tag on that commit and creates the GitHub prerelease draft.
+The preflight records the selected main SHA and both `dimcode-alpha` tags. It reads the Web and six native tarball manifests, verifies their registry integrity, source SHA and account-enabled native builds, and checks the wrapper's seven exact dependencies. Only a complete nightly for that SHA can be reused; an existing Git tag alone does not skip a build. A registry authentication, network or service error stops preflight rather than implying an absent version. Otherwise it increments the highest alpha across the registry packages and Git tags, including versions reserved for GitHub Releases awaiting npm publication. That number must equal the version committed on the dispatching `main` commit in `Cargo.toml`, `npm/package.json` and its exact optional dependencies, and both runtime files; a dispatch that disagrees stops with `Merge the release PR into main, then dispatch again` or, for recovery, `dispatch with -f tag=vVERSION`, and no checkout is stamped. All six self-hosted targets and the Web assembly then use that source SHA unchanged. After assembly, CI reserves an annotated `vX.Y.Z-alpha.N` tag on that commit and creates the GitHub prerelease draft.
 
-If a complete nightly already exists, a build-only invocation stops with instructions instead of claiming a verified skip. An explicitly authorized dispatch with `-f repair_nightly=true` calls the npm workflow to repair its wrapper tags, sync the mirror and run full acceptance without rebuilding. It reports that no new build is needed only after acceptance succeeds. This recovery uses registry packages and does not require a corresponding GitHub Release. Build-only requests do not authorize tag writes or mirror sync. The local Mac worktree, `mbx` and cleanup instructions do not apply to these disposable GitHub-hosted runners; their native builds retain the 15 GiB initial disk guard.
+If a complete nightly already exists, a build-only invocation stops with instructions instead of claiming a verified skip. An explicitly authorized dispatch with `-f repair_nightly=true` calls the npm workflow to repair its wrapper tags, sync the mirror and run full acceptance without rebuilding. It reports that no new build is needed only after acceptance succeeds. This recovery uses registry packages and does not require a corresponding GitHub Release. Build-only requests do not authorize tag writes or mirror sync. The local Mac worktree, `mbx` and cleanup instructions do not apply to CI release runners; their native builds retain the 15 GiB initial disk guard.
 
 To verify a release workflow change before merging, dispatch it from the feature branch with an existing alpha tag. This builds the tag with test OAuth client IDs, runs native version checks and collects all 17 attachments as run artifacts. Only a tag push or a dispatch from main can create the GitHub draft.
 
@@ -405,11 +398,11 @@ The wrapper resolves the installed platform optional dependency and forwards arg
 
 ## Alpha npm publication
 
-The registered `.github/workflows/npm-publish.yml` runs only from `main`. New package publication requires a published alpha GitHub Release. Alternatively, `source_commit` selects tag-only recovery of a complete nightly for the dispatch's main SHA; it is mutually exclusive with `release_tag`. Its default is read-only verification on GitHub-hosted Ubuntu. The GitHub-hosted `ubuntu-latest` publication or repair job is scheduled only when both the `publish` input and repository variable `NPM_ALPHA_PUBLISH_ENABLED` are `true`. Leave the variable unset or `false` during setup. Only the npm publication job receives OIDC write permission.
+The registered `.github/workflows/npm-publish.yml` runs only from `main`. New package publication requires a published alpha GitHub Release. Alternatively, `source_commit` selects tag-only recovery of a complete nightly for the dispatch's main SHA; it is mutually exclusive with `release_tag`. Its default is read-only verification on self-hosted Linux x64. The GitHub-hosted `ubuntu-latest` publication or repair job is scheduled only when both the `publish` input and repository variable `NPM_ALPHA_PUBLISH_ENABLED` are `true`. Leave the variable unset or `false` during setup. Only the npm publication job receives OIDC write permission.
 
 ```text
-alpha tag -> GitHub-hosted builds -> draft GitHub Release -> maintainer publishes prerelease
-          -> read-only hosted package verification
+alpha tag -> self-hosted builds -> draft GitHub Release -> maintainer publishes prerelease
+          -> self-hosted read-only package verification
           -> publish=true + NPM_ALPHA_PUBLISH_ENABLED=true
           -> GitHub-hosted npm OIDC publication (no build or tests)
 ```
@@ -436,7 +429,7 @@ Release construction and new npm package publication are separate operations. Re
 gh workflow run npm-publish.yml --ref main -f release_tag=vX.Y.Z-alpha.N
 ```
 
-The command above performs read-only verification on a GitHub-hosted Ubuntu runner. It downloads the original eight `.tgz` attachments and manifest, then checks published status, exact package names, versions, source commit and digests with `publish-npm.mjs --check-release`. It also reads npm registry metadata to reject conflicting published bytes and an alpha that would overtake the existing `dimcode` beta. It neither rebuilds nor publishes. [Release attachment download](https://cli.github.com/manual/gh_release_download).
+The command above performs read-only verification on a self-hosted Linux x64 runner. It downloads the original eight `.tgz` attachments and manifest, then checks published status, exact package names, versions, source commit and digests with `publish-npm.mjs --check-release`. It also reads npm registry metadata to reject conflicting published bytes and an alpha that would overtake the existing `dimcode` beta. It neither rebuilds nor publishes. [Release attachment download](https://cli.github.com/manual/gh_release_download).
 
 For an explicitly authorized publication, with the repository variable enabled:
 

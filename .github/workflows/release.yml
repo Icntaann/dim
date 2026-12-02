@@ -20,7 +20,9 @@ concurrency:
 jobs:
   preflight:
     if: github.repository == 'arcships/dim' && (github.event_name == 'push' || github.ref == 'refs/heads/main' || (github.ref_type == 'branch' && inputs.tag != ''))
-    runs-on: ubuntu-latest
+    runs-on:
+      group: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' && 'Default' || 'dim-release' }}
+      labels: [self-hosted, Linux, X64]
     timeout-minutes: 30
     outputs:
       preview: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
@@ -143,25 +145,27 @@ jobs:
         include:
           - platform: darwin-arm64
             target: aarch64-apple-darwin
-            runner: macos-15
+            runner: [self-hosted, macOS, ARM64]
           - platform: darwin-x64
             target: x86_64-apple-darwin
-            runner: macos-15-intel
+            runner: [self-hosted, macOS, ARM64]
           - platform: linux-arm64
             target: aarch64-unknown-linux-gnu
-            runner: ubuntu-22.04-arm
+            runner: [self-hosted, Linux, ARM64]
             linux_image: quay.io/pypa/manylinux_2_28_aarch64@sha256:54b271d9562a3686298880df05367909e949ed317e7b1b79b59c696d75f78676
           - platform: linux-x64
             target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: [self-hosted, Linux, X64]
             linux_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:7e41b1c7fd64dfc69703a1124b43c404382973ee06ec5d764b85c34d2221fded
           - platform: windows-arm64
             target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
+            runner: [self-hosted, Windows, ARM64]
           - platform: windows-x64
             target: x86_64-pc-windows-msvc
-            runner: windows-2022
-    runs-on: ${{ matrix.runner }}
+            runner: [self-hosted, Windows, X64]
+    runs-on:
+      group: ${{ needs.preflight.outputs.preview == 'true' && 'Default' || 'dim-release' }}
+      labels: ${{ matrix.runner }}
     timeout-minutes: 120
     env:
       DIM_BUILD_PLATFORM: ${{ matrix.platform }}
@@ -177,21 +181,21 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version-file: .node-version
-          architecture: ${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}
+          architecture: ${{ matrix.platform == 'darwin-x64' && 'x64' || runner.arch == 'ARM64' && 'arm64' || 'x64' }}
           package-manager-cache: false
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         if: hashFiles('runtime/native-sharing/go.mod') != ''
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache-dependency-path: runtime/native-sharing/go.sum
-      - name: Check native build host and disk space
+      - name: Check packaging architecture and disk space
         shell: bash
         run: |
           node --input-type=module <<'NODEJS'
           import assert from 'node:assert/strict';
           import { statfsSync } from 'node:fs';
           const os = process.platform === 'win32' ? 'windows' : process.platform;
-          assert.equal(os + '-' + process.arch, process.env.DIM_BUILD_PLATFORM, 'Expected a native release runner');
+          assert.equal(os + '-' + process.arch, process.env.DIM_BUILD_PLATFORM, 'Expected Node to match the package architecture');
           const { bavail, bsize } = statfsSync('.');
           const gib = bavail * bsize / 2 ** 30;
           console.log(`Available disk: ${gib.toFixed(1)} GiB`);
@@ -204,20 +208,18 @@ jobs:
           arch: ${{ runner.arch == 'ARM64' && 'arm64' || 'amd64' }}
       - name: Select native Windows tools
         if: runner.os == 'Windows'
-        shell: pwsh
+        shell: powershell
         run: |
           $linker = Join-Path $env:VCToolsInstallDir "bin/Host$env:VSCMD_ARG_HOST_ARCH/$env:VSCMD_ARG_TGT_ARCH/link.exe"
           if (!(Test-Path $linker)) { throw "Missing target linker: $linker" }
           $key = 'CARGO_TARGET_' + $env:DIM_BUILD_TARGET.ToUpper().Replace('-', '_') + '_LINKER'
-          "$key=$linker" >> $env:GITHUB_ENV
+          "$key=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           if ($env:RUNNER_ARCH -eq 'ARM64') {
             Get-Command clang-cl -ErrorAction Stop
-            'CC_aarch64_pc_windows_msvc=clang-cl' >> $env:GITHUB_ENV
-            'CXX_aarch64_pc_windows_msvc=clang-cl' >> $env:GITHUB_ENV
-          } elseif (!(Get-Command nasm -ErrorAction SilentlyContinue)) {
-            choco install nasm --version=2.16.03 -y --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            "$env:ProgramFiles/NASM" >> $env:GITHUB_PATH
+            'CC_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            'CXX_aarch64_pc_windows_msvc=clang-cl' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Get-Command nasm -ErrorAction Stop
           }
       - name: Stamp the build checkout with the allocated alpha version
         if: needs.preflight.outputs.stamp == 'true'
@@ -244,7 +246,12 @@ jobs:
           : "${DIM_OAUTH_CLIENT_ID_CN:?Missing CN OAuth client ID}" "${DIM_OAUTH_CLIENT_ID_GLOBAL:?Missing global OAuth client ID}"
           unset RUSTC_WRAPPER
           rustup target add "$DIM_BUILD_TARGET"
-          bin_dir="target/$DIM_BUILD_TARGET/release"
+          export CARGO_TARGET_DIR=target
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/../.dim-alpha-target"
+          fi
+          native_dir="$CARGO_TARGET_DIR/$DIM_BUILD_TARGET/release"
+          bin_dir="$native_dir"
           if [[ "$DIM_BUILD_PLATFORM" == linux-x64 ]]; then
             if [[ -n "$REQUESTED_TAG" && ! -f scripts/code-layout/build.py ]]; then
               echo "Rebuilding a tag that predates Linux x64 function ordering"
@@ -276,7 +283,8 @@ jobs:
               cargo build --release --locked --target "$DIM_BUILD_TARGET" -p dim-terminal-transport
             fi
           fi
-          echo "DIM_BIN_DIR=$PWD/$bin_dir" >> "$GITHUB_ENV"
+          echo "DIM_BIN_DIR=$bin_dir" >> "$GITHUB_ENV"
+          echo "DIM_NATIVE_DIR=$native_dir" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rust-notices
@@ -293,9 +301,8 @@ jobs:
           node scripts/stage-plugins.mjs "staging/plugins-$DIM_BUILD_PLATFORM"
           sharing=()
           if [[ -f runtime/native-sharing/go.mod ]]; then
-            sharing_dir="target/$DIM_BUILD_TARGET/release"
-            node scripts/build-sharing.mjs "$sharing_dir"
-            sharing=(--sharing "$sharing_dir")
+            node scripts/build-sharing.mjs "$DIM_NATIVE_DIR"
+            sharing=(--sharing "$DIM_NATIVE_DIR")
           fi
           node scripts/stage-release.mjs "$DIM_BIN_DIR" "staging/$DIM_BUILD_PLATFORM" "$RELEASE_VERSION" "$SOURCE_SHA" --account --plugins "staging/plugins-$DIM_BUILD_PLATFORM" --rust-notices staging/rust-notices.txt "${sharing[@]}"
           node scripts/pack-release.mjs "staging/$DIM_BUILD_PLATFORM" "release/$DIM_BUILD_PLATFORM"
@@ -307,9 +314,34 @@ jobs:
           retention-days: 1
           compression-level: 0
           overwrite: true
-  assemble:
+  accept-intel:
     needs: [preflight, build]
-    runs-on: ubuntu-latest
+    runs-on:
+      group: ${{ needs.preflight.outputs.preview == 'true' && 'Default' || 'dim-release' }}
+      labels: [self-hosted, macOS, X64]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-darwin-x64
+          path: ${{ runner.temp }}/release-intel
+          digest-mismatch: error
+      - name: Run the Intel package on Intel hardware
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$(mktemp -d "$RUNNER_TEMP/accept-intel.XXXXXXXX")"
+          [[ $(uname -m) == x86_64 && $(sysctl -in sysctl.proc_translated) != 1 ]]
+          tar -xzf "$RUNNER_TEMP/release-intel/dimcode-darwin-x64-$VERSION.tgz"
+          for exe in package/bin/*; do [[ $(lipo -archs "$exe") == x86_64 ]]; done
+          [[ $(package/bin/dimcode --version) == "dimcode $VERSION" ]]
+  assemble:
+    needs: [preflight, build, accept-intel]
+    runs-on:
+      group: ${{ needs.preflight.outputs.preview == 'true' && 'Default' || 'dim-release' }}
+      labels: [self-hosted, Linux, X64]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -361,7 +393,9 @@ jobs:
   draft:
     needs: [preflight, assemble]
     if: needs.preflight.outputs.preview == 'false'
-    runs-on: ubuntu-latest
+    runs-on:
+      group: dim-release
+      labels: [self-hosted, Linux, X64]
     timeout-minutes: 30
     permissions:
       contents: write
