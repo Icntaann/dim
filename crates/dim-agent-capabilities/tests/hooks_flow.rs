@@ -569,7 +569,7 @@ impl Env {
             .process_value(Arc::new(ModelHost(model.clone())))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
             .session_value(Arc::new(ContextModelHost(context_model)))
-            .session_data_value(Arc::new(rules.clone())))
+            .session_data_value(Arc::new(rules.clone()))
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
             .session_value(Arc::new(HookSourcesHost(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(

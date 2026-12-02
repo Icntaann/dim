@@ -16,9 +16,7 @@ use dim_app_server::grok_oauth::GrokOAuthPlugin;
 use dim_app_server::managed_provider::ManagedProvidersPlugin;
 use dim_app_server::methods::{ManagementMethods, ManagementMethodsPlugin};
 use dim_app_server::provider::{ModelPreferences, ProviderPlugin, ProviderService};
-use dim_app_server::settings::{
-    SettingsError, SettingsPlugin, SettingsScope, SettingsService, Writer,
-};
+use dim_app_server::settings::{Settings, SettingsError, SettingsPlugin, SettingsScope, Writer};
 use dim_app_server::settings_methods::SettingsMethodsPlugin;
 use dim_app_server::storage::SqliteStoragePlugin;
 use rutis::Ctx;
@@ -57,7 +55,7 @@ async fn the_compaction_source_validates_writes_and_serves_typed_reads() {
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let settings = root.get::<SettingsService>().unwrap();
+        let settings = root.get::<Settings>().unwrap();
 
         // defaults before any write: auto, no per-model entries
         let initial = settings

@@ -10,8 +10,7 @@ use dim_app_server::{
         },
     },
     settings::{
-        SettingsChanged, SettingsError, SettingsPlugin, SettingsScope, SettingsService,
-        settings_changes,
+        Settings, SettingsChanged, SettingsError, SettingsPlugin, SettingsScope, settings_changes,
     },
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey};
@@ -28,11 +27,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp_host;
 
-type Services = (Arc<McpService>, Arc<SettingsService>, Arc<FileStorage>);
+type Services = (Arc<McpService>, Arc<Settings>, Arc<FileStorage>);
 struct Capture {
     services: Arc<OnceLock<Services>>,
     mcp: Key<McpService>,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     files: Key<FileStorage>,
 }
 impl Capture {
@@ -69,7 +68,7 @@ struct Fixture {
     loader: rutis_loader::Loader,
     plugin: FiberView,
     mcp: mcp_host::Directory,
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     files: Arc<FileStorage>,
     home: PathBuf,
 }

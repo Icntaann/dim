@@ -437,7 +437,8 @@ impl DynPlugin for WorkflowPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register_checked(
+            dim_app_server::settings::register_declared_checked(
+                &settings,
                 ctx,
                 crate::document::declaration(),
                 crate::document::check,

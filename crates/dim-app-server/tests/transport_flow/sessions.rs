@@ -332,7 +332,10 @@ impl rutis::host::DynPlugin for HeldRulesPart {
                 self.0.held.notify_one();
                 let _ = hold.wait_for(|held| !held).await;
             }
-            ctx.provide_at(self.1.clone(), Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)?;
+            ctx.provide_at(
+                self.1.clone(),
+                Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>,
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }

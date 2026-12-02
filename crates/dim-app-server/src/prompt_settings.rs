@@ -40,11 +40,10 @@ pub struct Storage {
 
 impl Storage {
     async fn read(&self, cancel: &CancellationToken) -> Result<PromptDocument, HostError> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, cancel)
-            .await
-            .map_err(|error| HostError::failed(format!("prompts settings: {error}")))?;
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|error| HostError::failed(format!("prompts settings: {error}")))?;
         serde_json::from_value(snapshot.document)
             .map_err(|error| HostError::failed(format!("prompts settings: {error}")))
     }
@@ -90,7 +89,8 @@ impl DynPlugin for PromptSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings::register_declared(&settings, 
+            crate::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),

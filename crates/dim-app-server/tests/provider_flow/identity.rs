@@ -208,7 +208,7 @@ async fn the_environment_value_wins_over_the_configured_identity() {
         );
 
         let settings = server
-            .service::<dim_app_server::settings::SettingsService>()
+            .service::<dim_app_server::settings::Settings>()
             .expect("the Server serves settings");
         let cancel = CancellationToken::new();
         let current = settings

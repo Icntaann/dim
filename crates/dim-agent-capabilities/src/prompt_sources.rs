@@ -634,10 +634,7 @@ impl DynPlugin for PromptSourcesPlugin {
                     None => None,
                 };
                 if let Some(settings) = settings {
-                    match settings
-                        .base(ctx.cancellation_token().child_token())
-                        .await
-                    {
+                    match settings.base(ctx.cancellation_token().child_token()).await {
                         Ok(Some(base)) => policy.base = Some(base),
                         Ok(None) => {}
                         Err(error) => {

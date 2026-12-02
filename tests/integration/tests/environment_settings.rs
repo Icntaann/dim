@@ -34,7 +34,7 @@ impl Execution {
         from_read(move |_| {
             let settings = *settings.lock().unwrap();
             Box::pin(async move { Ok(settings) })
-        }))
+        })
     }
 }
 impl Execution {
@@ -68,9 +68,7 @@ async fn until_block(session: &Session, needle: &str) {
 async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     let dirs = Dirs::new();
     let cwd = dirs.dir("work");
-    let execution = Arc::new(Execution(Arc::new(
-        Mutex::new(Switches::default()),
-    )));
+    let execution = Arc::new(Execution(Arc::new(Mutex::new(Switches::default()))));
     let env = env(
         &dirs,
         Options {
@@ -181,7 +179,7 @@ impl Held {
                     } => Ok(held.settings),
                 }
             })
-        }))
+        })
     }
     fn release(&self) {
         self.open.send_replace(true);

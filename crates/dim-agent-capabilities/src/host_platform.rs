@@ -1144,9 +1144,7 @@ impl HostPlatform {
 
     /// The execution switches as they stand before this process starts. A host
     /// without the port fails here rather than running unsandboxed.
-    pub(crate) async fn execution_settings(
-        &self,
-    ) -> Result<Switches, ProcessSpecError> {
+    pub(crate) async fn execution_settings(&self) -> Result<Switches, ProcessSpecError> {
         let source = self.execution.as_ref().ok_or_else(|| ProcessSpecError {
             code: "isolation_config_invalid",
             reason:

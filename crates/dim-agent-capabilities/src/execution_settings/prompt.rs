@@ -413,7 +413,7 @@ mod tests {
             host: super::fixed(Switches {
                 sandbox: true,
                 network: false,
-            })),
+            }),
         }
     }
 

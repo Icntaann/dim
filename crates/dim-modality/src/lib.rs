@@ -1084,10 +1084,13 @@ pub(crate) async fn evaluate(
     cancel: &CancellationToken,
     ocr: OcrLookup,
 ) -> Result<(String, Evaluation), RpcError> {
-    let snapshot = settings
-        .read::<ModalitySettings>(SettingsScope::User, cancel)
-        .await
-        .map_err(settings_error)?;
+    let snapshot = dim_app_server::settings::read_typed::<ModalitySettings>(
+        &settings,
+        SettingsScope::User,
+        cancel,
+    )
+    .await
+    .map_err(settings_error)?;
     let selectable_models = selectable
         .selectable_models(cancel.clone())
         .await
@@ -1269,7 +1272,7 @@ impl DynPlugin for ModalityPlugin {
             let selection = ctx.require_at(&self.selection)?;
             let selectable = ctx.require_at(&self.selectable)?;
             let files = ctx.require_at(&self.files)?.open(ctx)?;
-            settings::register_typed::<ModalitySettings>(&settings, ctx)?;
+            dim_app_server::settings::register_typed::<ModalitySettings>(&settings, ctx)?;
             // The task layer: one state for the methods, the scheduler and
             // `modalityTasks` (A.3, A.6).
             let shared = Arc::new(engine::Shared::new(
@@ -1420,8 +1423,9 @@ impl DynPlugin for ModalityPlugin {
                                         document.defaults.remove(configured.key);
                                     }
                                 }
-                                let updated = settings
-                                    .update::<ModalitySettings>(
+                                let updated =
+                                    dim_app_server::settings::replace_typed::<ModalitySettings>(
+                                        &settings,
                                         SettingsScope::User,
                                         &params.expected_revision,
                                         document,

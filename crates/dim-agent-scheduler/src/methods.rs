@@ -113,7 +113,9 @@ impl DynPlugin for SchedulerPlugin {
             let files = ctx.require_at(&self.files)?.open(ctx)?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
-            settings::register_typed::<crate::document::ScheduleDocument>(&settings, ctx)?;
+            dim_app_server::settings::register_typed::<crate::document::ScheduleDocument>(
+                &settings, ctx,
+            )?;
             let shared = Arc::new(Shared {
                 ctx: ctx.clone(),
                 activity,
@@ -548,11 +550,13 @@ pub(crate) async fn read_document(
     dim_app_server::settings::SettingsSnapshot<crate::document::ScheduleDocument>,
     SchedulerError,
 > {
-    shared
-        .settings
-        .read::<crate::document::ScheduleDocument>(SettingsScope::User, cancel)
-        .await
-        .map_err(read_failure)
+    dim_app_server::settings::read_typed::<crate::document::ScheduleDocument>(
+        &shared.settings,
+        SettingsScope::User,
+        cancel,
+    )
+    .await
+    .map_err(read_failure)
 }
 
 async fn dispatch(
@@ -920,11 +924,15 @@ async fn save_job(
         Some(index) => document.jobs[index] = job.clone(),
         None => document.jobs.push(job.clone()),
     }
-    shared
-        .settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    dim_app_server::settings::replace_typed(
+        &shared.settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await
+    .map_err(write_failure)?;
     Ok((job, previous))
 }
 
@@ -1032,11 +1040,15 @@ async fn delete(
         release_owned_runs(shared, &job).await?;
     }
     document.jobs.remove(index);
-    shared
-        .settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    dim_app_server::settings::replace_typed(
+        &shared.settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await
+    .map_err(write_failure)?;
     shared.spawn(crate::engine::prune(shared.clone()));
     Ok(json!({ "job_id": input.job_id }))
 }
@@ -1066,11 +1078,15 @@ async fn set_enabled(
     }
     job.revision += 1;
     let job = job.clone();
-    shared
-        .settings
-        .update(SettingsScope::User, &snapshot.revision, document, cancel)
-        .await
-        .map_err(write_failure)?;
+    dim_app_server::settings::replace_typed(
+        &shared.settings,
+        SettingsScope::User,
+        &snapshot.revision,
+        document,
+        cancel,
+    )
+    .await
+    .map_err(write_failure)?;
     Ok(job)
 }
 

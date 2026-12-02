@@ -24,7 +24,7 @@ use dim_app_server::{
         self, McpAppError, McpChange, McpPlugin, McpPublication, McpService, McpSession, McpSource,
         McpSourceState,
     },
-    settings::{SettingsPlugin, SettingsScope, SettingsService},
+    settings::{Settings, SettingsPlugin, SettingsScope},
 };
 use rutis::Ctx;
 use rutis::host::diagnostics::RuntimeDiagnostics;
@@ -525,7 +525,7 @@ fn mcp_host_rows(builder: &mut AgentBuilder, home: &Path) {
 /// Authorizes `home`'s project in the host's Settings.
 async fn authorize_project(host: &MinimalHost, home: &Path) {
     host.root()
-        .get::<SettingsService>()
+        .get::<Settings>()
         .unwrap()
         .authorize_project(home.join("project"), &CancellationToken::new())
         .await
@@ -2598,8 +2598,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
                     },
                 )),
             ))
-            .session_data_value(Arc::new(dim_agent_capabilities::permission::                Arc::new(dim_agent_capabilities::permission::NoCommandRules),
-            )));
+            .session_data_value(Arc::new(dim_agent_capabilities::permission::NoCommandRules));
         dim_agent_aimux::install(&mut builder);
         mcp::install(&mut builder);
         mcp_host_rows(&mut builder, &home);

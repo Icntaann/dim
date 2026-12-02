@@ -58,7 +58,9 @@ pub fn fixed(switches: Switches) -> Arc<dyn ExecutionSettingsRead> {
 /// case, and this covers a fixture that must fail or wait.
 pub fn from_read<F>(read: F) -> Arc<dyn ExecutionSettingsRead>
 where
-    F: Fn(CancellationToken) -> BoxFuture<'static, std::result::Result<Switches, ExecutionSettingsError>>
+    F: Fn(
+            CancellationToken,
+        ) -> BoxFuture<'static, std::result::Result<Switches, ExecutionSettingsError>>
         + Send
         + Sync
         + 'static,
@@ -66,7 +68,10 @@ where
     struct Read<F>(F);
     impl<F> ExecutionSettingsRead for Read<F>
     where
-        F: Fn(CancellationToken) -> BoxFuture<'static, std::result::Result<Switches, ExecutionSettingsError>>
+        F: Fn(
+                CancellationToken,
+            )
+                -> BoxFuture<'static, std::result::Result<Switches, ExecutionSettingsError>>
             + Send
             + Sync
             + 'static,

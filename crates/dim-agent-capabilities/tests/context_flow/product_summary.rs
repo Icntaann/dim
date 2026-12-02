@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     history::{context_messages, project_context_history},
     summary_strategy::{
         LengthSentence, ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin,
-        SummaryPromptSettings, SummaryPromptSettings, SummaryReasoning, TargetRule,
+        SummaryPromptSettings, SummaryReasoning, TargetRule,
     },
 };
 use dim_agent_runtime::testing::chain_events;

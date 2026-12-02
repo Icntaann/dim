@@ -60,7 +60,8 @@ impl DynPlugin for CompactionSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings::register_declared_checked(&settings, 
+            crate::settings::register_declared_checked(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: COMPACTION_SOURCE.into(),
@@ -81,15 +82,19 @@ impl DynPlugin for CompactionSettingsPlugin {
                 .set(CompactionSettingsHost(Arc::new(move |cancel| {
                     let settings = settings.clone();
                     Box::pin(async move {
-                        let snapshot = settings
-                            .read_declared(COMPACTION_SOURCE, SettingsScope::User, &cancel)
-                            .await
-                            .map_err(|error| match error {
-                                crate::settings::SettingsError::Cancelled => {
-                                    CompactionSettingsError::Cancelled
-                                }
-                                _ => CompactionSettingsError::Storage,
-                            })?;
+                        let snapshot = crate::settings::read_declared(
+                            &settings,
+                            COMPACTION_SOURCE,
+                            SettingsScope::User,
+                            &cancel,
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            crate::settings::SettingsError::Cancelled => {
+                                CompactionSettingsError::Cancelled
+                            }
+                            _ => CompactionSettingsError::Storage,
+                        })?;
                         serde_json::from_value::<CompactionSettings>(snapshot.document)
                             .map_err(|_| CompactionSettingsError::Storage)
                     })

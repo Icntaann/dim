@@ -61,10 +61,12 @@ struct SettingsRules(Arc<Settings>);
 impl ReadCommandRules for SettingsRules {
     fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
         Box::pin(async move {
-            match self
-                .0
-                .read::<PermissionSettings>(SettingsScope::User, &cancel)
-                .await
+            match crate::settings::read_typed::<PermissionSettings>(
+                &self.0,
+                SettingsScope::User,
+                &cancel,
+            )
+            .await
             {
                 Ok(snapshot) => Ok(snapshot.document.command_rules),
                 Err(SettingsError::Cancelled) => {
@@ -190,7 +192,7 @@ impl DynPlugin for PermissionRulesPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings::register_typed::<PermissionSettings>(&settings, ctx)?;
+            crate::settings::register_typed::<PermissionSettings>(&settings, ctx)?;
             methods.register(
                 ctx,
                 "permission",
@@ -211,10 +213,13 @@ impl DynPlugin for PermissionRulesPlugin {
                         match method.as_str() {
                             "permission.rules" => {
                                 let _: Empty = params(value)?;
-                                let snapshot = settings
-                                    .read::<PermissionSettings>(SettingsScope::User, &stopping)
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::read_typed::<PermissionSettings>(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(RulesView {
                                     revision: snapshot.revision,
                                     command_rules: snapshot.document.command_rules,
@@ -228,15 +233,15 @@ impl DynPlugin for PermissionRulesPlugin {
                                 if let Err(SettingsError::Invalid(reason)) = document.validate() {
                                     return Err(RpcError::invalid(reason));
                                 }
-                                let snapshot = settings
-                                    .update(
-                                        SettingsScope::User,
-                                        &p.expected_revision,
-                                        document,
-                                        &stopping,
-                                    )
-                                    .await
-                                    .map_err(error)?;
+                                let snapshot = crate::settings::replace_typed(
+                                    &settings,
+                                    SettingsScope::User,
+                                    &p.expected_revision,
+                                    document,
+                                    &stopping,
+                                )
+                                .await
+                                .map_err(error)?;
                                 reply(Revision {
                                     revision: snapshot.revision,
                                 })
@@ -258,8 +263,7 @@ async fn permission_rules_read(
     cancel: &CancellationToken,
 ) -> std::result::Result<Vec<CommandRule>, PermissionRulesError> {
     use crate::settings::{SettingsError, SettingsScope};
-    match settings
-        .read::<PermissionSettings>(SettingsScope::User, cancel)
+    match crate::settings::read_typed::<PermissionSettings>(&settings, SettingsScope::User, cancel)
         .await
     {
         Ok(snapshot) => Ok(snapshot.document.command_rules),

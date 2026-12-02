@@ -239,9 +239,10 @@ impl Harness {
             root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(Arc::new(
                 MemorySkillSettings::default(),
             ))))?;
-            root.provide_at::<dyn ExecutionSettingsRead>(Key::of(), Arc::clone(&fixed(
-                Switches::default(),
-            )))?;
+            root.provide_at::<dyn ExecutionSettingsRead>(
+                Key::of(),
+                Arc::clone(&fixed(Switches::default())),
+            )?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
         })

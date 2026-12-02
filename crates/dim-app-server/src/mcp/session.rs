@@ -487,7 +487,8 @@ impl DynPlugin for McpSessionPlugin {
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
-            let project = directory.settings.project_root(Path::new(&config.cwd));
+            let project =
+                crate::settings::project_root(&directory.settings, Path::new(&config.cwd));
             let settings = super::config::settings_changes(ctx)?;
             let applied = directory.publication.applied();
             let stopped = ctx.cancellation_token();

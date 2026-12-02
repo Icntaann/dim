@@ -45,7 +45,8 @@ impl DynPlugin for ExecutionSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings::register_declared(&settings, 
+            crate::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),
@@ -84,13 +85,12 @@ impl ExecutionSettingsOwner {
         &self,
         cancel: &CancellationToken,
     ) -> std::result::Result<Switches, ExecutionSettingsError> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, cancel)
-            .await
-            .map_err(|error| ExecutionSettingsError::Failed {
-                message: error.to_string(),
-            })?;
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|error| ExecutionSettingsError::Failed {
+                    message: error.to_string(),
+                })?;
         serde_json::from_value(snapshot.document).map_err(|error| ExecutionSettingsError::Failed {
             message: error.to_string(),
         })

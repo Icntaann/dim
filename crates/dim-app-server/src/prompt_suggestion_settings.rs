@@ -32,13 +32,12 @@ impl PromptSuggestionSettingsOwner {
         &self,
         cancel: &CancellationToken,
     ) -> Result<PromptSuggestionSettings, PromptSuggestionSettingsError> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, cancel)
-            .await
-            .map_err(|error| PromptSuggestionSettingsError::Failed {
-                message: error.to_string(),
-            })?;
+        let snapshot =
+            crate::settings::read_declared(&self.settings, SOURCE, SettingsScope::User, cancel)
+                .await
+                .map_err(|error| PromptSuggestionSettingsError::Failed {
+                    message: error.to_string(),
+                })?;
         serde_json::from_value(snapshot.document).map_err(|error| {
             PromptSuggestionSettingsError::Failed {
                 message: error.to_string(),
@@ -92,7 +91,8 @@ impl DynPlugin for PromptSuggestionSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings::register_declared(&settings, 
+            crate::settings::register_declared(
+                &settings,
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),

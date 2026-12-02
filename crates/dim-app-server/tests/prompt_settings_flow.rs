@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{
     ServerConfig, serve,
-    settings::{SettingsError, SettingsScope, SettingsService, Writer},
+    settings::{Settings, SettingsError, SettingsScope, Writer},
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -34,7 +34,7 @@ async fn the_prompts_source_serves_the_three_texts() {
     )
     .await
     .unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let cancel = CancellationToken::new();
     let initial = settings
         .read_declared("prompts", SettingsScope::User, &cancel)

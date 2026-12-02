@@ -305,11 +305,14 @@ impl Owner {
         !self.stop.is_cancelled() && self.state.lock().unwrap().epoch == epoch
     }
     async fn document(&self) -> Result<Document, ()> {
-        let snapshot = self
-            .settings
-            .read(SOURCE, SettingsScope::User, &self.stop)
-            .await
-            .map_err(|_| ())?;
+        let snapshot = dim_app_server::settings::read_declared(
+            &self.settings,
+            SOURCE,
+            SettingsScope::User,
+            &self.stop,
+        )
+        .await
+        .map_err(|_| ())?;
         serde_json::from_value(snapshot.document).map_err(|_| ())
     }
     /// Writes the title the Session's creation requested (#1421): only while

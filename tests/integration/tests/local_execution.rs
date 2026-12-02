@@ -409,9 +409,10 @@ impl Harness {
             Ok(Box::new(Probe::new(names, hook, probes.clone())?))
         }));
         let agent = MinimalHost::start_with(&builder, |root, _| {
-            root.provide_at::<dyn ExecutionSettingsRead>(Key::of(), Arc::clone(&fixed(
-                Switches::default(),
-            )))?;
+            root.provide_at::<dyn ExecutionSettingsRead>(
+                Key::of(),
+                Arc::clone(&fixed(Switches::default())),
+            )?;
             root.provide_as::<ToolchainSourceHost>(Arc::new(ToolchainSourceHost::fixed(vec![])))?;
             Ok(())
         })

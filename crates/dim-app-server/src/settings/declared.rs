@@ -304,6 +304,8 @@ impl AgentDocument {
 pub struct DeclaredSource {
     pub id: SourceId,
     pub schema: Value,
+    /// Whether the source also has project scope; never its file name.
+    pub project: bool,
     pub user_only: Vec<String>,
     pub write_only_hint: bool,
 }
@@ -738,6 +740,7 @@ impl SettingsEngine {
                             source: declaration.source.clone(),
                         },
                         schema: declaration.schema.clone(),
+                        project: declaration.project_file.is_some(),
                         user_only: declaration.user_only.clone(),
                         write_only_hint: holds_write_only(&declaration.schema),
                     })

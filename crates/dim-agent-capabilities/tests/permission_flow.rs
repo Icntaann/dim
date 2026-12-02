@@ -312,7 +312,7 @@ async fn ruled_agent(tools: Arc<RiskTools>, rules: Arc<dyn ReadCommandRules>) ->
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_data_value(Arc::new(rules)));
+        .session_data_value(Arc::new(rules));
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
@@ -351,7 +351,7 @@ async fn granted_agent_with(
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_data_value(Arc::new(Arc::new(NoCommandRules))))
+        .session_data_value(Arc::new(NoCommandRules))
         .session_value(Arc::new(SessionGrantsHost(grants)))
         .process_value(Arc::new(SessionFiles(files)))
         .process_value(Arc::new(platform));
@@ -1991,7 +1991,7 @@ async fn advised_agent(
         )))
         .session_data_value(Arc::new(PromptHost(Arc::new(EmptyPromptHost))))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(None)))
-        .session_data_value(Arc::new(rules)));
+        .session_data_value(Arc::new(rules));
     defaults::install_with_prompt_capability(&mut builder, ModelProviderPlugin::new);
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);

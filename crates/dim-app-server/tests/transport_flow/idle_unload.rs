@@ -9,7 +9,7 @@ use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{SessionScope, TimelineLifecycle};
 use dim_app_server::mcp::config::McpSettings;
-use dim_app_server::settings::{SettingsScope, SettingsService};
+use dim_app_server::settings::{Settings, SettingsScope};
 use rutis::host::CtxHost;
 use std::sync::Weak;
 use tokio::sync::Notify;
@@ -1181,7 +1181,7 @@ async fn an_unloaded_session_releases_its_project_root() {
         server, mut client, ..
     } = serve_with_project(&store, GRACE).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client
@@ -1230,7 +1230,7 @@ async fn a_closed_session_releases_its_project_root() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client
@@ -1297,7 +1297,7 @@ async fn a_runtime_close_releases_the_project_root_a_load_registers() {
         ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     // A stored Session loads through the Agents index on its next use, and that
     // load is what registers the ownership this test never holds itself.
     assert_ok(&client.rpc("session.attach", json!({"sessionId": id})).await);
@@ -1334,7 +1334,7 @@ async fn a_deleted_session_releases_its_project_root() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client
@@ -1373,7 +1373,7 @@ async fn an_agent_close_releases_its_sessions_project_roots() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let agent = client.rpc("agent.create", json!({})).await;
@@ -1424,7 +1424,7 @@ async fn one_of_two_sessions_in_a_project_keeps_its_root_in_use() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let mut sessions = Vec::new();
@@ -1495,7 +1495,7 @@ async fn a_replaced_project_directory_is_served_after_a_session_is_created() {
         server, mut client, ..
     } = serve_with_project(&store, Duration::from_secs(30)).await;
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = store.0.canonicalize().unwrap().join("project");
     std::fs::create_dir(&project).unwrap();
     let created = client

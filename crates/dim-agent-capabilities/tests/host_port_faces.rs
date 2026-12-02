@@ -344,7 +344,7 @@ async fn command_rule_reads_cancel_the_same_owner_work_through_native_and_wire_c
     }
     for mode in ["native_cancel", "native_drop", "wire_drop"] {
         let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();
-        let binding = Arc::new(Arc::new(Rules(started))));
+        let binding = Arc::new(Rules(started));
         let caller = CancellationToken::new();
         let task = if mode == "wire_drop" {
             let face: Arc<dyn HostDispatch> = binding.clone();

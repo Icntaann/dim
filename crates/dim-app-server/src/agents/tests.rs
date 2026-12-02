@@ -688,7 +688,7 @@ impl rutis::host::DynPlugin for RefusesSessionRestored {
 /// announcement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_loaded_session_keeps_its_project_when_its_announcement_fails() {
-    use crate::settings::SettingsService;
+    use crate::settings::Settings;
     use dim_agent_capabilities::file_storage::{FileStorage, testing};
 
     let stored = stored().await;
@@ -699,7 +699,7 @@ async fn a_loaded_session_keeps_its_project_when_its_announcement_fails() {
         .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
 
     let refused = index
         .acquire(&stored.session)
@@ -741,7 +741,7 @@ async fn a_loaded_session_keeps_its_project_when_its_announcement_fails() {
 /// Server closing it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
-    use crate::settings::SettingsService;
+    use crate::settings::Settings;
     use dim_agent_capabilities::file_storage::{FileStorage, testing};
 
     let stored = stored().await;
@@ -750,7 +750,7 @@ async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
         .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = stored.directory.canonicalize().unwrap();
     let usage = index.acquire(&stored.session).await.unwrap();
     let root = settings
@@ -806,7 +806,7 @@ async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
 /// load that replaced it and release the root it holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delayed_close_watcher_keeps_the_ownership_of_the_load_after_it() {
-    use crate::settings::SettingsService;
+    use crate::settings::Settings;
     use dim_agent_capabilities::file_storage::{FileStorage, testing};
 
     let stored = stored().await;
@@ -821,7 +821,7 @@ async fn a_delayed_close_watcher_keeps_the_ownership_of_the_load_after_it() {
     .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let files = server.service::<FileStorage>().unwrap();
-    let settings = server.service::<SettingsService>().unwrap();
+    let settings = server.service::<Settings>().unwrap();
     let project = stored.directory.canonicalize().unwrap();
 
     let first = index.acquire(&stored.session).await.unwrap();

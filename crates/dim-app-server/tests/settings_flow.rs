@@ -8,8 +8,8 @@ use dim_app_server::{
     methods::{ManagementMethods, ManagementMethodsPlugin},
     settings::{
         BusinessDocument, ProjectAuthorized, Result, Settings, SettingsChanged, SettingsError,
-        SettingsPlugin, SettingsScope, SettingsService, SourceDeclaration, Writer,
-        project_authorizations, settings_changes, without_write_only,
+        SettingsPlugin, SettingsScope, SourceDeclaration, Writer, project_authorizations,
+        settings_changes, without_write_only,
     },
     settings_methods::SettingsMethodsPlugin,
     storage::SqliteStoragePlugin,
@@ -36,17 +36,17 @@ fn native_settings_part(home_root: usize, project_roots: Vec<usize>) -> Settings
     SettingsPlugin::native(&Names::copy(&catalog, &build), home_root, project_roots).unwrap()
 }
 
-type Register = Arc<dyn Fn(&SettingsService, &Ctx) -> rutis::Result<()> + Send + Sync>;
+type Register = Arc<dyn Fn(&Settings, &Ctx) -> rutis::Result<()> + Send + Sync>;
 /// A plugin that owns sources: it registers them with Settings in its
 /// `apply`, so they are withdrawn when it unloads.
 struct Owner {
     name: &'static str,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     register: Register,
 }
 fn owner(
     name: &'static str,
-    register: impl Fn(&SettingsService, &Ctx) -> rutis::Result<()> + Send + Sync + 'static,
+    register: impl Fn(&Settings, &Ctx) -> rutis::Result<()> + Send + Sync + 'static,
 ) -> Owner {
     let catalog = dim_app_server::catalog();
     let build = Build::default();
@@ -74,13 +74,13 @@ impl DynPlugin for Owner {
 
 type Captured = tokio::sync::watch::Sender<
     Option<(
-        std::sync::Arc<SettingsService>,
+        std::sync::Arc<Settings>,
         std::sync::Arc<rutis_loader::Loader>,
     )>,
 >;
 struct ProcessSettings {
     capture: Captured,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
 }
 impl ProcessSettings {
     fn new(names: &Names<'_>, capture: Captured) -> rutis::Result<Self> {
@@ -280,7 +280,7 @@ async fn late_workspace_authorization_and_settings_survive_dependency_reload() {
     wait_active(&root, &views, Duration::from_secs(5), &cancel)
         .await
         .unwrap();
-    let settings = root.get::<SettingsService>().unwrap();
+    let settings = root.get::<Settings>().unwrap();
     let project = home.join("later");
     fs::create_dir(&project).unwrap();
     assert_eq!(settings.project_root(&project), None);
@@ -320,12 +320,12 @@ async fn late_workspace_authorization_and_settings_survive_dependency_reload() {
     ));
     assert_eq!(settings.project_root(&home), None);
     for plugin in [&views[1], &views[0]] {
-        let old = root.get::<SettingsService>().unwrap();
+        let old = root.get::<Settings>().unwrap();
         plugin.restart().await.unwrap();
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let current = root.get::<SettingsService>().unwrap();
+        let current = root.get::<Settings>().unwrap();
         assert!(matches!(
             old.authorize_project(project.clone(), &cancel).await,
             Err(SettingsError::Closed)
@@ -401,7 +401,7 @@ async fn native_import_plain_v13_cas_failure_and_restart() {
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let settings = root.get::<SettingsService>().unwrap();
+        let settings = root.get::<Settings>().unwrap();
         let mut changes = listen::<SettingsChanged>(&root, &settings_changes("example"));
         assert!(changes.borrow_and_update().is_empty());
         let current = settings
@@ -544,7 +544,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
     wait_active(&root, &views, Duration::from_secs(5), &cancel)
         .await
         .unwrap();
-    let settings = root.get::<SettingsService>().unwrap();
+    let settings = root.get::<Settings>().unwrap();
     let files = root.get::<FileStorage>().unwrap();
     let mut changes = listen::<SettingsChanged>(&root, &settings_changes("example"));
     let empty = settings
@@ -761,7 +761,7 @@ async fn file_cas_project_isolation_notifications_and_accepted_work_ownership() 
     )
     .await
     .unwrap();
-    let fresh = root.get::<SettingsService>().unwrap();
+    let fresh = root.get::<Settings>().unwrap();
     assert_eq!(
         fresh
             .read::<Document>(SettingsScope::User, &cancel)
@@ -785,7 +785,7 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
     wait_active(&root, &views, Duration::from_secs(5), &cancel)
         .await
         .unwrap();
-    let settings = root.get::<SettingsService>().unwrap();
+    let settings = root.get::<Settings>().unwrap();
     let dispatch = root
         .get_at::<dyn HostDispatch>(&host_key("settings"))
         .unwrap();
@@ -997,7 +997,7 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let settings = root.get::<SettingsService>().unwrap();
+        let settings = root.get::<Settings>().unwrap();
         let owner = root
             .get_at::<dyn HostDispatch>(&host_key("settings"))
             .unwrap();
@@ -1265,7 +1265,7 @@ async fn model_log_switch_starts_the_recorder() {
     wait_active(&root, &views, Duration::from_secs(5), &cancel)
         .await
         .unwrap();
-    let settings = root.get::<SettingsService>().unwrap();
+    let settings = root.get::<Settings>().unwrap();
     let current = settings
         .read_declared("model-log", SettingsScope::User, &cancel)
         .await
@@ -1332,7 +1332,7 @@ async fn provider_identity_override_comes_from_the_settings_source() {
     wait_active(&root, &views, Duration::from_secs(5), &cancel)
         .await
         .unwrap();
-    let settings = root.get::<SettingsService>().unwrap();
+    let settings = root.get::<Settings>().unwrap();
     let listed = client_call(&root, "settings.sources", json!({}))
         .await
         .unwrap();

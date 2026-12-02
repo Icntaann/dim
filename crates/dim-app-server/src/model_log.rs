@@ -71,7 +71,7 @@ impl DynPlugin for ModelLogPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
-            settings::register_declared(&settings, ctx, source_declaration())?;
+            crate::settings::register_declared(&settings, ctx, source_declaration())?;
             if let Err(error) = apply(&settings, &files, self.home, &self.order).await {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
@@ -115,7 +115,8 @@ async fn apply(
     let _order = order.lock().await;
     let root = files.root_path(home)?;
     let cancel = CancellationToken::new();
-    let snapshot = settings.read(SOURCE, SettingsScope::User, &cancel).await?;
+    let snapshot =
+        crate::settings::read_declared(&settings, SOURCE, SettingsScope::User, &cancel).await?;
     let document: Document = serde_json::from_value(snapshot.document)?;
     let directory = document.enabled.then(|| root.join("model-log"));
     dim_agent_aimux::recording::set_request_recording(directory.as_deref())?;
