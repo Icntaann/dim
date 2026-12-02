@@ -719,7 +719,7 @@ releases no lock across a read: the page opens the registered file itself.
 | `B:BranchLifecycle` | This branch's phase, and its `session_id`/`branch_id` for Rust-only reads. |
 | `P:HostPlatform` | Read retained task output and stop a running task. |
 | `S:GuideEntries` | Register the exec notification's entry for this branch, until this part unloads. |
-| `S:SessionLifecycle` | `hold()`: each running task holds the Session, so an idle unload waits for it. |
+| `S:SessionScope` | `hold()`: each running task holds the Session, so an idle unload waits for it; `release()` after its `exec/ended`. |
 
 ### Events and lifetime
 

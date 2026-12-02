@@ -227,11 +227,6 @@
     },
     {
       "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "SessionLifecycle::take_hold"
-    },
-    {
-      "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
       "item": "Dispatcher::fail"
     },

@@ -467,6 +467,9 @@ pub(crate) struct SessionActivity {
     faults: crate::FaultReporter,
     /// Live holds, with [`RELEASING`] set once an idle release is decided.
     holds: Arc<AtomicUsize>,
+    /// What this Session's caller rows own: their holds and fault
+    /// observations, settled when the row unloads.
+    foreign: Arc<Mutex<ForeignResources>>,
 }
 
 impl SessionActivity {
@@ -476,6 +479,7 @@ impl SessionActivity {
             closing,
             faults: crate::FaultReporter::default(),
             holds: Arc::default(),
+            foreign: Arc::default(),
         }
     }
 
@@ -567,17 +571,23 @@ impl SessionActivity {
 pub struct SessionLifecycle {
     activity: SessionActivity,
     unloading: tokio_util::sync::CancellationToken,
-    foreign: Arc<Mutex<ForeignResources>>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FaultQuery {}
-#[derive(Default)]
-struct ForeignResources {
-    next: u64,
-    entries: std::collections::HashMap<u64, rutis::Disposer>,
+/// What a row owns in a Session until it releases it or unloads: one hold, or
+/// one fault observation. `owner` is the row that took it, so a release names
+/// the row it belongs to.
+pub(crate) struct Foreign {
+    owner: rutis::host::InstanceId,
+    disposer: rutis::Disposer,
 }
-type FaultListener = Arc<
+#[derive(Default)]
+pub(crate) struct ForeignResources {
+    next: u64,
+    entries: std::collections::HashMap<u64, Foreign>,
+}
+pub(crate) type FaultListener = Arc<
     dyn Fn(Option<crate::SessionFault>) -> rutis::host::BoxFuture<'static, Result<(), rutis::Error>>
         + Send
         + Sync,
@@ -593,7 +603,6 @@ impl SessionLifecycle {
         Self {
             activity,
             unloading,
-            foreign: Arc::default(),
         }
     }
     /// Whether this Session is leaving by idle instance release rather than by
@@ -629,7 +638,7 @@ impl SessionLifecycle {
     /// hold (`None`, `null` in TypeScript) once the Session is closing or its
     /// idle release is decided.
     pub fn hold(&self, ctx: &rutis::Ctx) -> Option<u64> {
-        self.own(ctx, self.activity.take_hold()?).ok()
+        self.activity.hold(ctx)
     }
 
     /// Observes the current failure and subsequent reports until release or caller unload.
@@ -638,35 +647,12 @@ impl SessionLifecycle {
         ctx: &rutis::Ctx,
         listener: FaultListener,
     ) -> Result<u64, rutis::Error> {
-        let stop = tokio_util::sync::CancellationToken::new();
-        let id = self.own(ctx, stop.clone().drop_guard())?;
-        let mut faults = self.activity.faults().watch();
-        tokio::spawn(async move {
-            tokio::select! {
-                _ = stop.cancelled() => {}
-                _ = async {
-                    loop {
-                        let current = faults.borrow_and_update().clone().map(Into::into);
-                        if listener(current).await.is_err() || faults.changed().await.is_err() {
-                            return;
-                        }
-                    }
-                } => {}
-            }
-        });
-        Ok(id)
+        self.activity.observe_fault(ctx, listener)
     }
 
     /// Releases a hold or fault observation. The caller's unload also releases it.
     pub async fn release(&self, id: u64) -> std::result::Result<bool, crate::AgentError> {
-        let Some(disposer) = self.foreign.lock().unwrap().entries.remove(&id) else {
-            return Ok(false);
-        };
-        disposer
-            .dispose()
-            .await
-            .map_err(crate::AgentError::Framework)?;
-        Ok(true)
+        self.activity.release_any(id).await
     }
     /// True while a hold exists or once a release has been decided.
     pub(crate) fn held(&self) -> bool {
@@ -683,26 +669,101 @@ impl SessionLifecycle {
     }
 }
 
-impl SessionLifecycle {
-    fn own<T: Send + 'static>(&self, ctx: &rutis::Ctx, resource: T) -> Result<u64, rutis::Error> {
+impl SessionActivity {
+    /// An activity hold the calling row owns: the id lasts until the row
+    /// releases it or unloads. No hold once the Session is closing or its idle
+    /// release is decided.
+    pub(crate) fn hold(&self, caller: &rutis::Ctx) -> Option<u64> {
+        self.own(caller, self.take_hold()?).ok()
+    }
+
+    /// Observes the current failure and every later report until the calling
+    /// row releases the observation or unloads.
+    pub(crate) fn observe_fault(
+        &self,
+        caller: &rutis::Ctx,
+        listener: FaultListener,
+    ) -> Result<u64, rutis::Error> {
+        let stop = tokio_util::sync::CancellationToken::new();
+        let id = self.own(caller, stop.clone().drop_guard())?;
+        let mut faults = self.faults.watch();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.cancelled() => {}
+                _ = async {
+                    loop {
+                        let current = faults.borrow_and_update().clone().map(Into::into);
+                        if listener(current).await.is_err() || faults.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                } => {}
+            }
+        });
+        Ok(id)
+    }
+
+    /// Releases a hold or fault observation `caller`'s row took. An id of
+    /// another row is refused, and an id that is already gone answers `false`.
+    pub(crate) async fn release(
+        &self,
+        caller: &rutis::Ctx,
+        id: u64,
+    ) -> std::result::Result<bool, crate::AgentError> {
+        if let Some(entry) = self.foreign.lock().unwrap().entries.get(&id)
+            && entry.owner != caller.instance()
+        {
+            return Err(crate::AgentError::InvalidInput(
+                "hold belongs to another row".into(),
+            ));
+        }
+        self.release_any(id).await
+    }
+
+    pub(crate) async fn release_any(
+        &self,
+        id: u64,
+    ) -> std::result::Result<bool, crate::AgentError> {
+        let Some(entry) = self.foreign.lock().unwrap().entries.remove(&id) else {
+            return Ok(false);
+        };
+        entry
+            .disposer
+            .dispose()
+            .await
+            .map_err(crate::AgentError::Framework)?;
+        Ok(true)
+    }
+
+    fn own<T: Send + 'static>(
+        &self,
+        caller: &rutis::Ctx,
+        resource: T,
+    ) -> Result<u64, rutis::Error> {
         let mut foreign = self.foreign.lock().unwrap();
         foreign.next += 1;
         let id = foreign.next;
         let resources = Arc::downgrade(&self.foreign);
-        let disposer = ctx.effect(move || async move {
+        let disposer = caller.effect(move || async move {
             drop(resource);
             if let Some(resources) = resources.upgrade() {
                 resources.lock().unwrap().entries.remove(&id);
             }
             Ok(())
         })?;
-        foreign.entries.insert(id, disposer);
+        foreign.entries.insert(
+            id,
+            Foreign {
+                owner: caller.instance(),
+                disposer,
+            },
+        );
         Ok(id)
     }
 }
 /// An activity hold from [`SessionActivity::take_hold`]; dropping it releases
 /// it. It carries no identity, result or cancellation.
-pub struct SessionHold(Arc<AtomicUsize>);
+pub(crate) struct SessionHold(Arc<AtomicUsize>);
 impl Drop for SessionHold {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);

@@ -6,7 +6,7 @@
 //! registers each branch; `CollaborationTimeline` (branch) binds the branch's
 //! Dispatcher to the business that writes its collaboration facts. Peers are
 //! only reached through their public Session interface, on their main branch.
-//! An open request holds its leader (`SessionLifecycle::take_hold`) until its
+//! An open request holds its leader (`sessionScope.hold`) until its
 //! `result` is written, so an idle unload never ends it.
 mod approvals;
 mod pending;
@@ -33,8 +33,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{
     AgentBuilder, AgentError, BranchLifecycle, CollaborationRole, Dispatcher, LineCall, Names,
     QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec, QueryValue,
-    RouteError, Session, SessionHold, SessionLifecycle, SessionScope, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    RouteError, Session, SessionScope, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::{
@@ -1184,8 +1183,8 @@ struct BranchRecord {
 struct Request {
     _usage: crate::agents::SessionUse,
     /// Keeps the leader from an idle release while the request is open
-    /// (idle unload R4).
-    _hold: SessionHold,
+    /// (idle unload R4); the leader's row owns it.
+    hold: u64,
     branch: String,
     op: String,
     turn_id: String,
@@ -1292,8 +1291,8 @@ pub struct CollaborationSession {
     tree: Arc<TimelineTree>,
     /// This Session's own scope: a member line's owners answer by id.
     scope: Arc<SessionScope>,
-    /// Gives each request its hold on this Session.
-    lifecycle: Arc<SessionLifecycle>,
+    /// This part's row, which owns each request's Session hold.
+    ctx: Ctx,
     /// The deployment's selectable models, when it reads them: the `models`
     /// action is offered exactly then.
     selectable: Option<Arc<SelectableModelsHost>>,
@@ -2435,7 +2434,7 @@ impl CollaborationSession {
         };
         let hold = covered
             .is_none()
-            .then(|| self.lifecycle.take_hold())
+            .then(|| self.scope.hold(&self.ctx))
             .flatten();
         let Some(hold) = hold else {
             if new {
@@ -2459,7 +2458,7 @@ impl CollaborationSession {
                 member.clone(),
                 Request {
                     _usage: peer.usage.clone(),
-                    _hold: hold,
+                    hold,
                     branch: branch_id.to_owned(),
                     op: event.id.clone(),
                     turn_id: data.turn_id.clone(),
@@ -2491,7 +2490,10 @@ impl CollaborationSession {
         {
             Ok(input) => input,
             Err(error) => {
-                self.state.lock().unwrap().requests.remove(&member);
+                let ended = self.state.lock().unwrap().requests.remove(&member);
+                if let Some(request) = ended {
+                    let _ = self.scope.release(&self.ctx, request.hold).await;
+                }
                 if new {
                     self.collaboration.remove(&member);
                     return Err(member_create_failed(error.to_string()));
@@ -2716,6 +2718,7 @@ impl CollaborationSession {
             );
         }
         if let Some(request) = self.state.lock().unwrap().requests.remove(member) {
+            let _ = self.scope.release(&self.ctx, request.hold).await;
             request.done.send_replace(true);
         }
     }
@@ -3807,7 +3810,6 @@ struct CollaborationSessionPlugin {
     identity: Key<SessionScope>,
     config: Key<SessionScope>,
     tree: Key<TimelineTree>,
-    lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
     guide: Key<GuideEntries>,
     methods: Key<dim_agent_capabilities::methods::SessionMethods>,
@@ -3827,7 +3829,6 @@ impl CollaborationSessionPlugin {
             identity: names.key()?,
             config: names.key()?,
             tree: names.key()?,
-            lifecycle: names.key()?,
             tools: names.key()?,
             guide: names.key()?,
             methods: names.key()?,
@@ -3848,7 +3849,6 @@ impl DynPlugin for CollaborationSessionPlugin {
             self.collaboration.erase(),
             self.config.erase(),
             self.tree.erase(),
-            self.lifecycle.erase(),
             self.tools.erase(),
             self.guide.erase(),
             self.methods.erase(),
@@ -3870,7 +3870,6 @@ impl DynPlugin for CollaborationSessionPlugin {
                     .config,
             );
             let tree = ctx.require_at(&self.tree)?;
-            let lifecycle = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
             let guide = ctx.require_at(&self.guide)?;
             let factory: Arc<CollaborationConfig> = match &self.factory {
@@ -3897,7 +3896,7 @@ impl DynPlugin for CollaborationSessionPlugin {
                 role: config.collaboration_role,
                 tree,
                 scope: identity.clone(),
-                lifecycle,
+                ctx: ctx.clone(),
                 selectable: ctx.get::<SelectableModelsHost>(),
                 state: Mutex::new(State::default()),
                 interactive: config.interactive,

@@ -52,10 +52,10 @@ impl DynPlugin for Report {
 }
 
 struct ReportSession {
-    scope: Key<SessionScope>,
     platform: Key<dim_agent_capabilities::host_platform::HostPlatform>,
     methods: Key<SessionMethods>,
     lifecycle: Key<SessionLifecycle>,
+    scope: Key<SessionScope>,
     tree: Key<TimelineTree>,
 }
 
@@ -80,8 +80,8 @@ impl DynPlugin for ReportSession {
         vec![
             self.methods.erase(),
             self.lifecycle.erase(),
-            self.tree.erase(),
             self.scope.erase(),
+            self.tree.erase(),
             self.platform.erase(),
         ]
     }
@@ -94,9 +94,11 @@ impl DynPlugin for ReportSession {
                 .info()
                 .await
                 .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            let scope = ctx.require_at(&self.scope)?;
             let session = draft::Session {
                 lifecycle: ctx.require_at(&self.lifecycle)?,
-                id: ctx.require_at(&self.scope)?.session_id(),
+                id: scope.session_id(),
+                scope,
                 home: platform.home,
                 tree: ctx.require_at(&self.tree)?,
             };
