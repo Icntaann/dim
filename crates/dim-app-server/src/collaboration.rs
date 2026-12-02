@@ -4564,7 +4564,7 @@ async fn restore(
             }
             .await;
             if let Err(error) = result {
-                dispatcher.fail(error);
+                dispatcher.fail(error.into());
             }
         });
     }
