@@ -95,6 +95,15 @@ pub struct DispatchState {
     pub failure: Option<AgentError>,
 }
 
+/// How far one line's dispatch reached and the failure that stopped it, as a
+/// read answers it in any language.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchSnapshot {
+    pub sequence: u64,
+    pub failure: Option<crate::SessionFault>,
+}
+
 /// One branch's dispatch progress: how far dispatch reached and the failure
 /// that stopped it. Owner state the [`Dispatcher`] advances and the branch's
 /// runtime reads, so it is not a service: a receiver and an error are not data.
@@ -135,6 +144,18 @@ impl DispatchProgress {
 
     pub(crate) fn watch(&self) -> watch::Receiver<DispatchState> {
         self.state.subscribe()
+    }
+
+    pub(crate) fn snapshot(&self) -> DispatchSnapshot {
+        let state = self.state.borrow();
+        DispatchSnapshot {
+            sequence: state.sequence,
+            failure: state.failure.clone().map(Into::into),
+        }
+    }
+
+    pub(crate) async fn changed(&self) {
+        let _ = self.watch().changed().await;
     }
 }
 
@@ -256,20 +277,29 @@ impl Dispatcher {
     pub fn fail(&self, fault: crate::SessionFault) {
         self.progress.fail(fault.into());
     }
-    /// The failure that stopped dispatch, as the branch's own code carries it.
-    /// Rust-only until dispatch progress is a face of its own.
-    #[service(skip)]
-    pub fn failure(&self) -> Option<AgentError> {
-        self.progress.failure()
+    /// How far dispatch reached and the failure that stopped it.
+    pub fn dispatch(&self) -> DispatchSnapshot {
+        self.progress.snapshot()
     }
-    /// Observes dispatch progress. Rust-only for the same reason: a receiver
-    /// is not data, and every caller waits on it inside the runtime.
-    #[service(skip)]
-    pub fn watch(&self) -> watch::Receiver<DispatchState> {
-        self.progress.watch()
-    }
-    pub async fn changed(&self) {
-        let _ = self.progress.watch().changed().await;
+    /// Waits until dispatch reached `sequence`: every fact up to it is
+    /// delivered. It answers the failure that stopped dispatch, and `Closed`
+    /// once the branch's dispatch is gone.
+    pub async fn reached(&self, sequence: u64) -> std::result::Result<(), crate::SessionFault> {
+        let mut state = self.progress.watch();
+        loop {
+            {
+                let current = state.borrow_and_update();
+                if let Some(failure) = &current.failure {
+                    return Err(failure.clone().into());
+                }
+                if current.sequence >= sequence {
+                    return Ok(());
+                }
+            }
+            if state.changed().await.is_err() {
+                return Err(crate::AgentError::Closed("branch dispatch".into()).into());
+            }
+        }
     }
     pub(crate) async fn run(&self, timeline: Timeline, ctx: Ctx, stop: CancellationToken) {
         let mut reader = timeline.read(timeline.restored_sequence());

@@ -131,7 +131,6 @@ impl Approval {
         cancel: CancellationToken,
     ) -> Result<(), HostError> {
         let mut policies = self.policy.subscribe();
-        let mut dispatched = self.dispatcher.watch();
         let admission = self
             .permission
             .admit_decision(&call.call, &call.source, risk, &cancel)
@@ -230,18 +229,11 @@ impl Approval {
                             HostError::Cancelled(CAPABILITY_RELOADING.into())
                         })?;
                     }
-                    let through = loop {
-                        let state = dispatched.borrow_and_update().clone();
-                        if let Some(error) = state.failure {
-                            return Err(HostError::failed(error.to_string()));
-                        }
-                        if state.sequence >= self.timeline.committed() {
-                            break state.sequence;
-                        }
-                        dispatched.changed().await.map_err(|_| {
-                            HostError::Cancelled(CAPABILITY_RELOADING.into())
-                        })?;
-                    };
+                    let through = self.timeline.committed();
+                    self.dispatcher
+                        .reached(through)
+                        .await
+                        .map_err(|fault| HostError::failed(AgentError::from(fault).to_string()))?;
                     self.permission
                         .decide(&checked, risk, &cancel)
                         .await
@@ -266,8 +258,8 @@ impl Approval {
                             reason,
                         }).into(),
                         |event| {
-                            if let Some(error) = self.dispatcher.failure() {
-                                return Err(error);
+                            if let Some(fault) = self.dispatcher.dispatch().failure {
+                                return Err(fault.into());
                             }
                             if through + 1 != event.sequence
                                 || take(&mut self.inner.lock().unwrap(), approval_id).is_none()
@@ -290,7 +282,7 @@ impl Approval {
                         if let Some(error) = self
                             .timeline
                             .failure()
-                            .or_else(|| self.dispatcher.failure())
+                            .or_else(|| self.dispatcher.dispatch().failure.map(AgentError::from))
                         {
                             return Err(HostError::failed(error.to_string()));
                         }

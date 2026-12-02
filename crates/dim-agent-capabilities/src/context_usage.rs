@@ -1257,21 +1257,12 @@ impl ContextUsage {
     }
 
     async fn delivery(&self, sequence: u64) -> Result<()> {
-        let mut delivered = self.dispatcher.watch();
-        loop {
-            let progress = delivered.borrow_and_update().clone();
-            if let Some(error) = progress.failure {
-                return Err(error);
-            }
-            if progress.sequence >= sequence {
-                return Ok(());
-            }
-            tokio::select! {
-                changed = delivered.changed() => changed.map_err(|_| fault("usage delivery closed"))?,
-                _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
-                _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
-            }
+        tokio::select! {
+            result = self.dispatcher.reached(sequence) => result.map_err(AgentError::from)?,
+            _ = self.cancel.cancelled() => return Err(AgentError::Closed("ContextUsage".into())),
+            _ = self.branch.closing() => return Err(AgentError::Closed("ContextUsage".into())),
         }
+        Ok(())
     }
 
     async fn publication(&self, sequence: u64) -> Result<()> {

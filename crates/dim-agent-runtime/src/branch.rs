@@ -70,8 +70,8 @@ impl Branch {
     pub fn watch(&self) -> watch::Receiver<()> {
         self.0.watch()
     }
-    pub fn dispatch_watch(&self) -> watch::Receiver<crate::core::DispatchState> {
-        self.0.dispatch_watch()
+    pub fn dispatch(&self) -> crate::core::DispatchSnapshot {
+        self.0.dispatch()
     }
     pub fn publication(&self) -> Publication {
         Publication(self.0.timeline().clone())

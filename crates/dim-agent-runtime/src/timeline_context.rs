@@ -194,16 +194,16 @@ impl BranchRuntime {
         });
         let weak = Arc::downgrade(&this);
         let stop = this.stop.clone();
-        let mut dispatcher = this.progress.watch();
+        let mut progress = this.progress.watch();
         let monitor = tokio::spawn(async move {
             let mut phase: Option<watch::Receiver<LoopSnapshot>> = None;
             let mut signal = true;
-            let mut sequence = dispatcher.borrow().sequence;
+            let mut sequence = progress.borrow().sequence;
             loop {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                let dispatched = dispatcher.borrow().sequence;
+                let dispatched = progress.borrow().sequence;
                 if dispatched > sequence {
                     sequence = dispatched;
                     if inner.lifecycle.phase() == BranchPhase::Loading
@@ -228,13 +228,13 @@ impl BranchRuntime {
                         tokio::select! {
                             _ = stop.cancelled() => return,
                             _ = rx.changed() => true,
-                            _ = dispatcher.changed() => true,
+                            _ = progress.changed() => true,
                         }
                     }
                     None => {
                         tokio::select! {
                             _ = stop.cancelled() => return,
-                            _ = dispatcher.changed() => true,
+                            _ = progress.changed() => true,
                             _ = tokio::time::sleep(LOOP_RETURN_POLL) => false,
                         }
                     }
@@ -330,8 +330,36 @@ impl BranchRuntime {
     pub(crate) fn watch(&self) -> watch::Receiver<()> {
         self.changed.subscribe()
     }
+    pub(crate) fn dispatch(&self) -> crate::core::DispatchSnapshot {
+        self.progress.snapshot()
+    }
+
+    /// The flow-test fixture's own observation of dispatch progress; a caller
+    /// outside the runtime reads [`Self::dispatch`] and [`Self::reached`].
+    #[cfg(feature = "testing")]
     pub(crate) fn dispatch_watch(&self) -> watch::Receiver<crate::core::DispatchState> {
         self.progress.watch()
+    }
+
+    pub(crate) async fn reached(
+        &self,
+        sequence: u64,
+    ) -> std::result::Result<(), crate::SessionFault> {
+        let mut state = self.progress.watch();
+        loop {
+            {
+                let current = state.borrow_and_update();
+                if let Some(failure) = &current.failure {
+                    return Err(failure.clone().into());
+                }
+                if current.sequence >= sequence {
+                    return Ok(());
+                }
+            }
+            if state.changed().await.is_err() {
+                return Err(crate::AgentError::Closed("branch dispatch".into()).into());
+            }
+        }
     }
     fn loop_state(&self) -> Result<Arc<dyn LoopState>> {
         self.port::<dyn LoopState>("Loop")

@@ -53,7 +53,7 @@ pub enum AgentError {
 }
 
 /// A failure reported to a Session. Framework failures carry their diagnostic text.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionFault {
     InvalidInput(String),

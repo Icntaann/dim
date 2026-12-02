@@ -357,7 +357,7 @@ impl Connection {
             .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
         {
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
-            let dispatched = line.dispatch_watch().borrow().clone();
+            let dispatched = line.dispatch();
             let publication = line.publication();
             if dispatched.failure.is_some()
                 || publication.has_pending()
