@@ -520,7 +520,11 @@ async fn a_live_read_answers_the_adoption_it_reports_as_its_cutoff() {
     let cutoff = adopted.last().unwrap().sequence;
     // Let the owner apply the adoption, so the read meets it whatever it does
     // next instead of racing the Dispatcher.
-    let mut snapshot = session.on::<PromptSnapshot>("main").unwrap().unwrap();
+    let mut snapshot = session
+        .line("main")
+        .map(|owner| owner.on::<PromptSnapshot>())
+        .unwrap()
+        .unwrap();
     while snapshot
         .borrow()
         .configuration

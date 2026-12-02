@@ -245,7 +245,8 @@ async fn rewritten_control_identity_is_registered_without_leaking_activity() {
         );
         assert!(
             session
-                .get::<PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .entries

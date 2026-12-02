@@ -757,7 +757,11 @@ async fn assert_launched(client: &mut Client, agent: &Agent, reply: &Value, expe
     assert!(!session.config().interactive);
     assert_eq!(session.config().permission_policy, policy(expected.clone()));
     assert_eq!(
-        session.get::<PermissionState>("main").unwrap().unwrap(),
+        session
+            .line("main")
+            .map(|owner| owner.get::<PermissionState>())
+            .unwrap()
+            .unwrap(),
         PermissionState {
             version: 0,
             policy: policy(expected),

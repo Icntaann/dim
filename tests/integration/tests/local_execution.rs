@@ -1721,7 +1721,10 @@ async fn stop_and_completion_settle_once_in_dispatch_order() {
     let events = until(&session, "start", |events| count(events, "turn/end") == 1).await;
     let task = task_of(&results(&events)[0]);
     let pid = pid_in(&pid_file).await;
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     let (first, second) =
         tokio::join!(background.stop(task.clone()), background.stop(task.clone()));
     let (first, second) = (first.unwrap(), second.unwrap());
@@ -1972,7 +1975,8 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
         .unwrap();
     assert_eq!(
         session
-            .service::<BackgroundExec>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<BackgroundExec>())
             .unwrap()
             .output(task.to_owned())
             .await
@@ -2145,7 +2149,10 @@ async fn output_page_advances_by_served_bytes_past_a_partial_character() {
         })
         .unwrap();
     session.idle("main").await.unwrap();
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     std::fs::write(harness.cwd.join("go"), b"go").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -2239,7 +2246,10 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     let stopped = task_of(&results(&events)[0]);
     session.idle("main").await.unwrap();
     assert!(!session.unload_if_idle().await.unwrap());
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     assert_eq!(
         background.stop(stopped.clone()).await.unwrap().status,
         ExecStatus::Cancelled
@@ -2424,7 +2434,8 @@ async fn a_before_hook_owns_the_task_identity() {
     let task = task_of(&results(&events)[0]);
     assert!(task.ends_with("-hooked"), "{task}");
     let stopped = session
-        .service::<BackgroundExec>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
         .unwrap()
         .stop(task.clone())
         .await
@@ -2607,7 +2618,8 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
     let mut waiter = session
-        .service::<wait::Wait>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
         .unwrap()
         .subscription();
     harness
@@ -2629,7 +2641,8 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     session.idle("main").await.unwrap();
 
     let mut waiter = session
-        .service::<wait::Wait>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
         .unwrap()
         .subscription();
     harness
@@ -2829,7 +2842,10 @@ async fn wait_reports_a_task_whose_notice_the_model_already_read() {
 async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
-    let old = session.service::<wait::Wait>("main").unwrap();
+    let old = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     let mut waiter = old.subscription();
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 60000}))])
@@ -2908,7 +2924,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
     let ctx = harness.seen.ctx("main");
-    let old = session.service::<wait::Wait>("main").unwrap();
+    let old = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     let mut call = Box::pin(old.wait(None, 60000, Arc::new(|| Box::pin(std::future::pending()))));
     assert!(futures_util::poll!(call.as_mut()).is_pending());
     let id = session
@@ -2932,7 +2951,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         Err(wait::WaitCallError::Reloading)
     );
 
-    let current = session.service::<wait::Wait>("main").unwrap();
+    let current = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     let mut dropped =
         Box::pin(current.wait(None, 60000, Arc::new(|| Box::pin(std::future::pending()))));
     assert!(futures_util::poll!(dropped.as_mut()).is_pending());
@@ -2991,7 +3013,10 @@ async fn wait_service_reload_ends_native_and_face_calls_and_refuses_old_handles(
         .invoke("wait", BridgeValue::List(arguments()))
         .expect_err("retired face cannot resolve its service generation");
     assert_eq!(error.code(), Some("unavailable"));
-    let current = session.service::<wait::Wait>("main").unwrap();
+    let current = session
+        .line("main")
+        .and_then(|owner| owner.service::<wait::Wait>())
+        .unwrap();
     assert!(matches!(
         current
             .wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
@@ -3071,7 +3096,10 @@ async fn background_exec_face_answers_as_the_typed_service() {
     let task = task_of(&results(&events)[0]);
     session.idle("main").await.unwrap();
 
-    let background = session.service::<BackgroundExec>("main").unwrap();
+    let background = session
+        .line("main")
+        .and_then(|owner| owner.service::<BackgroundExec>())
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if matches!(

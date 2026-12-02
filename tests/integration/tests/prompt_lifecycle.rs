@@ -523,7 +523,8 @@ async fn configuration_publication_preserves_trusted_before_changes_atomically()
         }
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .entries
@@ -617,7 +618,8 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
         if frozen {
             dim_agent_capabilities::prompt::configure_loaded(
                 session
-                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .line("main")
+                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                     .unwrap(),
                 Some(configuration("two")),
                 vec![(target, Some(entry("rules", "2", "rules two")))],
@@ -891,7 +893,8 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         let adopted = if frozen {
             dim_agent_capabilities::prompt::configure_loaded(
                 session
-                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .line("main")
+                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                     .unwrap(),
                 Some(configuration("one")),
                 frozen_sources.clone(),
@@ -917,7 +920,8 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         assert_eq!(
             dim_agent_capabilities::prompt::configure_loaded(
                 session
-                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .line("main")
+                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                     .unwrap(),
                 Some(configuration("one")),
                 frozen_sources
@@ -928,7 +932,8 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         );
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .configuration
@@ -1004,7 +1009,8 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
             .unwrap();
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+                .line(&child)
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .configuration
@@ -1014,7 +1020,8 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         );
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .configuration
@@ -1042,11 +1049,13 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
             ConfigureOutcome::Adopted
         );
         let child_state = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+            .line(&child)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap();
         let parent_state = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap();
         assert!(child_state.entries.is_empty());
@@ -1075,7 +1084,8 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         );
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+                .line(&child)
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .system,
@@ -1083,7 +1093,8 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         );
         assert_eq!(
             session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+                .line("main")
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
                 .unwrap()
                 .system,
@@ -1144,7 +1155,10 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
                 if frozen {
                     dim_agent_capabilities::prompt::configure_loaded(
                         session
-                            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                            .line("main")
+                            .and_then(|line| {
+                                line.service::<dim_agent_capabilities::prompt::Prompt>()
+                            })
                             .unwrap(),
                         Some(configuration("one")),
                         vec![(target, Some(entry("rules", "new", "new")))],
@@ -1177,7 +1191,8 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
         assert_eq!(first.await.unwrap(), ConfigureOutcome::Superseded);
         assert_eq!(replacement.await.unwrap(), ConfigureOutcome::Adopted);
         let snapshot = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap();
         assert!(
@@ -1272,7 +1287,8 @@ async fn initial_configuration_loads_before_start_and_failure_rolls_back() {
     assert!(matches!(events[2].kind, EventKind::ContextConfigured(_)));
     assert_eq!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -2247,7 +2263,8 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
     );
     assert_eq!(
         session
-            .service::<dyn LoopState>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dyn LoopState>())
             .unwrap()
             .state()
             .phase,
@@ -2265,7 +2282,8 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
     assert_eq!(configured.len(), 2);
     assert_eq!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+            .line("main")
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .configuration
@@ -2545,7 +2563,8 @@ async fn an_undelivered_initial_context_prompt_is_adopted_again_in_a_child() {
     );
     assert!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+            .line(&child)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -2627,7 +2646,8 @@ async fn a_delivered_initial_context_prompt_is_inherited_and_unchanged_in_a_chil
     );
     assert!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+            .line(&child)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries
@@ -2995,7 +3015,8 @@ async fn frozen_configuration_rejects_mismatched_identity_and_nonbranch_system_e
         assert!(matches!(
             dim_agent_capabilities::prompt::configure_loaded(
                 session
-                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .line("main")
+                    .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                     .unwrap(),
                 Some(configuration("invalid")),
                 vec![(target, Some(value))]
