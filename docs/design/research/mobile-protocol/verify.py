@@ -137,21 +137,22 @@ def compare(cases, candidate):
             raise ValueError(f"{name}: step count differs")
         for index, step in enumerate(case["steps"]):
             frames = [{"wire": item["wire"], "frame": item["frame"]} for item in step["expect"]]
-            expected = {"frames": frames, "stored": step["stored"]} if "stored" in step else frames
+            observations = {key: step[key] for key in ("stored", "modelState") if key in step}
+            expected = {"frames": frames, **observations} if observations else frames
             if json.dumps(candidate[name][index], sort_keys=True) != json.dumps(expected, sort_keys=True):
                 raise ValueError(f"{name}, step {index + 1}: output differs")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--actual", type=Path, help="JSON object of output frames by case and step")
+    parser.add_argument("--actual", type=Path, help="JSON object of outputs and observations by case and step")
     parser.add_argument("--actor", choices=("adapter", "phone"), default="adapter",
                         help="whose --actual observations to compare (default: adapter)")
     args = parser.parse_args()
     validators = {"mobile": {}, "appserver": {}}
     registry = Registry()
     formats = FormatChecker()
-    for wire, file in (("appserver", "appserver"), ("mobile", "mobile"), ("mobile", "mobile-extensions")):
+    for wire, file in (("mobile", "mobile"), ("mobile", "mobile-extensions"), ("appserver", "appserver")):
         schema = read(HERE / f"{file}.schema.json")
         Draft202012Validator.check_schema(schema)
         uri = schema.get("$id", f"urn:dim:research:{file}")

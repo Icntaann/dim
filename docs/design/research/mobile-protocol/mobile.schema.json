@@ -1153,6 +1153,7 @@
           "properties": {
             "sessionId": {"type": "string"},
             "modelId": {"type": "string"},
+            "providerId": {"type": "string", "minLength": 1, "description": "Required for the proposed model_preference_target_v1 write. The provider from the selection being edited."},
             "effort": {"enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max", "on"]}
           },
           "additionalProperties": false,
@@ -1188,6 +1189,7 @@
           "properties": {
             "sessionId": {"type": "string"},
             "modelId": {"type": "string"},
+            "providerId": {"type": "string", "minLength": 1, "description": "Required for the proposed model_preference_target_v1 write. The provider from the selection being edited."},
             "serviceTier": {"enum": ["default", "priority", "auto", "flex"]}
           },
           "additionalProperties": false,

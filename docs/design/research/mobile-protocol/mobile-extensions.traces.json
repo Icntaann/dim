@@ -151,10 +151,11 @@
     ]
   },
   {
-    "case": "effort-changed-model",
+    "case": "effort-provider-changed-before-lookup",
+    "mobileCapabilities": ["model_preference_target_v1"],
     "steps": [
       {
-        "when": "check the current model on this branch",
+        "when": "the phone edits the A/M it displayed before another client selected B/M",
         "given": [
           {
             "wire": "mobile",
@@ -163,7 +164,7 @@
               "jsonrpc": "2.0",
               "id": 2,
               "method": "session.set_reasoning_effort",
-              "params": {"sessionId": "s", "modelId": "model-a", "effort": "low"}
+              "params": {"sessionId": "s", "providerId": "A", "modelId": "M", "effort": "low"}
             }
           }
         ],
@@ -181,7 +182,8 @@
         ]
       },
       {
-        "when": "a different model has been adopted; no update",
+        "when": "the lookup finds B/M; reject without an update call",
+        "modelState": {"committedPreferenceWrites": 0, "providerId": "B", "modelId": "M", "modelPreferences": {"reasoningEffort": "high", "serviceTier": "priority"}},
         "given": [
           {
             "wire": "appserver",
@@ -192,7 +194,7 @@
               "result": {
                 "branchId": "b",
                 "through": 5,
-                "configuration": {"model": {"providerId": "demo", "modelId": "model-b"}}
+                "configuration": {"model": {"providerId": "B", "modelId": "M"}}
               }
             }
           }
@@ -208,59 +210,136 @@
     ]
   },
   {
-    "case": "tier-changed-model",
+    "case": "legacy-preference-writes-unavailable",
     "steps": [
       {
-        "when": "check the current model on this branch",
+        "when": "legacy effort and tier requests retain their shapes and fail before any App Server call",
         "given": [
           {
-            "wire": "mobile",
-            "schema": "SetTierRequest",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 2,
-              "method": "session.set_service_tier",
-              "params": {"sessionId": "s", "modelId": "model-a"}
-            }
+            "wire": "mobile", "schema": "SetEffortRequest",
+            "frame": {"jsonrpc": "2.0", "id": 1, "method": "session.set_reasoning_effort", "params": {"sessionId": "s", "modelId": "M", "effort": "low"}}
+          },
+          {
+            "wire": "mobile", "schema": "SetTierRequest",
+            "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_service_tier", "params": {"sessionId": "s", "modelId": "M"}}
           }
         ],
         "expect": [
           {
-            "wire": "appserver",
-            "schema": "ModelRequest",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 12,
-              "method": "session.model.get",
-              "params": {"sessionId": "s", "branchId": "b"}
-            }
+            "wire": "mobile", "schema": "ErrorReply",
+            "frame": {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "Model preference update unavailable"}}
+          },
+          {
+            "wire": "mobile", "schema": "ErrorReply",
+            "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model preference update unavailable"}}
           }
         ]
+      }
+    ]
+  },
+  {
+    "case": "negotiated-preference-without-provider-unavailable",
+    "mobileCapabilities": ["model_preference_target_v1"],
+    "steps": [
+      {
+        "when": "a negotiated phone omits the displayed provider; do not infer it from a lookup",
+        "given": [{
+          "wire": "mobile", "schema": "SetEffortRequest",
+          "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_reasoning_effort", "params": {"sessionId": "s", "modelId": "M", "effort": "low"}}
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "ErrorReply",
+          "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model preference update unavailable"}}
+        }]
+      }
+    ]
+  },
+  {
+    "case": "tier-provider-changed-before-adoption",
+    "mobileCapabilities": ["model_preference_target_v1"],
+    "steps": [
+      {
+        "when": "the phone requests to clear the tier for the displayed A/M",
+        "given": [{
+          "wire": "mobile", "schema": "SetTierRequest",
+          "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_service_tier", "params": {"sessionId": "s", "providerId": "A", "modelId": "M"}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ModelRequest",
+          "frame": {"jsonrpc": "2.0", "id": 12, "method": "session.model.get", "params": {"sessionId": "s", "branchId": "b"}}
+        }]
       },
       {
-        "when": "a different model has been adopted; no update",
-        "given": [
-          {
-            "wire": "appserver",
-            "schema": "ModelReply",
-            "frame": {
-              "jsonrpc": "2.0",
-              "id": 12,
-              "result": {
-                "branchId": "b",
-                "through": 5,
-                "configuration": {"model": {"providerId": "demo", "modelId": "model-b"}}
-              }
-            }
+        "when": "the lookup still sees A/M and the adapter dispatches the original target",
+        "given": [{
+          "wire": "appserver", "schema": "ModelReply",
+          "frame": {"jsonrpc": "2.0", "id": 12, "result": {"branchId": "b", "through": 5, "configuration": {"model": {"providerId": "A", "modelId": "M"}}}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ProposedModelPreferenceRequest",
+          "frame": {
+            "jsonrpc": "2.0", "id": 13, "method": "session.model.update",
+            "params": {"sessionId": "s", "branchId": "b", "expectedTarget": {"providerId": "A", "modelId": "M"}, "modelPreferences": {"serviceTier": {"action": "clear"}}}
           }
-        ],
-        "expect": [
-          {
-            "wire": "mobile",
-            "schema": "ErrorReply",
-            "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model selection changed"}}
+        }]
+      },
+      {
+        "when": "another client selects B/M before adoption and the owner rejects the one dispatched update",
+        "modelState": {"committedPreferenceWrites": 0, "providerId": "B", "modelId": "M", "modelPreferences": {"reasoningEffort": "high", "serviceTier": "priority"}},
+        "given": [{
+          "wire": "appserver", "schema": "ErrorReply",
+          "frame": {"jsonrpc": "2.0", "id": 13, "error": {"code": -32000, "message": "Model selection changed", "data": {"appError": "model_target_changed"}}}
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "ErrorReply",
+          "frame": {"jsonrpc": "2.0", "id": 2, "error": {"code": -32000, "message": "Model selection changed"}}
+        }]
+      }
+    ]
+  },
+  {
+    "case": "tier-same-displayed-target",
+    "mobileCapabilities": ["model_preference_target_v1"],
+    "steps": [
+      {
+        "when": "the phone requests to clear the tier for the displayed A/M",
+        "given": [{
+          "wire": "mobile", "schema": "SetTierRequest",
+          "frame": {"jsonrpc": "2.0", "id": 2, "method": "session.set_service_tier", "params": {"sessionId": "s", "providerId": "A", "modelId": "M"}}
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ModelRequest",
+          "frame": {"jsonrpc": "2.0", "id": 12, "method": "session.model.get", "params": {"sessionId": "s", "branchId": "b"}}
+        }]
+      },
+      {
+        "when": "the displayed provider A still matches the logical provider of the adopted route",
+        "given": [{
+          "wire": "appserver", "schema": "ModelReply",
+          "frame": {
+            "jsonrpc": "2.0", "id": 12,
+            "result": {"branchId": "b", "through": 5, "configuration": {"catalogProviderId": "A", "model": {"providerId": "route-a", "modelId": "M"}, "modelPreferences": {"reasoningEffort": "high", "serviceTier": "priority"}}}
           }
-        ]
+        }],
+        "expect": [{
+          "wire": "appserver", "schema": "ProposedModelPreferenceRequest",
+          "frame": {
+            "jsonrpc": "2.0", "id": 13, "method": "session.model.update",
+            "params": {"sessionId": "s", "branchId": "b", "expectedTarget": {"providerId": "A", "modelId": "M"}, "modelPreferences": {"serviceTier": {"action": "clear"}}}
+          }
+        }]
+      },
+      {
+        "when": "the owner adopts exactly one tier clear and preserves the reasoning effort and logical target",
+        "modelState": {"committedPreferenceWrites": 1, "providerId": "A", "modelId": "M", "modelPreferences": {"reasoningEffort": "high"}},
+        "given": [{
+          "wire": "appserver", "schema": "ProposedModelPreferenceReply",
+          "frame": {"jsonrpc": "2.0", "id": 13, "result": {"model": {"providerId": "route-a", "modelId": "M"}, "outcome": "adopted"}}
+        }],
+        "expect": [{
+          "wire": "mobile", "schema": "SetTierReply",
+          "frame": {"jsonrpc": "2.0", "id": 2, "result": {"ok": true}}
+        }]
       }
     ]
   },
