@@ -70,7 +70,7 @@ const RESOURCE_PREFIX: &str = ".dim-file-storage-";
 const LOCK_DIRECTORY: &str = ".dim-file-storage-locks";
 const TEMPORARY_DIRECTORY: &str = ".dim-file-storage-temps";
 
-pub type Result<T> = std::result::Result<T, FileStorageError>;
+pub(crate) type Result<T> = std::result::Result<T, FileStorageError>;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FileStorageError {

@@ -448,7 +448,7 @@ impl FileStorage {
         let result: Result<(), FileError> = async {
             loop {
                 if cancel.is_cancelled() {
-                    return Err(FileStorageError::Cancelled);
+                    return Err(FileError::cancelled());
                 }
                 let Some(chunk) = source().await? else {
                     break;
@@ -484,13 +484,17 @@ impl FileStorage {
         .await;
         if result
             .as_ref()
-            .is_err_and(|error| !matches!(error, FileStorageError::Unsynced(_)))
+            .is_err_and(|error| !matches!(error, FileError::Unsynced { .. }))
             && let Err(cleanup) = super::native::remove(&temporary, &held.name)
             && cleanup.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(FileStorageError::Cleanup {
-                operation: Box::new(result.unwrap_err()),
-                cleanup,
+            let message = result
+                .as_ref()
+                .err()
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            return Err(FileError::Io {
+                message: format!("{message}; temporary file cleanup: {cleanup}"),
             });
         }
         result?;
