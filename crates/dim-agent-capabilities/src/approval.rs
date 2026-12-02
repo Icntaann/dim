@@ -130,11 +130,38 @@ impl Approval {
         risk: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<(), HostError> {
+        self.admit_inner(call, risk, cancel, None).await
+    }
+
+    /// `admit` for a call whose tool contribution the executor pinned when
+    /// its request was bound: `pinned_legacy` is the alias that
+    /// contribution's metadata derives (or `None` for no MCP binding), so the
+    /// decision chain never reads the registry again — a rotation during
+    /// admission or while approval is pending cannot unbind a saved rule
+    /// from the registration it governs.
+    pub(crate) async fn admit_pinned(
+        &self,
+        call: AdmitCall,
+        risk: Option<&str>,
+        cancel: CancellationToken,
+        pinned_legacy: Option<String>,
+    ) -> Result<(), HostError> {
+        self.admit_inner(call, risk, cancel, Some(pinned_legacy))
+            .await
+    }
+
+    async fn admit_inner(
+        &self,
+        call: AdmitCall,
+        risk: Option<&str>,
+        cancel: CancellationToken,
+        pinned: Option<Option<String>>,
+    ) -> Result<(), HostError> {
         let mut policies = self.policy.subscribe();
         let mut dispatched = self.dispatcher.watch();
         let admission = self
             .permission
-            .admit_decision(&call.call, &call.source, risk, &cancel)
+            .admit_decision_pinned(&call.call, &call.source, risk, &cancel, &pinned)
             .await?;
         let reason = match admission.decision {
             Decision::Allow if cancel.is_cancelled() => {
@@ -243,7 +270,7 @@ impl Approval {
                         })?;
                     };
                     self.permission
-                        .decide(&checked, risk, &cancel)
+                        .decide_pinned(&checked, risk, &cancel, &pinned)
                         .await
                         .map(|decision| (through, decision))
                 } => {
@@ -318,7 +345,9 @@ impl Approval {
                     }
                     if result.is_ok()
                         && let Decision::Deny { reason } | Decision::Ask { reason } =
-                            self.permission.decide(&checked, risk, &cancel).await?
+                            self.permission
+                                .decide_pinned(&checked, risk, &cancel, &pinned)
+                                .await?
                     {
                         return Err(HostError::failed(reason));
                     }
@@ -337,7 +366,11 @@ impl Approval {
                 Err(HostError::failed("Tool execution denied by user"))
             }
             Ok(Some(ApprovalDecision::Allow)) => {
-                match self.permission.decide(&checked, risk, &cancel).await {
+                match self
+                    .permission
+                    .decide_pinned(&checked, risk, &cancel, &pinned)
+                    .await
+                {
                     Ok(Decision::Deny { reason }) => {
                         self.cancelled(approval_id, &reason);
                         Err(HostError::failed(reason))

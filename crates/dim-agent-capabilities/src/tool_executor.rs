@@ -712,8 +712,9 @@ async fn admit(
     } else {
         call
     };
+    let pinned_legacy = crate::permission::metadata_legacy(tool.definition.metadata.as_ref());
     approval
-        .admit(
+        .admit_pinned(
             AdmitCall {
                 source: BranchSource::Tool {
                     turn_id: context.turn_id.clone(),
@@ -727,6 +728,7 @@ async fn admit(
             },
             risk,
             cancel.clone(),
+            pinned_legacy,
         )
         .await?;
     Ok(Admitted { tool, claim, call })

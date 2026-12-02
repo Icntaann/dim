@@ -219,7 +219,10 @@ pub struct Permission {
 /// shape, so a rule written before the readable minting governs only the
 /// tool it was written for. `None` is no alias: a name nothing registered,
 /// a tool that is not an MCP contribution, or a composition without a
-/// registry, and none of those can answer a legacy rule.
+/// registry, and none of those can answer a legacy rule. Only the unpinned
+/// public path derives the alias here, from the registry of the moment; an
+/// admission decides from the spelling its pinned contribution derives
+/// instead (`metadata_legacy`), so a rotation mid-admission cannot rebind it.
 fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> Option<String> {
     let registry = registry?;
     let metadata = registry
@@ -238,6 +241,18 @@ fn legacy_alias(registry: Option<&Arc<ToolRegistry>>, name: &str) -> Option<Stri
     let server = metadata.mcp_server_id?;
     let original = metadata.mcp_original_tool_name?;
     Some(crate::mcp_names::legacy(&server, &original))
+}
+
+/// The former opaque spelling of the registration this metadata belongs to,
+/// or `None` when it is not bound to an MCP server and original tool. The
+/// admission path derives it once from the contribution pinned to the call,
+/// so a registry rotation during admission or while approval is pending
+/// cannot swap the identity a saved rule was matched against.
+pub(crate) fn metadata_legacy(metadata: Option<&dim_agent_types::ToolMetadata>) -> Option<String> {
+    let metadata = metadata?;
+    let server = metadata.mcp_server_id.as_deref()?;
+    let original = metadata.mcp_original_tool_name.as_deref()?;
+    Some(crate::mcp_names::legacy(server, original))
 }
 #[rutis::service]
 impl Permission {
@@ -287,7 +302,21 @@ impl Permission {
         risk: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ToolAdmission, HostError> {
-        let decision = self.decide(call, risk, cancel).await?;
+        self.admit_decision_pinned(call, source, risk, cancel, &None)
+            .await
+    }
+
+    /// `admit_decision` with the legacy alias the caller's binding pins, or
+    /// `None` for the unpinned form that reads the registry of the moment.
+    pub(crate) async fn admit_decision_pinned(
+        &self,
+        call: &ApprovalCallData,
+        source: &BranchSource,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+        pinned: &Option<Option<String>>,
+    ) -> Result<ToolAdmission, HostError> {
+        let decision = self.decide_pinned(call, risk, cancel, pinned).await?;
         let own = match decision {
             Decision::Deny { .. } => {
                 return Ok(ToolAdmission {
@@ -352,6 +381,23 @@ impl Permission {
         risk: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<Decision, HostError> {
+        self.decide_pinned(call, risk, cancel, &None).await
+    }
+
+    /// `decide` with the legacy alias the caller's binding pins: the outer
+    /// `None` is the unpinned form that reads the registry of the moment, a
+    /// `Some` carries the alias the pinned contribution's metadata derives
+    /// (or `None` inside when that contribution has no MCP binding). One
+    /// admission decides every step, recheck and retry from the same pinned
+    /// spelling, so a registry rotation mid-admission cannot unbind a saved
+    /// rule from the registration it governs.
+    pub(crate) async fn decide_pinned(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+        pinned: &Option<Option<String>>,
+    ) -> Result<Decision, HostError> {
         let category = Risk::of(risk);
         let write = category == Risk::Write;
         let needs_home = write || category == Risk::Read;
@@ -392,7 +438,10 @@ impl Permission {
             },
             None => None,
         };
-        let legacy = legacy_alias(self.ctx.get_at(&self.registry).as_ref(), &call.name);
+        let legacy = match pinned {
+            Some(pinned) => pinned.clone(),
+            None => legacy_alias(self.ctx.get_at(&self.registry).as_ref(), &call.name),
+        };
         let dispatched = self.state.get();
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
@@ -443,7 +492,7 @@ impl Permission {
                     }
                 };
                 if self.state.get().version != dispatched.version {
-                    return Box::pin(self.decide(call, risk, cancel)).await;
+                    return Box::pin(self.decide_pinned(call, risk, cancel, pinned)).await;
                 }
                 let scope = match access {
                     FileAccess::ReadOnly => "the read-only preset",
@@ -539,7 +588,7 @@ impl Permission {
                 }
             };
             if self.state.get().version != dispatched.version {
-                return Box::pin(self.decide(call, risk, cancel)).await;
+                return Box::pin(self.decide_pinned(call, risk, cancel, pinned)).await;
             }
             if !(facts.workspace || facts.system || facts.owned || facts.grant) {
                 return Ok(Decision::Ask {
@@ -839,8 +888,10 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 }
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
-/// `matches_rule` is the caller's policy-rule match: the exact call name and
-/// the legacy spelling the tool's registration is bound to, nothing else.
+/// `matches_rule` is the caller's policy-rule match: the exact call name
+/// and one legacy spelling, nothing else — the spelling the admission's
+/// pinned contribution derives, or the one the registry derives on the
+/// unpinned public path.
 fn decide(
     policy: &PermissionPolicy,
     name: &str,
