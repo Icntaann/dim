@@ -5,6 +5,7 @@ use rutis::Disposer;
 use rutis::{Ctx, Event};
 use rutis_bridge::session::Error;
 use serde::Deserialize;
+use serde_json::json;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,7 +53,7 @@ impl Event for Completion {
 impl TimelineStoreBinding {
     /// Creates the one binding shared by all consumers of this backend.
     /// Providers must call [`Self::install`] before exposing or invoking its
-    /// `HostDispatch`; `AgentBuilder` installs it before providing Session services.
+    /// face; `AgentBuilder` installs it before providing Session services.
     pub fn new(backend: Arc<dyn TimelineStore>) -> Arc<Self> {
         Arc::new(Self(Arc::new(Binding {
             backend,
