@@ -128,7 +128,7 @@ release their process trees before returning; collaboration members do not
 background commands. Output files are not deleted simply by plugin unload.
 A result that carries `outputPath` registers that path with `sessionFiles` before
 it leaves the part; a registration failure fails the call (ADR 013 D2). A
-`SessionFiles` in the process is read without injection, so a host without
+`SessionFilesHost` in the process is read without injection, so a host without
 native storage keeps working and its output stays unowned.
 Before admission, `ToolHost.resolve_write` resolves a native `write` or `edit`
 target and returns that same call with an absolute canonical `path`. ToolExecutor

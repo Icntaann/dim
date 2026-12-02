@@ -121,9 +121,9 @@ decided differently.
 [ADR 014](../../../adr/014-file-access-facts.md) fixes what a file operation is
 decided from. The `FileAccessFacts` Session part registers `fileAccessFacts`
 with `facts(session_id, fileAccess, path, mode, cancel) -> FileFacts`: `workspace` from
-`SessionConfig` and the Session's confirmed worktree roots, `system` from HostPlatform's platform roots, `owned` from `SessionFiles.owns`, and `grant` from the Session's grants.
+`SessionConfig` and the Session's confirmed worktree roots, `system` from HostPlatform's platform roots, `owned` from `SessionFilesHost.owns`, and `grant` from the Session's grants.
 The facts part requires SessionConfig, SessionIdentity, SessionLifecycle, HostPlatform,
-SessionFiles and SessionGrantsHost. Only external directory membership is cached;
+SessionFilesHost and SessionGrantsHost. Only external directory membership is cached;
 permission decisions are read at use time.
 The facts part consumes the association port and imports no SessionStore. Ownership or grant
 query failure denies; discovery unavailability preserves approval with its reason.
