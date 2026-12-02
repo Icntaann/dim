@@ -1557,21 +1557,22 @@ impl DynPlugin for ContextUsagePlugin {
             if owner.resolver.0.is_some() {
                 let initial = owner.timeline.sequence();
                 let notify = owner.clone();
-                owner.dispatcher.subscribe(
+                owner.dispatcher.listen(
                     ctx,
-                    "ContextUsage",
-                    &[
-                        "context/configured",
-                        "input/consumed",
-                        "step/model-output-end",
-                        "step/tool-result",
-                        "context/compaction",
-                        "model/usage",
-                        "context/prepare",
-                        "model/call",
-                        "turn/end",
+                    "ContextUsage".to_owned(),
+                    vec![
+                        "context/configured".to_owned(),
+                        "input/consumed".to_owned(),
+                        "step/model-output-end".to_owned(),
+                        "step/tool-result".to_owned(),
+                        "context/compaction".to_owned(),
+                        "model/usage".to_owned(),
+                        "context/prepare".to_owned(),
+                        "model/call".to_owned(),
+                        "turn/end".to_owned(),
                     ],
-                    move |event| {
+                    Arc::new(move |event| {
+                        let event = Arc::new(event);
                         let owner = notify.clone();
                         Box::pin(async move {
                             owner.associate(&event);
@@ -1582,7 +1583,7 @@ impl DynPlugin for ContextUsagePlugin {
                             owner.wake.notify_one();
                             Ok(())
                         })
-                    },
+                    }),
                 )?;
                 let task = owner.clone();
                 owner.tasks.spawn(async move {

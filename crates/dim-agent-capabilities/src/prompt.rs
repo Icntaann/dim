@@ -837,23 +837,24 @@ impl DynPlugin for PromptPlugin {
             let mut projecting = gate.lock().await;
             let handler_gate = gate.clone();
             let prompt = service.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "Prompt",
-                &[
-                    "prompt/configure-request",
-                    "prompt/configure-result",
-                    "prompt/changed",
-                    "context/configured",
-                    "turn/start",
-                    "turn/end",
-                    "branch/start",
-                    "branch/resume",
-                    "context/scope",
-                    "stop/interrupt",
-                    recovery::KEY,
+                "Prompt".to_owned(),
+                vec![
+                    "prompt/configure-request".to_owned(),
+                    "prompt/configure-result".to_owned(),
+                    "prompt/changed".to_owned(),
+                    "context/configured".to_owned(),
+                    "turn/start".to_owned(),
+                    "turn/end".to_owned(),
+                    "branch/start".to_owned(),
+                    "branch/resume".to_owned(),
+                    "context/scope".to_owned(),
+                    "stop/interrupt".to_owned(),
+                    recovery::KEY.to_owned(),
                 ],
-                move |event| {
+                Arc::new(move |event| {
+                    let event = Arc::new(event);
                     let prompt = prompt.clone();
                     let gate = handler_gate.clone();
                     Box::pin(async move {
@@ -952,11 +953,14 @@ impl DynPlugin for PromptPlugin {
                         };
                         if let Some(snapshot) = opening {
                             let (reply, opened) = oneshot::channel();
-                            prompt.opening.admit(Box::pin(async move {
-                                opened
-                                    .await
-                                    .map_err(|_| AgentError::Closed("Prompt".into()))?
-                            }))?;
+                            prompt.opening.admit(Box::pin(
+                                async move {
+                                    opened
+                                        .await
+                                        .map_err(|_| AgentError::Closed("Prompt".into()))?
+                                }
+                                .map_err(Into::into),
+                            ))?;
                             prompt
                                 .adoption
                                 .send(Adoption::Open {
@@ -974,7 +978,7 @@ impl DynPlugin for PromptPlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             let projected_through = timeline.sequence();
             #[cfg(feature = "testing")]

@@ -1375,6 +1375,7 @@ struct LoadedBranch {
     scope: Loaded<BranchScope>,
     timeline: Timeline,
     dispatcher: Dispatcher,
+    progress: crate::core::DispatchProgress,
     lifecycle: BranchLifecycle,
     opening: BranchOpening,
 }
@@ -1408,7 +1409,8 @@ impl DynPlugin for BranchScopePlugin {
                 owner.sequence,
                 session.activity.faults().clone(),
             );
-            let dispatcher = Dispatcher::new(scope.instance, owner.sequence, timeline.clone());
+            let progress = crate::core::DispatchProgress::new(owner.sequence);
+            let dispatcher = Dispatcher::new(progress.clone(), scope.instance, timeline.clone());
             ctx.provide_at(scope.key::<Timeline>(), Arc::new(timeline.clone()))?;
             ctx.provide_at(scope.key::<Dispatcher>(), Arc::new(dispatcher.clone()))?;
             let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1427,6 +1429,7 @@ impl DynPlugin for BranchScopePlugin {
                 },
                 timeline,
                 dispatcher,
+                progress,
                 lifecycle,
                 opening,
             }));
@@ -1562,6 +1565,7 @@ impl TimelineFactory {
                     scope,
                     branch.timeline.clone(),
                     branch.dispatcher.clone(),
+                    branch.progress.clone(),
                     branch.lifecycle.ended_handle(),
                     branch.lifecycle.clone(),
                     branch.opening.clone(),

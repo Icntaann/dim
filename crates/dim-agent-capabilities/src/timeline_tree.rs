@@ -3537,11 +3537,16 @@ impl DynPlugin for TreeTimelinePlugin {
                 }
                 Ok(())
             })?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "TreeTimeline",
-                &["branch/create", "branch/end", "turn/end"],
-                move |event| {
+                "TreeTimeline".to_owned(),
+                vec![
+                    "branch/create".to_owned(),
+                    "branch/end".to_owned(),
+                    "turn/end".to_owned(),
+                ],
+                Arc::new(move |event| {
+                    let event = Arc::new(event);
                     let branch = &lifecycle.identity().branch_id;
                     let closed = || AgentError::Closed("TimelineTree".into());
                     let result = match &event.kind {
@@ -3559,8 +3564,8 @@ impl DynPlugin for TreeTimelinePlugin {
                             .map(|tree| tree.on_turn_end(branch, event.sequence)),
                         _ => Ok(()),
                     };
-                    Box::pin(async move { result })
-                },
+                    Box::pin(async move { result }.map_err(Into::into))
+                }),
             )?;
             Ok(Effect::Done)
         })

@@ -6909,16 +6909,22 @@ impl rutis::host::DynPlugin for DispatchGatePlugin {
             if gate.leader.get() == Some(&session) {
                 *gate.timeline.lock().unwrap() = Some(timeline.clone());
             }
-            dispatcher.subscribe_all(ctx, "collaboration-test.dispatch-gate", move |event| {
-                let held = (gate.leader.get() == Some(&session))
-                    .then(|| (gate.hold)(timeline.clone(), event));
-                Box::pin(async move {
-                    if let Some(held) = held {
-                        held.await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "collaboration-test.dispatch-gate".to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |event| {
+                    let event = Arc::new(event);
+                    let held = (gate.leader.get() == Some(&session))
+                        .then(|| (gate.hold)(timeline.clone(), event));
+                    Box::pin(async move {
+                        if let Some(held) = held {
+                            held.await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }

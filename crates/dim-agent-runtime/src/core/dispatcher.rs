@@ -44,7 +44,7 @@ struct SubscriptionListener {
     name: String,
     keys: KeyFilter,
     handler: Arc<Handler>,
-    failures: Dispatcher,
+    progress: DispatchProgress,
 }
 impl SubscriptionListener {
     async fn on_event(
@@ -55,7 +55,7 @@ impl SubscriptionListener {
         if !self.keys.matches(event.event.kind.key()) {
             return Ok(None);
         }
-        let (name, failures) = (&self.name, &self.failures);
+        let (name, failures) = (&self.name, &self.progress);
         let cancelled = ctx.cancelled();
         let future = match catch_unwind(AssertUnwindSafe(|| (self.handler)(event.event.clone()))) {
             Ok(future) => future,
@@ -74,7 +74,7 @@ impl SubscriptionListener {
 }
 
 /// Records an attributed fault and returns the defect that stops dispatch.
-fn panic(failures: &Dispatcher, name: &str, payload: Box<dyn std::any::Any + Send>) -> Error {
+fn panic(failures: &DispatchProgress, name: &str, payload: Box<dyn std::any::Any + Send>) -> Error {
     failures.fail(AgentError::fault(name, panic_message(payload)));
     rutis::Error::from(ErrorKind::PluginFailed(
         format!("{name} handler panicked").into(),
@@ -94,16 +94,17 @@ pub struct DispatchState {
     pub sequence: u64,
     pub failure: Option<AgentError>,
 }
-/// Delivers one branch's committed events on that branch's private channel.
-#[derive(Clone)]
-pub struct Dispatcher {
+
+/// One branch's dispatch progress: how far dispatch reached and the failure
+/// that stopped it. Owner state the [`Dispatcher`] advances and the branch's
+/// runtime reads, so it is not a service: a receiver and an error are not data.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct DispatchProgress {
     state: Arc<watch::Sender<DispatchState>>,
-    instance: InstanceId,
-    timeline: Timeline,
 }
-#[service]
-impl Dispatcher {
-    pub(crate) fn new(instance: InstanceId, sequence: u64, timeline: Timeline) -> Self {
+
+impl DispatchProgress {
+    pub(crate) fn new(sequence: u64) -> Self {
         Self {
             state: Arc::new(
                 watch::channel(DispatchState {
@@ -112,44 +113,50 @@ impl Dispatcher {
                 })
                 .0,
             ),
+        }
+    }
+
+    /// Records the failure that stopped dispatch. The first one wins.
+    pub(crate) fn fail(&self, error: AgentError) {
+        self.state.send_modify(|s| {
+            if s.failure.is_none() {
+                s.failure = Some(error);
+            }
+        });
+    }
+
+    pub(crate) fn failure(&self) -> Option<AgentError> {
+        self.state.borrow().failure.clone()
+    }
+
+    pub(crate) fn sequence(&self) -> u64 {
+        self.state.borrow().sequence
+    }
+
+    pub(crate) fn watch(&self) -> watch::Receiver<DispatchState> {
+        self.state.subscribe()
+    }
+}
+
+/// Delivers one branch's committed events on that branch's private channel.
+#[derive(Clone)]
+pub struct Dispatcher {
+    progress: DispatchProgress,
+    instance: InstanceId,
+    timeline: Timeline,
+}
+#[service]
+impl Dispatcher {
+    pub(crate) fn new(
+        progress: DispatchProgress,
+        instance: InstanceId,
+        timeline: Timeline,
+    ) -> Self {
+        Self {
+            progress,
             instance,
             timeline,
         }
-    }
-    /// Registers a bus listener under `name` for the given event keys: exact
-    /// keys, `"*"` for every key, or `"domain/*"` for every key in a domain.
-    ///
-    /// Handler errors are infrastructure failures: they surface as an
-    /// explicit dispatcher failure instead of propagating through dispatch.
-    /// Business outcomes are written to the Timeline by the handler itself.
-    /// Handler panics are attributed to `name` and stop the branch.
-    ///
-    /// The listener lives on the branch's private channel and is removed
-    /// with the registering plugin.
-    #[service(skip)]
-    pub fn subscribe(
-        &self,
-        ctx: &Ctx,
-        name: impl Into<String>,
-        keys: &[&str],
-        handler: impl Fn(Arc<AgentEvent>) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
-    ) -> Result<()> {
-        let keys = KeyFilter::new(keys)?;
-        let handler: Arc<Handler> = Arc::new(handler);
-        let listener = Arc::new(SubscriptionListener {
-            name: name.into(),
-            keys,
-            handler,
-            failures: self.clone(),
-        });
-        ctx.listen::<Committed>()
-            .name(committed_name(self.instance))
-            .on(move |event, call| {
-                let listener = listener.clone();
-                async move { listener.on_event(call.ctx(), &event).await }
-            })
-            .map_err(AgentError::from)?;
-        Ok(())
     }
     /// Registers an ordered consumer that rebuilds: the subscribe and rebuild
     /// steps of the capability reload protocol as one registration (plugin
@@ -218,17 +225,6 @@ impl Dispatcher {
         }
         Ok(())
     }
-    /// Registers a bus listener for every committed event of this branch;
-    /// same failure and lifetime rules as [`Self::subscribe`].
-    #[service(skip)]
-    pub fn subscribe_all(
-        &self,
-        ctx: &Ctx,
-        name: impl Into<String>,
-        handler: impl Fn(Arc<AgentEvent>) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
-    ) -> Result<()> {
-        self.subscribe(ctx, name, &["*"], handler)
-    }
     /// [`Self::subscribe`] in data form, for parts in other languages: the
     /// calling row's `ctx`, owned keys, and a handler taking the committed
     /// event by value whose failure is the subscriber's handler failure.
@@ -252,36 +248,29 @@ impl Dispatcher {
     pub fn committed(&self) -> u64 {
         self.timeline.committed()
     }
-    pub fn notify(&self) {
-        self.state.send_modify(|_| {});
-    }
-    #[service(skip)]
-    pub fn fail(&self, error: AgentError) {
-        self.state.send_modify(|s| {
-            if s.failure.is_none() {
-                s.failure = Some(error);
-            }
-        });
-    }
     pub fn sequence(&self) -> u64 {
-        self.state.borrow().sequence
+        self.progress.sequence()
     }
+    /// The failure that stopped dispatch, as the branch's own code carries it.
+    /// Rust-only until dispatch progress is a face of its own.
     #[service(skip)]
     pub fn failure(&self) -> Option<AgentError> {
-        self.state.borrow().failure.clone()
+        self.progress.failure()
     }
+    /// Observes dispatch progress. Rust-only for the same reason: a receiver
+    /// is not data, and every caller waits on it inside the runtime.
     #[service(skip)]
     pub fn watch(&self) -> watch::Receiver<DispatchState> {
-        self.state.subscribe()
+        self.progress.watch()
     }
     pub async fn changed(&self) {
-        let _ = self.watch().changed().await;
+        let _ = self.progress.watch().changed().await;
     }
     pub(crate) async fn run(&self, timeline: Timeline, ctx: Ctx, stop: CancellationToken) {
         let mut reader = timeline.read(timeline.restored_sequence());
-        let mut changed = self.watch();
+        let mut changed = self.progress.watch();
         loop {
-            if self.failure().is_some() {
+            if self.progress.failure().is_some() {
                 return;
             }
             let event = tokio::select! {
@@ -291,7 +280,7 @@ impl Dispatcher {
                     Ok(Some(event)) => event,
                     Ok(None) => return,
                     Err(error) => {
-                        self.fail(error);
+                        self.progress.fail(error);
                         return;
                     }
                 },
@@ -301,11 +290,50 @@ impl Dispatcher {
                 event: event.clone(),
             };
             if let Err(error) = ctx.serial(committed).await {
-                self.fail(AgentError::from(error));
+                self.progress.fail(AgentError::from(error));
                 return;
             }
             timeline.dispatched(event.sequence);
-            self.state.send_modify(|s| s.sequence = event.sequence);
+            self.progress
+                .state
+                .send_modify(|s| s.sequence = event.sequence);
         }
+    }
+}
+
+impl Dispatcher {
+    /// Registers a bus listener under `name` for the given event keys: exact
+    /// keys, `"*"` for every key, or `"domain/*"` for every key in a domain.
+    ///
+    /// Handler errors are infrastructure failures: they surface as an
+    /// explicit dispatcher failure instead of propagating through dispatch.
+    /// Business outcomes are written to the Timeline by the handler itself.
+    /// Handler panics are attributed to `name` and stop the branch.
+    ///
+    /// The listener lives on the branch's private channel and is removed
+    /// with the registering plugin.
+    fn subscribe(
+        &self,
+        ctx: &Ctx,
+        name: impl Into<String>,
+        keys: &[&str],
+        handler: impl Fn(Arc<AgentEvent>) -> BoxFuture<'static, Result<()>> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let keys = KeyFilter::new(keys)?;
+        let handler: Arc<Handler> = Arc::new(handler);
+        let listener = Arc::new(SubscriptionListener {
+            name: name.into(),
+            keys,
+            handler,
+            progress: self.progress.clone(),
+        });
+        ctx.listen::<Committed>()
+            .name(committed_name(self.instance))
+            .on(move |event, call| {
+                let listener = listener.clone();
+                async move { listener.on_event(call.ctx(), &event).await }
+            })
+            .map_err(AgentError::from)?;
+        Ok(())
     }
 }

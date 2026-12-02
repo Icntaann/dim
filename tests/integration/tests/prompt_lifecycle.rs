@@ -1343,23 +1343,28 @@ impl DynPlugin for OpeningObserved {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.2)?;
             let observed = self.0.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "OpeningObserved",
-                &["branch/start", "branch/resume"],
-                move |_| {
+                "OpeningObserved".to_owned(),
+                vec!["branch/start".to_owned(), "branch/resume".to_owned()],
+                Arc::new(move |_| {
                     observed.notify_one();
                     Box::pin(async { Ok(()) })
-                },
+                }),
             )?;
             let cancelled = self.1.clone();
-            dispatcher.subscribe(ctx, "StartupDrain", &["stop/interrupt"], move |_| {
-                let cancelled = cancelled.clone();
-                Box::pin(async move {
-                    cancelled.cancelled().await;
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "StartupDrain".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
+                    let cancelled = cancelled.clone();
+                    Box::pin(async move {
+                        cancelled.cancelled().await;
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1393,11 +1398,12 @@ impl DynPlugin for SlowOpening {
             let receipts = self.receipts;
             let completed = self.completed.clone();
             let pending = dispatcher.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "SlowOpening",
-                &["branch/resume", "test/opening"],
-                move |event| {
+                "SlowOpening".to_owned(),
+                vec!["branch/resume".to_owned(), "test/opening".to_owned()],
+                Arc::new(move |event| {
+                    let event = Arc::new(event);
                     let (opening, completed, timeline, dispatcher) = (
                         opening.clone(),
                         completed.clone(),
@@ -1430,45 +1436,52 @@ impl DynPlugin for SlowOpening {
                                 }))?;
                             }
                         } else {
-                            opening.admit(Box::pin(async move {
-                                assert!(
-                                    timeline_events(&timeline, TimelineQueryScope::Branch, ..=1001)
+                            opening.admit(Box::pin(
+                                async move {
+                                    assert!(
+                                        timeline_events(
+                                            &timeline,
+                                            TimelineQueryScope::Branch,
+                                            ..=1001
+                                        )
                                         .await?
                                         .len()
-                                        >= 1001
-                                );
-                                let mut dispatched = dispatcher.watch();
-                                for step in 0..7 {
-                                    let event = timeline.append(
-                                        EventKind::Extension(
-                                            ExtensionEvent::new(
-                                                "test",
-                                                "opening",
-                                                serde_json::json!({"step":step}),
+                                            >= 1001
+                                    );
+                                    let mut dispatched = dispatcher.watch();
+                                    for step in 0..7 {
+                                        let event = timeline.append(
+                                            EventKind::Extension(
+                                                ExtensionEvent::new(
+                                                    "test",
+                                                    "opening",
+                                                    serde_json::json!({"step":step}),
+                                                )
+                                                .unwrap(),
                                             )
-                                            .unwrap(),
-                                        )
-                                        .into(),
-                                    )?;
-                                    loop {
-                                        let state = dispatched.borrow_and_update().clone();
-                                        if let Some(error) = state.failure {
-                                            return Err(error);
+                                            .into(),
+                                        )?;
+                                        loop {
+                                            let state = dispatched.borrow_and_update().clone();
+                                            if let Some(error) = state.failure {
+                                                return Err(error);
+                                            }
+                                            if state.sequence >= event.sequence {
+                                                break;
+                                            }
+                                            dispatched.changed().await.map_err(|_| {
+                                                AgentError::Closed("opening dispatch".into())
+                                            })?;
                                         }
-                                        if state.sequence >= event.sequence {
-                                            break;
-                                        }
-                                        dispatched.changed().await.map_err(|_| {
-                                            AgentError::Closed("opening dispatch".into())
-                                        })?;
                                     }
+                                    Ok(())
                                 }
-                                Ok(())
-                            }))?;
+                                .map_err(Into::into),
+                            ))?;
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -1565,16 +1578,22 @@ impl DynPlugin for OpeningFailure {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.0)?;
             let opening = ctx.require_at(&self.1)?;
-            dispatcher.subscribe(ctx, "OpeningFailure", &["branch/start"], move |_| {
-                let opening = opening.clone();
-                Box::pin(async move {
-                    opening.admit(Box::pin(std::future::pending()))?;
-                    opening.admit(Box::pin(async {
-                        Err(AgentError::InvalidInput("opening rejected".into()))
-                    }))?;
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "OpeningFailure".to_owned(),
+                vec!["branch/start".to_owned()],
+                Arc::new(move |_| {
+                    let opening = opening.clone();
+                    Box::pin(async move {
+                        opening.admit(Box::pin(std::future::pending()))?;
+                        opening.admit(Box::pin(
+                            async { Err(AgentError::InvalidInput("opening rejected".into())) }
+                                .map_err(Into::into),
+                        ))?;
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1637,34 +1656,42 @@ impl DynPlugin for OpeningRefusal {
                 self.stop.clone(),
                 self.settled.clone(),
             );
-            dispatcher.subscribe(ctx, "OpeningRefusal", &["branch/start"], move |_| {
-                let (opening, started, stop, settled) = (
-                    opening.clone(),
-                    started.clone(),
-                    stop.clone(),
-                    settled.clone(),
-                );
-                let tasks = tracker.clone();
-                Box::pin(async move {
-                    let first_started = started.clone();
-                    opening.admit(Box::pin(async move {
-                        tasks.spawn(async move {
-                            stop.cancelled().await;
-                            settled.fetch_add(1, Ordering::SeqCst);
-                        });
-                        first_started.notify_one();
-                        std::future::pending::<()>().await;
+            dispatcher.listen(
+                ctx,
+                "OpeningRefusal".to_owned(),
+                vec!["branch/start".to_owned()],
+                Arc::new(move |_| {
+                    let (opening, started, stop, settled) = (
+                        opening.clone(),
+                        started.clone(),
+                        stop.clone(),
+                        settled.clone(),
+                    );
+                    let tasks = tracker.clone();
+                    Box::pin(async move {
+                        let first_started = started.clone();
+                        opening.admit(Box::pin(async move {
+                            tasks.spawn(async move {
+                                stop.cancelled().await;
+                                settled.fetch_add(1, Ordering::SeqCst);
+                            });
+                            first_started.notify_one();
+                            std::future::pending::<()>().await;
+                            Ok(())
+                        }))?;
+                        opening.admit(Box::pin(
+                            async move {
+                                started.notified().await;
+                                Err(AgentError::InvalidInput(
+                                    "opening completion refused".into(),
+                                ))
+                            }
+                            .map_err(Into::into),
+                        ))?;
                         Ok(())
-                    }))?;
-                    opening.admit(Box::pin(async move {
-                        started.notified().await;
-                        Err(AgentError::InvalidInput(
-                            "opening completion refused".into(),
-                        ))
-                    }))?;
-                    Ok(())
-                })
-            })?;
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1752,11 +1779,12 @@ impl DynPlugin for ChildOpeningRefusal {
                 self.stop.clone(),
                 self.settled.clone(),
             );
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "ChildOpeningRefusal",
-                &["branch/start"],
-                move |event| {
+                "ChildOpeningRefusal".to_owned(),
+                vec!["branch/start".to_owned()],
+                Arc::new(move |event| {
+                    let event = Arc::new(event);
                     let has_parent = matches!(
                         &event.kind,
                         EventKind::BranchStart(start) if start.parent.is_some()
@@ -1788,19 +1816,22 @@ impl DynPlugin for ChildOpeningRefusal {
                             })
                         }))?;
                         opening.admit_with(Box::new(move |kind| {
-                            Box::pin(async move {
-                                if kind != OpeningKind::Child {
-                                    return Ok(());
+                            Box::pin(
+                                async move {
+                                    if kind != OpeningKind::Child {
+                                        return Ok(());
+                                    }
+                                    started.notified().await;
+                                    Err(AgentError::InvalidInput(
+                                        "opening completion refused".into(),
+                                    ))
                                 }
-                                started.notified().await;
-                                Err(AgentError::InvalidInput(
-                                    "opening completion refused".into(),
-                                ))
-                            })
+                                .map_err(Into::into),
+                            )
                         }))?;
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })

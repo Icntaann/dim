@@ -332,30 +332,38 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
                     async { Ok(None) }
                 })?;
             let session_id = identity.session_id().clone();
-            dispatcher.subscribe_all(ctx, self.name(), move |_| {
-                let emitter = emitter.clone();
-                let session_id = session_id.clone();
-                let lifecycle = lifecycle.clone();
-                let drained = drained.clone();
-                Box::pin(async move {
-                    if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
-                        use dim_agent_capabilities::session_broadcast as broadcast;
-                        let fence = broadcast::SessionBroadcastEvent::Fence {
-                            recipient: "test.loading".into(),
-                            token: 0,
-                        };
-                        let event = broadcast::SessionBroadcast::new(&session_id, fence);
-                        emitter.emit(event).map_err(|error| {
-                            dim_agent_runtime::AgentError::fault(
-                                "bootstrap fence",
-                                error.to_string(),
-                            )
-                        })?;
-                        drained.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                self.name().to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |_| {
+                    let emitter = emitter.clone();
+                    let session_id = session_id.clone();
+                    let lifecycle = lifecycle.clone();
+                    let drained = drained.clone();
+                    Box::pin(
+                        async move {
+                            if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
+                                use dim_agent_capabilities::session_broadcast as broadcast;
+                                let fence = broadcast::SessionBroadcastEvent::Fence {
+                                    recipient: "test.loading".into(),
+                                    token: 0,
+                                };
+                                let event = broadcast::SessionBroadcast::new(&session_id, fence);
+                                emitter.emit(event).map_err(|error| {
+                                    dim_agent_runtime::AgentError::fault(
+                                        "bootstrap fence",
+                                        error.to_string(),
+                                    )
+                                })?;
+                                drained.notified().await;
+                            }
+                            Ok(())
+                        }
+                        .map_err(Into::into),
+                    )
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
