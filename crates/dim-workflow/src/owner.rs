@@ -16,7 +16,7 @@ use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicServ
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_app_server::ProcessActivity;
 use dim_app_server::methods::ManagementMethods;
-use dim_app_server::plugin_files::{FileScope, PluginFileError, PluginFiles};
+use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use dim_app_server::settings::{Settings, WorkflowFiles};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
@@ -86,8 +86,10 @@ impl From<PluginFileError> for WorkflowError {
     fn from(error: PluginFileError) -> Self {
         match error {
             PluginFileError::InvalidData => Self::new("invalid_data", error.to_string()),
+            PluginFileError::Rejected { reason, message } => Self::new("invalid_data", message),
+            PluginFileError::Unsynced(_) => Self::new("unsynced", error.to_string()),
+            PluginFileError::Cancelled => Self::new("cancelled", error.to_string()),
             PluginFileError::Io(_) => Self::new("io", error.to_string()),
-            PluginFileError::Locked => Self::new("locked", error.to_string()),
             PluginFileError::Closed | PluginFileError::InvalidPath => {
                 Self::new("service_unavailable", error.to_string())
             }
@@ -157,7 +159,7 @@ impl RunReply {
 pub struct Shared {
     pub ctx: Ctx,
     pub catalog: Catalog,
-    pub store: Arc<FileScope>,
+    pub store: Arc<PluginFiles>,
     pub sessions: Arc<dyn HostDispatch>,
     pub activity: Arc<ProcessActivity>,
     pub closing: CancellationToken,
@@ -432,7 +434,7 @@ impl DynPlugin for WorkflowPlugin {
                 ))
             })?;
             let settings = ctx.require_at(&self.settings)?;
-            let files = ctx.require_at(&self.files)?.open(ctx)?;
+            let files = ctx.require_at(&self.files)?;
             let workflow_files = ctx.require_at(&self.workflow_files)?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
@@ -539,64 +541,145 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 pub async fn read_store(shared: &Shared) -> Result<RunStore, WorkflowError> {
-    let result = shared
+    let value = shared
         .store
-        .with_lock(STORE_FILE, |text| {
-            let runs = match text {
-                None => Ok(RunStore { runs: Vec::new() }),
-                Some(text) => RunStore::decode(text.as_bytes()),
-            };
-            (None, runs)
-        })
+        .with_lock(
+            WithLock {
+                name: STORE_FILE.into(),
+            },
+            |text| {
+                Box::pin(async move {
+                    let runs = match text {
+                        None => Ok(RunStore { runs: Vec::new() }),
+                        Some(text) => RunStore::decode(text.as_bytes()),
+                    };
+                    match runs {
+                        Ok(runs) => Ok(Some(WithLockChange {
+                            text: None,
+                            value: serde_json::to_value(&runs)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "workflow".into(),
+                            message: error.to_string(),
+                        }),
+                    }
+                })
+            },
+        )
         .await
         .map_err(WorkflowError::from)?;
-    result.map_err(WorkflowError::from)
+    serde_json::from_value(value)
+        .map_err(|error| WorkflowError::new("invalid_data", error.to_string()))
 }
 
 pub async fn read_token(shared: &Shared) -> Result<String, WorkflowError> {
-    shared
+    let value = shared
         .store
-        .with_lock(CHANGE_TOKEN_FILE, |text| (None, text.map(str::to_owned)))
+        .with_lock(
+            WithLock {
+                name: CHANGE_TOKEN_FILE.into(),
+            },
+            |text| {
+                Box::pin(async move {
+                    Ok(Some(WithLockChange {
+                        text: None,
+                        value: text.map(serde_json::Value::String).unwrap_or_default(),
+                    }))
+                })
+            },
+        )
         .await
-        .map_err(WorkflowError::from)
-        .map(|text| text.unwrap_or_default())
+        .map_err(WorkflowError::from)?;
+    Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
-pub async fn update_store<T: Send + 'static>(
+pub async fn update_store<T: Send + Serialize + serde::de::DeserializeOwned + 'static>(
     shared: &Shared,
     change: impl FnOnce(&mut RunStore) -> Result<T, WorkflowError> + Send + 'static,
 ) -> Result<T, WorkflowError> {
     let token = uuid::Uuid::new_v4().to_string();
     let result = shared
         .store
-        .with_lock_pair(STORE_FILE, CHANGE_TOKEN_FILE, move |text, _token_text| {
-            let mut store = match text {
-                None => RunStore { runs: Vec::new() },
-                Some(text) => match RunStore::decode(text.as_bytes()) {
-                    Ok(store) => store,
-                    Err(error) => {
-                        return (None, None, Err(WorkflowError::from(error)));
+        .with_lock(
+            WithLock {
+                name: STORE_FILE.into(),
+            },
+            move |text| {
+                Box::pin(async move {
+                    let mut store = match text {
+                        None => RunStore { runs: Vec::new() },
+                        Some(text) => match RunStore::decode(text.as_bytes()) {
+                            Ok(store) => store,
+                            Err(error) => {
+                                return Err(PluginFileError::Rejected {
+                                    reason: "workflow".into(),
+                                    message: error.to_string(),
+                                });
+                            }
+                        },
+                    };
+                    let value = match change(&mut store) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "workflow".into(),
+                                message: error.message,
+                            });
+                        }
+                    };
+                    match store.encode() {
+                        Ok(text) => Ok(Some(WithLockChange {
+                            text: Some(text),
+                            value: serde_json::to_value(value)
+                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        })),
+                        Err(error) => Err(PluginFileError::Rejected {
+                            reason: "workflow".into(),
+                            message: error.to_string(),
+                        }),
                     }
-                },
-            };
-            let value = match change(&mut store) {
-                Ok(value) => value,
-                Err(error) => return (None, None, Err(error)),
-            };
-            match store.encode() {
-                Ok(text) => (Some(text), Some(token), Ok(value)),
-                Err(error) => (None, None, Err(WorkflowError::from(error))),
-            }
-        })
+                })
+            },
+        )
         .await;
-    match result {
+    let value = match result {
         Ok(value) => value,
         Err(error) => {
             let error = WorkflowError::from(error);
             shared.fail(error.message.clone()).await;
-            Err(error)
+            return Err(error);
         }
+    };
+    let token = serde_json::Value::String(token);
+    let written = shared
+        .store
+        .write(
+            dim_app_server::plugin_files::NameRequest {
+                name: CHANGE_TOKEN_FILE.into(),
+            },
+            {
+                let token = token.clone();
+                let mut sent = false;
+                move || {
+                    let value = (!sent).then(|| {
+                        dim_agent_capabilities::file_storage::Bytes::new(
+                            token.as_str().unwrap_or_default(),
+                        )
+                    });
+                    sent = true;
+                    Box::pin(async move { Ok(value) })
+                }
+            },
+        )
+        .await;
+    if let Err(error) = written {
+        let error = WorkflowError::from(error);
+        shared.fail(error.message.clone()).await;
+        return Err(error);
     }
+    serde_json::from_value(value)
+        .map_err(|error| WorkflowError::new("invalid_data", error.to_string()))
 }
 
 pub fn now() -> String {
