@@ -1,4 +1,4 @@
-use super::{PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory, WorktreeOrigin};
+use super::{PreparedWorktree, SessionStore, Title, WorktreeCreation, WorktreeDirectory, WorktreeOrigin};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
@@ -28,6 +28,8 @@ enum Request {
     Delete(Session),
     Fork(Fork),
     SessionConfigText(Session),
+    Title(Session),
+    SetTitle(SetTitle),
     CreateOwnedSession(Box<Create>),
     WorktreeDirectories(Empty),
     SessionsUnderWorkspace(Root),
@@ -71,6 +73,13 @@ struct Fork {
     session_id: String,
     at: u64,
     config_text: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetTitle {
+    session_id: String,
+    expected_revision: u64,
+    title: Option<Title>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -159,7 +168,7 @@ impl HostDispatch for SessionStore {
             "addGrant":"async", "removeGrant":"async", "grants":"async",
             "setSessionLanguage":"async", "creationRecord":"async", "owner":"async",
             "hasRecords":"async", "delete":"async", "fork":"async",
-            "sessionConfigText":"async", "createOwnedSession":"async",
+            "sessionConfigText":"async", "title":"async", "setTitle":"async", "createOwnedSession":"async",
             "worktreeDirectories":"async", "sessionsUnderWorkspace":"async",
             "removeWorktreeDirectory":"async", "worktreeUsages":"async", "worktreeOrigins":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
@@ -302,6 +311,16 @@ impl HostDispatch for SessionStore {
                     }
                     Request::SessionConfigText(p) => {
                         json!({"configText":owner.session_config_text(&p.session_id).await?})
+                    }
+                    Request::Title(p) => serde_json::to_value(
+                        owner.title(&p.session_id).await?
+                    )
+                    .map_err(|error| AgentError::Storage(error.to_string()))?,
+                    Request::SetTitle(p) => {
+                        let revision = owner
+                            .set_title(&p.session_id, p.expected_revision, p.title)
+                            .await?;
+                        json!({"revision":revision})
                     }
                     Request::CreateOwnedSession(p) => {
                         let worktree = p.worktree.map(|worktree| PreparedWorktree {

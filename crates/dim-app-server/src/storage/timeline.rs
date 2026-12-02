@@ -2563,7 +2563,7 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 }
 
 /// The Session directory, the `sessionFiles` service and the
-/// `sessionMetadata` service. Session files live below the FileStorage root
+/// `store` title operations. Session files live below the FileStorage root
 /// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
     files_root: usize,
@@ -2626,12 +2626,6 @@ impl DynPlugin for SessionStorePlugin {
                 binding.clone() as Arc<dyn HostDispatch>,
             )?;
             ctx.provide_as::<SessionFiles>(binding)?;
-            let metadata = Arc::new(metadata::SessionMetadataService(store));
-            ctx.provide_as::<metadata::SessionMetadataService>(metadata.clone())?;
-            ctx.provide_at(
-                host_key("sessionMetadata"),
-                metadata as Arc<dyn HostDispatch>,
-            )?;
             Ok(Effect::Done)
         })
     }

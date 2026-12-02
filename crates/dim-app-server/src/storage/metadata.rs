@@ -185,6 +185,10 @@ impl TitleWriter {
 
 impl SessionStore {
     /// The Session's title and revision. Never loads the Session.
+    pub async fn title(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {
+        self.metadata(session_id).await
+    }
+
     pub async fn metadata(&self, session_id: &str) -> Result<SessionMetadata, MetadataError> {
         let id = session_id.to_owned();
         self.titles
@@ -321,67 +325,6 @@ fn envelope(result: Result<impl Serialize, MetadataError>) -> RpcValue {
         }
     }
     .into()
-}
-
-pub use binding::SessionMetadata as SessionMetadataService;
-
-mod binding {
-    use super::*;
-    /// `sessionMetadata` by name for every language (S5b §4.1). It carries no
-    /// caller identity; SessionTitle is the title's one writer by design.
-    pub struct SessionMetadata(pub(in crate::storage) Arc<SessionStore>);
-    impl SessionMetadata {
-        /// Reads committed title metadata without loading the Session.
-        pub async fn read(
-            &self,
-            session_id: &str,
-        ) -> Result<super::SessionMetadata, MetadataError> {
-            self.0.metadata(session_id).await
-        }
-
-        /// Admits the write when called; dropping the returned wait never cancels the write.
-        pub fn set_title(
-            &self,
-            session_id: &str,
-            expected_revision: u64,
-            title: Option<Title>,
-        ) -> impl Future<Output = Result<u64, MetadataError>> + Send + 'static {
-            self.0.set_title(session_id, expected_revision, title)
-        }
-    }
-
-    impl HostDispatch for SessionMetadata {
-        fn methods(&self) -> Option<Value> {
-            Some(json!({"read": "async", "setTitle": "async"}))
-        }
-        fn invoke(&self, method: &str, args: RpcValue) -> Reply {
-            match method {
-                "read" => {
-                    let ReadRequest { session_id } = request(args)?;
-                    let store = Self(self.0.clone());
-                    Ok(RpcValue::future(async move {
-                        Ok(envelope(store.read(&session_id).await))
-                    }))
-                }
-                "setTitle" => {
-                    let SetTitleRequest {
-                        session_id,
-                        expected_revision,
-                        title,
-                    } = request(args)?;
-                    let reply = self.set_title(&session_id, expected_revision, title);
-                    Ok(RpcValue::future(async move {
-                        Ok(envelope(
-                            reply.await.map(|revision| json!({"revision": revision})),
-                        ))
-                    }))
-                }
-                _ => Err(Error::value(format!(
-                    "unknown sessionMetadata method {method}"
-                ))),
-            }
-        }
-    }
 }
 
 /// Holds a title write for race flow tests. Feature `testing` only;
