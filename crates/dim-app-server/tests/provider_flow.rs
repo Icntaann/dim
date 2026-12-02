@@ -3579,7 +3579,10 @@ async fn selectable_modality_models_recognize_video_speech_and_transcription() {
         ("speech-transcription-kind", Some(&["speech.transcribe"])),
         ("stt-kind", Some(&["speech.transcribe"])),
         ("speech-kind-video-output", Some(&["speech.synthesize"])),
-        ("minimax-h3-image-free", Some(&["image.generate", "image.edit"])),
+        (
+            "minimax-h3-image-free",
+            Some(&["image.generate", "image.edit"]),
+        ),
         ("declared-empty-video-kind", None),
         ("zenmux-malformed", None),
         ("audio-kind", None),
