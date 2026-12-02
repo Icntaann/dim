@@ -93,6 +93,10 @@ fn change(text_value: Option<&str>, value: Value) -> WithLockChange {
 async fn the_face_serves_text_records_and_raw_bytes() {
     let directory = Directory::new();
     let (files, _storage) = mount(&directory.0).await;
+    files
+        .create_directory(NameRequest { name: "kit".into() })
+        .await
+        .unwrap();
 
     let created = files
         .with_lock(
@@ -226,8 +230,8 @@ async fn the_face_serves_text_records_and_raw_bytes() {
     assert!(missing.is_none());
 
     let chunks = Arc::new(std::sync::Mutex::new(vec![
-        Some("one".to_owned()),
-        Some("two".to_owned()),
+        "one".to_owned(),
+        "two".to_owned(),
     ]));
     files
         .write(
@@ -235,10 +239,13 @@ async fn the_face_serves_text_records_and_raw_bytes() {
                 name: "kit/streamed.bin".into(),
             },
             move || {
-                let next = chunks.lock().unwrap().remove(0);
-                Box::pin(
-                    async move { Ok(next.map(dim_agent_capabilities::file_storage::Bytes::new)) },
-                )
+                let next = {
+                    let mut chunks = chunks.lock().unwrap();
+                    (!chunks.is_empty()).then(|| chunks.remove(0))
+                };
+                Box::pin(async move {
+                    Ok(next.map(|chunk| dim_agent_capabilities::file_storage::Bytes::new(chunk)))
+                })
             },
         )
         .await
@@ -279,6 +286,10 @@ async fn the_face_serves_text_records_and_raw_bytes() {
 async fn close_joins_an_admitted_transaction() {
     let directory = Directory::new();
     let (files, _storage) = mount(&directory.0).await;
+    files
+        .create_directory(NameRequest { name: "kit".into() })
+        .await
+        .unwrap();
     let (entered, entered_rx) = oneshot::channel();
     let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
     let (release, released) = oneshot::channel();
