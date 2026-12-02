@@ -422,6 +422,29 @@ impl SettingsEngine {
         let path = self.path::<D>(scope)?;
         self.read_source(typed::<D>(), path, scope, cancel).await
     }
+    /// A client's whole-document write of a typed source at the revision it
+    /// read; a stale revision is `conflict`.
+    pub(crate) async fn replace_typed_user<D: BusinessDocument>(
+        self: &Arc<Self>,
+        scope: SettingsScope,
+        expected: &str,
+        document: D,
+        cancel: &CancellationToken,
+    ) -> Result<SettingsSnapshot<D>> {
+        document.validate()?;
+        self.check_open(cancel)?;
+        let path = self.path::<D>(scope)?;
+        self.replace(
+            typed::<D>(),
+            path,
+            scope,
+            expected,
+            document,
+            |_, _| Ok(()),
+            cancel,
+        )
+        .await
+    }
     /// Applies `change` to the stored document and writes the result: the
     /// callback runs outside the commit order, and is run again when the
     /// stored document moved meanwhile, so an owner states a change and never
@@ -609,6 +632,20 @@ pub async fn read_declared(
     cancel: &CancellationToken,
 ) -> Result<SettingsSnapshot<Value>> {
     settings.0.read_user(source, scope, cancel).await
+}
+
+/// A client's whole-document write of a typed source at the revision it read.
+pub async fn replace_typed<D: BusinessDocument>(
+    settings: &Arc<Settings>,
+    scope: SettingsScope,
+    expected: &str,
+    document: D,
+    cancel: &CancellationToken,
+) -> Result<SettingsSnapshot<D>> {
+    settings
+        .0
+        .replace_typed_user(scope, expected, document, cancel)
+        .await
 }
 
 /// A client's draft read of a declared source, by name.

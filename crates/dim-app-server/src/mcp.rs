@@ -21,7 +21,7 @@ pub use session::{
     McpWidgetResult, install,
 };
 
-use crate::settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService};
+use crate::settings::{BusinessDocument, Settings, SettingsError, SettingsScope};
 use config::{
     McpEntryError, McpPluginDocument, McpPluginServers, McpProjectEnablement, McpSecretEntry,
     McpSecrets, McpServerSettings, McpSettings,
@@ -401,7 +401,7 @@ impl Drop for McpConnection {
 /// connection runs, and the credential key of that expansion. Every read and
 /// every path that contacts a server uses this one order.
 fn resolved_entry(
-    settings: &SettingsService,
+    settings: &Settings,
     source: McpSource,
     id: &str,
     configuration: McpServerSettings,
@@ -453,7 +453,7 @@ fn resolved_entry(
 pub type McpPluginRefusal = (String, Option<&'static str>);
 
 pub struct McpService {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     credentials: Arc<CredentialVariablesHost>,
     /// Why the last registration of a plugin was refused, by plugin id: the
     /// raw error, and its static reason when the cause has one
@@ -1283,7 +1283,7 @@ impl McpService {
     async fn run<T, F, Fut>(&self, cancel: &CancellationToken, operation: F) -> Result<T>
     where
         T: Send + 'static,
-        F: FnOnce(Arc<SettingsService>, CancellationToken) -> Fut + Send + 'static,
+        F: FnOnce(Arc<Settings>, CancellationToken) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T>> + Send + 'static,
     {
         let task = {
@@ -1316,7 +1316,7 @@ impl McpService {
 /// The user's enablement of project entries; empty for the user source, whose
 /// entries carry their own field.
 async fn enablement(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: SettingsScope,
     cancel: &CancellationToken,
 ) -> McpProjectEnablement {
@@ -1332,7 +1332,7 @@ async fn enablement(
 
 /// One project entry's user-scope secret overlay, if it has one.
 async fn secret(
-    settings: &SettingsService,
+    settings: &Settings,
     scope: SettingsScope,
     id: &str,
     cancel: &CancellationToken,
@@ -1364,7 +1364,7 @@ struct WriteOutcome {
 /// Writes one change to its source and returns the source's revision and the
 /// removal's captured record generation.
 async fn write(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     expected: String,
     id: String,
@@ -1482,7 +1482,7 @@ async fn write(
 /// source commit answers `ImportPartial`, and the source entries stay as
 /// written.
 async fn write_import(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     expected: String,
     document: McpSettings,
@@ -1554,7 +1554,7 @@ async fn write_import(
 /// part removes the destination's record, so the pair the import leaves is
 /// exactly the configuration the document carried.
 async fn write_import_secrets(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     records: &[(String, Option<McpSecretEntry>)],
     planned: &BTreeMap<String, McpSecretEntry>,
@@ -1603,7 +1603,7 @@ async fn write_import_secrets(
 /// The `mcp-secrets` records of one project source's workspace, by id. A user
 /// source has no record.
 async fn overlays(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     cancel: &CancellationToken,
 ) -> Result<BTreeMap<String, McpSecretEntry>> {
@@ -1662,7 +1662,7 @@ fn source_revision(
 /// already hold them. A source whose records cannot be read keeps the document
 /// revision: no caller can apply against it, so the fallback fails closed.
 async fn read_source_revision(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     file: &str,
     cancel: &CancellationToken,
@@ -1674,7 +1674,7 @@ async fn read_source_revision(
 }
 
 async fn write_secret(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     id: &str,
     mut secret: McpSecretEntry,
@@ -1693,7 +1693,7 @@ async fn write_secret(
 }
 
 async fn remove_secret(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     id: &str,
     cancel: &CancellationToken,
@@ -1714,7 +1714,7 @@ async fn remove_secret(
 /// Deletes the record only while it still carries `generation`; a replacement
 /// move writes a new generation for the same id, and that record is kept.
 async fn remove_secret_if(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     workspace: &str,
     id: &str,
     generation: &str,
@@ -1747,7 +1747,7 @@ async fn remove_secret_if(
 /// entries commute, so a lost race on the shared record is retried rather
 /// than reported as a conflict the caller cannot observe.
 async fn set_project_enabled(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     source: SettingsScope,
     id: &str,
     enabled: bool,
@@ -1778,7 +1778,7 @@ async fn set_project_enabled(
 /// Session part `McpSession`, which it registers.
 pub struct McpPlugin {
     home_root: usize,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     publication: Key<publication::Publication>,
     files: Key<FileStorage>,
     methods: Key<crate::methods::ManagementMethods>,
@@ -1820,10 +1820,10 @@ impl DynPlugin for McpPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let parts = ctx.require_at(&self.parts)?;
             let credentials = ctx.require_at(&self.credentials)?;
-            settings.register::<McpSettings>(ctx)?;
-            settings.register::<McpProjectEnablement>(ctx)?;
-            settings.register::<McpPluginServers>(ctx)?;
-            settings.register::<McpSecrets>(ctx)?;
+            settings::register_typed::<McpSettings>(&settings, ctx)?;
+            settings::register_typed::<McpProjectEnablement>(&settings, ctx)?;
+            settings::register_typed::<McpPluginServers>(&settings, ctx)?;
+            settings::register_typed::<McpSecrets>(&settings, ctx)?;
             let auth = McpAuth::new(files, self.home_root).map_err(ErrorKind::PluginFailed)?;
             let service = Arc::new(McpService {
                 settings,

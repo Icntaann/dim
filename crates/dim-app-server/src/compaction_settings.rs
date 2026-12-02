@@ -10,7 +10,7 @@
 //! [`dim_agent_types::compaction_settings`]; the row adds the write
 //! boundary's schema and the wiring.
 
-use crate::settings::{SettingsScope, SettingsService, SourceDeclaration};
+use crate::settings::{Settings, SettingsScope, SourceDeclaration};
 use dim_agent_capabilities::compaction_settings::{
     CompactionSettingsCell, CompactionSettingsError, CompactionSettingsHost,
 };
@@ -37,7 +37,7 @@ fn check(document: &serde_json::Value) -> Result<(), &'static str> {
 }
 
 pub struct CompactionSettingsPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     cell: CompactionSettingsCell,
 }
 
@@ -60,7 +60,7 @@ impl DynPlugin for CompactionSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings.register_declared_checked(
+            settings::register_declared_checked(&settings, 
                 ctx,
                 SourceDeclaration {
                     source: COMPACTION_SOURCE.into(),

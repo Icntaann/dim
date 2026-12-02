@@ -1,6 +1,6 @@
 //! Declared sources (settings-service §3–§4): JSON documents checked against
-//! the owner's JSON Schema, the `settings` service owners register and use,
-//! and the client's `settings.*` management methods.
+//! the owner's JSON Schema, the `settings` face owners register and use, and
+//! the client's `settings.*` management methods.
 use super::*;
 use rutis::host::CtxHost;
 use serde_json::{Value, json};
@@ -121,6 +121,7 @@ impl Format for Declared {
         })
     }
 }
+
 /// The document an agent may read (§1.2): every member reachable through
 /// `properties` whose schema has `writeOnly: true` is removed, and the JSON
 /// Pointers of those that held a value are returned in schema order.
@@ -187,6 +188,356 @@ fn schema_at<'a>(schema: &'a Value, pointer: &str) -> Option<&'a Value> {
 /// Whether an RFC 6901 pointer names an object member through `properties`.
 fn reachable(schema: &Value, pointer: &str) -> bool {
     schema_at(schema, pointer).is_some()
+}
+
+/// A registered source as its owner names it: the row that registered it and
+/// the source name. An id of another row is `invalid` to `read` and `change`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SourceId {
+    pub instance: String,
+    pub source: String,
+}
+
+/// `read` request: the owner's binding and the scope it reads.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Read {
+    pub source: SourceId,
+    pub scope: SettingsScope,
+}
+/// `change` request: the owner's binding and the scope it changes.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Change {
+    pub source: SourceId,
+    pub scope: SettingsScope,
+}
+/// `read_user`, `replace_user` and `agent_read` requests: a source name, as a
+/// client names it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadUser {
+    pub source: String,
+    pub scope: SettingsScope,
+}
+/// `replace_user` request: the whole document under the revision the client
+/// held when it edited it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReplaceUser {
+    pub source: String,
+    pub scope: SettingsScope,
+    pub expected_revision: String,
+    pub document: Value,
+}
+/// `agent_set` request: one member to set, by JSON Pointer.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentSet {
+    pub source: String,
+    pub scope: SettingsScope,
+    pub pointer: String,
+    pub value: Value,
+}
+/// `declared_sources` request: one row, or every row when absent.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredSources {
+    #[serde(default)]
+    pub instance: Option<String>,
+}
+/// `authorize_project` request: the working directory to admit.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizeProject {
+    pub cwd: PathBuf,
+}
+
+/// What one owner states as its change: the stored document in, the next
+/// document out. Settings calls it outside the commit order and runs it again
+/// when the stored document moved, so the callback sees the document it
+/// changes.
+pub trait DocumentChange: Send + Sync + 'static {
+    fn apply(&self, current: &Value) -> std::result::Result<Value, ChangeRejection>;
+}
+
+/// A change its owner refuses. `code` is the owner's own machine-readable
+/// reason, which crosses as the refused change's `reason`.
+#[derive(Clone, Debug)]
+pub struct ChangeRejection {
+    pub code: String,
+    pub message: String,
+}
+impl ChangeRejection {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+/// The document an agent may read (§1.2): `write_only` names the pointers
+/// whose member held a value and was hidden.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDocument {
+    pub document: Value,
+    pub write_only: Vec<String>,
+}
+impl AgentDocument {
+    fn redact(declaration: &SourceDeclaration, document: Value) -> Self {
+        let (document, write_only) = without_write_only(&declaration.schema, document);
+        Self {
+            document,
+            write_only,
+        }
+    }
+}
+
+/// One declared source as its registration row sees it: the id it reads and
+/// changes by, the schema, the user-only pointers and whether any member is
+/// hidden from agents.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeclaredSource {
+    pub id: SourceId,
+    pub schema: Value,
+    pub user_only: Vec<String>,
+    pub write_only_hint: bool,
+}
+
+/// What `settings` fails with: `{code, message}` (§6). A refused change keeps
+/// the fixed code `rejected` and carries the owner's own code in `reason`.
+#[derive(Debug, Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SettingsFaceError {
+    #[error("no settings source is registered under this id")]
+    Unregistered,
+    #[error("invalid settings source id")]
+    Invalid,
+    #[error("unknown settings source")]
+    UnknownSource,
+    #[error("invalid settings scope: {message}")]
+    InvalidScope { message: String },
+    #[error("invalid settings document: {message}")]
+    InvalidDocument { message: String },
+    #[error("settings field {pointer} is changed only by the user")]
+    UserOnly { pointer: String },
+    #[error("settings changed; read the document before changing it again")]
+    Conflict,
+    #[error("settings change was refused: {reason}")]
+    Rejected { reason: String, message: String },
+    #[error("settings write is not synced: {message}")]
+    Unsynced { message: String },
+    #[error("settings storage failed: {message}")]
+    Storage { message: String },
+    #[error("settings is closed")]
+    Closed,
+    #[error("settings operation was cancelled")]
+    Cancelled,
+}
+impl From<SettingsError> for SettingsFaceError {
+    fn from(error: SettingsError) -> Self {
+        let message = error.to_string();
+        match error {
+            SettingsError::UnknownSource => Self::UnknownSource,
+            SettingsError::InvalidSource => Self::Invalid,
+            SettingsError::InvalidScope(_) => Self::InvalidScope { message },
+            SettingsError::Document(_)
+            | SettingsError::DocumentShape { .. }
+            | SettingsError::Invalid(_)
+            | SettingsError::Registration { .. } => Self::InvalidDocument { message },
+            SettingsError::UserOnlyField(pointer) => Self::UserOnly { pointer },
+            SettingsError::Conflict => Self::Conflict,
+            SettingsError::Rejected { reason, message } => Self::Rejected { reason, message },
+            SettingsError::Storage(FileStorageError::Unsynced(_)) => Self::Unsynced { message },
+            SettingsError::Closed => Self::Closed,
+            SettingsError::Cancelled => Self::Cancelled,
+            SettingsError::Storage(_) | SettingsError::Persistence | SettingsError::Worker(_) => {
+                Self::Storage { message }
+            }
+        }
+    }
+}
+
+/// The `settings` face over the owner's documents (§4.2). `SettingsEngine`
+/// holds them; this type is the only way in, for this process and for every
+/// other language. Only `register` uses the caller's identity, to withdraw
+/// its sources when the calling row unloads; each source has one owner
+/// (AGENTS.md rule 11).
+pub struct Settings(pub(super) Arc<SettingsEngine>);
+
+/// The one member an agent sets: the current document with `pointer` replaced.
+struct SetMember {
+    pointer: String,
+    value: Value,
+}
+impl DocumentChange for SetMember {
+    fn apply(&self, current: &Value) -> std::result::Result<Value, ChangeRejection> {
+        let mut next = current.clone();
+        let Some(member) = next.pointer_mut(&self.pointer) else {
+            return Err(ChangeRejection::new(
+                "unknown_member",
+                format!("no member at {}", self.pointer),
+            ));
+        };
+        *member = self.value.clone();
+        Ok(next)
+    }
+}
+
+#[rutis::service(name = "settings")]
+impl Settings {
+    /// Registers a declared source until the calling row unloads, and answers
+    /// the id its owner reads and changes it by. A gone caller row is
+    /// refused; the row's `apply` fails.
+    pub async fn register(
+        &self,
+        caller: &Ctx,
+        declaration: SourceDeclaration,
+    ) -> std::result::Result<SourceId, SettingsFaceError> {
+        Ok(self
+            .0
+            .register_declared_checked(caller, declaration, None)?)
+    }
+
+    /// The owner's document as it stands: no revision, because an owner
+    /// states changes, not versions.
+    pub async fn read(
+        &self,
+        caller: &Ctx,
+        request: Read,
+    ) -> std::result::Result<Value, SettingsFaceError> {
+        let cancel = caller.cancellation_token().child_token();
+        let _cancel = cancel.clone().drop_guard();
+        self.0.check_open(&cancel)?;
+        let (declared, path) = self.0.declared_of(&request.source, request.scope)?;
+        let snapshot = self
+            .0
+            .read_source(declared, path, request.scope, &cancel)
+            .await?;
+        Ok(snapshot.document)
+    }
+
+    /// Applies one change to the owner's document. Settings serializes the
+    /// writes, fills defaults, checks the schema and runs `change` again when
+    /// the stored document moved; user-only members stay the user's.
+    pub async fn change(
+        &self,
+        caller: &Ctx,
+        request: Change,
+        change: Arc<dyn DocumentChange>,
+    ) -> std::result::Result<Value, SettingsFaceError> {
+        let cancel = caller.cancellation_token().child_token();
+        let _cancel = cancel.clone().drop_guard();
+        let (declared, path) = self.0.declared_of(&request.source, request.scope)?;
+        let snapshot = self
+            .0
+            .change_declared_at(declared, path, request.scope, change, &cancel)
+            .await?;
+        Ok(snapshot.document)
+    }
+
+    /// A client's draft read: the stored document and the revision it was
+    /// read at. A write is accepted only at the revision the client held.
+    pub async fn read_user(
+        &self,
+        caller: &Ctx,
+        request: ReadUser,
+    ) -> std::result::Result<SettingsSnapshot<Value>, SettingsFaceError> {
+        let cancel = caller.cancellation_token().child_token();
+        let _cancel = cancel.clone().drop_guard();
+        Ok(self
+            .0
+            .read_user(&request.source, request.scope, &cancel)
+            .await?)
+    }
+
+    /// A client's whole-document write at the revision it read; a stale
+    /// revision is `conflict`, and a client may change user-only members.
+    pub async fn replace_user(
+        &self,
+        caller: &Ctx,
+        request: ReplaceUser,
+    ) -> std::result::Result<SettingsSnapshot<Value>, SettingsFaceError> {
+        let cancel = caller.cancellation_token().child_token();
+        let _cancel = cancel.clone().drop_guard();
+        Ok(self
+            .0
+            .replace_user(
+                &request.source,
+                request.scope,
+                &request.expected_revision,
+                request.document,
+                &cancel,
+            )
+            .await?)
+    }
+
+    /// The document an agent may read: every `writeOnly` member is hidden and
+    /// its pointer listed.
+    pub async fn agent_read(
+        &self,
+        caller: &Ctx,
+        request: ReadUser,
+    ) -> std::result::Result<AgentDocument, SettingsFaceError> {
+        let cancel = caller.cancellation_token().child_token();
+        let _cancel = cancel.clone().drop_guard();
+        Ok(self
+            .0
+            .agent_read(&request.source, request.scope, &cancel)
+            .await?)
+    }
+
+    /// Sets one member as an agent: user-only and `writeOnly` members are
+    /// refused, and the answer is the document as `agent_read` returns it.
+    pub async fn agent_set(
+        &self,
+        caller: &Ctx,
+        request: AgentSet,
+    ) -> std::result::Result<AgentDocument, SettingsFaceError> {
+        let cancel = caller.cancellation_token().child_token();
+        let _cancel = cancel.clone().drop_guard();
+        Ok(self
+            .0
+            .agent_set(
+                &request.source,
+                request.scope,
+                request.pointer,
+                request.value,
+                &cancel,
+            )
+            .await?)
+    }
+
+    /// The declared sources the row `instance` registered and still holds,
+    /// each with the id it reads and changes by. Without `instance`, every
+    /// declared source of this process.
+    pub fn declared_sources(&self, request: DeclaredSources) -> Vec<DeclaredSource> {
+        self.0.declared_sources(request.instance.as_deref())
+    }
+
+    /// Admits `cwd` as a project root: opens the directory, records the root
+    /// number and announces the authorization once. The same `cwd` answers the
+    /// same number.
+    pub async fn authorize_project(
+        &self,
+        caller: &Ctx,
+        request: AuthorizeProject,
+    ) -> std::result::Result<usize, SettingsFaceError> {
+        let cancel = caller.cancellation_token().child_token();
+        let _cancel = cancel.clone().drop_guard();
+        Ok(self.0.authorize_project(request.cwd, &cancel).await?)
+    }
+
+    /// The authorized projects of this process generation, each with the number
+    /// its scopes carry. The table only grows; a reload rebuilds it from the
+    /// admissions.
+    pub fn authorized_projects(&self) -> Vec<ProjectAuthorized> {
+        authorized_projects(self)
+    }
 }
 
 impl SettingsEngine {
@@ -326,64 +677,73 @@ impl SettingsEngine {
     }
     /// The document an agent may read: every `writeOnly` member is hidden and
     /// its pointer listed.
-    pub async fn agent_read(
+    async fn agent_read(
         &self,
-        caller: &Ctx,
-        request: ReadUser,
-    ) -> std::result::Result<AgentDocument, SettingsFaceError> {
-        let cancel = caller.cancellation_token().child_token();
-        let _cancel = cancel.clone().drop_guard();
-        Ok(self
-            .0
-            .agent_read(&request.source, request.scope, &cancel)
-            .await?)
+        source: &str,
+        scope: SettingsScope,
+        cancel: &CancellationToken,
+    ) -> Result<AgentDocument> {
+        self.check_open(cancel)?;
+        let (declared, path) = self.declared(source, scope)?;
+        let snapshot = self
+            .read_source(declared.clone(), path, scope, cancel)
+            .await?;
+        Ok(AgentDocument::redact(
+            declared.declaration(),
+            snapshot.document,
+        ))
     }
-
     /// Sets one member as an agent: user-only and `writeOnly` members are
     /// refused, and the answer is the document as `agent_read` returns it.
-    pub async fn agent_set(
-        &self,
-        caller: &Ctx,
-        request: AgentSet,
-    ) -> std::result::Result<AgentDocument, SettingsFaceError> {
-        let cancel = caller.cancellation_token().child_token();
-        let _cancel = cancel.clone().drop_guard();
-        Ok(self
-            .0
-            .agent_set(
-                &request.source,
-                request.scope,
-                request.pointer,
-                request.value,
-                &cancel,
-            )
-            .await?)
+    async fn agent_set(
+        self: &Arc<Self>,
+        source: &str,
+        scope: SettingsScope,
+        pointer: String,
+        value: Value,
+        cancel: &CancellationToken,
+    ) -> Result<AgentDocument> {
+        self.check_open(cancel)?;
+        let (declared, path) = self.declared(source, scope)?;
+        let declaration = declared.declaration().clone();
+        if declaration.user_only.iter().any(|name| name == &pointer) {
+            return Err(SettingsError::UserOnlyField(pointer));
+        }
+        let member = schema_at(&declaration.schema, &pointer)
+            .ok_or_else(|| SettingsError::Document(format!("no declared member at {pointer}")))?;
+        if holds_write_only(member) {
+            return Err(SettingsError::Rejected {
+                reason: "write_only".into(),
+                message: format!("{pointer} is hidden from agents"),
+            });
+        }
+        let change = Arc::new(SetMember { pointer, value });
+        let snapshot = self
+            .change_declared_at(declared, path, scope, change, cancel)
+            .await?;
+        Ok(AgentDocument::redact(&declaration, snapshot.document))
     }
-
-    /// The declared sources the row `instance` registered and still holds,
-    /// each with the id it reads and changes by. Without `instance`, every
-    /// declared source of this process.
-    pub fn declared_sources(&self, request: DeclaredSources) -> Vec<DeclaredSource> {
-        self.0.declared_sources(request.instance.as_deref())
-    }
-
-    /// Admits `cwd` as a project root: opens the directory, records the root
-    /// number and announces the authorization once. The same `cwd` answers the
-    /// same number.
-    pub async fn authorize_project(
-        &self,
-        caller: &Ctx,
-        request: AuthorizeProject,
-    ) -> std::result::Result<usize, SettingsFaceError> {
-        let cancel = caller.cancellation_token().child_token();
-        let _cancel = cancel.clone().drop_guard();
-        Ok(self.0.authorize_project(request.cwd, &cancel).await?)
-    }
-
-    /// The authorized projects of this process generation, each with the number
-    /// its scopes carry. The table only grows; a reload rebuilds it from the
-    /// admissions.
-    pub fn authorized_projects(&self) -> Vec<ProjectAuthorized> {
-        authorized_projects(self)
+    /// One row's declared sources, or every row's when `instance` is none.
+    fn declared_sources(&self, instance: Option<&str>) -> Vec<DeclaredSource> {
+        self.sources
+            .all()
+            .iter()
+            .filter(|registered| instance.is_none_or(|instance| registered.value.owner == instance))
+            .filter_map(|registered| match &registered.value.kind {
+                Kind::Declared(declared) => {
+                    let declaration = declared.declaration();
+                    Some(DeclaredSource {
+                        id: SourceId {
+                            instance: registered.value.owner.clone(),
+                            source: declaration.source.clone(),
+                        },
+                        schema: declaration.schema.clone(),
+                        user_only: declaration.user_only.clone(),
+                        write_only_hint: holds_write_only(&declaration.schema),
+                    })
+                }
+                Kind::Rust(_) => None,
+            })
+            .collect()
     }
 }

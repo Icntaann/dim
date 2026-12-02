@@ -5,7 +5,7 @@
 use crate::{
     methods::{ManagementMethods, SelectionScope},
     protocol::canonical_cwd,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService, SettingsSnapshot},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope, SettingsSnapshot},
 };
 use dim_agent_capabilities::{
     file_storage::{FileStorageError, FsHost},
@@ -129,7 +129,7 @@ fn plugin_sources(documents: HooksPlugins) -> Vec<HookSourceSnapshot> {
 /// a Settings source; the project file is read through fsHost under the
 /// root Settings authorized for the workspace.
 struct SettingsHookSources {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     files: Arc<FsHost>,
     home: Option<PathBuf>,
 }
@@ -286,7 +286,7 @@ pub fn install(builder: &mut AgentBuilder, product_home: Option<PathBuf>) {
 
 struct HookSourcesPlugin {
     host: Key<HookSourcesHost>,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     files: Key<FsHost>,
     home: Option<PathBuf>,
 }
@@ -398,7 +398,7 @@ fn error(error: SettingsError) -> RpcError {
 
 /// The port over this host's Settings and files.
 fn reader(
-    settings: &Arc<SettingsService>,
+    settings: &Arc<Settings>,
     files: &Arc<FsHost>,
     home: Option<PathBuf>,
 ) -> Arc<SettingsHookSources> {
@@ -417,7 +417,7 @@ pub type HookRefusal = (String, Option<&'static str>);
 /// `hooks-plugins`.
 #[derive(Clone)]
 pub struct HooksService {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
     /// Why the last registration of a plugin was refused, by plugin id: the
     /// raw error, and its static reason when the cause has one
     /// (PluginManager A.2).
@@ -655,7 +655,7 @@ impl HooksService {
 
 /// Process owner of the `hooks` sources and their management methods.
 pub struct HooksSettingsPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     files: Key<FsHost>,
     methods: Key<ManagementMethods>,
     product_home: Option<PathBuf>,
@@ -686,9 +686,9 @@ impl DynPlugin for HooksSettingsPlugin {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings.register::<HooksDocument>(ctx)?;
-            settings.register::<HooksProjects>(ctx)?;
-            settings.register::<HooksPlugins>(ctx)?;
+            settings::register_typed::<HooksDocument>(&settings, ctx)?;
+            settings::register_typed::<HooksProjects>(&settings, ctx)?;
+            settings::register_typed::<HooksPlugins>(&settings, ctx)?;
             let service = Arc::new(HooksService {
                 settings: settings.clone(),
                 refused: Arc::default(),
@@ -884,7 +884,7 @@ mod tests {
         wait_active(&root, &views, Duration::from_secs(5), &cancel)
             .await
             .unwrap();
-        let settings = root.get::<SettingsService>().unwrap();
+        let settings = root.get::<Settings>().unwrap();
         let files = root.get::<FsHost>().unwrap();
         let sources = SettingsHookSources {
             settings: settings.clone(),

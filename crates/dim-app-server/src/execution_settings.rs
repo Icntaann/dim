@@ -45,7 +45,7 @@ impl DynPlugin for ExecutionSettingsPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(
+            settings::register_declared(&settings, 
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),

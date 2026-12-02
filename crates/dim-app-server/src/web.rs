@@ -173,7 +173,7 @@ impl DynPlugin for WebPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let parts = ctx.require_at(&self.parts)?;
-            settings.register(ctx, source_declaration())?;
+            settings::register_declared(&settings, ctx, source_declaration())?;
             PartRegistry::register(&parts, ctx, PartScope::Session, "Web", |mount| {
                 Ok(Some(Box::new(WebSessionPlugin::new(mount.names)?)))
             })?;

@@ -7,7 +7,7 @@ use crate::{
         acquire::{self, Staging},
     },
     protocol::{canonical_cwd, optional_non_null},
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -107,7 +107,7 @@ impl BusinessDocument for SkillDocument {
 /// Adapts the owner's business document to the reusable Skill catalog port.
 /// Settings announces its writes; the catalog listens to them itself.
 struct SkillStorage {
-    settings: Arc<SettingsService>,
+    settings: Arc<Settings>,
 }
 impl SkillSettings for SkillStorage {
     fn skills(
@@ -597,7 +597,7 @@ fn recorded(source: &SkillInstallSource) -> SourceParams {
 
 pub struct SkillsCatalogPlugin {
     platform: Key<HostPlatform>,
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
     parts: Key<dim_agent_runtime::PartRegistry>,
 }
@@ -637,7 +637,7 @@ impl DynPlugin for SkillsCatalogPlugin {
                     .home,
             );
             clean_staging(&home);
-            settings.register::<SkillDocument>(ctx)?;
+            settings::register_typed::<SkillDocument>(&settings, ctx)?;
             let settings = Arc::new(SkillSettingsHost(Arc::new(SkillStorage { settings })));
             let catalog = dim_agent_capabilities::skills::SkillsCatalogPlugin::mount(
                 ctx,

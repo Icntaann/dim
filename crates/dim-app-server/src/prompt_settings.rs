@@ -90,7 +90,7 @@ impl DynPlugin for PromptSettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            settings.register(
+            settings::register_declared(&settings, 
                 ctx,
                 SourceDeclaration {
                     source: SOURCE.into(),

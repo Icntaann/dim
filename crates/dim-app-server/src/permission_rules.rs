@@ -3,7 +3,7 @@
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
 use dim_agent_capabilities::host::CancelledFn;
 use dim_agent_capabilities::{
@@ -57,7 +57,7 @@ pub fn install(builder: &mut AgentBuilder) {
 }
 
 /// Reads the user source on each call; nothing is cached.
-struct SettingsRules(Arc<SettingsService>);
+struct SettingsRules(Arc<Settings>);
 impl ReadCommandRules for SettingsRules {
     fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
         Box::pin(async move {
@@ -79,7 +79,7 @@ impl ReadCommandRules for SettingsRules {
 /// The Session part: registers the `ReadCommandRules` value the Permission
 /// decision reads, until this generation unloads.
 struct PermissionRulesSession {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
 }
 impl PermissionRulesSession {
     fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -168,7 +168,7 @@ fn error(error: SettingsError) -> RpcError {
 
 /// Process owner of the `permission` source and its management methods.
 pub struct PermissionRulesPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
 }
 impl PermissionRulesPlugin {
@@ -190,7 +190,7 @@ impl DynPlugin for PermissionRulesPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings.register::<PermissionSettings>(ctx)?;
+            settings::register_typed::<PermissionSettings>(&settings, ctx)?;
             methods.register(
                 ctx,
                 "permission",
@@ -254,7 +254,7 @@ impl DynPlugin for PermissionRulesPlugin {
 /// One Settings read of the rules, as the service block and the Session port
 /// both answer it.
 async fn permission_rules_read(
-    settings: &crate::settings::SettingsService,
+    settings: &crate::settings::Settings,
     cancel: &CancellationToken,
 ) -> std::result::Result<Vec<CommandRule>, PermissionRulesError> {
     use crate::settings::{SettingsError, SettingsScope};

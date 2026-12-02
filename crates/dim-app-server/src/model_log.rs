@@ -71,7 +71,7 @@ impl DynPlugin for ModelLogPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let files = ctx.require_at(&self.files)?;
-            settings.register(ctx, source_declaration())?;
+            settings::register_declared(&settings, ctx, source_declaration())?;
             if let Err(error) = apply(&settings, &files, self.home, &self.order).await {
                 return Err(rutis::Error::from(ErrorKind::PluginFailed(error)));
             }
