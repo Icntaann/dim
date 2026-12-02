@@ -265,10 +265,6 @@ export type {
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
 export interface WithdrawRequest extends SessionRef { inputId: string; reason?: string | null }
-/** Whether an input is still pending on the branch (session access §2): from
- * its write until consumption or deletion. An id the branch does not hold is
- * not pending. */
-export interface PendingRequest extends SessionRef { inputId: string }
 export type WithdrawReply = { status: 'deleted'; sequence: number } | { status: 'notHeld' };
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
 /** The failure a `sessions` call reports: the generated union, so each code carries
@@ -289,7 +285,6 @@ export interface Sessions {
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
   history(request: HistoryRequest): Promise<SessionsResult<HistoryPage>>;
   withdraw(request: WithdrawRequest): Promise<SessionsResult<WithdrawReply>>;
-  pending(request: PendingRequest): Promise<SessionsResult<{ pending: boolean }>>;
   delete(request: { sessionId: string }): Promise<SessionsResult<Record<string, never>>>;
   /** Calls a data face of a live Session, or of one of its lines, by id
    * (#2127). Agents loads and holds the Session for the call. A target that

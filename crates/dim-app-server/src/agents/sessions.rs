@@ -299,21 +299,6 @@ pub struct HistoryPage {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PendingRequest {
-    pub session_id: String,
-    pub branch_id: String,
-    /// The `inputId` an earlier write or lookup named.
-    pub input_id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingReply {
-    pub pending: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WithdrawRequest {
     pub session_id: String,
     pub branch_id: String,
@@ -450,21 +435,6 @@ async fn published(publication: &Publication, sequence: u64) -> Result<(), Sessi
         });
     }
     Ok(())
-}
-
-/// A failed wait for branch dispatch: apart from a closed
-/// Session, an unknown branch or a reloading capability, it is the branch's
-/// dispatch failure.
-fn settlement(error: AgentError) -> SessionsError {
-    match error {
-        AgentError::Closed(_)
-        | AgentError::UnknownBranch(_)
-        | AgentError::BranchEnded(_)
-        | AgentError::Reloading(_) => error.into(),
-        error => SessionsError::Failed {
-            message: error.to_string(),
-        },
-    }
 }
 
 impl AgentIndex {
@@ -915,50 +885,6 @@ impl AgentIndex {
         .await
     }
 
-    /// Answers whether `inputId` is still pending on the branch
-    /// (session-access §2): pending from its `input/message` until
-    /// `input/applied` followed by `input/consumed`, or `input/deleted`,
-    /// references it. Waits for dispatch through the published head captured
-    /// on entry, then reads the branch's InputQueue without reading history.
-    /// An id the branch does not hold is not pending.
-    pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply, SessionsError> {
-        self.until_unloaded(async {
-            if request.input_id.is_empty() {
-                return Err(SessionsError::rejected("inputId must not be empty"));
-            }
-            let lease = self.acquire(&request.session_id).await?;
-            let line = self.line(&request.session_id, &request.branch_id)?;
-            let publication = line.publication();
-            let through = publication.sequence();
-            let mut dispatch = line.dispatch_watch();
-            let mut published = publication.watch();
-            tokio::select! {
-                result = async {
-                    dispatch.wait_for(|state| state.sequence >= through || state.failure.is_some())
-                        .await.map(|state| state.failure.clone())
-                } => {
-                    let failure = result
-                        .map_err(|_| AgentError::Closed(request.branch_id.clone()))?;
-                    if let Some(error) = failure {
-                        return Err(settlement(error));
-                    }
-                }
-                _ = published.wait_for(|&(_, closed)| closed) => {
-                    let error = dispatch.borrow().failure.clone()
-                        .or_else(|| publication.failure())
-                        .unwrap_or_else(|| AgentError::Closed(request.branch_id.clone()));
-                    return Err(settlement(error));
-                }
-            }
-            let pending = lease
-                .session
-                .service::<InputQueue>(&request.branch_id)?
-                .pending(&request.input_id);
-            Ok(PendingReply { pending })
-        })
-        .await
-    }
-
     /// Withdraws an input the caller wrote, by its `inputId`, through the
     /// branch's InputQueue, and returns InputQueue's decision. A deletion
     /// replies once `input/deleted` is published.
@@ -994,7 +920,7 @@ impl HostDispatch for SessionsService {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(json!({
             "launch": "async", "exists": "async", "history": "async", "withdraw": "async",
-            "pending": "async", "delete": "async", "defaultBranchId": "async", "call": "async",
+            "delete": "async", "defaultBranchId": "async", "call": "async",
         }))
     }
     fn invoke(&self, method: &str, args: Value) -> Reply {
@@ -1151,7 +1077,6 @@ async fn call(
         "exists" => reply(index.exists(request(args)?).await?),
         "defaultBranchId" => reply(index.default_branch_id(request(args)?).await?),
         "history" => reply(index.history(request(args)?).await?),
-        "pending" => reply(index.pending(request(args)?).await?),
         "withdraw" => reply(match index.withdraw(request(args)?).await? {
             Withdrawal::Deleted { sequence } => json!({"status": "deleted", "sequence": sequence}),
             Withdrawal::NotHeld => json!({"status": "notHeld"}),

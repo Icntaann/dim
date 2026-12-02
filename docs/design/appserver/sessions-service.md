@@ -31,7 +31,7 @@ for the old writer.
 ## 1. Summary
 
 Agents exposes the process service `sessions`, so a process plugin in any language can start and drive Sessions as
-Collaboration does. Its methods are `launch`, `exists`, `history`, `withdraw`, `pending`, `defaultBranchId`,
+Collaboration does. Its methods are `launch`, `exists`, `history`, `withdraw`, `defaultBranchId`,
 `delete` and `call`; a line's input, lookup, stop and idle are that line's own operations, reached through
 `call`.
 Each one maps onto Agents' existing Session creation and admission (`AgentIndex`) and the public Session facade.
@@ -514,19 +514,11 @@ no effect on idle unload. It exists for consumers that must reconcile their own 
 without polling a close that must not look like a deletion (EventHub §3.4). An Agents reload answers `reloading`;
 a caller keeps its records and asks again later.
 
-### 6.10 pending
-
-`{sessionId, branchId, inputId}` → `{pending}`; errors `rejected`, `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `failed`.
-
-The read answers whether the input is still pending on that branch under the rule of [session access §2](../contracts/session-access.md#2-data-and-state): pending from its `input/message` until `input/applied` followed by `input/consumed`, or `input/deleted`, references it. The read synchronizes with dispatch at the captured published head as defined in session access §2, then reads the same InputQueue through `Session::service::<InputQueue>(branch)` — the path `withdraw` uses (§6.6). It reads no history and does not wait for turn completion. Dispatch failures return `failed`; branch closure and index reload end the wait with the existing lifecycle errors. It acquires the Session like every method except `launch`, `delete` and `exists`, so an unloaded branch is restored for the answer.
-
-An `inputId` the branch does not hold answers `false`; that covers both an id that was consumed or deleted and one a restart lost. A fixed loop reads this before it delivers its next window, so a round still held behind a running turn defers that window instead of queueing a second one.
-
-### 6.11 defaultBranchId
+### 6.10 defaultBranchId
 
 `{sessionId}` → `{defaultBranchId}`; errors `rejected`, `session_closed`, `reloading`, `failed`.
 
-The read answers the line the Session's conversation is on: the tree's current default, read from its owner (`TimelineTree::default_branch`) after the Session is acquired, so an idle-unloaded Session is restored for the answer as for §6.10. It reads no history page and writes no event. It exists for the request-side defaults that name no line: a management `schedule.save` that records the default branch for a new job ([Scheduler §2.1](plugins/Scheduler.md#21-the-two-targets)), and the `loops`, `wakeups` and EventHub faces when a request omits a branch ([timeline branches §20.22](../timeline-branches.md#20-acceptance)). A caller resolves it once per request.
+The read answers the line the Session's conversation is on: the tree's current default, read from its owner (`TimelineTree::default_branch`) after the Session is acquired, so an idle-unloaded Session is restored for the answer. It reads no history page and writes no event. It exists for the request-side defaults that name no line: a management `schedule.save` that records the default branch for a new job ([Scheduler §2.1](plugins/Scheduler.md#21-the-two-targets)), and the `loops`, `wakeups` and EventHub faces when a request omits a branch ([timeline branches §20.22](../timeline-branches.md#20-acceptance)). A caller resolves it once per request.
 
 ## 7. Sequence
 
@@ -987,8 +979,6 @@ pub struct WithdrawRequest {
     pub session_id: String, pub branch_id: String,
     pub input_id: String, pub reason: Option<String>,
 }
-pub struct PendingRequest { pub session_id: String, pub branch_id: String, pub input_id: String }
-pub struct PendingReply { pub pending: bool }
 pub struct DefaultBranchReply { pub default_branch_id: String }
 pub enum SessionsError { /* one variant per code; selection codes and Routed for call */ }  // retryable() follows the code
 
@@ -997,9 +987,7 @@ impl AgentIndex {
     pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError>;
     pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError>;
     pub async fn withdraw(&self, request: WithdrawRequest) -> Result<Withdrawal, SessionsError>; // Withdrawal from S1
-    /// Whether the input is still pending on the branch (§6.10).
-    pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply, SessionsError>;
-    /// The line the Session's conversation is on (§6.11).
+    /// The line the Session's conversation is on (§6.10).
     pub async fn default_branch_id(&self, request: SessionRequest) -> Result<DefaultBranchReply, SessionsError>;
     /// `sessions.call`: loads and holds the Session for the call, selects the
     /// target by id, and runs the target's catalog operation; input, lookup,

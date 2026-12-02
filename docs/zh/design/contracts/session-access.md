@@ -8,7 +8,7 @@
 
 > **离线资源节点。** 关于资源节点离线的各行描述的是 P3 多节点行为。#5 已撤回（rutis 是外部依赖，链接断开时会撤掉导入的服务），这些行在 P3 按总览 §6.3 重新设计：节点服务在每次调用时按 Session 的资源节点查找，该字段在 P3 加入 `SessionConfig`（[A.3](#a3-sessionconfig-字段)）。P1/P2 中每个 Session 都使用控制节点。
 
-进程插件以 Collaboration 已有的方式访问 Session：通过 Agents 和公共的 Session 接口。本文把这种访问定义为语言中立的进程服务 `sessions`（ADR 002 D5），由 Agents 提供，因此 TypeScript 或 Python 进程插件（Scheduler、Workflow）可以按名称使用它。其方法为 `launch`、`exists`、`history`、`withdraw`、`pending`、`delete` 和 `call`；线上的输入、查找、停止与空闲是该线自己的操作，经 `call` 到达，请求与回复均为数据（[A.1](#a1-sessions-服务)）。在 Rust 中，它是 `AgentIndex` 加上 `Session` 门面（[附录 E](#附录-e-rust-绑定)）。本文不增加任何宿主或门面插件。Agents 从不会重载的目录部分提供它，因此 Agents 重载只让进行中的调用失败，从不让调用方重载（D3，#35）；绑定、生命周期及其依据的 spike 见 [sessions 服务](../appserver/sessions-service.md)设计。
+进程插件以 Collaboration 已有的方式访问 Session：通过 Agents 和公共的 Session 接口。本文把这种访问定义为语言中立的进程服务 `sessions`（ADR 002 D5），由 Agents 提供，因此 TypeScript 或 Python 进程插件（Scheduler、Workflow）可以按名称使用它。其方法为 `launch`、`exists`、`history`、`withdraw`、`delete` 和 `call`；线上的输入、查找、停止与空闲是该线自己的操作，经 `call` 到达，请求与回复均为数据（[A.1](#a1-sessions-服务)）。在 Rust 中，它是 `AgentIndex` 加上 `Session` 门面（[附录 E](#附录-e-rust-绑定)）。本文不增加任何宿主或门面插件。Agents 从不会重载的目录部分提供它，因此 Agents 重载只让进行中的调用失败，从不让调用方重载（D3，#35）；绑定、生命周期及其依据的 spike 见 [sessions 服务](../appserver/sessions-service.md)设计。
 
 | 补充 | 所有者 | 使用方 |
 | --- | --- | --- |
@@ -70,7 +70,7 @@ flowchart LR
 | 带 key 块的效果 | 历史投影（[history.rs](../../../../crates/dim-agent-capabilities/src/history.rs)） | 从固定前缀与压缩事实重建 |
 | 调用方进度（运行、待定的 `submissionId`） | 调用方的进程存储 | 调用方的文档 |
 
-输入从其 `input/message` 起处于待处理状态，直到引用其事件 id 的 `input/applied` 及随后的 `input/consumed`，或 `input/deleted` 出现为止。单独的 `input/withdraw` 从不改变输入是否待处理；只有 InputQueue 的结果事实会改变。每个“待处理输入”推导（Goal、AcpGateway、Scheduler、Workflow）都严格使用这条规则。`sessions.pending` 取得分支后捕获已发布序号，等待分发达到该序号，再读取当前 InputQueue。它不等待 turn 结束，也不读取历史；随后已分发的消费或删除也可能体现在结果中。放弃等待只结束本次调用。分支不持有的 id 回答 `pending: false`，因此因重启丢失一轮的调用方与轮次已被消费的调用方读到同一答案。
+输入从其 `input/message` 起处于待处理状态，直到引用其事件 id 的 `input/applied` 及随后的 `input/consumed`，或 `input/deleted` 出现为止。单独的 `input/withdraw` 从不改变输入是否待处理；只有 InputQueue 的结果事实会改变。每个“待处理输入”推导（Goal、AcpGateway、Scheduler、Workflow）都严格使用这条规则。`inputQueue.pending` 在分支上捕获已发布头，等待分发达到它，再读取队列。它不等待 turn 结束，也不读取历史；随后已分发的消费或删除也可能体现在结果中。放弃等待只结束本次调用。分支不持有的 id 回答 `pending: false`，因此因重启丢失一轮的调用方与轮次已被消费的调用方读到同一答案。
 
 ## 3. 流程
 
@@ -157,7 +157,6 @@ Queue 输入在 Loop 启动它所驱动的 turn 时被消费。Steer 输入在�
 | `sessions.history(HistoryRequest) -> HistoryPage` | async | 读取历史，可选为以已发布 head 为界的固定前缀 |
 | `session.input.withdraw {sessionId, branchId, inputId, reason?}` | RPC | 客户端撤回；InputQueue 的 `sessionMethods`（命名空间 `session.input`） |
 | `sessions.withdraw(WithdrawRequest) -> WithdrawReply` | async | 按 `input_id` 为调用方写入的输入写入 `input/withdraw`，并返回 InputQueue 的决定 |
-| `sessions.pending(PendingRequest) -> PendingReply` | async | 回答 `input_id` 在该分支上是否仍待处理（§2）；分支不持有的 id 为 `false` |
 | `timelineContext.stop(reason) -> sequence` | async | 中断该分支的 turn，返回已确认的分发序号 |
 | `timelineContext.idle() -> sequence` | async | 等待分支空闲；返回的序号是最后提交的序号，位于整批次边界 |
 | `sessions.delete({sessionId}) -> {}` | async | 删除一个 Session：Agents 关闭它，并删除它的行与文件（[Session 删除](../appserver/session-deletion-and-fork.md#3-删除)） |
@@ -233,7 +232,6 @@ Queue 输入在 Loop 启动它所驱动的 turn 时被消费。Steer 输入在�
 | `launch` | async | `LaunchRequest` | `{sessionId, policy, worktree?}` | `rejected`、`agent_unknown`、`session_closed`、`branch_missing`（启动方）、`branch_ended`（启动方）、`reloading`、`failed` |
 | `exists` | async | `{sessionId}` | `{exists}` | `rejected`、`reloading` |
 | `history` | async | `HistoryRequest` | `HistoryPage` | `rejected`、`future_sequence`、`session_closed`、`branch_missing`、`reloading` |
-| `pending` | async | `{sessionId, branchId, inputId}` | `{pending: boolean}` | [S2 §6.10](../appserver/sessions-service.md#610-pending) |
 | `withdraw` | async | `WithdrawRequest` | `WithdrawReply` | `rejected`、`session_closed`、`branch_missing`、`branch_ended`、`reloading`、`publication_unknown` |
 | `delete` | async | `{sessionId}` | `{}` | `rejected`、`reloading`、`failed` |
 | `defaultBranchId` | async | `{sessionId}` | `{defaultBranchId}` | `session_closed`、`reloading` |
@@ -461,7 +459,7 @@ InputQueue 仍是拥有决定的分支 Capability；InputMethods 仍是 Session 
 | `lookup` | `timelineContext.lookup(submission_id)`，与 `session.input_lookup` 共用：读线的提交标识索引，等待找到的输入发布 |
 | `history` | `RoutedSession::line(branch).sequence()`，低于 `at_least` 时以 `future_sequence` 失败，然后 `AgentIndex::history_page(id, branch, after, limit, through)` |
 | `withdraw` | `Session::service::<InputQueue>(branch)` 后调用 `InputQueue::withdraw(InputWithdrawData { input_id, reason, steer }) -> Result<WithdrawalOutcome, AgentError>`：撤回结果自己的字段在顶层——`status` 为 `deleted` 并带 `sequence`，或 `notHeld`——所以普通撤回的回答与底座 `Withdrawal` 相同。带 Steer 时 owner 经 `submitChecksFace.check` 先跑 Session 的提交检查，再提交撤回和替代输入；被拒答 `input_blocked`，两者都不写。只有确实写入了替代输入的候选，回答才在 `status` 旁多出 `replacement` 与 `warnings`；没写替代囤的回答（包括 `notHeld`）两者都不带。`InputMethods` 保留提交事件并确认发布后才返回回执（A.4）。 |
-| `pending` | 在持有者的线句柄上捕获 `line.publication().sequence()`，通过 `line.dispatch_watch()` 等待分发达到该序号并观察发布关闭，再调用该线的 `InputQueue` 和 `InputQueue::pending(input_id) -> bool`：该分支自己的队列回答 §2 的规则；它不持有的 id 为 `false` |
+| `pending` | 分支的 `InputQueue`：`pending(PendingRequest { input_id, published_cutoff? }) -> PendingReply { pending }` 捕获已发布头（或使用 `published_cutoff`），等待分发达到它，然后回答 §2 的规则；它不持有的 id 为 `false` |
 | `stop`、`idle` | 线数据面的 `timelineContext.stop(reason)`、`timelineContext.idle()` |
 | `delete` | `AgentIndex::delete(id)`（S5c，crate 内部使用）：准入闸门、关闭、`SessionStore::delete_session`、遗忘 |
 | `SessionConfig` | 下方的 Rust 结构体 |

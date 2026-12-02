@@ -3255,6 +3255,16 @@ async fn model_get_names_the_catalog_provider_of_a_routed_adoption() {
     server.join().await.unwrap();
 }
 
+fn pending_call(request: Value) -> Value {
+    json!({
+        "sessionId": request["sessionId"],
+        "lineId": request["branchId"],
+        "service": "inputQueue",
+        "method": "pending",
+        "args": [{"inputId": request["inputId"]}],
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
     let gate = Arc::new(PendingDispatchGate::default());
@@ -3291,7 +3301,7 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
     assert!(session.dispatch_watch("main").unwrap().borrow().sequence < sequence);
     let request = json!({"sessionId":session.id(),"branchId":"main","inputId":held["id"]});
     {
-        let waiting = sessions.ok("pending", request.clone());
+        let waiting = sessions.ok("call", pending_call(request.clone()));
         tokio::pin!(waiting);
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut waiting)
@@ -3305,19 +3315,7 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
         "abandoning a read must not close its Session"
     );
     assert!(session.dispatch_watch("main").unwrap().borrow().sequence < sequence);
-    {
-        let waiting = sessions.call("pending", request.clone());
-        tokio::pin!(waiting);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut waiting)
-                .await
-                .is_err()
-        );
-        server.restart("Agents").await.unwrap();
-        let reply = guarded("the pending read answers the reload", &mut waiting).await;
-        assert_eq!(reply["error"]["code"], "reloading", "{reply}");
-    }
-    let waiting = sessions.ok("pending", request.clone());
+    let waiting = sessions.ok("call", pending_call(request.clone()));
     tokio::pin!(waiting);
     assert!(
         tokio::time::timeout(Duration::from_millis(50), &mut waiting)
@@ -3334,12 +3332,15 @@ async fn pending_waits_for_published_input_dispatch_and_abandonment_is_local() {
         "pending does not wait for the approval-held turn to end"
     );
     session.close().await.unwrap();
-    assert_eq!(sessions.error("pending", request).await, "session_closed");
+    assert_eq!(
+        sessions.error("call", pending_call(request)).await,
+        "no_session"
+    );
     server.shutdown();
     server.join().await.unwrap();
 }
 
-/// `sessions.pending` answers session-access §2's rule at the published head:
+/// `inputQueue.pending` answers session-access §2's rule at the published head:
 /// an input admitted behind a busy branch is pending, the same input once a
 /// turn consumed it is not, a withdrawn input is not, and an id the branch
 /// never held is not. `input/consumed` is what ends it
@@ -3373,7 +3374,7 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
         ))
         .await;
     assert_eq!(
-        sessions.ok("pending", ask(&held)).await,
+        sessions.ok("call", pending_call(ask(&held))).await,
         json!({"pending":true})
     );
 
@@ -3393,7 +3394,7 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
         .await;
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if sessions.ok("pending", ask(&held)).await == json!({"pending":false}) {
+            if sessions.ok("call", pending_call(ask(&held))).await == json!({"pending":false}) {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3430,14 +3431,16 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
     let withdrawal = sessions.ok("withdraw", ask(&deleted)).await;
     assert_eq!(withdrawal["status"], "deleted", "{withdrawal}");
     assert_eq!(
-        sessions.ok("pending", ask(&deleted)).await,
+        sessions.ok("call", pending_call(ask(&deleted))).await,
         json!({"pending":false})
     );
     assert_eq!(
         sessions
             .ok(
-                "pending",
-                json!({"sessionId":session.id(),"branchId":"main","inputId":"unknown"})
+                "call",
+                pending_call(
+                    json!({"sessionId":session.id(),"branchId":"main","inputId":"unknown"})
+                )
             )
             .await,
         json!({"pending":false})
@@ -3445,15 +3448,18 @@ async fn pending_follows_the_queue_until_an_input_is_consumed_or_deleted() {
 
     let mut no_branch = ask(&held);
     no_branch["branchId"] = json!("missing");
-    assert_eq!(sessions.error("pending", no_branch).await, "branch_missing");
+    assert_eq!(
+        sessions.error("call", pending_call(no_branch)).await,
+        "no_line"
+    );
     assert_eq!(
         sessions
             .error(
-                "pending",
-                json!({"sessionId":session.id(),"branchId":"main","inputId":""})
+                "call",
+                pending_call(json!({"sessionId":session.id(),"branchId":"main","inputId":""}))
             )
             .await,
-        "rejected"
+        "routed"
     );
 
     sessions.stop(&at).await;
