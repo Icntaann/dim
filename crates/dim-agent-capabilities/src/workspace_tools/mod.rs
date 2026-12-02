@@ -254,7 +254,6 @@ impl WorkspaceTools {
             )));
         }
         owner
-            .0
             .register(self.session_id.clone(), path)
             .await
             .map_err(|failure| HostError::failed(failure.to_string()))

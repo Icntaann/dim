@@ -165,7 +165,6 @@ impl ReadFileAccessFacts for Facts {
                 .map_err(HostError::failed)?;
             let owned = self
                 .files
-                .0
                 .owns(session_id, path.clone())
                 .await
                 .map_err(|error| HostError::failed(error.to_string()))?;

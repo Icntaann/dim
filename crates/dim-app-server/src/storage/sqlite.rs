@@ -1569,16 +1569,16 @@ struct Admission {
 struct DatabaseLease(File);
 impl Drop for DatabaseLease {
     fn drop(&mut self) {
-        let _ = self.unlock();
+        let _ = self.0.unlock();
     }
 }
 struct Operation(Arc<SqliteStorage>);
 impl Drop for Operation {
     fn drop(&mut self) {
-        let mut admission = self.admission.lock().unwrap();
+        let mut admission = self.0.admission.lock().unwrap();
         admission.running -= 1;
         if admission.running == 0 {
-            self.idle.notify_waiters();
+            self.0.idle.notify_waiters();
         }
     }
 }
@@ -2950,7 +2950,9 @@ impl SqliteStorage {
     }
 }
 
-impl HostDispatch for SqliteStorage {
+struct SqliteDispatch(Arc<SqliteStorage>);
+
+impl HostDispatch for SqliteDispatch {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(
             serde_json::json!({"batchEnd":"async","batchEndAt":"async","createSession":"async","sessionConfig":"async","branches":"async","head":"async","commitTimelineRound":"async","storageReport":"async","readUser":"async","importUserIfAbsent":"async","replaceUser":"async","agents":"async","owners":"async","save":"async","delete":"async","members":"async","ledMembers":"async","ownedAgents":"async","memberSessions":"async","agentOwner":"async","unfinishedOwned":"async","readSelection":"async","writeSelection":"async","readPreferences":"async","reserveFile":"async","commitFile":"async","abandonFile":"async","ownsFile":"async","ownsOutput":"async","ownedPaths":"async","registerOutput":"async"}),
@@ -3068,7 +3070,7 @@ impl HostDispatch for SqliteStorage {
         let request =
             serde_json::from_value(serde_json::json!({"method":method,"request":request}))
                 .map_err(|error| BridgeError::value(error.to_string()))?;
-        let db = self.clone();
+        let db = self.0.clone();
         Ok(BridgeValue::cancellable_future(async move {
             let value = match request {
                 Request::BatchEnd(p) => {
@@ -3371,7 +3373,7 @@ impl Plugin for SqliteStoragePlugin {
         }
         ctx.provide_at(
             host_key("sqliteStorage"),
-            storage.clone() as Arc<dyn HostDispatch>,
+            Arc::new(SqliteDispatch(storage.clone())) as Arc<dyn HostDispatch>,
         )?;
         ctx.provide_as::<SqliteStorage>(storage)?;
         Ok(())

@@ -141,7 +141,6 @@ impl Connection {
                         .get::<SessionFilesHost>()
                         .ok_or_else(|| RpcError::invalid("Session file service is unavailable"))?;
                     let bytes = files
-                        .0
                         .size(
                             params.session_id.clone(),
                             file_id,

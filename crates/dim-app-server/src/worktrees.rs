@@ -661,7 +661,7 @@ impl ManagedWorktrees {
             .flat_map(|view| view.sessions.iter().cloned())
             .collect::<Vec<_>>();
         if !listed.is_empty() {
-            let origins = match self.sessions.worktree_origins(listed, cancel.clone()).await {
+            let origins = match self.sessions.worktree_origins(&listed, &cancel).await {
                 Ok(origins) => origins,
                 Err(AgentError::Cancelled(reason)) => {
                     return Err(WorktreeError::Interrupted(reason));
@@ -706,11 +706,7 @@ impl ManagedWorktrees {
         let Some(root) = managed_root(lookup, cancel).await? else {
             return Ok(Vec::new());
         };
-        let origins = match self
-            .sessions
-            .worktree_origins(sessions.to_vec(), cancel.clone())
-            .await
-        {
+        let origins = match self.sessions.worktree_origins(&sessions, &cancel).await {
             Ok(origins) => origins,
             Err(AgentError::Cancelled(reason)) => return Err(WorktreeError::Interrupted(reason)),
             Err(error) => {

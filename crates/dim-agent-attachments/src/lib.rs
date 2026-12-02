@@ -167,7 +167,6 @@ impl DynPlugin for AttachmentsPlugin {
                                 return Err(RpcError::invalid("Session identity mismatch"));
                             }
                             let bytes = files
-                                .0
                                 .read(session_id, input.file_id, input.offset, cancel)
                                 .await
                                 .map_err(put_error)?;
@@ -201,7 +200,6 @@ impl DynPlugin for AttachmentsPlugin {
                                 .map(|(file, _)| file.path().to_string_lossy().into_owned())
                                 .unwrap_or(input.path);
                             let stored = files
-                                .0
                                 .import(session_id.clone(), name, path, cancel.clone())
                                 .await
                                 .map_err(put_error)?;
@@ -238,7 +236,6 @@ impl DynPlugin for AttachmentsPlugin {
                             ));
                         }
                         let stored = files
-                            .0
                             .put(
                                 session_id,
                                 name.unwrap_or_else(|| "paste.txt".into()),

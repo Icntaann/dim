@@ -558,7 +558,6 @@ async fn overflow_files(
                     return (session_id, Some(file));
                 }
                 let stored = service
-                    .0
                     .put(
                         session_id.clone(),
                         EVENT_FILE.to_owned(),

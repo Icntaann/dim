@@ -1020,7 +1020,6 @@ impl ShellSession {
             ));
         }
         owner
-            .0
             .register(self.session_id.clone(), path.to_path_buf())
             .await
             .map_err(|failure| failure.to_string())

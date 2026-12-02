@@ -1597,7 +1597,7 @@ pub trait SessionFileHost: Send + Sync + 'static {
 /// The process service `sessionFiles`, provided by SessionStore, so that its
 /// consumers name no App Server type.
 #[derive(Clone)]
-pub struct SessionFilesHost(Arc<dyn SessionFileHost>);
+pub struct SessionFilesHost(pub Arc<dyn SessionFileHost>);
 impl SessionFilesHost {
     pub fn new(port: Arc<dyn SessionFileHost>) -> Self {
         Self(port)

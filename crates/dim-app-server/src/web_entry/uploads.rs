@@ -161,7 +161,6 @@ pub(super) async fn download(
     };
     let cancel = site.stopping.child_token();
     let first = match files
-        .0
         .read(session.clone(), file.clone(), 0, cancel.clone())
         .await
     {
@@ -184,7 +183,6 @@ pub(super) async fn download(
             let data = match first {
                 Some(data) => data,
                 None => files
-                    .0
                     .read(session.clone(), file.clone(), offset, cancel.clone())
                     .await
                     .map_err(std::io::Error::other)?,

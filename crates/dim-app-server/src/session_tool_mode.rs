@@ -97,7 +97,7 @@ fn value(tools: &ToolRegistry) -> Value {
 /// follows it.
 async fn change(
     tools: &ToolRegistry,
-    store: Option<&Store>,
+    store: Option<&SessionStore>,
     input: Value,
 ) -> Result<Value, RpcError> {
     #[derive(Deserialize)]

@@ -1416,7 +1416,7 @@ pub struct TurnWindow {
 }
 
 /// Session directory service; Agent hosting owns the profile and owner meaning.
-#[derive(Clone, Clone)]
+#[derive(Clone)]
 pub struct SessionStore {
     pub(super) timeline: Arc<SqliteTimelineStore>,
     binding: Arc<TimelineStoreBinding>,

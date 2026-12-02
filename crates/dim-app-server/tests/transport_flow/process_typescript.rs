@@ -1371,7 +1371,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
     use dim_agent_runtime::{AgentError, SessionConfig};
     use dim_app_server::{
         protocol::SessionOrigin,
-        storage::{SessionStore, Store, WorktreeDirectory},
+        storage::{SessionStore, WorktreeDirectory},
     };
     let home = std::fs::canonicalize(std::env::temp_dir())
         .unwrap()
@@ -1432,7 +1432,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
         selected["result"],
         json!({"provider_id":"fixture","model_id":"first","version":1})
     );
-    let store = server.service::<Store>().unwrap();
+    let store = server.service::<SessionStore>().unwrap();
     let listed = client.rpc("agent.list", json!({})).await;
     assert_ok(&listed);
     let agent_id = listed["result"][0]["agentId"].as_str().unwrap().to_owned();
