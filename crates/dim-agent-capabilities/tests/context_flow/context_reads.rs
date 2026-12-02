@@ -528,7 +528,10 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         .await
         .unwrap();
     dim_agent_capabilities::prompt::configure_loaded(
-        session.service::<Prompt>("main").unwrap(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap(),
         Some(ModelSelection {
             provider_id: "fixture".into(),
             model_id: "counter".into(),
@@ -542,7 +545,8 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
     .unwrap();
     assert!(matches!(
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await,
@@ -555,7 +559,8 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
     session.idle("main").await.unwrap();
     assert!(matches!(
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await,
@@ -576,7 +581,8 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         .unwrap();
     session.idle("main").await.unwrap();
     session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -631,7 +637,8 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent.restore_session(id, Default::default()).await.unwrap();
     session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -752,7 +759,8 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
         session.idle("main").await.unwrap();
         let initialized = session.sequence("main").unwrap();
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -788,7 +796,8 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             )
             .unwrap();
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -801,7 +810,8 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             .await
             .unwrap();
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -814,7 +824,8 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             .unwrap();
         session.idle("main").await.unwrap();
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -881,7 +892,8 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         let session_id = session.id().to_owned();
         dim_agent_capabilities::prompt::configure_loaded(
             session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                 .unwrap(),
             Some(ModelSelection {
                 provider_id: "test".into(),
@@ -902,7 +914,10 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             session.idle("main").await.unwrap();
         }
         let preparation = session
-            .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+            .line("main")
+            .and_then(|line| {
+                line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+            })
             .unwrap();
         let first = preparation.usage(CancellationToken::new()).await.unwrap();
         if threshold.is_some() {
@@ -1088,7 +1103,8 @@ async fn closing_during_usage_result_publication_is_not_a_statistics_fault() {
             .unwrap();
         dim_agent_capabilities::prompt::configure_loaded(
             session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
                 .unwrap(),
             Some(ModelSelection {
                 provider_id: "test".into(),
@@ -1180,7 +1196,8 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     let id = session.id().to_owned();
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
@@ -1199,7 +1216,10 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
         .unwrap();
     session.idle("main").await.unwrap();
     let expected = session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -1214,7 +1234,10 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
         .await
         .unwrap();
     let unavailable = session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap()
         .usage(CancellationToken::new())
         .await;
@@ -1232,7 +1255,10 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent.restore_session(id, Default::default()).await.unwrap();
     let restored = session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -1243,7 +1269,10 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     );
     store.context_pages.lock().unwrap().clear();
     session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -1267,7 +1296,8 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
         .unwrap();
     dim_agent_capabilities::prompt::configure_loaded(
         session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
             .unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
@@ -1282,7 +1312,10 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
     .unwrap();
     store.context_pages.lock().unwrap().clear();
     let result = session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap()
         .usage(CancellationToken::new())
         .await;
@@ -1409,7 +1442,10 @@ async fn unconfigured_usage_does_not_project_legacy_messages() {
         .await
         .unwrap();
     let preparation = session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap();
     store.context_pages.lock().unwrap().clear();
     let reply = preparation.usage(CancellationToken::new()).await;
@@ -1481,7 +1517,10 @@ async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
         .await
         .expect("a fact is in flight");
     let preparation = session
-        .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
+        .line("main")
+        .and_then(|line| {
+            line.service::<dim_agent_capabilities::context_preparation::ContextPreparation>()
+        })
         .unwrap();
     let usage = preparation.usage(CancellationToken::new()).await;
     hold.store(false, Ordering::SeqCst);
@@ -1748,7 +1787,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let old_loop = session.service::<dyn LoopState>("main").unwrap();
+        let old_loop = session.line("main").and_then(|owner| owner.service::<dyn LoopState>()).unwrap();
         let generation = || session.branch_diagnostics("main").unwrap().plugins
             .into_iter().find(|plugin| plugin.name == "Loop").unwrap();
         let before = generation().generation;
@@ -1768,7 +1807,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(session.service::<dyn LoopState>("main").unwrap().state().phase, LoopPhase::Idle);
+        assert_eq!(session.line("main").and_then(|owner| owner.service::<dyn LoopState>()).unwrap().state().phase, LoopPhase::Idle);
         drop(old_loop);
         let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         release.notify_one();
@@ -2659,7 +2698,11 @@ async fn progress_keeps_committed_output_until_it_is_published() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .line("main")
+            .map(|owner| owner.on::<ModelProgress>())
+            .unwrap()
+            .unwrap();
         session
             .submit("go".into(), InputMode::Queue, "main")
             .await
@@ -3469,7 +3512,10 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
             .into(),
         )
         .unwrap();
-    let preparation = session.service::<ContextPreparation>("main").unwrap();
+    let preparation = session
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
+        .unwrap();
     assert!(matches!(
         preparation.usage(CancellationToken::new()).await,
         Err(dim_agent_capabilities::context_preparation::ContextOpError::NotReady)
@@ -3606,7 +3652,10 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         .unwrap();
     let id = session.id().to_owned();
     dim_agent_capabilities::prompt::configure_loaded(
-        session.service::<Prompt>("main").unwrap(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
             model_id: "test".into(),
@@ -3671,7 +3720,8 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
     let session = agent.restore_session(id, Default::default()).await.unwrap();
     assert!(matches!(
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await,
@@ -3698,7 +3748,8 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
         .unwrap();
     session.idle("main").await.unwrap();
     let usage = session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -3722,7 +3773,10 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         .unwrap();
     let id = session.id().to_owned();
     dim_agent_capabilities::prompt::configure_loaded(
-        session.service::<Prompt>("main").unwrap(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
             model_id: "test".into(),
@@ -3742,7 +3796,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         session.idle("main").await.unwrap();
     }
     let expected = session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -3911,7 +3966,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .await
             .unwrap();
         let value = session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await;
@@ -3950,7 +4006,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .unwrap();
             session.idle("main").await.unwrap();
             let value = session
-                .service::<ContextPreparation>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<ContextPreparation>())
                 .unwrap()
                 .usage(CancellationToken::new())
                 .await
@@ -3976,7 +4033,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .await
                 .unwrap();
             let reloaded = session
-                .service::<ContextPreparation>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<ContextPreparation>())
                 .unwrap()
                 .usage(CancellationToken::new())
                 .await
@@ -4019,7 +4077,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .await
             .unwrap();
         let value = session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -4043,7 +4102,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .unwrap();
         session.idle("main").await.unwrap();
         let value = session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -4056,7 +4116,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             .await
             .unwrap();
         let reloaded = session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -4105,7 +4166,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .unwrap();
             assert!(matches!(
                 session
-                    .service::<ContextPreparation>("main")
+                    .line("main")
+                    .and_then(|owner| owner.service::<ContextPreparation>())
                     .unwrap()
                     .usage(CancellationToken::new())
                     .await,
@@ -4117,7 +4179,8 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .unwrap();
             session.idle("main").await.unwrap();
             let usage = session
-                .service::<ContextPreparation>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<ContextPreparation>())
                 .unwrap()
                 .usage(CancellationToken::new())
                 .await
@@ -4168,7 +4231,10 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .await
         .unwrap();
     dim_agent_capabilities::prompt::configure_loaded(
-        session.service::<Prompt>("main").unwrap(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap(),
         Some(ModelSelection {
             provider_id: "test".into(),
             model_id: "test".into(),
@@ -4185,7 +4251,10 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .await
         .unwrap();
     session.idle("main").await.unwrap();
-    let preparation = session.service::<ContextPreparation>("main").unwrap();
+    let preparation = session
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
+        .unwrap();
     let before = preparation.usage(CancellationToken::new()).await.unwrap();
     let counts = counter.messages.load(Ordering::SeqCst);
     let timeline = cell.get().unwrap();
@@ -4235,7 +4304,8 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .unwrap();
     assert_eq!(
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await
@@ -4255,7 +4325,8 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .unwrap();
     session.idle("main").await.unwrap();
     session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -4302,7 +4373,8 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
     let session = agent.restore_session(id, Default::default()).await.unwrap();
     assert!(matches!(
         session
-            .service::<ContextPreparation>("main")
+            .line("main")
+            .and_then(|owner| owner.service::<ContextPreparation>())
             .unwrap()
             .usage(CancellationToken::new())
             .await,
@@ -4314,7 +4386,8 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .unwrap();
     session.idle("main").await.unwrap();
     let usage = session
-        .service::<ContextPreparation>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
         .unwrap()
         .usage(CancellationToken::new())
         .await
@@ -4466,7 +4539,8 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
         .await
         .unwrap();
     let state = session
-        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -4488,7 +4562,8 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
         .unwrap();
     assert_eq!(
         session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+            .line(&child)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap()
             .entries[&("domain-state".into(), scope)]
@@ -4527,7 +4602,10 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
             timeline: "main".into(),
         };
         dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<Prompt>("main").unwrap(),
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<Prompt>())
+                .unwrap(),
             Some(ModelSelection {
                 provider_id: "fixture".into(),
                 model_id: "counter".into(),
@@ -4674,7 +4752,8 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
         );
         assert!(
             session
-                .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+                .line(&child)
+                .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
                 .unwrap()
                 .is_some(),
             "the child has a prompt state"
@@ -4742,7 +4821,10 @@ async fn a_change_naming_two_inputs_waits_for_both() {
         // Two Context-delivered sources in one adoption: one change naming the
         // two blocks that deliver them.
         dim_agent_capabilities::prompt::configure_loaded(
-            session.service::<Prompt>("main").unwrap(),
+            session
+                .line("main")
+                .and_then(|owner| owner.service::<Prompt>())
+                .unwrap(),
             Some(ModelSelection {
                 provider_id: "fixture".into(),
                 model_id: "counter".into(),
@@ -4835,7 +4917,8 @@ async fn a_change_naming_two_inputs_waits_for_both() {
             .await
             .unwrap();
         let state = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+            .line(&child)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
             .unwrap()
             .unwrap();
         let sources: Vec<&str> = state
@@ -4882,7 +4965,10 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
         timeline: "main".into(),
     };
     dim_agent_capabilities::prompt::configure_loaded(
-        session.service::<Prompt>("main").unwrap(),
+        session
+            .line("main")
+            .and_then(|owner| owner.service::<Prompt>())
+            .unwrap(),
         None,
         vec![(
             PromptSourceTarget {
@@ -4963,7 +5049,8 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
         .await
         .expect("a v1 checkpoint restores");
     let state = session
-        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
+        .line("main")
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     assert!(
@@ -5213,7 +5300,8 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
         .await
         .unwrap();
     let state = session
-        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+        .line(&child)
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     // The child's prefix never delivered the removal, so the rule is still live
@@ -5438,7 +5526,8 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
         .await
         .unwrap();
     let state = session
-        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
+        .line(&child)
+        .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())
         .unwrap()
         .unwrap();
     // The gate found E past the first page: the entries are the ones the
@@ -5855,7 +5944,10 @@ async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
             .into(),
         )
         .unwrap();
-    let preparation = session.service::<ContextPreparation>("main").unwrap();
+    let preparation = session
+        .line("main")
+        .and_then(|owner| owner.service::<ContextPreparation>())
+        .unwrap();
     session
         .submit("bootstrap request".into(), InputMode::Queue, "main")
         .await

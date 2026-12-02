@@ -1903,7 +1903,8 @@ async fn a_user_answer_cancels_the_hook_and_does_not_delay_the_next_point() {
     .await;
     wait_file(&pid, "the PermissionRequest hook did not start").await;
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(&approval_id, ApprovalDecision::Deny)
         .await
@@ -2016,7 +2017,8 @@ async fn a_permission_request_does_not_wait_for_a_running_post_tool_hook() {
         "the PostToolUse hook ended before the permission marker: {seen:?}"
     );
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(&approval_id, ApprovalDecision::Deny)
         .await
@@ -2062,7 +2064,8 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
     .await;
     wait_file(&seen, "Notification did not run").await;
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(&approval_id, ApprovalDecision::Deny)
         .await
@@ -4128,7 +4131,8 @@ async fn approval_request_count(session: &Session) -> usize {
 /// Answers the request `approval_id` on `main`.
 async fn answer(session: &Session, approval_id: &str, decision: ApprovalDecision) {
     session
-        .service::<dim_agent_capabilities::approval::Approval>("main")
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::approval::Approval>())
         .unwrap()
         .respond(approval_id, decision)
         .await
