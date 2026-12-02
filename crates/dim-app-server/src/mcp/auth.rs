@@ -8,6 +8,7 @@ mod store;
 use super::config::{BearerAuth, McpOAuthSettings, McpServerSettings};
 use dim_agent_capabilities::file_storage::FileStorage;
 use reqwest_mcp::Url;
+use rutis::Ctx;
 use std::{
     collections::HashMap,
     future::Future,
@@ -219,10 +220,11 @@ pub struct McpAuth {
 impl McpAuth {
     pub(super) fn new(
         files: Arc<FileStorage>,
+        ctx: Ctx,
         root: usize,
     ) -> Result<Arc<Self>, Box<dyn std::error::Error + Send + Sync>> {
         Ok(Arc::new(Self {
-            store: Store::new(files, root)?,
+            store: Store::new(files, ctx, root),
             http: tokio::sync::OnceCell::new(),
             #[cfg(feature = "testing")]
             fail_http_build: std::sync::atomic::AtomicBool::new(false),
