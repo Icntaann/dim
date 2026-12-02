@@ -203,11 +203,11 @@ impl DynPlugin for Extension {
                 Ok(())
             })?;
             let signal = self.barrier.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "test.interrupt-extension",
-                &["stop/interrupt"],
-                move |_| {
+                "test.interrupt-extension".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
                     if !signal.once.swap(true, Ordering::SeqCst) {
                         let signal = signal.clone();
                         signal.seen.notify_one();
@@ -216,7 +216,7 @@ impl DynPlugin for Extension {
                         });
                     }
                     Box::pin(async { Ok(()) })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -415,16 +415,21 @@ impl DynPlugin for InputGate {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             *self.gate.timeline.lock().unwrap() = Some((*timeline).clone());
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.input-gate", &[self.event], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if !gate.once.swap(true, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.input-gate".to_owned(),
+                vec![self.event.to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if !gate.once.swap(true, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
@@ -1313,16 +1318,21 @@ impl DynPlugin for AppliedGatePlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let gate = self.gate.clone();
-            dispatcher.subscribe(ctx, "test.applied-gate", &["input/message"], move |_| {
-                let gate = gate.clone();
-                Box::pin(async move {
-                    if gate.armed.swap(false, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "test.applied-gate".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |_| {
+                    let gate = gate.clone();
+                    Box::pin(async move {
+                        if gate.armed.swap(false, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

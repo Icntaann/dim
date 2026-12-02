@@ -297,3 +297,13 @@ impl From<Arc<rutis::host::ErrorKind>> for AgentError {
         Self::Framework(error)
     }
 }
+
+/// A subscriber handler's failure reaches the event bus as the framework's
+/// plugin failure, which carries the runtime's message as its detail.
+impl From<AgentError> for rutis::Error {
+    fn from(error: AgentError) -> Self {
+        rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+            error.to_string().into(),
+        ))
+    }
+}

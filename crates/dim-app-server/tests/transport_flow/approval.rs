@@ -110,11 +110,16 @@ impl rutis::host::DynPlugin for ProbePlugin {
                 },
             )?;
             let probe = self.0.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "approval-test-gate",
-                &["input/message", "step/tool-call", "permission/changed"],
-                move |event| {
+                "approval-test-gate".to_owned(),
+                vec![
+                    "input/message".to_owned(),
+                    "step/tool-call".to_owned(),
+                    "permission/changed".to_owned(),
+                ],
+                Arc::new(move |event| {
+                    let event = Arc::new(event);
                     let gate = match &event.kind {
                         EventKind::InputMessage(data) => matches!(
                             data.user.as_ref().map(|user| user.content.as_slice()),
@@ -164,7 +169,7 @@ impl rutis::host::DynPlugin for ProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })

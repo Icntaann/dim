@@ -1171,18 +1171,21 @@ impl rutis::host::DynPlugin for FailInterrupt {
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "transport-test.fail-interrupt",
-                &["stop/interrupt"],
-                |_| {
-                    Box::pin(async {
-                        Err(dim_agent_runtime::AgentError::fault(
-                            "transport-test.fail-interrupt",
-                            "interrupt handler failed",
-                        ))
-                    })
-                },
+                "transport-test.fail-interrupt".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(|_| {
+                    Box::pin(
+                        async {
+                            Err(dim_agent_runtime::AgentError::fault(
+                                "transport-test.fail-interrupt",
+                                "interrupt handler failed",
+                            ))
+                        }
+                        .map_err(Into::into),
+                    )
+                }),
             )?;
             Ok(rutis::host::Effect::Done)
         })

@@ -96,8 +96,13 @@ impl DynPlugin for GenericCleanupFault {
                 return Ok(Effect::Done);
             }
             *self.tree.lock().unwrap() = Some(tree);
-            dispatcher.subscribe(ctx, self.name(), &["input/message"], |event| {
-                Box::pin(async move {
+            dispatcher.listen(
+                ctx,
+                self.name().to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(|event| {
+                    let event = Arc::new(event);
+                    Box::pin(async move {
                     if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
                         data.user.as_ref().map(|user| user.content.as_slice()),
                         Some([ContentBlock::Text { text }]) if text == "generic cleanup fault"
@@ -108,8 +113,9 @@ impl DynPlugin for GenericCleanupFault {
                         ));
                     }
                     Ok(())
-                })
-            })?;
+                }.map_err(Into::into))
+                }),
+            )?;
             ctx.effect(|| async move {
                 timeline.append(EventDraft {
                     id: None,

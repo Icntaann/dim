@@ -295,24 +295,27 @@ impl DynPlugin for EndScopeBeforeAdoption {
                 .into(),
             )?;
             let scope = self.0.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "EndScopeBeforeAdoption",
-                &["prompt/configure-result"],
-                move |_| {
+                "EndScopeBeforeAdoption".to_owned(),
+                vec!["prompt/configure-result".to_owned()],
+                Arc::new(move |_| {
                     let timeline = timeline.clone();
                     let scope = scope.clone();
-                    Box::pin(async move {
-                        timeline.append(
-                            EventKind::ContextScope(ContextScopeData {
-                                scope,
-                                status: ContextScopeStatus::Ended,
-                            })
-                            .into(),
-                        )?;
-                        Ok(())
-                    })
-                },
+                    Box::pin(
+                        async move {
+                            timeline.append(
+                                EventKind::ContextScope(ContextScopeData {
+                                    scope,
+                                    status: ContextScopeStatus::Ended,
+                                })
+                                .into(),
+                            )?;
+                            Ok(())
+                        }
+                        .map_err(Into::into),
+                    )
+                }),
             )?;
             Ok(Effect::Done)
         })

@@ -1504,16 +1504,21 @@ impl rutis::host::DynPlugin for RespondOnStop {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let approval = ctx.require_at(&self.approval)?;
-            dispatcher.subscribe(ctx, "RespondOnStop", &["stop/interrupt"], move |_| {
-                let mut pending = Vec::new();
-                approval.replay(|request| pending.push(request.approval_id.clone()));
-                for id in pending {
-                    let _ = approval
-                        .respond(&id, ApprovalDecision::Allow)
-                        .now_or_never();
-                }
-                Box::pin(async { Ok(()) })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "RespondOnStop".to_owned(),
+                vec!["stop/interrupt".to_owned()],
+                Arc::new(move |_| {
+                    let mut pending = Vec::new();
+                    approval.replay(|request| pending.push(request.approval_id.clone()));
+                    for id in pending {
+                        let _ = approval
+                            .respond(&id, ApprovalDecision::Allow)
+                            .now_or_never();
+                    }
+                    Box::pin(async { Ok(()) })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }

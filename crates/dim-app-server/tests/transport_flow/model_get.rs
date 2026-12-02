@@ -435,11 +435,11 @@ impl DynPlugin for HoldDispatchPart {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let gate = self.gate.clone();
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "HoldDispatch",
-                &["context/configured", "prompt/changed"],
-                move |_| {
+                "HoldDispatch".to_owned(),
+                vec!["context/configured".to_owned(), "prompt/changed".to_owned()],
+                Arc::new(move |_| {
                     let gate = gate.clone();
                     Box::pin(async move {
                         if gate.armed.swap(false, Ordering::SeqCst) {
@@ -453,7 +453,7 @@ impl DynPlugin for HoldDispatchPart {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })

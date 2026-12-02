@@ -203,22 +203,7 @@
     {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::fail"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
       "item": "Dispatcher::failure"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::subscribe"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
-      "item": "Dispatcher::subscribe_all"
     },
     {
       "kind": "service-skip",

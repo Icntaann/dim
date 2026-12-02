@@ -316,16 +316,21 @@ impl DynPlugin for OpeningDispatchHoldPlugin {
         Box::pin(async move {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let hold = self.hold.clone();
-            dispatcher.subscribe(ctx, "OpeningDispatchHold", &["branch/start"], move |_| {
-                let hold = hold.clone();
-                Box::pin(async move {
-                    if hold.armed.swap(false, Ordering::SeqCst) {
-                        hold.entered.notify_one();
-                        hold.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "OpeningDispatchHold".to_owned(),
+                vec!["branch/start".to_owned()],
+                Arc::new(move |_| {
+                    let hold = hold.clone();
+                    Box::pin(async move {
+                        if hold.armed.swap(false, Ordering::SeqCst) {
+                            hold.entered.notify_one();
+                            hold.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }

@@ -323,11 +323,12 @@ impl DynPlugin for ProbePlugin {
                     Ok(event)
                 },
             )?;
-            dispatcher.subscribe(
+            dispatcher.listen(
                 ctx,
-                "pause before create",
-                &["input/message"],
-                move |event| {
+                "pause before create".to_owned(),
+                vec!["input/message".to_owned()],
+                Arc::new(move |event| {
+                    let event = Arc::new(event);
                     let probe = probe.clone();
                     Box::pin(async move {
                         if matches!(&event.kind, EventKind::InputMessage(data) if matches!(
@@ -339,7 +340,7 @@ impl DynPlugin for ProbePlugin {
                         }
                         Ok(())
                     })
-                },
+                }),
             )?;
             Ok(Effect::Done)
         })
@@ -9010,14 +9011,14 @@ async fn closing_after_dispatch_before_the_build_first_poll_is_a_normal_cancella
         .unwrap();
     let (tree, dispatcher, root) = ports.lock().unwrap().take().unwrap();
     dispatcher
-        .subscribe(
+        .listen(
             &root,
-            "close after create dispatch",
-            &["branch/create"],
-            move |_| {
+            "close after create dispatch".to_owned(),
+            vec!["branch/create".to_owned()],
+            Arc::new(move |_| {
                 tree.begin_close();
                 Box::pin(async { Ok(()) })
-            },
+            }),
         )
         .unwrap();
     assert!(
@@ -9126,18 +9127,24 @@ impl DynPlugin for GatePlugin {
             let identity = ctx.require_at(&self.identity)?;
             let gate = self.gate.clone();
             let branch = identity.branch_id();
-            dispatcher.subscribe(ctx, "gate", &["branch/end"], move |_event| {
-                let gate = gate.clone();
-                let branch = branch.clone();
-                Box::pin(async move {
-                    let mine = gate.target.lock().unwrap().as_deref() == Some(branch.as_str());
-                    if mine && gate.armed.swap(false, Ordering::SeqCst) {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            dispatcher.listen(
+                ctx,
+                "gate".to_owned(),
+                vec!["branch/end".to_owned()],
+                Arc::new(move |_event| {
+                    let _event = Arc::new(_event);
+                    let gate = gate.clone();
+                    let branch = branch.clone();
+                    Box::pin(async move {
+                        let mine = gate.target.lock().unwrap().as_deref() == Some(branch.as_str());
+                        if mine && gate.armed.swap(false, Ordering::SeqCst) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
+                        Ok(())
+                    })
+                }),
+            )?;
             Ok(Effect::Done)
         })
     }
