@@ -354,11 +354,12 @@ pub enum Command {
         projection_id: u64,
         member_id: String,
     },
-    /// Ask Workflow to stop one run of the displayed Session.
-    StopWorkflow {
+    /// Pause, resume or stop one Workflow run of the displayed Session.
+    WorkflowControl {
         session_id: String,
         projection_id: u64,
         run_id: String,
+        action: crate::model::view::WorkflowAction,
     },
     /// Start a fresh session in the same directory.
     NewSession,

@@ -994,6 +994,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "通常",
         "Code Mode" => "コードモード",
         "Shell" => "シェル",
+        "Paused" => "一時停止中",
+        "Pausing" => "一時停止しています",
+        "Resuming" => "再開しています",
+        "Activities" => "アクティビティ",
+        "Only the first page of activities is shown" => {
+            "アクティビティの最初のページのみ表示しています"
+        }
+        "Final result" => "最終結果",
+        "The preview is cut; the run archive holds the whole result" => {
+            "プレビューは切り詰められています。実行アーカイブに完全な結果があります"
+        }
+        "No result yet" => "結果はまだありません",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 一時停止 · r 再開 · x ワークフロー停止 · Esc 戻る"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 一時停止 · r 再開 · x ワークフロー停止 · Esc 閉じる"
+        }
         _ => return None,
     })
 }

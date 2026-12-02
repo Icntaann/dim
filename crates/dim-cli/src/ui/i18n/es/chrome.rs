@@ -1048,6 +1048,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Modo código",
         "Shell" => "Shell",
+        "Paused" => "En pausa",
+        "Pausing" => "Pausando",
+        "Resuming" => "Reanudando",
+        "Activities" => "Actividades",
+        "Only the first page of activities is shown" => {
+            "Solo se muestra la primera página de actividades"
+        }
+        "Final result" => "Resultado final",
+        "The preview is cut; the run archive holds the whole result" => {
+            "La vista previa está recortada; el archivo de la ejecución guarda el resultado completo"
+        }
+        "No result yet" => "Aún no hay resultado",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p pausar · r reanudar · x detener flujo · Esc volver"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p pausar · r reanudar · x detener flujo · Esc cerrar"
+        }
         _ => return None,
     })
 }

@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use dim_agent_types::{BranchCreateFailedData, ROOT_BRANCH_ID};
 
 use super::*;
-use crate::model::view::{MemberTarget, TaskKind};
+use crate::model::view::{MemberTarget, TaskKind, WorkflowAction};
 
 #[derive(Default)]
 pub(super) struct BranchHistory {
@@ -820,7 +820,7 @@ impl Worker {
             ));
             return;
         }
-        let stop_workflows = self.client.supports(&["workflow.stop"]);
+        let stop_workflows = self.client.supports(&["workflow.control"]);
         let mut members = HashSet::new();
         let mut targets = VecDeque::new();
         let mut workflows = Vec::new();
@@ -841,9 +841,7 @@ impl Worker {
                     unavailable += 1
                 }
                 TaskKind::Workflow(view)
-                    if stop_workflows
-                        && view.run.state == crate::wire::WorkflowState::Running
-                        && !view.stop_pending =>
+                    if stop_workflows && view.run.state.unfinished() && view.pending.is_none() =>
                 {
                     workflows.push(task.kind.clone())
                 }
@@ -884,8 +882,8 @@ impl Worker {
                 workflow = Some(run_id.clone());
                 (
                     format!("workflow {run_id}"),
-                    "workflow.stop",
-                    json!({"run_id": run_id}),
+                    "workflow.control",
+                    json!({"run_id": run_id, "action": "stop"}),
                 )
             }
             TaskKind::Command(target) => (
@@ -911,7 +909,8 @@ impl Worker {
         match self.client.send(method, params).await {
             Ok(id) => {
                 if current && let Some(run_id) = &workflow {
-                    self.projection.workflow_stop_pending(run_id, true);
+                    self.projection
+                        .workflow_control_pending(run_id, Some(WorkflowAction::Stop));
                     self.changed();
                 }
                 self.task_stops.as_mut().expect("stop batch").request = Some((id, label, workflow));
@@ -929,7 +928,7 @@ impl Worker {
         let (_, target, workflow) = batch.request.take().expect("matched stop target");
         let result = match workflow {
             Some(run_id) if batch.projection_id == self.projection_id => {
-                self.workflow_stopped(&run_id, result)
+                self.workflow_controlled(&run_id, WorkflowAction::Stop, result)
             }
             _ => result.map(drop).map_err(|error| error.to_string()),
         };

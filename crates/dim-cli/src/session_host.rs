@@ -3115,11 +3115,15 @@ impl Worker {
                     self.discover_workflows();
                 }
             }
-            Command::StopWorkflow {
+            Command::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
-            } => self.stop_workflow(session_id, projection_id, run_id).await,
+                action,
+            } => {
+                self.control_workflow(session_id, projection_id, run_id, action)
+                    .await;
+            }
             Command::StopTasks {
                 session_id,
                 projection_id,
@@ -3697,6 +3701,13 @@ impl Worker {
                         .remove_approval(&notice.branch_id, &notice.request_id);
                     self.changed();
                 }
+            }
+            "session.notice"
+                if params["sessionId"] == self.session_id
+                    && params["source"] == "workflow"
+                    && params["kind"] == "event" =>
+            {
+                self.workflow_notice(&params["data"]);
             }
             "session.notice"
                 if params["sessionId"] == self.session_id
@@ -5630,8 +5641,13 @@ impl Worker {
             self.workflow_reply(result);
             return Ok(());
         }
-        if let Some(index) = self.workflow.stops.iter().position(|stop| stop.id == id) {
-            self.workflow_stop_reply(index, result);
+        if let Some(index) = self
+            .workflow
+            .controls
+            .iter()
+            .position(|control| control.id == id)
+        {
+            self.workflow_control_reply(index, result);
             return Ok(());
         }
         if self
@@ -6138,7 +6154,7 @@ impl Worker {
         snapshot.workflow = self
             .workflow
             .inventory(self.client.supports(&["workflow.status"]));
-        snapshot.workflow_stop = self.client.supports(&["workflow.stop"]);
+        snapshot.workflow_control = self.client.supports(&["workflow.control"]);
         self.send(Update::Snapshot(Box::new(snapshot)));
         self.publish_member();
     }
