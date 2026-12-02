@@ -58,7 +58,8 @@ impl Connection {
             .line_ended_aware(&session, &branch)
             .map(|line| line.publication())?;
         let adopted = session
-            .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch)?
+            .line(&branch)
+            .map(|owner| owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>())?
             .and_then(|state| state.configuration);
         let selected = &session.config().model;
         let (provider_id, model_id, metadata, snapshot) = match &adopted {
@@ -753,7 +754,10 @@ impl Connection {
             // answered from the tree at the published head without replaying
             // or waiting.
             None if tree.end_committed(branch.clone()).map_err(RpcError::from)? => None,
-            None => match session.service::<Prompt>(&branch) {
+            None => match session
+                .line(&branch)
+                .and_then(|owner| owner.service::<Prompt>())
+            {
                 Ok(prompt) => {
                     match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
                         // The line ended or began closing after the check above:
