@@ -64,7 +64,7 @@ fn builder(with_sources: bool) -> AgentBuilder {
         defaults::install(&mut builder);
     }
     if with_sources {
-        builder.session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+        builder.session_data_value(Arc::new(Arc::new(NoCommandRules))));
     }
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, Arc::new(MockTools));

@@ -334,7 +334,7 @@ impl rutis::host::DynPlugin for HeldRulesPart {
             }
             ctx.provide_at(
                 self.1.clone(),
-                Arc::new(CommandRules(Arc::new(NoCommandRules))),
+                Arc::new(Arc::new(NoCommandRules))),
             )?;
             Ok(rutis::host::Effect::Done)
         })

@@ -2598,8 +2598,7 @@ async fn mcp_image_tool_results_reach_the_model_and_the_session_keeps_working() 
                     },
                 )),
             ))
-            .session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
-                Arc::new(dim_agent_capabilities::permission::NoCommandRules),
+            .session_data_value(Arc::new(dim_agent_capabilities::permission::                Arc::new(dim_agent_capabilities::permission::NoCommandRules),
             )));
         dim_agent_aimux::install(&mut builder);
         mcp::install(&mut builder);

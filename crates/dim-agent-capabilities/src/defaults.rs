@@ -75,7 +75,7 @@ fn install_profile(
     builder
         .session_data_value(Arc::new(PromptHost(host)))
         .session_value(Arc::new(InitialPromptConfiguration::fixed(initial)))
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))));
+        .session_data_value(Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>);
     install_with_prompt_capability_and_branch(builder, model, true, branch_text);
 }
 

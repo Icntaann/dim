@@ -203,7 +203,7 @@ async fn setup_store(
         .session_value(Arc::new(
             dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
         ))
-        .session_data_value(Arc::new(CommandRules(probe.clone())));
+        .session_data_value(Arc::new(probe.clone())));
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,

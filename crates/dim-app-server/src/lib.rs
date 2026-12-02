@@ -1167,15 +1167,16 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         builder
             .catalog_mut()
             .register_shared("promptSuggestionSettings");
-        builder
-            .catalog_mut()
-            .register_shared("basePromptSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("skillsInstructionsSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("summaryPromptSettingsHost");
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_sources::BasePromptSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::skills::SkillsInstructionsSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::summary_strategy::SummaryPromptSettings,
+        >(builder.catalog_mut(), None);
+        builder.catalog_mut().register_shared("promptSettings");
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,

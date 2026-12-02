@@ -3177,7 +3177,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
         mode: AtomicU8::new(0),
         started,
     });
-    let binding = Arc::new(CommandRules(owner.clone()));
+    let binding = Arc::new(owner.clone()));
     let mut native_only = AgentBuilder::new(AgentConfig::default());
     native_only
         .catalog_mut()
@@ -3392,7 +3392,7 @@ async fn node_prompt_sources_share_the_owner_and_settle_accepted_loads_after_wit
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
     );
     builder
-        .session_data_value(Arc::new(CommandRules(Arc::new(NoCommandRules))))
+        .session_data_value(Arc::new(Arc::new(NoCommandRules))))
         .require_feature(
             Feature::new("PromptRegistry").session("PromptRegistry", |names| {
                 Ok(Box::new(PromptRegistryPlugin::new(names)?))
