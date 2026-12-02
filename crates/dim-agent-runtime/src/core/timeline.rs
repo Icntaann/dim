@@ -594,8 +594,9 @@ impl Timeline {
         let data = self.0.data.lock().unwrap();
         data.failure.is_none() && data.allocated > data.published
     }
-    #[service(skip)]
-    pub fn failure(&self) -> Option<AgentError> {
+    /// The failure that stopped this Timeline, as data; a storage fault of the
+    /// branch is its own.
+    pub fn failure(&self) -> Option<crate::SessionFault> {
         self.0
             .data
             .lock()
@@ -603,6 +604,7 @@ impl Timeline {
             .failure
             .clone()
             .or_else(|| self.0.faults.failure().filter(AgentError::is_storage))
+            .map(Into::into)
     }
     fn through(&self, through: Option<u64>) -> Result<u64> {
         through.map_or_else(|| Ok(self.committed()), |through| self.bound(through))
@@ -907,7 +909,7 @@ impl Timeline {
         self.through(Some(snapshot.sequence))?;
         let mut changed = self.watch();
         loop {
-            if let Some(error) = self.failure() {
+            if let Some(error) = self.failure().map(AgentError::from) {
                 return Err(error);
             }
             if self.sequence() >= snapshot.sequence {
@@ -991,7 +993,7 @@ impl Timeline {
         let this = self.clone();
         Box::pin(async move {
             loop {
-                if let Some(error) = this.failure() {
+                if let Some(error) = this.failure().map(AgentError::from) {
                     return Err(error);
                 }
                 if changed.borrow().1 {

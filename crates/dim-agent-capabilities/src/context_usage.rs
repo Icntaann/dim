@@ -1388,7 +1388,7 @@ impl ContextUsage {
     async fn publication(&self, sequence: u64) -> Result<()> {
         let mut published = self.timeline.watch();
         while published.borrow_and_update().0 < sequence {
-            if let Some(error) = self.timeline.failure() {
+            if let Some(error) = self.timeline.failure().map(AgentError::from) {
                 return Err(error);
             }
             tokio::select! {

@@ -973,7 +973,7 @@ impl Owner {
     async fn publication(&self, through: u64) -> Result<(), AgentError> {
         let mut published = self.timeline.watch();
         while published.borrow_and_update().0 < through {
-            if let Some(error) = self.timeline.failure() {
+            if let Some(error) = self.timeline.failure().map(AgentError::from) {
                 return Err(error);
             }
             published
@@ -995,7 +995,7 @@ impl Owner {
                 .dispatch()
                 .failure
                 .map(AgentError::from)
-                .or_else(|| self.timeline.failure())
+                .or_else(|| self.timeline.failure().map(AgentError::from))
             {
                 return Err(error);
             }

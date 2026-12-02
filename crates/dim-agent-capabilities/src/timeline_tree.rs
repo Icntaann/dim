@@ -2299,7 +2299,7 @@ impl TimelineTree {
             if tail >= sequence {
                 return Ok(());
             }
-            if let Some(error) = timeline.failure() {
+            if let Some(error) = timeline.failure().map(AgentError::from) {
                 return Err(error);
             }
             if closed {

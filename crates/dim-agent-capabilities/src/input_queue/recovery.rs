@@ -137,7 +137,7 @@ impl InputQueue {
     async fn await_publication(&self, through: u64) -> Result<()> {
         let mut publication = self.timeline.watch();
         while publication.borrow().0 < through {
-            if let Some(error) = self.timeline.failure() {
+            if let Some(error) = self.timeline.failure().map(AgentError::from) {
                 return Err(error);
             }
             tokio::select! {

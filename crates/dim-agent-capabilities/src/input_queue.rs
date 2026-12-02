@@ -345,7 +345,7 @@ impl InputQueue {
                 .dispatch()
                 .failure
                 .map(AgentError::from)
-                .or_else(|| self.timeline.failure())
+                .or_else(|| self.timeline.failure().map(AgentError::from))
                 .unwrap_or_else(|| AgentError::Closed("InputQueue".into()))
         };
         tokio::select! {

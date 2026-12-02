@@ -178,7 +178,7 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
         assert!(session.closed().await.is_err());
         for branch in ["main", idle.as_str()] {
             let timeline = timelines.lock().unwrap().get(branch).unwrap().clone();
-            assert!(matches!(timeline.failure(), Some(AgentError::Storage(message)) if message.contains("cleanup storage failure")));
+            assert!(matches!(timeline.failure(), Some(dim_agent_runtime::SessionFault::Storage(message)) if message.contains("cleanup storage failure")));
             assert!(matches!(timeline.append(EventKind::StopInterrupt(StopInterruptData { reason: "filler".into(), scope: InterruptScope::Turn }).into()), Err(AgentError::Storage(message)) if message.contains("cleanup storage failure")));
             assert!(matches!(session.submit("late input".into(), InputMode::Queue, branch).await, Err(AgentError::Storage(message)) if message.contains("cleanup storage failure")));
         }
@@ -234,7 +234,7 @@ async fn sqlite_session_failure_rejects_writes_on_an_idle_sibling_timeline() {
         assert!(session.closed().await.unwrap_err().to_string().contains("injected sibling output failure"));
         for branch in [failed, idle] {
             let timeline = timelines.lock().unwrap().get(branch).unwrap().clone();
-            assert!(matches!(timeline.failure(), Some(AgentError::Storage(message)) if message.contains("injected sibling output failure")));
+            assert!(matches!(timeline.failure(), Some(dim_agent_runtime::SessionFault::Storage(message)) if message.contains("injected sibling output failure")));
             assert!(matches!(timeline.append(EventKind::InputMessage(InputMessageData::text(
                 "late direct write", Some(InputMode::Queue),
             )).into()), Err(AgentError::Storage(message)) if message.contains("injected sibling output failure")));

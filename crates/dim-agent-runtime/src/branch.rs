@@ -30,7 +30,7 @@ impl Publication {
         self.0.watch()
     }
     pub fn failure(&self) -> Option<AgentError> {
-        self.0.failure()
+        self.0.failure().map(AgentError::from)
     }
     pub fn has_pending(&self) -> bool {
         self.0.has_pending()
