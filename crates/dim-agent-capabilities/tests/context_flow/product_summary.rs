@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     history::{context_messages, project_context_history},
     summary_strategy::{
         LengthSentence, ProductSummaryStrategyConfig, ProductSummaryStrategyPlugin,
-        SummaryPromptSettings, SummaryPromptSettingsHost, SummaryReasoning, TargetRule,
+        SummaryPromptSettings, SummaryPromptSettings, SummaryReasoning, TargetRule,
     },
 };
 use dim_agent_runtime::testing::chain_events;
@@ -457,12 +457,12 @@ async fn product_session_on(
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     if let Some(settings) = settings {
-        dim_agent_runtime::names::register::<SummaryPromptSettingsHost>(
+        dim_agent_runtime::names::register::<dyn SummaryPromptSettings>(
             builder.catalog_mut(),
             None,
         );
         let host: Arc<dyn SummaryPromptSettings> = settings;
-        builder.process_value(Arc::new(SummaryPromptSettingsHost(host)));
+        builder.process_value(Arc::new(host) as Arc<dyn SummaryPromptSettings>);
     }
     builder
         .session_value(Arc::new(ToolHost(tools)))
@@ -2770,12 +2770,12 @@ async fn product_session_on_session_prompt(
 ) -> (MinimalHost, dim_agent_runtime::Session) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     if let Some(settings) = settings {
-        dim_agent_runtime::names::register::<SummaryPromptSettingsHost>(
+        dim_agent_runtime::names::register::<dyn SummaryPromptSettings>(
             builder.catalog_mut(),
             None,
         );
         let host: Arc<dyn SummaryPromptSettings> = settings;
-        builder.process_value(Arc::new(SummaryPromptSettingsHost(host)));
+        builder.process_value(Arc::new(host) as Arc<dyn SummaryPromptSettings>);
     }
     builder
         .session_value(Arc::new(ToolHost(tools)))

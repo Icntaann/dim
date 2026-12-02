@@ -3,7 +3,7 @@
 
 use super::*;
 use dim_agent_capabilities::permission::{
-    CommandRules, NoCommandRules, Permission, PermissionState,
+    NoCommandRules, Permission, PermissionState, ReadCommandRules,
 };
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
@@ -312,7 +312,7 @@ struct HeldRules {
 }
 struct HeldRulesPart(
     HeldRules,
-    Key<CommandRules>,
+    Key<dyn ReadCommandRules>,
     rutis::host::Key<dim_app_server::collaboration::Collaboration>,
 );
 impl rutis::host::DynPlugin for HeldRulesPart {
@@ -332,10 +332,7 @@ impl rutis::host::DynPlugin for HeldRulesPart {
                 self.0.held.notify_one();
                 let _ = hold.wait_for(|held| !held).await;
             }
-            ctx.provide_at(
-                self.1.clone(),
-                Arc::new(Arc::new(NoCommandRules))),
-            )?;
+            ctx.provide_at(self.1.clone(), Arc::new(NoCommandRules) as Arc<dyn ReadCommandRules>)?;
             Ok(rutis::host::Effect::Done)
         })
     }

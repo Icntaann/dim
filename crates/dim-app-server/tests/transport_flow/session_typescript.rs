@@ -3181,7 +3181,7 @@ async fn node_session_command_rules_share_the_native_owner_and_survive_another_s
     let mut native_only = AgentBuilder::new(AgentConfig::default());
     native_only
         .catalog_mut()
-        .register_instance::<CommandRules>("commandRules", dim_agent_runtime::SESSION_GROUP);
+        .register_instance::<dyn ReadCommandRules>("ReadCommandRules", dim_agent_runtime::SESSION_GROUP);
     native_only.session_value(binding.clone());
     native_only
         .install(&mut dim_agent_runtime::Modules::new(), [])
