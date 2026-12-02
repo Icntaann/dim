@@ -16,7 +16,7 @@
 //! that physically protected namespace, so only the key's holder touches it.
 //! Listing hides those resources; removing a directory removes them with it.
 use rutis::host::ErrorKind;
-use rutis::{Ctx, Disposer, Plugin};
+use rutis::{Ctx, Plugin};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
