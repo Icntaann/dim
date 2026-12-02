@@ -2,7 +2,8 @@
 //! the owner's JSON Schema, the `settings` service owners register and use,
 //! and the client's `settings.*` management methods.
 use super::*;
-use rutis_bridge::session::{Error, HostDispatch, Reply, Value as RpcValue, host_key};
+use rutis::host::CtxHost;
+use rutis_bridge::session::{HostDispatch, host_key};
 use serde_json::{Value, json};
 
 /// A JSON Schema source an owner registers (§3.1).
@@ -313,22 +314,13 @@ impl SettingsError {
     }
 }
 /// `{ok: true, value}` or `{ok: false, error: {code, message}}`, as `sessions`.
-fn envelope(result: Result<impl Serialize>) -> RpcValue {
+fn envelope(result: Result<impl Serialize>) -> Value {
     match result {
         Ok(value) => json!({"ok": true, "value": value}),
         Err(error) => {
             json!({"ok": false, "error": {"code": error.code(), "message": error.to_string()}})
         }
     }
-    .into()
-}
-fn request<T: DeserializeOwned>(args: RpcValue) -> std::result::Result<T, Error> {
-    let invalid = || Error::value("expected one settings request object");
-    let Value::Array(args) = args.json()? else {
-        return Err(invalid());
-    };
-    let [request] = <[Value; 1]>::try_from(args).map_err(|_| invalid())?;
-    serde_json::from_value(request).map_err(|_| invalid())
 }
 
 /// The owner path: `settings` by name for every language (§4.2). Only
@@ -403,68 +395,66 @@ impl Settings {
             .collect()
     }
 }
-impl HostDispatch for Settings {
-    fn methods(&self) -> Option<Value> {
-        Some(
-            json!({"register": "async", "read": "async", "update": "async", "projects": "sync", "declaredBy": "sync"}),
+#[rutis::service(name = "settings")]
+impl Settings {
+    /// Registers a declared source until the calling row unloads. A gone
+    /// caller row is refused; the row's `apply` fails.
+    pub async fn register(
+        &self,
+        declaration: SourceDeclaration,
+    ) -> std::result::Result<(), SettingsFaceError> {
+        let caller = rutis_bridge::session::caller_row()
+            .map(|row| row.ctx().clone())
+            .ok_or_else(|| SettingsFaceError::Failed {
+                message: "register needs the calling row's context: only a row of a language runtime can call it".into(),
+            })?;
+        self.register(&caller, declaration)
+            .map_err(|error| SettingsFaceError::Failed {
+                message: error.to_string(),
+            })
+    }
+
+    /// A declared source as its owner reads it now.
+    pub async fn read(&self, request: Read) -> Value {
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        envelope(self.read(&request.source, request.scope, &cancel).await)
+    }
+
+    /// Replaces a declared source at the revision the owner read, without
+    /// changing user-only members.
+    pub async fn update(&self, request: Update) -> Value {
+        let cancel = CancellationToken::new();
+        let _cancel = cancel.clone().drop_guard();
+        envelope(
+            self.update(
+                &request.source,
+                request.scope,
+                &request.expected_revision,
+                request.document,
+                &cancel,
+            )
+            .await,
         )
     }
-    fn invoke(&self, method: &str, args: RpcValue) -> Reply {
-        let service = Self(self.0.clone());
-        let cancel = CancellationToken::new();
-        match method {
-            "register" => {
-                let caller = rutis_bridge::session::caller_row()
-                    .map(|row| row.ctx().clone())
-                    .ok_or_else(|| {
-                        Error::value(
-                            "register needs the calling row's context: only a row of a language runtime can call it",
-                        )
-                    })?;
-                let registered = request(args).and_then(|declaration| {
-                    service
-                        .register(&caller, declaration)
-                        .map(|()| RpcValue::Undefined)
-                        .map_err(|error| Error::value(error.to_string()))
-                });
-                Ok(RpcValue::future(async move { registered }))
-            }
-            "declaredBy" => {
-                let DeclaredBy { instance_id } = request(args)?;
-                Ok(json!(service.declared_by(&instance_id)).into())
-            }
-            "projects" => {
-                let Projects {} = request(args)?;
-                let projects = service.projects();
-                Ok(envelope(Ok(json!({ "projects": projects }))))
-            }
-            "read" => {
-                let Read { source, scope } = request(args)?;
-                Ok(RpcValue::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    Ok(envelope(service.read(&source, scope, &cancel).await))
-                }))
-            }
-            "update" => {
-                let update: Update = request(args)?;
-                Ok(RpcValue::future(async move {
-                    let _cancel = cancel.clone().drop_guard();
-                    Ok(envelope(
-                        service
-                            .update(
-                                &update.source,
-                                update.scope,
-                                &update.expected_revision,
-                                update.document,
-                                &cancel,
-                            )
-                            .await,
-                    ))
-                }))
-            }
-            _ => Err(Error::value(format!("unknown settings method {method}"))),
-        }
+
+    /// The authorized project scopes of this process generation.
+    pub fn projects(&self) -> Value {
+        envelope(Ok(json!({ "projects": self.projects() })))
     }
+
+    /// The declarations the row `instance_id` registered and still holds.
+    pub fn declared_by(&self, request: DeclaredBy) -> Value {
+        json!(self.declared_by(&request.instance_id))
+    }
+}
+
+/// What `settings` fails with: `{code, message}`.
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum SettingsFaceError {
+    #[error("{message}")]
+    Failed { message: String },
 }
 
 /// Provides the owner service `settings`.

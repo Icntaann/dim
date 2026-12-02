@@ -417,11 +417,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-app-server/src/settings/declared.rs",
-      "item": "Settings"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-app-server/src/storage/face.rs",
       "item": "Store"
     },
