@@ -3,9 +3,8 @@ use crate::{BoxFuture, PublishCallback, SessionConfig, StoredBranch, StoredEvent
 use dim_agent_types::RecoverySnapshot;
 use rutis::Disposer;
 use rutis::{Ctx, Event};
-use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
+use rutis_bridge::session::Error;
 use serde::Deserialize;
-use serde_json::json;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex, OnceLock};
