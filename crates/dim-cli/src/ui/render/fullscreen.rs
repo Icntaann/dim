@@ -3311,9 +3311,9 @@ mod tests {
             MouseOutcome::Open("https://example.com".into())
         );
         assert_eq!(screen.click_wait(Instant::now()), None);
-        screen.mouse(at(MouseKind::Press, 6, 2), &doc);
+        screen.mouse(at(MouseKind::Press, 3, 2), &doc);
         assert_eq!(
-            screen.mouse(at(MouseKind::Release, 6, 2), &doc),
+            screen.mouse(at(MouseKind::Release, 3, 2), &doc),
             MouseOutcome::Click {
                 block: Some(0),
                 row: 1
