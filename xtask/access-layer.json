@@ -186,21 +186,6 @@
       "item": "Session::configure"
     },
     {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::get"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::on"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::service"
-    },
-    {
       "kind": "branch-type",
       "file": "crates/dim-agent-runtime/src/branch.rs",
       "item": "Branch"

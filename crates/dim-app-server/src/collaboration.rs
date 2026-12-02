@@ -406,7 +406,8 @@ impl Collaboration {
             InputFate::Pending => {}
         }
         match session
-            .service::<dim_agent_capabilities::input_queue::InputQueue>(line)?
+            .line(line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
             .withdraw(InputWithdrawData {
                 input_id: record.input.clone(),
                 reason: Some(record.reason.clone()),
@@ -2024,7 +2025,10 @@ impl CollaborationSession {
                 .ok_or_else(|| member_create_failed("leader Session is closed".into()))
                 .and_then(|(_, session)| {
                     session
-                        .get::<dim_agent_capabilities::permission::PermissionState>(branch_id)
+                        .line(branch_id)
+                        .map(|line| {
+                            line.get::<dim_agent_capabilities::permission::PermissionState>()
+                        })
                         .map_err(|error| member_create_failed(error.to_string()))?
                         .map(|state| state.policy)
                         .ok_or_else(|| {
@@ -2196,7 +2200,8 @@ impl CollaborationSession {
     fn adopted_model(&self, branch_id: &str) -> Option<ModelSelection> {
         let (_, session) = self.collaboration.index.session(&self.session_id)?;
         let adopted = session
-            .get::<PromptSnapshot>(branch_id)
+            .line(branch_id)
+            .map(|owner| owner.get::<PromptSnapshot>())
             .ok()??
             .configuration?;
         Some(ModelSelection {
@@ -2796,7 +2801,8 @@ impl CollaborationSession {
             InputFate::Pending => {}
         }
         match session
-            .service::<dim_agent_capabilities::input_queue::InputQueue>(&line)?
+            .line(&line)
+            .and_then(|owner| owner.service::<dim_agent_capabilities::input_queue::InputQueue>())?
             .withdraw(InputWithdrawData {
                 input_id: input.to_owned(),
                 reason: Some(reason.into()),
@@ -3264,7 +3270,9 @@ fn stop_member_turn(
     turn: &str,
     reason: &str,
 ) -> dim_agent_runtime::Result<()> {
-    let agent = session.service::<dim_agent_capabilities::agent_loop::AgentLoop>(branch)?;
+    let agent = session
+        .line(branch)
+        .and_then(|owner| owner.service::<dim_agent_capabilities::agent_loop::AgentLoop>())?;
     dim_agent_capabilities::agent_loop::stop_turn(&agent, turn, reason.into())?;
     Ok(())
 }

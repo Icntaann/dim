@@ -838,7 +838,7 @@ impl SessionLines for crate::Session {
     /// reads the last state a client could read. An unknown line and an ended
     /// one answer as they did before the handle existed.
     fn line_of(&self, line: &str) -> Result<crate::route::Line> {
-        self.line_for_test(line)
+        self.line(line)
     }
     fn admit_write(&self) -> Result<()> {
         if let Some(error) = self.failure() {

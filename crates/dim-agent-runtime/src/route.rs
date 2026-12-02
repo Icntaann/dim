@@ -523,9 +523,21 @@ impl RoutedSession {
 pub struct Line(Arc<crate::BranchRuntime>);
 
 impl Line {
-    #[cfg(feature = "testing")]
     pub(crate) fn of(branch: crate::Branch) -> Self {
         Self(branch.0)
+    }
+    /// The value this line's state cell `S` published, for the caller that
+    /// holds the line.
+    pub fn get<S: Clone + Send + Sync + 'static>(&self) -> Option<S> {
+        self.0.state_cell::<S>().map(|cell| cell.get())
+    }
+    /// Observes this line's state cell `S`.
+    pub fn on<S: Clone + Send + Sync + 'static>(&self) -> Option<tokio::sync::watch::Receiver<S>> {
+        self.0.state_cell::<S>().map(|cell| cell.subscribe())
+    }
+    /// This line's capability service `T`, including after a reload.
+    pub fn service<T: ?Sized + crate::PublicService>(&self) -> crate::Result<Arc<T>> {
+        self.0.public::<T>()
     }
     /// A face object for this line: the same operations the branch scope
     /// serves by name, as the branch scope's own copy. Built per call so the

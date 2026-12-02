@@ -603,24 +603,17 @@ impl Session {
             &loaded.children,
         ))
     }
-    pub fn get<S: Clone + Send + Sync + 'static>(&self, branch: &str) -> Result<Option<S>> {
-        Ok(self.published(branch)?.get::<S>())
-    }
-    /// Reads a capability service from the requested branch.
-    pub fn service<T: ?Sized + PublicService>(&self, branch: &str) -> Result<Arc<T>> {
-        self.published(branch)?.service::<T>()
-    }
-    /// Reads a service of the Session group from the currently loaded
-    /// Session subtree.
     pub fn session_service<T: ?Sized + PublicService>(&self) -> Result<Arc<T>> {
         self.0.owner.session_face::<T>()
     }
-    /// The line `id` as the facade read it, for the flow-test fixture: the
-    /// tree answers an ended line with `BranchEnded` and an unknown one with
-    /// `UnknownBranch`, and a line that is closing stays readable until it is
-    /// gone.
-    #[cfg(feature = "testing")]
-    pub(crate) fn line_for_test(&self, id: &str) -> Result<crate::route::Line> {
+    /// The line `id` as this caller holds it: the tree answers an ended line
+    /// with `BranchEnded` and an unknown one with `UnknownBranch`, and a line
+    /// that is closing stays readable until it is gone.
+    ///
+    /// The handle is the line's own: it reads the values and capability
+    /// services that line's instances publish ([`crate::route::Line`]), so a
+    /// caller names a line once and reads its owner there.
+    pub fn line(&self, id: &str) -> Result<crate::route::Line> {
         self.published(id).map(crate::route::Line::of)
     }
     /// The tree's assembly handle, for the flow-test binding.
@@ -644,12 +637,6 @@ impl Session {
     /// [`PublicService`] reads above.
     pub fn instance(&self) -> Result<rutis::host::InstanceId> {
         Ok(self.0.owner.loaded()?.scope.instance)
-    }
-    pub fn on<S: Clone + Send + Sync + 'static>(
-        &self,
-        branch: &str,
-    ) -> Result<Option<watch::Receiver<S>>> {
-        Ok(self.published(branch)?.on::<S>())
     }
     /// True when instance release preserves the stored Session for later use.
     pub fn is_unloading(&self) -> bool {

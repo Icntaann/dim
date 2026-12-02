@@ -104,7 +104,11 @@ impl Progress {
         generation: u64,
         branch: String,
     ) -> bool {
-        let current = session.on::<ModelProgress>(&branch).ok().flatten();
+        let current = session
+            .line(&branch)
+            .map(|owner| owner.on::<ModelProgress>())
+            .ok()
+            .flatten();
         let followed = self.cells.entry(branch.clone()).or_default();
         let Some(mut receiver) = current else {
             *followed = None;
@@ -590,7 +594,8 @@ impl Connection {
         let mut scoped_admission = None;
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
             let current = session
-                .get::<PromptSnapshot>(ROOT_BRANCH_ID)
+                .line(ROOT_BRANCH_ID)
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .map_err(RpcError::from_session_read)?
                 .and_then(|snapshot| snapshot.configuration);
             let model = current.map_or_else(
@@ -735,7 +740,8 @@ impl Connection {
                 },
             );
             let adopted = session
-                .get::<PromptSnapshot>(ROOT_BRANCH_ID)
+                .line(ROOT_BRANCH_ID)
+                .map(|owner| owner.get::<PromptSnapshot>())
                 .ok()
                 .flatten()
                 .and_then(|snapshot| snapshot.configuration);
