@@ -713,29 +713,16 @@ impl BranchRuntime {
     /// Waits until the Timeline published `sequence`. A Timeline that closed
     /// before it answers its failure, or `Closed`.
     pub(crate) async fn wait_published(&self, sequence: u64) -> Result<()> {
-        let mut log = self.timeline.watch();
-        loop {
-            let (published, closed) = *log.borrow_and_update();
-            if published >= sequence {
-                return Ok(());
-            }
-            if closed {
-                return Err(self
-                    .timeline
-                    .failure()
-                    .map(AgentError::from)
-                    .unwrap_or_else(|| AgentError::Closed(self.id.clone())));
-            }
-            log.changed()
-                .await
-                .map_err(|_| AgentError::Closed(self.id.clone()))?;
-        }
+        self.timeline
+            .published(sequence)
+            .await
+            .map_err(AgentError::from)
     }
     /// Waits until Loop has dispatched the Timeline tail and has no unclosed
     /// turn; returns that dispatched sequence.
     pub(crate) async fn idle(&self) -> Result<u64> {
         let mut dispatch = self.progress.watch();
-        let mut log = self.timeline.watch();
+        let mut log = crate::Publication(self.timeline.clone()).watch();
         let mut phase = self.loop_watch().await?;
         loop {
             if let Some(error) = self.progress.failure().map(AgentError::from) {

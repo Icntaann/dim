@@ -446,7 +446,6 @@ impl InputQueue {
                 "withdrawal {sequence} was accepted, but its outcome was not published; check the input after recovery"
             ))
         };
-        let mut publication = self.timeline.watch();
         loop {
             let answered = self.answered.notified();
             {
@@ -462,9 +461,7 @@ impl InputQueue {
             }
             tokio::select! {
                 _ = answered => {}
-                result = publication.changed() => {
-                    result.map_err(|_| unknown())?;
-                }
+                _ = self.timeline.next_publication() => {}
                 _ = self.lifecycle.cancelled() => {
                     return Err(unknown());
                 }

@@ -195,12 +195,10 @@ impl Approval {
             unreachable!("before transforms keep the event key");
         };
         let response = async {
-            let mut publication = self.timeline.watch();
-            let arrived = publication.wait_for(|&(head, closed)| head >= event.sequence || closed);
             tokio::select! {
                 answer = &mut received => return answer,
-                published = arrived => {
-                    if published.is_ok_and(|head| head.0 >= event.sequence) {
+                published = self.timeline.published(event.sequence) => {
+                    if published.is_ok() {
                         self.attention.changed();
                     }
                 }
@@ -277,7 +275,10 @@ impl Approval {
                     self.attention.changed();
                     let terminal = committed.map_err(|error| HostError::failed(error.to_string()))?;
                     pending.disarm();
-                    let mut published = self.timeline.watch();
+                    let settled = async {
+                        self.timeline.published(terminal.sequence).await
+                    };
+                    tokio::pin!(settled);
                     loop {
                         if let Some(error) = self
                             .timeline
@@ -286,26 +287,10 @@ impl Approval {
                         {
                             return Err(HostError::failed(error.to_string()));
                         }
-                        let (sequence, closed) = *published.borrow_and_update();
-                        if sequence >= terminal.sequence {
-                            break;
-                        }
-                        if closed {
-                            return Err(HostError::Cancelled(CAPABILITY_RELOADING.into()));
-                        }
                         tokio::select! {
                             _ = cancel.cancelled() =>
                                 return Err(HostError::Cancelled(CANCELLED.into())),
-                            changed = published.changed() => {
-                                changed.map_err(|_| {
-                                    HostError::Cancelled(CAPABILITY_RELOADING.into())
-                                })?;
-                            }
-                            changed = dispatched.changed() => {
-                                changed.map_err(|_| {
-                                    HostError::Cancelled(CAPABILITY_RELOADING.into())
-                                })?;
-                            }
+                            _ = &mut settled => break,
                         }
                     }
                     if result.is_ok()

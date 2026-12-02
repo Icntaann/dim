@@ -335,15 +335,10 @@ impl ConfigurationPublisher {
     /// Waits until the batch ending at `sequence` is published, so a commit
     /// failure reaches the caller before the next adoption runs.
     pub(crate) async fn await_published(&self, sequence: u64) -> dim_agent_runtime::Result<u64> {
-        let mut publication = self.timeline.watch();
-        while publication.borrow().0 < sequence {
-            if let Some(error) = self.timeline.failure().map(AgentError::from) {
-                return Err(error);
-            }
-            publication.changed().await.map_err(|_| {
-                AgentError::fault("ConfigurationPublisher", "publication channel ended")
-            })?;
-        }
+        self.timeline
+            .published(sequence)
+            .await
+            .map_err(AgentError::from)?;
         Ok(sequence)
     }
 

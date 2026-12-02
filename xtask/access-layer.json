@@ -211,11 +211,6 @@
       "item": "Timeline::checkpoint"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::watch"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-runtime/src/timeline_store_face.rs",
       "item": "TimelineStoreBinding"
