@@ -2908,7 +2908,7 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (Key<SessionStore>, Key<SessionStore>, Key<SqliteStorage>);
+type StoredKeys = (Key<SessionStore>, Key<SqliteStorage>);
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
@@ -2936,7 +2936,7 @@ impl AgentsPlugin {
             stored: config
                 .database_path
                 .is_some()
-                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?)))
+                .then(|| Ok::<_, Error>((names.key()?, names.key()?)))
                 .transpose()?,
             settings: config
                 .local_execution()
@@ -2958,9 +2958,8 @@ impl DynPlugin for AgentsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut injects = Vec::new();
-        if let Some((store, native, storage)) = &self.stored {
+        if let Some((store, storage)) = &self.stored {
             injects.push(store.erase());
-            injects.push(native.erase());
             injects.push(storage.erase());
         }
         if let Some(settings) = &self.settings {
@@ -2975,11 +2974,7 @@ impl DynPlugin for AgentsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let stored = match &self.stored {
-                Some((store, native, storage)) => Some((
-                    ctx.require_at(store)?,
-                    ctx.require_at(native)?,
-                    ctx.require_at(storage)?,
-                )),
+                Some((store, storage)) => Some((ctx.require_at(store)?, ctx.require_at(storage)?)),
                 None => None,
             };
             let settings = match &self.settings {
@@ -3030,8 +3025,8 @@ impl DynPlugin for AgentsPlugin {
             )?;
             let mut builder = self.builder.clone();
             let (records, session_store) = match stored {
-                Some((store, native, records)) => {
-                    builder.timeline_store(native.timeline_store());
+                Some((store, records)) => {
+                    builder.timeline_store(store.timeline_store());
                     (Some(records), Some(store))
                 }
                 None => (None, None),
