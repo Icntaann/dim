@@ -308,7 +308,7 @@ fn observers(lifecycle_file: &std::path::Path) -> SessionTypeScriptConfig {
 struct DrainLoadingBroadcast {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
     identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
-    lifecycle: rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
+    lifecycle: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl DrainLoadingBroadcast {
     fn new(names: &dim_agent_runtime::Names<'_>) -> rutis::Result<Self> {

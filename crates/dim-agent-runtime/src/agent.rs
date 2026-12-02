@@ -494,7 +494,7 @@ impl Agent {
 /// [`Session::in_use`] reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InUse {
-    /// A [`SessionHold`] exists.
+    /// A Session activity hold exists.
     Held,
     /// A line has a turn running, or accepted work its dispatch has not
     /// reached. A line that failed or is closing has neither.
@@ -671,7 +671,7 @@ impl Session {
     pub fn closed(&self) -> BoxFuture<'static, Result<()>> {
         self.0.close.wait()
     }
-    /// What uses this Session, or `None` when nothing does: a [`SessionHold`],
+    /// What uses this Session, or `None` when nothing does: an activity hold,
     /// or a line with a turn running or work its dispatch has not reached. A
     /// line that failed or is closing keeps nothing. A query that freezes,
     /// refuses and unloads nothing; [`Self::unload_if_idle`] takes its own,
@@ -696,7 +696,7 @@ impl Session {
     /// The host must exclude new uses while checking and releasing an instance.
     /// Idle release records no stop events and emits no business close notice.
     /// Every branch is checked while its commit lock is held; only when all
-    /// pass and no [`SessionHold`] exists is each frozen at that tail, and it
+    /// pass and no activity hold exists is each frozen at that tail, and it
     /// stays frozen until its dispatch stops so nothing slips past the release.
     /// A branch whose own close has finished has nothing left to release and
     /// is skipped; one still closing refuses the release.
