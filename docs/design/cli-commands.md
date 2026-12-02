@@ -170,9 +170,12 @@ it indexes only grows.
 A turn that ends before its thinking is written to the Timeline — an interrupt,
 a failure — settles the thought with the written text only. Progress ahead of
 it was live content, never written; its rows are retracted: rows already in
-scrollback stay (terminal history is append-only), and the tail never reaches
-scrollback, so no second copy of it is kept anywhere in anticipation. The
-footer prints exactly once.
+scrollback stay (terminal history is append-only) and remain in the retained
+history block, so a resize or detail redraw re-lays them at the new width;
+the tail never reaches scrollback, so no second copy of it is kept anywhere
+in anticipation. The footer prints exactly once. Entering fullscreen or
+paging `/earlier` rebuilds the window from the written text instead: progress
+rows that only ever reached scrollback do not carry into that redraw.
 
 ```text
 before interruption            after settlement

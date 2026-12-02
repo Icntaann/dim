@@ -180,6 +180,11 @@ struct ActiveStream {
     /// a stream whose committed rows came from other text starts over
     /// instead of building on them.
     consumed_hash: Hash,
+    /// Hash of the committed prefix, extended as the watermark advances.
+    /// The watermark never moves back, so the prefix it covers is always the
+    /// one the hash was built from; a rewritten input whose committed rows
+    /// diverge fails validation instead of slicing the mismatch mid-line.
+    committed_hash: Hash,
     /// Byte length of the text committed into scrollback as whole blocks.
     committed_len: usize,
     /// Rows of the block at `committed_len` already written (an open fence's
@@ -260,7 +265,12 @@ impl ActiveStream {
     /// Marks the blocks up to `end` committed into scrollback. The
     /// scrollback coverage watermark moves with it: rows of everything up to
     /// `end` are written, so the input may trim up to here.
-    fn commit_to(&mut self, end: usize) {
+    fn commit_to(&mut self, input: Input, end: usize) {
+        if input.base <= self.committed_len && self.committed_len < end {
+            self.committed_hash = self
+                .committed_hash
+                .bytes(input.slice(self.committed_len, end).as_bytes());
+        }
         self.committed_len = end;
         self.stable_len = end;
     }
@@ -281,6 +291,32 @@ impl ActiveStream {
             return input.base <= self.committed_len;
         }
         Hash::of(input.slice(0, self.consumed).as_bytes()) == self.consumed_hash
+    }
+
+    /// Whether the stream may adopt the input as the continuation of its
+    /// text. At the same revision this is exactly `consistent_with`. A
+    /// different revision is the producer's declaration that the text was
+    /// rewritten in place, and the input validates structurally instead:
+    /// it must reach from at or before the committed watermark to at or
+    /// past it — the watermark indexes rows already written, a rollback
+    /// behind it would slice new text from the middle of a committed line
+    /// — and it must cover the scan position the rollback rewinds to,
+    /// because the rescan and a surviving fence machine's re-feed read
+    /// from there. A full input, whose committed prefix is in hand, also
+    /// validates it byte for byte against the hash the watermark was built
+    /// on: a rewrite diverging inside rows already committed restarts the
+    /// stream instead of building new rows on top of them. A trimmed input
+    /// cannot re-read the prefix it dropped, so it validates structurally
+    /// only — the same limit `consistent_with` accepts for it.
+    fn admits(&self, input: Input) -> bool {
+        if input.revision == self.revision {
+            return self.consistent_with(input);
+        }
+        input.base <= self.committed_len
+            && self.committed_len <= input.end()
+            && input.base <= rollback_scan(self, input).1
+            && (input.base > 0
+                || Hash::of(input.slice(0, self.committed_len).as_bytes()) == self.committed_hash)
     }
 }
 
@@ -440,12 +476,12 @@ impl StreamPlanner {
             let twin = settled
                 .iter()
                 .filter(unused)
-                .find(|b| b.id == stream.id && stream.consistent_with(input_of(b)))
+                .find(|b| b.id == stream.id && stream.admits(input_of(b)))
                 .or_else(|| {
                     settled
                         .iter()
                         .filter(unused)
-                        .find(|b| stream.consistent_with(input_of(b)))
+                        .find(|b| stream.admits(input_of(b)))
                 });
             match twin {
                 None => self.parked.push(stream),
@@ -473,15 +509,22 @@ impl StreamPlanner {
             let existing = self.take_active(block.id);
             let mut stream = match existing {
                 // A stream still active under its own id is the caller's
-                // append-only stream: only a shrink of the input below what
-                // was already consumed can break it. Re-validating the whole
-                // consumed prefix here cost O(input) per frame — O(input²)
-                // over a stream — while the projection the planner serves
-                // only ever extends a live row's text; a rewrite of already
-                // consumed rows comes with a revision bump instead (the
-                // contract on `plan`). Streams that were parked or arrive
-                // under a new id still validate their prefix byte by byte.
-                Some(stream) if input.end() >= stream.consumed => stream,
+                // append-only stream: at the same revision only a shrink of
+                // the input below what was already consumed can break it,
+                // and the input stays on the zero-cost fast path — the
+                // projection the planner serves only ever extends a live
+                // row's text. A rewrite of already consumed rows comes with
+                // a revision bump instead (the contract on `plan`), and the
+                // bump is exactly what re-validating costs nothing extra
+                // against: a cross-revision input goes through `admits`, so
+                // a retraction reaching into committed rows fails the
+                // pairing instead of slicing new rows out of their middle.
+                Some(stream)
+                    if input.revision == stream.revision && input.end() >= stream.consumed
+                        || stream.admits(input) =>
+                {
+                    stream
+                }
                 other => {
                     drop(other);
                     let unparked = self.unpark(input, block.id);
@@ -507,8 +550,13 @@ impl StreamPlanner {
                 render,
                 self.fence.as_deref(),
             );
+            // A rollback may land the scan position behind the committed
+            // watermark: the watermark clamps to the retraction's end, while
+            // the rescan rewinds to the line boundary behind it, so the
+            // pre-rollback invariant committed ≤ consumed holds again only
+            // once scanning catches up — never against rows already written.
             debug_assert!(
-                stream.committed_len <= stream.consumed
+                stream.committed_len <= input.end()
                     && stream.consumed <= input.end()
                     && input.base <= stream.scanner.position()
                     && stream.scanner.position() <= input.end(),
@@ -568,7 +616,7 @@ impl StreamPlanner {
 
     fn unpark(&mut self, input: Input, id: &str) -> Option<ActiveStream> {
         let index = self.parked.iter().position(|s| s.id == id)?;
-        if !self.parked[index].consistent_with(input) {
+        if !self.parked[index].admits(input) {
             return None;
         }
         Some(self.parked.remove(index))
@@ -594,9 +642,7 @@ impl StreamPlanner {
                 .active
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| {
-                    !live_ids.contains(&s.id.as_str()) && s.wrote() && s.consistent_with(input)
-                })
+                .filter(|(_, s)| !live_ids.contains(&s.id.as_str()) && s.wrote() && s.admits(input))
                 .max_by_key(|(_, s)| s.committed_len)
                 .map(|(i, _)| i);
             if let Some(index) = candidate {
@@ -626,6 +672,29 @@ pub fn close_open_fence(text: &str) -> String {
     format!("{text}{newline}{run}")
 }
 
+/// The scan position a rollback to `input` rewinds to, and whether the
+/// fence machine's window survives it. Shared by `roll_back` itself and by
+/// `admits`, which needs the same position to know whether the input even
+/// covers the region the rollback re-scans — an input trimmed past it could
+/// never feed the rewind.
+fn rollback_scan(stream: &ActiveStream, input: Input) -> (bool, usize) {
+    let end = input.end();
+    let machine =
+        stream.fence.is_some() && stream.window_start < end && end >= stream.committed_len;
+    if machine {
+        (
+            true,
+            stream.committed_len.max(stream.fence_body_start).min(end),
+        )
+    } else {
+        let scan_pos = input
+            .slice(input.base.min(end), end)
+            .rfind('\n')
+            .map_or(input.base.min(end), |at| input.base.min(end) + at + 1);
+        (false, scan_pos)
+    }
+}
+
 /// The producer rewrote the stream's text in place (its revision bumped):
 /// everything the watermarks held past the text's new end retracts, and the
 /// live state rebuilds on the new text. Rows already written to scrollback
@@ -641,8 +710,7 @@ pub fn close_open_fence(text: &str) -> String {
 /// there.
 fn roll_back(stream: &mut ActiveStream, input: Input) {
     let end = input.end();
-    let machine =
-        stream.fence.is_some() && stream.window_start < end && end >= stream.committed_len;
+    let (machine, scan_pos) = rollback_scan(stream, input);
     if machine {
         // The machine rewinds to before its youngest body line: the state
         // that line's predecessors fixed, without re-reading the committed
@@ -651,7 +719,6 @@ fn roll_back(stream: &mut ActiveStream, input: Input) {
         // rebuild exactly, and rows the drain already released are not
         // emitted again.
         stream.fence.as_mut().expect("fence machine").rewind();
-        let scan_pos = stream.committed_len.max(stream.fence_body_start).min(end);
         stream.consumed = scan_pos;
         stream.fed_through = scan_pos;
         stream.line_ends.clear();
@@ -670,15 +737,21 @@ fn roll_back(stream: &mut ActiveStream, input: Input) {
         // them. Only the uncommitted tail rewinds — the scanner resumes at
         // the last line boundary `end` covers, so a mid-line retraction loses
         // no fragment before it.
-        let scan_pos = input
-            .slice(input.base.min(end), end)
-            .rfind('\n')
-            .map_or(input.base.min(end), |at| input.base.min(end) + at + 1);
         stream.consumed = scan_pos;
         stream.fed_through = stream.fed_through.min(end);
         stream.line_ends.clear();
         stream.scanner = Scanner::rewound(scan_pos, None);
     }
+    // The committed watermark never moves back: `admits` rejects a
+    // retraction behind it, because rows of that text are already written
+    // and growth over them would slice new blocks out of their middle. The
+    // clamp below then never shrinks it — it stands for trimmed inputs the
+    // structural check alone let through.
+    debug_assert!(
+        stream.committed_len <= end,
+        "the committed watermark never retracts: committed={} end={end}",
+        stream.committed_len,
+    );
     // Every watermark clamps to the retracted end: the rows past it that
     // already reached scrollback stay physically, but the stream carries no
     // state over them — the settlement's assembly truncates the history
@@ -689,6 +762,15 @@ fn roll_back(stream: &mut ActiveStream, input: Input) {
     stream.stable_len = stream.stable_len.min(end);
     stream.tail_cache = None;
     stream.revision = input.revision;
+    // The consumed hash indexed the pre-rewrite text: every position in it
+    // past the new end is meaningless, and a full input arriving at this
+    // revision in a later frame compares against it in `consistent_with`.
+    // A full input re-seeds the hash over exactly the prefix the rollback
+    // consumed; a trimmed input cannot re-hash what it no longer carries,
+    // and continues validating structurally instead.
+    if input.base == 0 {
+        stream.consumed_hash = Hash::of(input.slice(0, stream.consumed).as_bytes());
+    }
 }
 
 fn plan_blocks(
@@ -699,16 +781,19 @@ fn plan_blocks(
     render: &RenderFn<'_>,
     factory: Option<&FenceFactory>,
 ) -> Batch {
-    if input.revision != stream.revision {
+    let rolled = input.revision != stream.revision;
+    if rolled {
         roll_back(stream, input);
     }
     // The scan folds the input's newly completed lines into the stream's
     // scanner and reports the settlement of the whole text; folding the same
     // lines once is byte-for-byte the scan of the whole buffer. A finalizing
     // frame keeps the previous frame's fence state and commits to the end
-    // of the text, as it always did.
+    // of the text, as it always did — except right after a rollback: the
+    // scan position and any rebuilt fence machine are new state the rescan
+    // already observed, so the fence flags refresh with it.
     let split = stream.scanner.advance(input.text, input.base);
-    if !finalize {
+    if !finalize || rolled {
         stream.open_diagram = is_diagram(split.open_fence_info.as_deref());
         stream.open_fence = split.open_fence.clone().filter(|_| !stream.open_diagram);
     }
@@ -893,7 +978,7 @@ fn commit_block(
         continues: stream.open_rows > 0,
     };
     stream.advance(input, end);
-    stream.commit_to(end);
+    stream.commit_to(input, end);
     stream.stable_len = end;
     stream.open_rows = 0;
     stream.tail_cache = None;
@@ -1006,7 +1091,7 @@ fn feed_open_fence(
     }
     for _ in 0..lines {
         if let Some(end) = stream.line_ends.pop_front() {
-            stream.commit_to(end);
+            stream.commit_to(input, end);
         }
     }
     stream.open_rows += rows.len();
@@ -1043,7 +1128,7 @@ fn finish_fence(stream: &mut ActiveStream, input: Input, end: usize) -> Batch {
     // the drain rows of this finish are the remainder, so all of them go
     // out now.
     stream.advance(input, end);
-    stream.commit_to(end);
+    stream.commit_to(input, end);
     stream.line_ends.clear();
     stream.fed_through = end;
     stream.window = input.tail_from(end).to_owned();
@@ -1566,6 +1651,157 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A parked stream whose row reappears live with a bumped revision is
+    /// adopted through the rollback, not restarted: the rollback's rescan
+    /// covers the retracted region and the watermarks clamp to the new end,
+    /// so nothing already committed is emitted again — neither when the row
+    /// streams on nor when it settles. A restart instead (the outcome of
+    /// validating the shrunken text against the old consumed watermark)
+    /// commits the committed lines a second time. The retraction lands
+    /// inside the machine's unfinished youngest line: past the committed
+    /// watermark, behind the consumed one — the rollback rewinds exactly to
+    /// the watermark and the youngest body line scans and feeds again.
+    #[test]
+    fn an_unparked_stream_adopts_a_revision_rollback() {
+        use crate::ui::render::markdown::{MarkdownRenderer, OpenFenceRows};
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+
+        let factory_of = || {
+            let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+            let fence_renderer = MarkdownRenderer::new(&theme);
+            Box::new(move |opener: &str, width: usize| {
+                OpenFenceRows::new(&fence_renderer, opener, width).map(|machine| {
+                    Box::new(machine) as Box<dyn crate::ui::render::markdown::FenceMachine>
+                })
+            }) as Box<crate::ui::render::markdown::FenceFactory>
+        };
+        let mut p = StreamPlanner::with_fence_factory(factory_of());
+        let mut written: Vec<String> = Vec::new();
+        let mut frame = |live: &[TextBlock], settled: &[TextBlock], written: &mut Vec<String>| {
+            let out = plan(&mut p, live, settled);
+            let ids: Vec<&str> = live.iter().chain(settled.iter()).map(|b| b.id).collect();
+            for batch in out.active.iter().chain(
+                ids.iter()
+                    .filter_map(|id| out.finalized.get(*id))
+                    .collect::<Vec<_>>(),
+            ) {
+                written.extend(batch.lines.iter().cloned());
+            }
+        };
+        // Four finished body lines stream in one frame: the drain commits
+        // alpha, beta and gamma — `committed_len` is the end of gamma at
+        // byte 31 — and the machine holds the youngest line `delta()`, the
+        // consumed watermark at the input's end, byte 39.
+        let full = "```rust\nalpha()\nbeta()\ngamma()\ndelta()\n";
+        frame(&[block("s", full)], &[], &mut written);
+        frame(&[], &[], &mut written);
+        // The row reappears live under its own id, retracted into the
+        // machine's unfinished youngest line (end 36, between the committed
+        // watermark 31 and the consumed one 39), its revision bumped.
+        let retracted = TextBlock {
+            id: "s",
+            text: "```rust\nalpha()\nbeta()\ngamma()\ndelta",
+            base: 0,
+            revision: 1,
+        };
+        frame(&[retracted.clone()], &[], &mut written);
+        frame(&[], &[retracted], &mut written);
+        for needle in ["alpha", "beta", "gamma"] {
+            let count = written.iter().filter(|line| line.contains(needle)).count();
+            assert_eq!(
+                count, 1,
+                "{needle:?} must commit exactly once, the rollback must not restart the stream: {written:?}"
+            );
+        }
+        let count = written.iter().filter(|line| line.contains("delta")).count();
+        assert_eq!(
+            count, 1,
+            "the youngest line commits exactly once, at the settlement: {written:?}"
+        );
+    }
+
+    /// A retraction ending behind the committed watermark — the new text
+    /// stops mid-line inside rows the stream already emitted — is no
+    /// rollback the planner may adopt: growth over it would slice rows out
+    /// of the middle of lines scrollback already carries, so the pairing
+    /// rejects the input and the stream starts the rewritten text over.
+    /// Where `an_unparked_stream_adopts_a_revision_rollback` pins the
+    /// adoption side, this pins the rejection side of the same gate — and
+    /// the restart's price with it: the unchanged prefix replays as whole
+    /// lines, never a fragment cut loose mid-line.
+    #[test]
+    fn a_retraction_past_the_committed_watermark_restarts_the_stream() {
+        let mut p = StreamPlanner::default();
+        let mut written: Vec<String> = Vec::new();
+        let mut frame = |live: &[TextBlock], settled: &[TextBlock], written: &mut Vec<String>| {
+            let out = plan(&mut p, live, settled);
+            let ids: Vec<&str> = live.iter().chain(settled.iter()).map(|b| b.id).collect();
+            for batch in out.active.iter().chain(
+                ids.iter()
+                    .filter_map(|id| out.finalized.get(*id))
+                    .collect::<Vec<_>>(),
+            ) {
+                written.extend(batch.lines.iter().cloned());
+            }
+        };
+        // Two finished paragraphs stream: the first commits into scrollback
+        // (the watermark at the end of `weighing the options.\n\n`, byte
+        // 23), the scan consumes the unfinished `progress fills tail`.
+        frame(
+            &[block("s", "weighing the options.\n\nprogress fills tail")],
+            &[],
+            &mut written,
+        );
+        frame(&[], &[], &mut written);
+        // The durable rewrite diverges inside the committed first line and
+        // ends inside it, at byte 14 — behind the committed watermark: a
+        // retraction no rollback may adopt.
+        frame(
+            &[TextBlock {
+                id: "s",
+                text: "weighing the o",
+                base: 0,
+                revision: 1,
+            }],
+            &[],
+            &mut written,
+        );
+        // The text regrows past the watermark and settles: the restart
+        // replays the unchanged prefix whole — `weighing the options.` a
+        // second time — while nothing slices `weighing the o` out of the
+        // committed line's middle as a fragment of its own.
+        let regrown = TextBlock {
+            id: "s",
+            text: "weighing the options.\n\ndurable answer.\n",
+            base: 0,
+            revision: 1,
+        };
+        frame(&[regrown.clone()], &[], &mut written);
+        frame(&[], &[regrown], &mut written);
+        for line in written.iter() {
+            assert!(
+                !(line.contains("weighing the o") && !line.contains("weighing the options.")),
+                "the displaced fragment must never print as a row of its own: {line:?} in {written:?}"
+            );
+        }
+        assert_eq!(
+            written
+                .iter()
+                .filter(|line| line.contains("weighing the options."))
+                .count(),
+            2,
+            "the restart replays the committed line whole, exactly once more: {written:?}"
+        );
+        assert_eq!(
+            written
+                .iter()
+                .filter(|line| line.contains("durable answer."))
+                .count(),
+            1,
+            "the durable continuation prints exactly once: {written:?}"
+        );
     }
 
     /// A rolling input — the trimmed tail of an append-only stream — plans

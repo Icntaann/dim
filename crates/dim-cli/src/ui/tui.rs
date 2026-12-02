@@ -1258,6 +1258,29 @@ struct ThoughtStream {
     /// retracting progress the written text never carried, for one — and the
     /// input rebuilds from the new text instead of trusting its tail.
     seen_revision: u64,
+    /// The input was restarted wholesale — a planner seed bump, or a release
+    /// build recovering a shrink the row's revision never signaled — so the
+    /// next assembly of the history block starts from position zero instead
+    /// of extending what the old input state accumulated.
+    restart: bool,
+}
+
+impl ThoughtStream {
+    /// Drops every position of the current input: the next feed re-sanitizes
+    /// the whole text, the planner starts over from zero, and the next
+    /// assembly of the history block rebuilds it whole. Rows of the stream
+    /// already in scrollback stay — terminal history is append-only — so a
+    /// text the restart re-commits may surface there twice; that is the
+    /// cheaper half of a choice no correct answer exists for, and the debug
+    /// build rejects the producer before this ever runs there.
+    fn restart_input(&mut self) {
+        self.input.clear();
+        self.base = 0;
+        self.sanitizer = crate::sanitize::Sanitizer::default();
+        self.raw_fed = 0;
+        self.planner.reset();
+        self.restart = true;
+    }
 }
 
 #[cfg(test)]
@@ -8270,7 +8293,13 @@ impl App {
             if index >= hold_floor {
                 break;
             }
-            if row.kind != RowKind::Thinking || row.text.trim().is_empty() {
+            if row.kind != RowKind::Thinking
+                || (row.text.trim().is_empty()
+                    && self
+                        .thoughts
+                        .get(&row.row_id)
+                        .is_none_or(|stream| stream.written == 0))
+            {
                 continue;
             }
             if let Some(previous) = &row.provisional_id
@@ -8384,10 +8413,7 @@ impl App {
             // A planner restart (rewrite, reidentification) restarts the
             // input with it, or positions of the old stream index the new.
             if stream.seed != self.stream_seed {
-                stream.input.clear();
-                stream.base = 0;
-                stream.sanitizer = crate::sanitize::Sanitizer::default();
-                stream.raw_fed = 0;
+                stream.restart_input();
                 stream.assembled = 0;
                 stream.seen_revision = 0;
                 stream.seed = self.stream_seed;
@@ -8402,12 +8428,69 @@ impl App {
                 let mut clean = String::new();
                 let mut sanitizer = crate::sanitize::Sanitizer::default();
                 sanitizer.extend(&mut clean, &row.text);
-                let base = stream.base.min(clean.len());
-                stream.input = clean.split_off(base);
-                stream.base = base;
+                let clean_len = clean.len();
+                // The committed prefix of the retained history block mirrors
+                // the planner's committed watermark: the rows the rewrite
+                // meets are already in scrollback. Against it the rewrite
+                // goes one of three ways. A rollback stands only where the
+                // new text still covers every committed byte unchanged —
+                // anything shorter or diverging inside it would slice new
+                // rows out of the middle of committed lines (the planner's
+                // own validation rejects the same inputs).
+                let committed = stream
+                    .block
+                    .and_then(|block| block.checked_sub(self.dropped))
+                    .and_then(|index| match self.history.get(index) {
+                        Some(Block::Thinking { text, .. }) => {
+                            text.get(..stream.assembled.min(text.len()))
+                        }
+                        _ => None,
+                    });
+                let rewindable = committed.is_some_and(|committed| {
+                    !committed.is_empty()
+                        && clean.len() >= committed.len()
+                        && clean.starts_with(committed)
+                });
+                let retracted_prefix = committed.is_some_and(|committed| {
+                    clean.len() < committed.len() && committed.starts_with(&clean)
+                });
+                if rewindable || committed.is_none_or(str::is_empty) {
+                    // The committed prefix is unchanged: the planner rolls
+                    // back over the rewritten tail. The input still keeps
+                    // only what the tail covers — the planner's validation
+                    // re-checks exactly this prefix (by hash) or rejects the
+                    // pairing, and the rollback rewinds past it never.
+                    let base = stream.base.min(clean_len);
+                    stream.input = clean.split_off(base);
+                    stream.base = base;
+                } else if retracted_prefix && !row.streaming {
+                    // The settlement retracts the tail to a prefix of what
+                    // the rows in scrollback already stand for: those rows
+                    // stay under the append-only contract, so nothing of
+                    // the stream must run again — not even its unchanged
+                    // tail. The input restarts clean without restarting the
+                    // planner, and the settlement commits nothing: the
+                    // retained block keeps the longer published text.
+                    stream.input = clean;
+                    stream.base = 0;
+                } else {
+                    // A streaming retraction reaching into committed rows,
+                    // or a divergence inside them: no rescan can rebuild
+                    // the stream's state without slicing the middle of
+                    // lines already written, so the input restarts whole —
+                    // accepting the full-line duplication a rewrite this
+                    // contradictory already risks — over emitting displaced
+                    // fragments.
+                    stream.restart_input();
+                    stream.input = clean;
+                }
                 stream.sanitizer = sanitizer;
                 stream.raw_fed = row.text.len();
                 stream.seen_revision = row.text_revision;
+                // The rollback reclamps the planner's watermarks to the new
+                // end; the assembly watermark indexes the same text, so it
+                // follows them instead of pointing past what exists.
+                stream.assembled = stream.assembled.min(clean_len);
             } else {
                 debug_assert!(
                     row.text.len() >= stream.raw_fed,
@@ -8416,6 +8499,16 @@ impl App {
                     row.text.len(),
                     stream.raw_fed,
                 );
+                if row.text.len() < stream.raw_fed {
+                    // A producer that shrinks the text without signaling it
+                    // broke the contract the debug build just rejected. Rows
+                    // of the old text are already in scrollback and history
+                    // is append-only: no answer unwrites them, so the release
+                    // build restarts the input — accepting the duplication a
+                    // broken producer already risks — over silently feeding
+                    // wrong bytes at wrong positions.
+                    stream.restart_input();
+                }
             }
             if row.text.len() > stream.raw_fed {
                 stream
@@ -8478,13 +8571,16 @@ impl App {
             for batch in batches.into_iter().filter(|batch| !batch.lines.is_empty()) {
                 body.extend(batch.lines.iter().cloned());
             }
-            if !row.streaming && stream.written == 0 && body.is_empty() {
+            if !row.streaming && (stream.written == 0 || stream.restart) && body.is_empty() {
                 // A thought whose stream never committed anything is not in
                 // the planner (unwritten streams are not parked), so the
                 // settlement carries no batch: the whole body goes out in one
                 // commit, in the same shape the block renderer gives it. The
                 // input trimmed nothing behind it, so the buffer is the whole
-                // sanitized text.
+                // sanitized text. A restarted stream's batches start the
+                // text over wherever the rows before the restart ended, and
+                // a settlement meeting one takes the same whole-body commit:
+                // the replayed prefix of the restart leaves no second copy.
                 body = thinking_body_rows(&crate::sanitize::safe(&row.text), width, p, markdown);
             }
             // The first write of a thought opens with the title row and the
@@ -8555,11 +8651,11 @@ impl App {
                 },
             );
         }
-        self.thoughts.retain(|id, _| {
+        self.thoughts.retain(|id, stream| {
             snapshot
                 .rows
                 .iter()
-                .any(|row| row.row_id == *id && !row.text.trim().is_empty())
+                .any(|row| row.row_id == *id && (stream.written > 0 || !row.text.trim().is_empty()))
         });
         frames
     }
@@ -8616,7 +8712,12 @@ impl App {
                     });
                     live_items.push(LiveItem::Text(row.row_id.clone()));
                 }
-                RowKind::Thinking if row.text.trim().is_empty() => {}
+                RowKind::Thinking
+                    if row.text.trim().is_empty()
+                        && self
+                            .thoughts
+                            .get(&row.row_id)
+                            .is_none_or(|stream| stream.written == 0) => {}
                 RowKind::Thinking if row.streaming => {
                     live_items.push(LiveItem::Thinking(index));
                 }
@@ -9911,24 +10012,70 @@ impl App {
         source: &Block,
         committed_end: Option<usize>,
     ) -> bool {
+        // The restart flag is one-shot: whichever shape the next assembly
+        // takes, it reflects post-restart input state, so the flag is spent
+        // with it.
+        let restart = self.thoughts.get(id).is_some_and(|stream| stream.restart);
+        if let Some(stream) = self.thoughts.get_mut(id) {
+            stream.restart = false;
+        }
         if let Some(end) = committed_end {
-            let (index, delta, fresh) = {
+            let index = self
+                .thoughts
+                .get(id)
+                .and_then(|stream| stream.block)
+                .and_then(|block| block.checked_sub(self.dropped));
+            let text_len = index.and_then(|index| match self.history.get(index) {
+                Some(Block::Thinking { text, .. }) => Some(text.len()),
+                _ => None,
+            });
+            // A rollback retracts the input behind what the block carries,
+            // but rows of the retracted tail are already in scrollback and
+            // the append-only contract keeps them: the block keeps the tail
+            // only while the input still carries its bytes — the keep is a
+            // retraction of progress the written text never carried — and
+            // drops it when the rewrite diverged, or the re-render would
+            // show text the stream no longer stands behind.
+            let keep = match (index, self.thoughts.get(id)) {
+                (Some(index), Some(stream)) if !restart && end < text_len.unwrap_or(0) => {
+                    let limit = end.min(text_len.unwrap_or(0));
+                    stream.base <= limit
+                        && matches!(
+                            self.history.get(index),
+                            Some(Block::Thinking { text, .. })
+                                if text.as_bytes().get(stream.base..limit)
+                                    == stream.input.as_bytes().get(..limit - stream.base)
+                        )
+                }
+                _ => false,
+            };
+            let (delta, fresh) = {
                 let stream = self.thoughts.entry(id.to_owned()).or_default();
-                let index = stream
-                    .block
-                    .and_then(|block| block.checked_sub(self.dropped));
-                let start = stream.assembled.saturating_sub(stream.base);
+                // The delta starts past everything the block already
+                // carries: the assembly watermark, or — while a rollback's
+                // keep holds bytes the watermark was clamped behind — the
+                // block's own length, whose bytes the keep above validated
+                // against the input.
+                let start = if restart {
+                    0
+                } else {
+                    stream
+                        .assembled
+                        .max(text_len.unwrap_or(0))
+                        .saturating_sub(stream.base)
+                };
                 let stop = end.saturating_sub(stream.base);
                 let delta = stream.input.get(start..stop).unwrap_or("").to_owned();
 
                 #[cfg(test)]
                 THOUGHT_ASSEMBLY_BYTES.with(|cell| cell.set(cell.get() + delta.len()));
-                (index, delta, stream.assembled == 0)
+                (delta, restart)
             };
             match index {
                 Some(index) => {
                     if let (
                         Block::Thinking {
+                            source_id,
                             text,
                             excerpt,
                             elapsed_ms,
@@ -9936,6 +10083,7 @@ impl App {
                             ..
                         },
                         Block::Thinking {
+                            source_id: sid,
                             excerpt: e,
                             elapsed_ms: ms,
                             expanded: ex,
@@ -9949,14 +10097,19 @@ impl App {
                         // frame a fence closes leaves the machine's override
                         // and falls back to the stale scan watermark — drops
                         // the rows past it, the rows the wholesale replace
-                        // this reproduces never carried either.
+                        // this reproduces never carried either. A rollback
+                        // keeps what the input still carries (see above).
                         if fresh {
                             text.clear();
                         }
-                        if end < text.len() {
+                        if end < text.len() && !keep {
                             text.truncate(end);
                         }
                         text.push_str(&delta);
+                        // The block follows the row it carries: the id the
+                        // row was re-identified to is the id transcript
+                        // copies and detail choices resolve it by.
+                        *source_id = sid.clone();
                         *excerpt = e.clone();
                         *elapsed_ms = *ms;
                         *expanded = *ex;
@@ -9986,7 +10139,49 @@ impl App {
                 .and_then(|block| block.checked_sub(self.dropped));
             match index {
                 Some(index) => {
-                    self.history[index] = source.clone();
+                    // The wholesale shape replaces its block whole — except
+                    // the retraction of a tail the written text never
+                    // carried: rows of that tail are in scrollback under the
+                    // append-only contract, and the block keeps the old text
+                    // while it strictly extends the new one, or the rewrite
+                    // following a collapse or a settlement would render
+                    // divergent rows and drop the scrollback's suffix.
+                    let keep = match (&self.history[index], source) {
+                        (
+                            Block::Thinking { text: old_text, .. },
+                            Block::Thinking { text: new_text, .. },
+                        ) => {
+                            new_text.len() < old_text.len()
+                                && old_text.starts_with(new_text.as_str())
+                        }
+                        _ => false,
+                    };
+                    if keep {
+                        if let (
+                            Block::Thinking {
+                                source_id,
+                                excerpt,
+                                elapsed_ms,
+                                expanded,
+                                ..
+                            },
+                            Block::Thinking {
+                                source_id: sid,
+                                excerpt: e,
+                                elapsed_ms: ms,
+                                expanded: ex,
+                                ..
+                            },
+                        ) = (&mut self.history[index], source)
+                        {
+                            *source_id = sid.clone();
+                            *excerpt = e.clone();
+                            *elapsed_ms = *ms;
+                            *expanded = *ex;
+                        }
+                    } else {
+                        self.history[index] = source.clone();
+                    }
                     false
                 }
                 None => {
@@ -22369,6 +22564,7 @@ mod tests {
                     "sessionId": "s1", "branchId": "main", "requestId": "r1",
                     "text": "", "textOffset": 0,
                     "thinking": tail, "thinkingOffset": characters,
+                    "thinkingStartedAt": 100,
                 }))
                 .unwrap(),
             );
@@ -22451,7 +22647,376 @@ mod tests {
                 !transcript.contains('丁'),
                 "{tail:?}: retracted progress must not reach scrollback: {transcript}"
             );
+            // A real scrollback rewrite at new widths, the way a resize
+            // drives it: the committed copy survives in the retained history
+            // block both ways, the retracted tail never comes back, and the
+            // footer stays exactly once (`#2301`).
+            for cols in [54u16, 96] {
+                drawn.size = (cols, 20);
+                drawn.emu = crate::ui::render::testterm::Emu::new(cols as usize, 20);
+                drawn.screen = Screen::new((cols, 20), true);
+                drawn.app.reflow_requested = true;
+                let _ = drawn.app.take_reflow_request();
+                let rows = drawn.app.reflow_history(cols as usize);
+                let frame = drawn.app.frame(drawn.size);
+                let wanted = drawn.screen.wanted_for(drawn.size, frame.live.len());
+                let mut bytes = drawn.screen.rewrite(drawn.size, &rows, wanted);
+                bytes.extend(drawn.screen.render(&frame, drawn.size));
+                drawn.emu.feed(&bytes);
+                drawn.draw();
+                let transcript = drawn.transcript();
+                assert_eq!(
+                    transcript.matches("Thought for").count(),
+                    1,
+                    "{tail:?} at {cols} cols: one footer: {transcript}"
+                );
+                assert!(
+                    !transcript.contains('丁'),
+                    "{tail:?} at {cols} cols: the retracted tail must not come back: {transcript}"
+                );
+                if tail == "丙" {
+                    assert!(
+                        !transcript.contains('丙'),
+                        "{tail:?} at {cols} cols: retracted progress stays out of scrollback: {transcript}"
+                    );
+                } else {
+                    assert_eq!(
+                        transcript.matches('丙').count(),
+                        1,
+                        "{tail:?} at {cols} cols: the committed copy survives the rewrite: {transcript}"
+                    );
+                }
+            }
         }
+    }
+
+    /// A fence line the settlement cuts mid-way: the durable fragment of
+    /// the unfinished youngest line still prints exactly once, the
+    /// progress-only suffix never does, and the finished lines the machine
+    /// committed are not replayed — the rollback adopts the retracted text
+    /// instead of restarting the stream (`#2301`). Driven through the real
+    /// projection.
+    #[test]
+    fn a_settled_fence_keeps_the_durable_fragment_of_an_unfinished_line() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // The durable text opens a fence and carries thirty finished lines
+        // plus the fragment of the thirty-first, without its newline.
+        let mut durable = String::from("```rust\n");
+        for n in 0..30 {
+            durable.push_str(&format!("fn fence_line_{n:02}() {{ step({n}); }}\n"));
+        }
+        durable.push_str("let durable_fragment");
+        project_thinking(&mut projection, &[&durable], None, &mut characters);
+        show(&mut drawn, projection.snapshot().rows);
+        // Progress completes the line with a suffix the written text never
+        // carries. The progress text is the increment after the durable
+        // text, so it repeats nothing of the fragment. The machine commits
+        // every finished line but the youngest, and the consumed watermark
+        // runs past the durable end.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some(" = WITHDRAWN;\n"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("durable_fragment").count(),
+            1,
+            "the durable fragment of the unfinished line prints exactly once: {transcript}"
+        );
+        assert!(
+            !transcript.contains("WITHDRAWN"),
+            "the progress-only suffix never reaches scrollback: {transcript}"
+        );
+        for needle in ["fn fence_line_00()", "fn fence_line_29()"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle}: a committed fence line must not be replayed: {transcript}"
+            );
+        }
+        for n in 0..30 {
+            assert_eq!(
+                transcript
+                    .matches(&format!("fn fence_line_{n:02}()"))
+                    .count(),
+                1,
+                "fence line {n} exactly once: {transcript}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// The first durable delta lands diverging from the progress it
+    /// follows — the write bumps the text revision while the row is
+    /// re-identified from its provisional id in the same frame. The stream
+    /// the progress grew adopts the retraction instead of restarting: the
+    /// fence lines committed before the bump are never re-emitted, and the
+    /// durable line completes exactly once (`#2301`). Driven through the
+    /// real projection.
+    #[test]
+    fn a_reidentified_thought_adopts_its_first_delta_without_replaying() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Progress ahead of the written text opens the row under its
+        // provisional id: three finished fence lines the machine commits —
+        // the watermark stands at the end of `gamma()`, byte 31 — and the
+        // youngest line `delta_progress_line` fed whole, the consumed
+        // watermark at byte 51.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("```rust\nalpha()\nbeta()\ngamma()\ndelta_progress_line\n"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        // The first durable delta diverges inside the machine's unfinished
+        // youngest line — never inside the committed lines — ending mid-line
+        // at byte 48, between the committed and the consumed watermarks:
+        // the write is not an append, so the revision bumps in the same
+        // frame the row takes its durable id.
+        project_thinking(
+            &mut projection,
+            &["```rust\nalpha()\nbeta()\ngamma()\ndelta_durable_rep"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        // The written text grows and settles.
+        project_thinking(
+            &mut projection,
+            &["lacement fills\ntail more"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for needle in ["alpha()", "beta()", "gamma()"] {
+            assert_eq!(
+                transcript.matches(needle).count(),
+                1,
+                "{needle}: a committed fence line must not be replayed by the re-identification: {transcript}"
+            );
+        }
+        assert!(
+            !transcript.contains("delta_progress_line"),
+            "the divergent progress line never reaches scrollback: {transcript}"
+        );
+        assert_eq!(
+            transcript
+                .matches("delta_durable_replacement fills")
+                .count(),
+            1,
+            "the durable youngest line prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// A retraction ending behind the committed watermark — the new
+    /// durable text stops mid-line inside rows already written — cannot be
+    /// adopted: growth over it would slice blocks out of the middle of
+    /// committed lines. The stream restarts whole instead: the committed
+    /// paragraph is re-emitted as full lines (the duplication the rewrite
+    /// already risks), never as displaced fragments, and the durable text
+    /// completes once each (`#2301`). Driven through the real projection.
+    #[test]
+    fn a_deep_retraction_restarts_without_displacing_committed_rows() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Progress ahead of the written text opens the row: the first
+        // paragraph and the second one the blank line closes commit into
+        // scrollback — the watermark stands at byte 43 — and the consumed
+        // scan runs into the unfinished `more`.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("weighing the options.\n\nprogress fills tail\n\nmore"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        // The first durable delta diverges from the progress and ends at
+        // byte 28, behind the committed watermark at 43: a deep retraction
+        // no rollback can adopt. The write is not an append, so the revision
+        // bumps in the same frame the row takes its durable id.
+        project_thinking(
+            &mut projection,
+            &["weighing the options.\n\nstill"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        // The written text regrows past the watermark and settles.
+        project_thinking(
+            &mut projection,
+            &[" weighing? yes.\n\nfinal answer."],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        // A rollback over this input would clamp the watermark into rows
+        // already written and re-emit the new text from byte 28, printing
+        // the displaced fragment ` weighing? yes.` (leading space) — and
+        // losing the `still` the line opens with. The restart emits whole
+        // lines instead: the fragment never stands alone.
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("weighing? yes.") && !line.contains("still")),
+                "the displaced fragment must never print as a row of its own: {line:?}"
+            );
+        }
+        // The restart replays the committed paragraph as whole lines: the
+        // duplication is exactly the one the contradictory rewrite already
+        // risks — full lines, nothing sliced mid-line.
+        assert_eq!(
+            transcript.matches("weighing the options.").count(),
+            2,
+            "the restart re-emits the committed paragraph whole, exactly once more: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("still weighing? yes.").count(),
+            1,
+            "the durable continuation prints exactly once, whole: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("final answer.").count(),
+            1,
+            "the durable tail prints exactly once: {transcript}"
+        );
+        // The progress rows committed before the retraction stay in
+        // scrollback either way — terminal history is append-only — exactly
+        // once: an adopted rollback duplicates none of them, and the restart
+        // replays only what the new text carries, which never includes the
+        // retracted line.
+        assert_eq!(
+            transcript.matches("progress fills tail").count(),
+            1,
+            "the retracted progress stays as the one copy scrollback already holds: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// An interruption can settle a thought whose durable text is empty
+    /// while progress already wrote rows in scrollback: the settlement
+    /// must still frame the row and print its footer exactly once — the
+    /// empty-text fast paths must not drop a stream that already wrote
+    /// (`#2301`). Driven through the real projection.
+    #[test]
+    fn a_thought_with_empty_written_text_still_prints_its_footer_once() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Progress only, no durable delta at all: the whole paragraph
+        // commits while it streams, then the interruption retracts the
+        // text to the empty written prefix.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("progress ahead.\n\nmore"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        assert_eq!(
+            transcript.matches("progress ahead.").count(),
+            1,
+            "the rows progress committed stay exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "an empty-written thought still prints its footer exactly once: {transcript}"
+        );
+    }
+
+    /// A shrink the revision never signaled restarts the input wholesale:
+    /// the sanitized tail, its base, the escape state and the planner's
+    /// positions all belong to the text that no longer exists, so nothing
+    /// of them may feed the next frame. Debug builds reject the producer
+    /// before this ever runs — the existing `should_panic` test pins that
+    /// half — and release builds take the restart over silently planning
+    /// wrong bytes at wrong positions.
+    #[test]
+    fn an_unsignaled_shrink_restarts_the_input_state() {
+        let mut stream = ThoughtStream::default();
+        stream.input = "sanitized tail".to_owned();
+        stream.base = 42;
+        stream.raw_fed = 128;
+        stream.sanitizer.extend(&mut stream.input, "more");
+        stream.restart_input();
+        assert!(
+            stream.input.is_empty(),
+            "the input rebuilds from the whole text: {:?}",
+            stream.input
+        );
+        assert_eq!(stream.base, 0, "positions re-anchor at zero");
+        assert_eq!(stream.raw_fed, 0, "nothing is fed anymore");
+        assert!(
+            stream.restart,
+            "the next assembly must rebuild the history block whole"
+        );
     }
 
     /// The rolling input of a thought keeps only the uncommitted tail: an

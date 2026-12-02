@@ -31,8 +31,10 @@ live 尾部按已写出的程度渲染 Markdown：未写完的围栏开始记号
 文本只增长时每个水位只前进。
 
 一个回合在它的思考写入 Timeline 之前结束——中断、失败——思考按已写入的文本定稿。领先于它的 progress
-只是 live 内容，从未写入；它的行被收回：已经在 scrollback 里的行保留（终端历史只增不改），收回的尾部
-不再写入 scrollback，任何地方都不为它保留第二份拷贝。footer 恰好打印一次。ASCII 图与英文版同图。
+只是 live 内容，从未写入；它的行被收回：已经在 scrollback 里的行保留（终端历史只增不改）并留在
+保留历史块里，resize 或明细重画按新宽度照样排出它们；收回的尾部不再写入 scrollback，任何地方都
+不为它保留第二份拷贝。footer 恰好打印一次。进入 fullscreen 或用 `/earlier` 翻页按已写入文本重建
+窗口：只到达过 scrollback 的 progress 行不随那次重画保留。ASCII 图与英文版同图。
 
 ```text
 before interruption            after settlement
