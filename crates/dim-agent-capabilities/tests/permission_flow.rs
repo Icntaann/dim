@@ -2943,6 +2943,19 @@ fn rotation_policy() -> PermissionPolicy {
     }
 }
 
+/// The deny twin of [`rotation_policy`]: the rule the rotation must not
+/// unbind lives in `disallowed_tools`.
+fn rotation_deny_policy() -> PermissionPolicy {
+    PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        allowed_tools: vec![],
+        disallowed_tools: vec![dim_agent_capabilities::mcp_names::legacy(
+            "server",
+            "lookup_item",
+        )],
+    }
+}
+
 /// Waits for any approval request; a request that never comes fails the test
 /// instead of hanging it.
 async fn any_approval(session: &Session) -> String {
@@ -2998,6 +3011,33 @@ async fn a_bound_call_keeps_its_saved_verdict_when_the_registry_rotates_before_a
         assert_eq!(text(&last_result(&session, "main").await), "looked up");
         session.close().await.unwrap();
         agent.close().await.unwrap();
+
+        let rotated = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(Mutex::new(None));
+        let agent = rotation_agent(rotated.clone(), registry).await;
+        let session = agent
+            .create_session(config(rotation_deny_policy()), Default::default())
+            .await
+            .unwrap();
+        session
+            .submit("tool:lookup {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert!(
+            rotated.load(Ordering::SeqCst),
+            "the model rotated the registry"
+        );
+        assert_eq!(approval_requests(&session).await, 0);
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text(&result).contains("disallowed"),
+            "the deny settled with its own reason: {}",
+            text(&result)
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
     })
     .await
     .expect("the bound call ran under its pre-rotation verdict");
@@ -3020,7 +3060,7 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
             .submit("tool:lookup {}".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        any_approval(&session).await;
+        let request = any_approval(&session).await;
         assert!(
             rotated.load(Ordering::SeqCst),
             "the model rotated the registry"
@@ -3033,6 +3073,58 @@ async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() 
             .unwrap();
         session.idle("main").await.unwrap();
         assert_eq!(text(&last_result(&session, "main").await), "looked up");
+        assert_eq!(
+            session
+                .service::<Approval>("main")
+                .unwrap()
+                .respond(&request, ApprovalDecision::Allow)
+                .await,
+            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+
+        let rotated = Arc::new(AtomicBool::new(false));
+        let registry = Arc::new(Mutex::new(None));
+        let agent = rotation_agent(rotated.clone(), registry).await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        session
+            .submit("tool:lookup {}".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let request = any_approval(&session).await;
+        assert!(
+            rotated.load(Ordering::SeqCst),
+            "the model rotated the registry"
+        );
+        session
+            .service::<Permission>("main")
+            .unwrap()
+            .update(0, rotation_deny_policy())
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let result = last_result(&session, "main").await;
+        assert_eq!(result.is_error, Some(true));
+        assert!(
+            text(&result).contains("disallowed"),
+            "the deny settled with its own reason: {}",
+            text(&result)
+        );
+        assert_eq!(
+            session
+                .service::<Approval>("main")
+                .unwrap()
+                .respond(&request, ApprovalDecision::Allow)
+                .await,
+            Err(dim_agent_capabilities::approval::ApprovalRespondError::Unknown)
+        );
         session.close().await.unwrap();
         agent.close().await.unwrap();
     })
