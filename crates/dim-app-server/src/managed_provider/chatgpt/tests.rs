@@ -583,9 +583,14 @@ async fn chatgpt_catalog_projects_declared_capabilities() {
     config.issuer = Url::parse(&issuer).unwrap();
     config.api = config.issuer.join("/v1/").unwrap();
     let cancel = CancellationToken::new();
-    let held = owner.hold(&cancel).await.unwrap();
-    held.write(&signed_in_store(now())).await.unwrap();
-    drop(held);
+    let current = owner.read(&cancel).await.unwrap();
+    owner
+        .commit(
+            current.as_ref().map(Store::revision),
+            &signed_in_store(now()),
+        )
+        .await
+        .unwrap();
     let catalog = owner.catalog(&cancel).await.unwrap();
     assert_eq!(catalog.models.len(), 3);
     let rich = catalog.models[0].entry.clone();
