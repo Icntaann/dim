@@ -18741,7 +18741,10 @@ mod tests {
                 "the roster key itself",
                 vec![
                     init(("prompt", "changed"), &json!({"system": "s"})),
-                    init(("prompt", "changed"), &json!({"unchangedFields": ["unchangedFields"]})),
+                    init(
+                        ("prompt", "changed"),
+                        &json!({"unchangedFields": ["unchangedFields"]}),
+                    ),
                 ],
                 "is not one the renderer could have written",
                 3,
@@ -18760,7 +18763,10 @@ mod tests {
             ),
             (
                 "no earlier event of the kind carries the field",
-                vec![init(("prompt", "changed"), &json!({"unchangedFields": ["system"]}))],
+                vec![init(
+                    ("prompt", "changed"),
+                    &json!({"unchangedFields": ["system"]}),
+                )],
                 "names a field no earlier request or event carries",
                 2,
             ),
@@ -18768,7 +18774,10 @@ mod tests {
                 "only an event of the other kind carries the field",
                 vec![
                     init(("context", "configured"), &json!({"system": "s"})),
-                    init(("prompt", "changed"), &json!({"unchangedFields": ["system"]})),
+                    init(
+                        ("prompt", "changed"),
+                        &json!({"unchangedFields": ["system"]}),
+                    ),
                 ],
                 "names a field no earlier request or event carries",
                 3,
@@ -18776,7 +18785,9 @@ mod tests {
         ];
         for (label, lines, reason, number) in init_malformed {
             let error = view_to_judge(&view("folded-3", &lines), path)
-                .expect_err(&format!("{label}: the counterfeit initialization roster is refused"))
+                .expect_err(&format!(
+                    "{label}: the counterfeit initialization roster is refused"
+                ))
                 .to_string();
             assert!(
                 error.contains(reason),
@@ -18804,8 +18815,8 @@ mod tests {
                 ),
             ],
         );
-        let (converted, _) = view_to_judge(&folded2_inits, path)
-            .expect("a folded-2 initialization roster reads");
+        let (converted, _) =
+            view_to_judge(&folded2_inits, path).expect("a folded-2 initialization roster reads");
         assert_eq!(
             converted,
             format!("{folded2_inits}\n"),
@@ -18888,7 +18899,8 @@ mod tests {
         // request's own data — so the rostered name has a same-branch
         // carrier to restore from: the refusal cannot be the missing
         // restoration source, only the reserved name.
-        let first = core_line(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}));
+        let first =
+            core_line(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}));
         for format in ["folded-3", "folded-2"] {
             for name in ["addedMessages", "messageCount"] {
                 let second = core_line(
@@ -18941,8 +18953,9 @@ mod tests {
                 .to_string()
         };
         for format in ["folded-3", "folded-2"] {
-            let first =
-                core_line(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}));
+            let first = core_line(
+                &json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}),
+            );
             let second = extension(
                 &json!({"messages": [user("p"), user("q")], "unchangedFields": ["addedMessages"]}),
             );
@@ -18968,7 +18981,9 @@ mod tests {
             let reads = view(
                 format,
                 &[
-                    extension(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 3})),
+                    extension(
+                        &json!({"messages": [user("p")], "addedMessages": [], "messageCount": 3}),
+                    ),
                     extension(
                         &json!({"messages": [user("p"), user("q")], "unchangedFields": ["addedMessages"]}),
                     ),
@@ -19020,7 +19035,10 @@ mod tests {
         );
         let malformed = view(&[
             init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
-            init(("prompt", "changed"), &json!({"text": "b", "unchangedFields": []})),
+            init(
+                ("prompt", "changed"),
+                &json!({"text": "b", "unchangedFields": []}),
+            ),
         ]);
         let error = view_to_judge(&malformed, path)
             .expect_err("the malformed folded-2 initialization roster is refused")
