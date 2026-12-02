@@ -2981,7 +2981,7 @@ async fn any_approval(session: &Session) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bound_call_keeps_its_saved_verdict_when_the_registry_rotates_before_admission() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         let rotated = Arc::new(AtomicBool::new(false));
         let registry = Arc::new(Mutex::new(None));
         let agent = rotation_agent(rotated.clone(), registry).await;
@@ -3045,7 +3045,7 @@ async fn a_bound_call_keeps_its_saved_verdict_when_the_registry_rotates_before_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_approval_keeps_its_saved_verdict_when_the_registry_rotates() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         let rotated = Arc::new(AtomicBool::new(false));
         let registry = Arc::new(Mutex::new(None));
         let agent = rotation_agent(rotated.clone(), registry).await;
