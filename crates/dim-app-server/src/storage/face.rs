@@ -1,4 +1,6 @@
-use super::{PreparedWorktree, SessionStore, Title, WorktreeCreation, WorktreeDirectory, WorktreeOrigin};
+use super::{
+    PreparedWorktree, SessionStore, Title, WorktreeCreation, WorktreeDirectory, WorktreeOrigin,
+};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
@@ -312,10 +314,8 @@ impl HostDispatch for SessionStore {
                     Request::SessionConfigText(p) => {
                         json!({"configText":owner.session_config_text(&p.session_id).await?})
                     }
-                    Request::Title(p) => serde_json::to_value(
-                        owner.title(&p.session_id).await?
-                    )
-                    .map_err(|error| AgentError::Storage(error.to_string()))?,
+                    Request::Title(p) => serde_json::to_value(owner.title(&p.session_id).await?)
+                        .map_err(|error| AgentError::Storage(error.to_string()))?,
                     Request::SetTitle(p) => {
                         let revision = owner
                             .set_title(&p.session_id, p.expected_revision, p.title)

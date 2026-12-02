@@ -3,10 +3,7 @@ use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
-    storage::{
-        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore,
-        SessionStore, SqliteStorage,
-    },
+    storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore, SqliteStorage},
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
 use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
@@ -2911,11 +2908,7 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (
-    Key<SessionStore>,
-    Key<SessionStore>,
-    Key<SqliteStorage>,
-);
+type StoredKeys = (Key<SessionStore>, Key<SessionStore>, Key<SqliteStorage>);
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
