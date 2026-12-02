@@ -243,9 +243,9 @@ async fn the_face_serves_text_records_and_raw_bytes() {
                     let mut chunks = chunks.lock().unwrap();
                     (!chunks.is_empty()).then(|| chunks.remove(0))
                 };
-                Box::pin(async move {
-                    Ok(next.map(|chunk| dim_agent_capabilities::file_storage::Bytes::new(chunk)))
-                })
+                Box::pin(
+                    async move { Ok(next.map(dim_agent_capabilities::file_storage::Bytes::new)) },
+                )
             },
         )
         .await

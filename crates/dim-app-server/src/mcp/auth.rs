@@ -838,14 +838,12 @@ impl McpAuth {
 
     /// Marks the key expired after a refreshed token was refused too.
     async fn expire(self: Arc<Self>, key: CredentialKey, sent: String) -> Result<(), Refusal> {
-        let auth = self.clone();
         let target = key.clone();
         let publish = Arc::new(std::sync::Mutex::new(None));
         let publish_slot = publish.clone();
         let result = self
             .store
             .work::<(), Refusal, _>(move |mut document| {
-                let auth = auth.clone();
                 let target = target.clone();
                 let publish_slot = publish_slot.clone();
                 Box::pin(async move {
