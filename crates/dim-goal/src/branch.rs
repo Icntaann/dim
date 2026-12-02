@@ -281,7 +281,7 @@ impl DynPlugin for GoalBranch {
                         closing.work.close();
                         closing.work.wait().await;
                         if let Err(error) = closing.pause_closing().await {
-                            closing.dispatcher.fail(error);
+                            closing.dispatcher.fail(error.into());
                         }
                     },
                     _ = closing.stop.cancelled() => {},
@@ -959,7 +959,7 @@ impl Owner {
                 if let Err(error) = result
                     && !matches!(error, AgentError::BranchEnded(_))
                 {
-                    previous.dispatcher.fail(error);
+                    previous.dispatcher.fail(error.into());
                     return;
                 }
             }

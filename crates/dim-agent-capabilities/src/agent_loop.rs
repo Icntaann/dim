@@ -379,7 +379,7 @@ impl AgentLoop {
                 .map_err(|panic| AgentError::fault("Loop", dim_agent_runtime::panic_message(panic)))
                 .and_then(|result| result);
             if let Err(error) = result {
-                owner.dispatcher.fail(error);
+                owner.dispatcher.fail(error.into());
             }
         });
     }
@@ -1329,7 +1329,7 @@ impl AgentLoop {
                     owner.dispatcher.fail(AgentError::fault(
                         "Loop",
                         dim_agent_runtime::panic_message(panic),
-                    ));
+                    ).into());
                     return;
                 }
             };
@@ -1389,7 +1389,7 @@ impl AgentLoop {
                 Ok(())
             })();
             if let Err(error) = submitted {
-                owner.dispatcher.fail(error);
+                owner.dispatcher.fail(error.into());
             }
         });
         result_cancel

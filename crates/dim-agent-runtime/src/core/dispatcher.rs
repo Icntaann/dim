@@ -251,6 +251,11 @@ impl Dispatcher {
     pub fn sequence(&self) -> u64 {
         self.progress.sequence()
     }
+    /// Records the failure that stopped dispatch: a part reports through this
+    /// operation in any language, and the first report wins.
+    pub fn fail(&self, fault: crate::SessionFault) {
+        self.progress.fail(fault.into());
+    }
     /// The failure that stopped dispatch, as the branch's own code carries it.
     /// Rust-only until dispatch progress is a face of its own.
     #[service(skip)]

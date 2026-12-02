@@ -1491,7 +1491,7 @@ impl DynPlugin for ContextUsagePlugin {
                         task.errors.lock().unwrap().push(error.clone());
                         task.progress
                             .send_modify(|progress| progress.error = Some(error.clone()));
-                        task.dispatcher.fail(error);
+                        task.dispatcher.fail(error.into());
                     }
                 });
             }
