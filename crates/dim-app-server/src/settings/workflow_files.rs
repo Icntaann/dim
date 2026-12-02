@@ -1,5 +1,5 @@
 //! Row-scoped definition files; business parsing and enablement belong to Workflow.
-use super::SettingsService;
+use super::SettingsEngine;
 use dim_agent_capabilities::file_storage::{EntryKind, FileStorageError};
 use rutis::host::{CtxHost, ErrorKind, Key};
 use rutis::{Ctx, Error};
@@ -138,7 +138,7 @@ impl From<FileStorageError> for WorkflowFilesError {
 }
 
 /// Generated access to authorized project definitions and the calling row's packages.
-pub struct WorkflowFiles(pub(super) Arc<SettingsService>);
+pub struct WorkflowFiles(pub(super) Arc<SettingsEngine>);
 #[rutis::service]
 impl WorkflowFiles {
     fn root(

@@ -579,9 +579,7 @@ async fn a_line_opens_with_both_snapshots_while_a_later_batch_is_unpublished() {
         Some("eric@laptop"),
     )])));
     let store = Arc::new(SnapshotHoldStore::default());
-    let execution = from_read(|_| {
-        Box::pin(async { Ok(Switches::default()) })
-    }));
+    let execution = from_read(|_| Box::pin(async { Ok(Switches::default()) }));
     let host = env_with_store(
         &dirs,
         store.clone(),
@@ -798,9 +796,7 @@ async fn a_held_opening_fact_read_does_not_hold_a_line_open() {
         Some("eric@laptop"),
     )])));
     let store = Arc::new(OpeningFactHoldStore::default());
-    let execution = from_read(|_| {
-        Box::pin(async { Ok(Switches::default()) })
-    }));
+    let execution = from_read(|_| Box::pin(async { Ok(Switches::default()) }));
     let host = env_with_store(
         &dirs,
         store.clone(),

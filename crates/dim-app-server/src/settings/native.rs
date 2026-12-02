@@ -31,7 +31,7 @@ fn decode<F: Format>(
         },
     ))
 }
-impl SettingsService {
+impl SettingsEngine {
     pub(super) async fn native_read<F: Format>(
         &self,
         format: Arc<F>,
