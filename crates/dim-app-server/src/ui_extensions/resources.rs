@@ -420,7 +420,7 @@ impl DynPlugin for UiResourcesPlugin {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let scope = ctx.require_at(&self.identity)?;
             let service = Arc::new(UiResources {
-                session_id: scope.session_id().clone(),
+                session_id: scope.session_id(),
                 scope,
                 lifecycle: lifecycle.clone(),
                 files: ctx.require_at(&self.files)?,
