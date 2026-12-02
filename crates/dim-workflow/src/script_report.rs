@@ -1,0 +1,254 @@
+//! Report delivery and its retry queue.
+//!
+//! A run that ends `completed` or `failed` reports its final result as one
+//! Steer input to the run's report target. The terminal write stamps
+//! `report.state = pending` and the stable submission id, so a retried
+//! delivery is deduplicated by the Session input queue. A status read never
+//! triggers delivery: the owner's timer retries on the contract's backoff and
+//! the startup scan picks up whatever a previous process left pending.
+
+use crate::engine;
+use crate::run_archive::{ReportRecord, ReportState, RunRecord, RunState, now};
+use crate::script_engine::{RunObserver, RunOutcome};
+use crate::script_owner::Shared;
+use dim_agent_types::{ContentBlock, InputMessageData, InputMode, UserInput};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+
+/// The final-result preview a report carries.
+pub const REPORT_PREVIEW_BYTES: usize = 4 * 1024;
+/// The retry delays of one undelivered report, in seconds; the last one
+/// repeats.
+const BACKOFF_SECONDS: [u64; 6] = [5, 15, 60, 300, 900, 1800];
+
+/// How one delivery attempt ended.
+pub enum Delivery {
+    Delivered,
+    Undeliverable,
+    Retry,
+}
+
+/// The pending reports of this process and when each is next due.
+pub struct Reports {
+    pending: Mutex<BTreeMap<String, Attempt>>,
+    notify: Notify,
+}
+
+struct Attempt {
+    tries: u32,
+    due: Instant,
+}
+
+impl Default for Reports {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::new(BTreeMap::new()),
+            notify: Notify::new(),
+        }
+    }
+}
+
+impl Reports {
+    /// Arms the first attempt of one run.
+    pub fn schedule(&self, run_id: &str) {
+        self.pending.lock().expect("workflow reports").insert(
+            run_id.to_string(),
+            Attempt {
+                tries: 0,
+                due: Instant::now(),
+            },
+        );
+        self.notify.notify_waiters();
+    }
+
+    /// Arms the next attempt of one run after a failed delivery.
+    pub fn retry_later(&self, run_id: &str, tries: u32) {
+        let index = (tries.max(1) as usize - 1).min(BACKOFF_SECONDS.len() - 1);
+        let delay = BACKOFF_SECONDS[index];
+        self.pending.lock().expect("workflow reports").insert(
+            run_id.to_string(),
+            Attempt {
+                tries,
+                due: Instant::now() + Duration::from_secs(delay),
+            },
+        );
+        self.notify.notify_waiters();
+    }
+
+    /// Forgets one run: its report was delivered or is undeliverable.
+    pub fn clear(&self, run_id: &str) {
+        self.pending
+            .lock()
+            .expect("workflow reports")
+            .remove(run_id);
+    }
+
+    /// Waits for the next due report and answers it with its try count.
+    pub async fn next(&self) -> Option<(String, u32)> {
+        loop {
+            let wait = {
+                let mut pending = self.pending.lock().expect("workflow reports");
+                let now = Instant::now();
+                let due = pending
+                    .iter()
+                    .find(|(_, attempt)| attempt.due <= now)
+                    .map(|(run_id, _)| run_id.clone());
+                match due {
+                    Some(run_id) => {
+                        let attempt = pending.remove(&run_id).expect("a due report");
+                        return Some((run_id, attempt.tries));
+                    }
+                    None => pending.values().map(|attempt| attempt.due).min(),
+                }
+            };
+            match wait {
+                Some(at) => tokio::select! {
+                    _ = self.notify.notified() => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                },
+                None => self.notify.notified().await,
+            }
+        }
+    }
+}
+
+/// Stamps the terminal run write with a pending report.
+///
+/// Only `completed` and `failed` runs report, and only when they name a target.
+pub struct ReportSink;
+
+impl RunObserver for ReportSink {
+    fn terminal(&self, run: &mut RunRecord, _outcome: &RunOutcome) {
+        if !run.state.reports() || run.report_to.is_none() {
+            return;
+        }
+        run.report = ReportRecord {
+            state: ReportState::Pending,
+            submission_id: Some(report_submission(&run.run_id)),
+        };
+    }
+}
+
+fn report_submission(run_id: &str) -> String {
+    format!("workflow:{run_id}")
+}
+
+/// Attempts one delivery of a run's report.
+pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
+    let run = match shared.archive.read_run(run_id) {
+        Ok(run) => run,
+        Err(_) => return Delivery::Delivered,
+    };
+    if !run.state.reports() || run.report.state != ReportState::Pending {
+        return Delivery::Delivered;
+    }
+    let Some(address) = run.report_to.clone() else {
+        return settle(shared, run, ReportState::Undeliverable).await;
+    };
+    let Some(submission_id) = run.report.submission_id.clone() else {
+        return settle(shared, run, ReportState::Undeliverable).await;
+    };
+    let text = report_text(shared, &run);
+    let input = InputMessageData {
+        submission_id: Some(submission_id),
+        mode: Some(InputMode::Steer),
+        blocks: Vec::new(),
+        user: Some(UserInput {
+            content: vec![ContentBlock::Text { text }],
+        }),
+        handover: None,
+    };
+    match engine::deliver(
+        shared.sessions.as_ref(),
+        &address.session_id,
+        &address.branch_id,
+        input,
+        None,
+    )
+    .await
+    {
+        Ok(_) => settle(shared, run, ReportState::Delivered).await,
+        Err(error) if undeliverable(&error.code) => {
+            settle(shared, run, ReportState::Undeliverable).await
+        }
+        Err(_) => Delivery::Retry,
+    }
+}
+
+/// The text the report target receives.
+pub fn report_text(shared: &Shared, run: &RunRecord) -> String {
+    let mut text = format!(
+        "Workflow \"{}\" {}: {}",
+        run.name,
+        run.state.name(),
+        run.run_id
+    );
+    match run.state {
+        RunState::Completed => {
+            let result = shared
+                .archive
+                .read_result(&run.run_id)
+                .ok()
+                .map(|result| serde_json::to_string(&result.value).unwrap_or_default())
+                .unwrap_or_default();
+            if !result.is_empty() {
+                text.push('\n');
+                text.push_str(&truncate(&result, REPORT_PREVIEW_BYTES));
+            }
+        }
+        _ => {
+            if let Some(error) = &run.error {
+                text.push('\n');
+                text.push_str(&format!("{}: {}", error.code, error.message));
+            }
+        }
+    }
+    text.push_str(&format!(
+        "\nEvery stage result is in the run archive; use the workflow tool with action \"status\" and run_id {} to read them.",
+        run.run_id
+    ));
+    text
+}
+
+async fn settle(shared: &Shared, mut run: RunRecord, state: ReportState) -> Delivery {
+    run.report.state = state;
+    run.updated_at = now();
+    if shared.archive.write_run(&run).is_err() {
+        return Delivery::Retry;
+    }
+    let _ = shared.archive.update_index(&run);
+    match state {
+        ReportState::Delivered => Delivery::Delivered,
+        _ => Delivery::Undeliverable,
+    }
+}
+
+fn undeliverable(code: &str) -> bool {
+    matches!(
+        code,
+        "InvalidInput"
+            | "rejected"
+            | "session_closed"
+            | "branch_missing"
+            | "no_session"
+            | "no_line"
+            | "Closed"
+            | "UnknownBranch"
+            | "BranchEnded"
+            | "AmbiguousSubmission"
+            | "ambiguous"
+    )
+}
+
+pub fn truncate(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_string();
+    }
+    let mut end = limit;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}

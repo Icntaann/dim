@@ -108,7 +108,10 @@ fn install(builder: &mut dim_agent_runtime::AgentBuilder) {
         "package" => eprintln!("workflow owner: package"),
         _ => {
             eprintln!("workflow owner: native");
-            dim_workflow::install(builder);
+            dim_workflow::install(
+                builder,
+                WorkflowSelection::from_args(std::env::args().skip(1)).home,
+            );
         }
     }
     dim_event_hub::install(builder);

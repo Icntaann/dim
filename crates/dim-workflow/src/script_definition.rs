@@ -12,6 +12,7 @@
 //! `<workspace>/.dimcode/workflows/<name>.js` (project). Project scripts are
 //! enabled per workspace in `<product>/workflow/enabled.json`.
 
+use crate::run_archive::RunSource;
 use crate::storage::{self, ReadError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,6 +60,10 @@ pub enum ScriptDefinitionError {
     RevisionConflict { expected: u64, actual: u64 },
     #[error("the script {0} was not found")]
     NotFound(PathBuf),
+    #[error("the script {0} already exists")]
+    Exists(PathBuf),
+    #[error("the project script {0} is not enabled in this workspace")]
+    Disabled(String),
     #[error("{path}: {source}")]
     Io { path: PathBuf, source: io::Error },
 }
@@ -74,6 +79,8 @@ impl ScriptDefinitionError {
             Self::InvalidData { .. } => "invalid_data",
             Self::RevisionConflict { .. } => "conflict",
             Self::NotFound(_) => "definition_not_found",
+            Self::Exists(_) => "definition_exists",
+            Self::Disabled(_) => "definition_disabled",
             Self::Io { .. } => "storage_error",
         }
     }
@@ -422,6 +429,265 @@ fn invalid_data(path: &Path, message: impl Into<String>) -> ScriptDefinitionErro
     ScriptDefinitionError::InvalidData {
         path: path.to_path_buf(),
         message: message.into(),
+    }
+}
+
+/// One saved script as the listing shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ScriptEntry {
+    pub name: String,
+    pub source: RunSource,
+    pub enabled: bool,
+    pub description: Option<String>,
+    pub when_to_use: Option<String>,
+    pub phases: Vec<String>,
+    pub problem: Option<ScriptProblem>,
+}
+
+/// Why a saved script cannot be read as a definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ScriptProblem {
+    pub code: String,
+    pub message: String,
+}
+
+impl ScriptProblem {
+    fn of(error: &ScriptDefinitionError) -> Self {
+        Self {
+            code: error.code().to_string(),
+            message: error.to_string(),
+        }
+    }
+}
+
+/// One user or project script that a run can start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedScript {
+    pub definition: ScriptDefinition,
+    pub source: RunSource,
+}
+
+/// The script a `workflow.save` writes.
+#[derive(Debug, Clone)]
+pub struct SaveScript {
+    pub source: RunSource,
+    pub name: String,
+    pub script: String,
+    pub overwrite: bool,
+}
+
+/// Lists the user scripts and the workspace's project scripts.
+///
+/// A script that cannot be parsed is listed with its file name and its
+/// problem, so the listing stays the one place a caller reads every issue. A
+/// user script is enabled by its file; a project script is enabled per
+/// workspace by [`EnabledStore`].
+///
+/// # Errors
+///
+/// The enabled settings must be readable and valid; a corrupt file is
+/// `invalid_data` rather than an empty configuration.
+pub fn list_scripts(
+    product: &Path,
+    workspace: &Path,
+) -> Result<Vec<ScriptEntry>, ScriptDefinitionError> {
+    if !product.is_absolute() {
+        return Err(ScriptDefinitionError::Workspace(product.to_path_buf()));
+    }
+    let enabled = EnabledStore::new(product).read()?;
+    let workspace_key = workspace
+        .to_str()
+        .filter(|_| workspace.is_absolute())
+        .map(str::to_string);
+    let mut entries = Vec::new();
+    for (name, path) in saved_scripts(&product.join(USER_SCRIPTS))? {
+        entries.push(entry(name, RunSource::User, true, &path));
+    }
+    if let Some(workspace_key) = workspace_key {
+        for (name, path) in saved_scripts(&workspace.join(PROJECT_SCRIPTS))? {
+            let on = enabled.is_enabled(&workspace_key, &name);
+            entries.push(entry(name, RunSource::Project, on, &path));
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.name
+            .cmp(&b.name)
+            .then_with(|| rank(a.source).cmp(&rank(b.source)))
+    });
+    Ok(entries)
+}
+
+/// Reads the script a `workflow.start` names.
+///
+/// Without a `source`, a user script is preferred and the workspace's project
+/// script is used when no user script has that name. A project script is
+/// usable only when the workspace enables it.
+pub fn resolve_script(
+    product: &Path,
+    workspace: &Path,
+    name: &str,
+    source: Option<RunSource>,
+) -> Result<SavedScript, ScriptDefinitionError> {
+    let user = user_script_path(product, name)?;
+    let project = project_script_path(workspace, name)?;
+    let project_script = || -> Result<SavedScript, ScriptDefinitionError> {
+        let definition = ScriptDefinition::read(&project)?;
+        let enabled = EnabledStore::new(product).read()?;
+        let workspace = workspace
+            .to_str()
+            .ok_or_else(|| ScriptDefinitionError::Workspace(workspace.to_path_buf()))?;
+        if !enabled.is_enabled(workspace, name) {
+            return Err(ScriptDefinitionError::Disabled(name.to_string()));
+        }
+        Ok(SavedScript {
+            definition,
+            source: RunSource::Project,
+        })
+    };
+    let user_script = || {
+        Ok(SavedScript {
+            definition: ScriptDefinition::read(&user)?,
+            source: RunSource::User,
+        })
+    };
+    match source {
+        Some(RunSource::User) => user_script(),
+        Some(RunSource::Project) => project_script(),
+        Some(RunSource::Submit) => Err(ScriptDefinitionError::Meta(
+            "a saved script is started by name, not submitted".into(),
+        )),
+        None if user.is_file() => user_script(),
+        None if project.is_file() => project_script(),
+        None => Err(ScriptDefinitionError::NotFound(user)),
+    }
+}
+
+/// Writes one script, whole, to its user or project location.
+///
+/// The definition is parsed before anything is written, and the request name
+/// must be the script's own `meta.name`. An existing file is replaced only
+/// with `overwrite`.
+pub fn save_script(
+    product: &Path,
+    workspace: &Path,
+    request: SaveScript,
+) -> Result<PathBuf, ScriptDefinitionError> {
+    if !is_valid_name(&request.name) {
+        return Err(ScriptDefinitionError::InvalidName(request.name));
+    }
+    let definition = ScriptDefinition::parse(request.script.as_bytes())?;
+    if definition.meta.name != request.name {
+        return Err(ScriptDefinitionError::Meta(format!(
+            "the name {:?} is not the script's meta name {:?}",
+            request.name, definition.meta.name
+        )));
+    }
+    let path = match request.source {
+        RunSource::User => user_script_path(product, &request.name)?,
+        RunSource::Project => project_script_path(workspace, &request.name)?,
+        RunSource::Submit => {
+            return Err(ScriptDefinitionError::Meta(
+                "a submitted script is not saved".into(),
+            ));
+        }
+    };
+    if path.exists() && !request.overwrite {
+        return Err(ScriptDefinitionError::Exists(path));
+    }
+    storage::write_atomic(&path, request.script.as_bytes()).map_err(|source| {
+        ScriptDefinitionError::Io {
+            path: path.clone(),
+            source,
+        }
+    })?;
+    Ok(path)
+}
+
+/// Enables or disables one project script of `workspace` in the enabled
+/// settings.
+///
+/// Enabling reads and parses the script first, so the settings never name a
+/// script the owner would refuse to start.
+pub fn enable_script(
+    product: &Path,
+    workspace: &Path,
+    name: &str,
+    enabled: bool,
+    expected_revision: Option<u64>,
+) -> Result<EnabledConfig, ScriptDefinitionError> {
+    if enabled {
+        ScriptDefinition::read(&project_script_path(workspace, name)?)?;
+    }
+    EnabledStore::new(product).set(workspace, name, enabled, expected_revision)
+}
+
+fn saved_scripts(directory: &Path) -> Result<Vec<(String, PathBuf)>, ScriptDefinitionError> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(ScriptDefinitionError::Io {
+                path: directory.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut scripts = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| ScriptDefinitionError::Io {
+            path: directory.to_path_buf(),
+            source,
+        })?;
+        let Some(file) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(name) = file.strip_suffix(SCRIPT_SUFFIX) else {
+            continue;
+        };
+        if !is_valid_name(name) {
+            continue;
+        }
+        scripts.push((name.to_string(), entry.path()));
+    }
+    scripts.sort();
+    Ok(scripts)
+}
+
+fn entry(name: String, source: RunSource, enabled: bool, path: &Path) -> ScriptEntry {
+    match ScriptDefinition::read(path) {
+        Ok(definition) => ScriptEntry {
+            name,
+            source,
+            enabled,
+            description: Some(definition.meta.description),
+            when_to_use: definition.meta.when_to_use,
+            phases: definition
+                .meta
+                .phases
+                .into_iter()
+                .map(|phase| phase.title)
+                .collect(),
+            problem: None,
+        },
+        Err(error) => ScriptEntry {
+            name,
+            source,
+            enabled,
+            description: None,
+            when_to_use: None,
+            phases: Vec::new(),
+            problem: Some(ScriptProblem::of(&error)),
+        },
+    }
+}
+
+fn rank(source: RunSource) -> u8 {
+    match source {
+        RunSource::User => 0,
+        RunSource::Project => 1,
+        RunSource::Submit => 2,
     }
 }
 

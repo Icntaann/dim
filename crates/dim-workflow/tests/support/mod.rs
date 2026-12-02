@@ -1,5 +1,10 @@
 //! A real App Server with the native Workflow owner and a scripted model.
 
+#![allow(
+    dead_code,
+    reason = "a shared fixture: each test binary uses a different part"
+)]
+
 use dim_agent_capabilities::{defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::*;
@@ -110,7 +115,7 @@ pub async fn start_with(home: &Path, script: Arc<Script>) -> RunningServer {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), script);
-    dim_workflow::install(&mut builder);
+    dim_workflow::install(&mut builder, Some(home.to_owned()));
     serve(
         builder,
         ServerConfig {

@@ -1019,7 +1019,7 @@ pub(crate) async fn execute(
             result = tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deliver_deadline),
                 deliver(
-                    shared,
+                    shared.sessions.as_ref(),
                     &session_id,
                     DEFAULT_BRANCH_ID,
                     input.clone(),
@@ -1254,7 +1254,7 @@ pub(crate) async fn execute(
                     result = tokio::time::timeout_at(
                         tokio::time::Instant::from_std(deliver_deadline),
                         deliver(
-                            shared,
+                            shared.sessions.as_ref(),
                             &session_id,
                             DEFAULT_BRANCH_ID,
                             input.clone(),
@@ -1406,7 +1406,14 @@ pub(crate) async fn execute(
         }
         if complete && (shared.paused() || run.state == RunState::Stopping || failed(&run)) {
             if !history.consumed {
-                match withdraw(shared, &session_id, DEFAULT_BRANCH_ID, &input_id).await {
+                match withdraw(
+                    shared.sessions.as_ref(),
+                    &session_id,
+                    DEFAULT_BRANCH_ID,
+                    &input_id,
+                )
+                .await
+                {
                     Ok(true) => {
                         set_stopped(shared, run_id, stage_id).await;
                         return;
@@ -1419,7 +1426,14 @@ pub(crate) async fn execute(
                     }
                 }
             } else if !stop_sent {
-                match stop_line(shared, &session_id, DEFAULT_BRANCH_ID, "workflow stopping").await {
+                match stop_line(
+                    shared.sessions.as_ref(),
+                    &session_id,
+                    DEFAULT_BRANCH_ID,
+                    "workflow stopping",
+                )
+                .await
+                {
                     Ok(()) => stop_sent = true,
                     Err(error) if reloading(&error.code) => {}
                     Err(error) => {
@@ -1459,16 +1473,28 @@ async fn stop_stage_wait(
     input_id: &str,
 ) -> bool {
     if !history.consumed {
-        match withdraw(shared, session_id, DEFAULT_BRANCH_ID, input_id).await {
+        match withdraw(
+            shared.sessions.as_ref(),
+            session_id,
+            DEFAULT_BRANCH_ID,
+            input_id,
+        )
+        .await
+        {
             Ok(true) => return true,
             Ok(false) => {}
             Err(error) if reloading(&error.code) => {}
             Err(_) => return false,
         }
     }
-    stop_line(shared, session_id, DEFAULT_BRANCH_ID, "workflow closing")
-        .await
-        .is_ok()
+    stop_line(
+        shared.sessions.as_ref(),
+        session_id,
+        DEFAULT_BRANCH_ID,
+        "workflow closing",
+    )
+    .await
+    .is_ok()
 }
 
 async fn persist_outcome(shared: &Shared, run_id: &str, stage_id: &str, history: &History) {
@@ -1564,7 +1590,12 @@ async fn defer_stage_to_settlement(
         Some(id) => Some(id),
         None => tokio::time::timeout(
             std::time::Duration::from_millis(250),
-            lookup(shared, session_id, DEFAULT_BRANCH_ID, submission_id),
+            lookup(
+                shared.sessions.as_ref(),
+                session_id,
+                DEFAULT_BRANCH_ID,
+                submission_id,
+            ),
         )
         .await
         .ok()
@@ -1609,8 +1640,13 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
         let mut input_id = stage.input_event_id.clone();
         if input_id.is_none()
             && let Some(submission_id) = stage.submission_id.as_deref()
-            && let Ok(Some(found)) =
-                lookup(shared, session_id, DEFAULT_BRANCH_ID, submission_id).await
+            && let Ok(Some(found)) = lookup(
+                shared.sessions.as_ref(),
+                session_id,
+                DEFAULT_BRANCH_ID,
+                submission_id,
+            )
+            .await
         {
             input_id = Some(found);
         }
@@ -1622,7 +1658,13 @@ async fn settle_unfinished_stages(shared: &Shared, run_id: &str) {
                 continue;
             }
             settled = matches!(
-                withdraw(shared, session_id, DEFAULT_BRANCH_ID, input_id).await,
+                withdraw(
+                    shared.sessions.as_ref(),
+                    session_id,
+                    DEFAULT_BRANCH_ID,
+                    input_id
+                )
+                .await,
                 Ok(true)
             );
         }
@@ -1822,19 +1864,19 @@ impl History {
     }
 }
 
-struct ReplyError {
-    code: String,
-    retryable: bool,
-    owner_code: Option<String>,
+pub(crate) struct ReplyError {
+    pub(crate) code: String,
+    pub(crate) retryable: bool,
+    pub(crate) owner_code: Option<String>,
 }
 
 impl ReplyError {
-    fn recorded(&self) -> String {
+    pub(crate) fn recorded(&self) -> String {
         self.owner_code.clone().unwrap_or_else(|| self.code.clone())
     }
 }
 
-async fn sessions(
+pub(crate) async fn sessions(
     service: &dyn HostDispatch,
     method: &str,
     args: Value,
@@ -1858,15 +1900,15 @@ async fn sessions(
     }))
 }
 
-async fn line(
-    shared: &Shared,
+pub(crate) async fn line(
+    service: &dyn HostDispatch,
     session_id: &str,
     line_id: &str,
     method: &str,
     args: Vec<Value>,
 ) -> Result<Result<Option<Value>, ReplyError>, String> {
     sessions(
-        shared.sessions.as_ref(),
+        service,
         "call",
         json!({
             "sessionId": session_id,
@@ -1879,26 +1921,26 @@ async fn line(
     .await
 }
 
-struct Answer {
-    input_id: String,
+pub(crate) struct Answer {
+    pub(crate) input_id: String,
 }
 
-fn uncertain_delivery(code: &str) -> bool {
+pub(crate) fn uncertain_delivery(code: &str) -> bool {
     matches!(
         code,
         "publication_unknown" | "reloading" | "session_reloading" | "service_unavailable"
     )
 }
 
-async fn deliver(
-    shared: &Shared,
+pub(crate) async fn deliver(
+    service: &dyn HostDispatch,
     session_id: &str,
     branch_id: &str,
     input: InputMessageData,
     delivered_slot: Option<&std::sync::Arc<std::sync::Mutex<Option<String>>>>,
 ) -> Result<Answer, WorkflowError> {
     let written = line(
-        shared,
+        service,
         session_id,
         branch_id,
         "input",
@@ -1924,7 +1966,7 @@ async fn deliver(
     }
     loop {
         let published = line(
-            shared,
+            service,
             session_id,
             branch_id,
             "waitPublished",
@@ -1998,18 +2040,18 @@ async fn lookup_before(
                 "stage lookup reached its deadline",
             ))
         }
-        found = lookup(shared, session_id, DEFAULT_BRANCH_ID, submission_id) => found,
+        found = lookup(shared.sessions.as_ref(), session_id, DEFAULT_BRANCH_ID, submission_id) => found,
     }
 }
 
-async fn lookup(
-    shared: &Shared,
+pub(crate) async fn lookup(
+    service: &dyn HostDispatch,
     session_id: &str,
     branch_id: &str,
     submission_id: &str,
 ) -> Result<Option<String>, WorkflowError> {
     let reply = line(
-        shared,
+        service,
         session_id,
         branch_id,
         "lookup",
@@ -2024,14 +2066,14 @@ async fn lookup(
     }
 }
 
-async fn withdraw(
-    shared: &Shared,
+pub(crate) async fn withdraw(
+    service: &dyn HostDispatch,
     session_id: &str,
     branch_id: &str,
     input_id: &str,
 ) -> Result<bool, WorkflowError> {
     let reply = sessions(
-        shared.sessions.as_ref(),
+        service,
         "call",
         json!({
             "sessionId": session_id,
@@ -2050,13 +2092,13 @@ async fn withdraw(
     }
 }
 
-async fn stop_line(
-    shared: &Shared,
+pub(crate) async fn stop_line(
+    service: &dyn HostDispatch,
     session_id: &str,
     branch_id: &str,
     reason: &str,
 ) -> Result<(), WorkflowError> {
-    let reply = line(shared, session_id, branch_id, "stop", vec![json!(reason)])
+    let reply = line(service, session_id, branch_id, "stop", vec![json!(reason)])
         .await
         .map_err(|message| WorkflowError::new("service_unavailable", message))?;
     match reply {
@@ -2065,15 +2107,15 @@ async fn stop_line(
     }
 }
 
-fn refusal(error: ReplyError) -> WorkflowError {
+pub(crate) fn refusal(error: ReplyError) -> WorkflowError {
     WorkflowError::new(&error.recorded(), "the line refused the operation")
 }
 
-fn reloading(code: &str) -> bool {
+pub(crate) fn reloading(code: &str) -> bool {
     matches!(code, "reloading" | "session_reloading" | "Reloading")
 }
 
-fn publication_unknown(code: &str) -> bool {
+pub(crate) fn publication_unknown(code: &str) -> bool {
     matches!(code, "publication_unknown" | "PublicationUnknown")
 }
 
@@ -2238,7 +2280,14 @@ pub async fn report(shared: &Shared, run_id: &str) {
             user: None,
             handover: None,
         };
-        let reply = deliver(shared, &address.session_id, &address.branch_id, input, None).await;
+        let reply = deliver(
+            shared.sessions.as_ref(),
+            &address.session_id,
+            &address.branch_id,
+            input,
+            None,
+        )
+        .await;
         let retry = match reply {
             Ok(_) => {
                 if settle_report(shared, run_id, Report::Delivered, "Report delivered").await {

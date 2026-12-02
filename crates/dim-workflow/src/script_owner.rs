@@ -1,0 +1,838 @@
+//! The script Workflow process owner: the `workflowRuns` data face the
+//! Session tool calls, the `workflow` management namespace, the run archive
+//! and the report queue.
+//!
+//! A run's own task writes its record while it executes; this owner creates
+//! runs, applies control to the task that runs them, reads status from the
+//! archive and delivers reports. Run and activity state live only in the
+//! archive, so a status read never repairs or rewrites a record.
+
+use crate::run_archive::{
+    ArchiveError, CallerRef, ReportTarget, RunArchive, RunRecord, RunSource, RunState, StartedBy,
+    now,
+};
+use crate::script_engine::{RunControl, RunEngine};
+use crate::script_report::{self, Delivery, ReportSink, Reports};
+use crate::script_run::{self, Control, StartRun, SubmitRun};
+use crate::script_stage::SessionStages;
+use dim_agent_capabilities::methods::{
+    Handler, Interruption, MethodCall, MethodDecl, RpcError, params,
+};
+use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicService};
+use dim_app_server::ProcessActivity;
+use dim_app_server::methods::ManagementMethods;
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::{Ctx, Error};
+use rutis_bridge::session::{HostDispatch, host_key};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+const NAMESPACE: &str = "workflow";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, thiserror::Error)]
+#[error("{message}")]
+pub struct WorkflowError {
+    pub code: String,
+    pub message: String,
+}
+
+impl WorkflowError {
+    pub fn new(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new("invalid_params", message)
+    }
+
+    pub fn run_not_found() -> Self {
+        Self::new("run_not_found", "the run was not found")
+    }
+
+    pub fn service_reloading() -> Self {
+        Self::new("service_reloading", "the Workflow owner is unloading")
+    }
+}
+
+/// The tool's caller, from trusted Session metadata.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Caller {
+    pub session_id: String,
+    pub branch_id: String,
+    pub call_id: String,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunAction {
+    List,
+    Start,
+    Submit,
+    Status,
+    Control,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+impl From<ControlAction> for Control {
+    fn from(action: ControlAction) -> Self {
+        match action {
+            ControlAction::Pause => Self::Pause,
+            ControlAction::Resume => Self::Resume,
+            ControlAction::Stop => Self::Stop,
+        }
+    }
+}
+
+/// The `workflow` tool's arguments, as the model writes them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequest {
+    pub action: RunAction,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source: Option<RunSource>,
+    #[serde(default)]
+    pub params: Option<Map<String, Value>>,
+    #[serde(default)]
+    pub script: Option<String>,
+    #[serde(default)]
+    pub args: Option<Value>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub control: Option<ControlAction>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub limit: Option<u32>,
+    pub caller: Caller,
+}
+
+/// What the model reads and what the Session keeps.
+#[derive(Debug, Clone, Serialize)]
+pub struct RunReply {
+    pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured: Option<Value>,
+}
+
+impl RunReply {
+    pub fn with_structured(content: impl Into<String>, structured: Value) -> Self {
+        Self {
+            content: content.into(),
+            structured: Some(structured),
+        }
+    }
+}
+
+/// The state every request of this owner shares.
+pub struct Shared {
+    pub archive: Arc<RunArchive>,
+    pub engine: Arc<RunEngine>,
+    pub sessions: Arc<dyn HostDispatch>,
+    pub activity: Arc<ProcessActivity>,
+    pub closing: CancellationToken,
+    pub tasks: TaskTracker,
+    /// Holds run admission and run creation together.
+    pub admission: tokio::sync::Mutex<()>,
+    /// One control per run this process is executing.
+    pub runs: std::sync::Mutex<BTreeMap<String, Arc<RunControl>>>,
+    pub reports: Arc<Reports>,
+}
+
+impl Shared {
+    pub fn available(&self) -> Result<(), WorkflowError> {
+        if self.closing.is_cancelled() {
+            return Err(WorkflowError::service_reloading());
+        }
+        Ok(())
+    }
+
+    /// Spawns work that holds process admission.
+    pub fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> bool {
+        if self.closing.is_cancelled() {
+            return false;
+        }
+        let Some(hold) = self.activity.take_hold() else {
+            return false;
+        };
+        self.tasks.spawn(async move {
+            let _hold = hold;
+            task.await;
+        });
+        true
+    }
+
+    /// Spawns long-lived timer work that takes its own admission per pass.
+    pub fn spawn_unheld(&self, task: impl Future<Output = ()> + Send + 'static) {
+        if !self.closing.is_cancelled() {
+            self.tasks.spawn(task);
+        }
+    }
+
+    pub async fn activated(&self) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.closing.cancelled() => false,
+            activated = self.activity.activated() => activated,
+        }
+    }
+}
+
+/// The `workflowRuns` data face the Session tool calls.
+pub struct WorkflowRuns {
+    shared: Arc<Shared>,
+}
+
+impl PublicService for WorkflowRuns {}
+
+#[rutis::service]
+impl WorkflowRuns {
+    /// Serves the declared cross-language request and replaces its Session with
+    /// the calling row's trusted scope.
+    pub async fn call(&self, ctx: &Ctx, mut request: RunRequest) -> Value {
+        let Some(scope) = dim_agent_runtime::SessionScope::from_ctx(ctx) else {
+            return json!({
+                "code": "run_not_found",
+                "message": "the calling Session could not be established",
+            });
+        };
+        request.caller.session_id = scope.session_id();
+        self.call_local(request).await
+    }
+
+    /// The in-process Session tool's entry, already carrying trusted metadata.
+    pub(crate) async fn call_local(&self, request: RunRequest) -> Value {
+        match self.call_checked(request).await {
+            Ok(reply) => {
+                let mut value = json!({ "content": reply.content });
+                if let Some(structured) = reply.structured {
+                    value["structured"] = structured;
+                }
+                value
+            }
+            Err(error) => json!({ "code": error.code, "message": error.message }),
+        }
+    }
+
+    async fn call_checked(&self, request: RunRequest) -> Result<RunReply, WorkflowError> {
+        let shared = &self.shared;
+        shared.available()?;
+        let caller = request.caller.clone();
+        let report_to = ReportTarget {
+            session_id: caller.session_id.clone(),
+            branch_id: caller.branch_id.clone(),
+        };
+        let started_by = StartedBy::Tool;
+        match request.action {
+            RunAction::List => {
+                let value = script_run::listing(shared, &caller.cwd)?;
+                Ok(list_reply(&value))
+            }
+            RunAction::Start => {
+                let _hold = shared
+                    .activity
+                    .take_hold()
+                    .ok_or_else(WorkflowError::service_reloading)?;
+                let name = request
+                    .name
+                    .clone()
+                    .ok_or_else(|| WorkflowError::invalid_params("start needs a script name"))?;
+                let run = script_run::start(
+                    shared,
+                    StartRun {
+                        name,
+                        source: request.source,
+                        cwd: caller.cwd.clone(),
+                        args: start_args(request.params),
+                        report_to: Some(report_to),
+                        caller: caller_ref(&caller),
+                        started_by,
+                        cancel: None,
+                    },
+                )
+                .await?;
+                Ok(started_reply(&run))
+            }
+            RunAction::Submit => {
+                let _hold = shared
+                    .activity
+                    .take_hold()
+                    .ok_or_else(WorkflowError::service_reloading)?;
+                let script = request
+                    .script
+                    .clone()
+                    .ok_or_else(|| WorkflowError::invalid_params("submit needs a script"))?;
+                let run = script_run::submit(
+                    shared,
+                    SubmitRun {
+                        script,
+                        args: request.args.unwrap_or_else(|| json!({})),
+                        cwd: caller.cwd.clone(),
+                        report_to: Some(report_to),
+                        caller: caller_ref(&caller),
+                        started_by,
+                        cancel: None,
+                    },
+                )
+                .await?;
+                Ok(started_reply(&run))
+            }
+            RunAction::Status => {
+                let run_id = request
+                    .run_id
+                    .clone()
+                    .ok_or_else(|| WorkflowError::invalid_params("status needs a run id"))?;
+                let value = script_run::status(
+                    shared,
+                    &run_id,
+                    request.cursor.as_deref(),
+                    request.limit,
+                    Some(&caller),
+                )?;
+                Ok(status_reply(&value))
+            }
+            RunAction::Control => {
+                let run_id = request
+                    .run_id
+                    .clone()
+                    .ok_or_else(|| WorkflowError::invalid_params("control needs a run id"))?;
+                let action = request.control.ok_or_else(|| {
+                    WorkflowError::invalid_params("control needs pause, resume or stop")
+                })?;
+                let run =
+                    script_run::control(shared, &run_id, action.into(), Some(&caller)).await?;
+                Ok(control_reply(shared, &run))
+            }
+        }
+    }
+}
+
+fn caller_ref(caller: &Caller) -> CallerRef {
+    CallerRef {
+        session_id: caller.session_id.clone(),
+        branch_id: caller.branch_id.clone(),
+        call_id: caller.call_id.clone(),
+    }
+}
+
+fn start_args(params: Option<Map<String, Value>>) -> Value {
+    Value::Object(params.unwrap_or_default())
+}
+
+fn started_reply(run: &RunRecord) -> RunReply {
+    RunReply::with_structured(
+        format!("workflow \"{}\" started: {}", run.name, run.run_id),
+        json!({"run_id": run.run_id, "name": run.name, "state": run.state}),
+    )
+}
+
+fn list_reply(value: &Value) -> RunReply {
+    let scripts = value["scripts"].as_array().cloned().unwrap_or_default();
+    let mut lines = Vec::with_capacity(scripts.len());
+    for script in &scripts {
+        let name = script["name"].as_str().unwrap_or_default();
+        let source = script["source"].as_str().unwrap_or_default();
+        let enabled = match script["enabled"].as_bool() {
+            Some(true) => "enabled",
+            _ => "disabled",
+        };
+        match script["problem"].as_object() {
+            Some(problem) => lines.push(format!(
+                "{name} ({source}, {enabled}): {}: {}",
+                problem["code"].as_str().unwrap_or("invalid_script"),
+                problem["message"].as_str().unwrap_or_default()
+            )),
+            None => lines.push(format!(
+                "{name} ({source}, {enabled}): {}",
+                script["description"].as_str().unwrap_or_default()
+            )),
+        }
+    }
+    let content = if lines.is_empty() {
+        "workflow: no saved scripts".to_string()
+    } else {
+        format!("workflow scripts:\n{}", lines.join("\n"))
+    };
+    RunReply::with_structured(content, value.clone())
+}
+
+fn status_reply(value: &Value) -> RunReply {
+    let run = &value["run"];
+    let activities = &value["activities"];
+    let mut content = format!(
+        "workflow \"{}\": {}\nrun: {}\nactivities: {}/{}",
+        run["name"].as_str().unwrap_or_default(),
+        run["state"].as_str().unwrap_or_default(),
+        run["run_id"].as_str().unwrap_or_default(),
+        activities["items"].as_array().map_or(0, Vec::len),
+        activities["total"].as_u64().unwrap_or_default(),
+    );
+    if let Some(preview) = run["result"]["preview"].as_str() {
+        content.push_str(&format!("\nresult: {preview}"));
+    }
+    RunReply::with_structured(content, value.clone())
+}
+
+fn control_reply(shared: &Shared, run: &RunRecord) -> RunReply {
+    RunReply::with_structured(
+        format!(
+            "workflow \"{}\": {}\nrun: {}",
+            run.name,
+            run.state.name(),
+            run.run_id
+        ),
+        script_run::summary(shared, run),
+    )
+}
+
+pub struct WorkflowPlugin {
+    activity: Key<ProcessActivity>,
+    methods: Key<ManagementMethods>,
+    sessions: Key<dyn HostDispatch>,
+    parts: Key<PartRegistry>,
+    product: Option<PathBuf>,
+}
+
+impl WorkflowPlugin {
+    pub fn new(names: &Names<'_>, product: Option<PathBuf>) -> rutis::Result<Self> {
+        Ok(Self {
+            activity: names.key()?,
+            methods: names.key()?,
+            sessions: host_key("sessions"),
+            parts: names.key()?,
+            product,
+        })
+    }
+}
+
+impl DynPlugin for WorkflowPlugin {
+    fn name(&self) -> &str {
+        "Workflow"
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![
+            self.activity.erase(),
+            self.methods.erase(),
+            self.sessions.erase(),
+            self.parts.erase(),
+        ]
+    }
+
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let activity = ctx.require_at(&self.activity)?;
+            let startup_hold = activity.take_hold().ok_or_else(|| {
+                Error::from(rutis::host::ErrorKind::PluginFailed(
+                    "Process admission is paused".into(),
+                ))
+            })?;
+            let methods = ctx.require_at(&self.methods)?;
+            let sessions = ctx.require_at(&self.sessions)?;
+            let parts = ctx.require_at(&self.parts)?;
+            let Some(product) = self.product.clone() else {
+                tracing::warn!(
+                    "workflow scripts need a product home; the workflow tool and methods are unavailable"
+                );
+                drop(startup_hold);
+                return Ok(Effect::Done);
+            };
+            let archive = Arc::new(RunArchive::new(product));
+            let reports = Arc::new(Reports::default());
+            let engine = Arc::new(
+                RunEngine::new(
+                    archive.product(),
+                    Arc::new(SessionStages::new(archive.clone(), sessions.clone())),
+                )
+                .with_observer(Arc::new(ReportSink)),
+            );
+            let shared = Arc::new(Shared {
+                archive,
+                engine,
+                sessions,
+                activity,
+                closing: ctx.cancellation_token(),
+                tasks: TaskTracker::new(),
+                admission: tokio::sync::Mutex::new(()),
+                runs: std::sync::Mutex::new(BTreeMap::new()),
+                reports,
+            });
+            let cleanup = shared.clone();
+            ctx.effect(move || async move {
+                cleanup.closing.cancel();
+                cleanup.tasks.close();
+                cleanup.tasks.wait().await;
+                Ok(())
+            })?;
+            recover(&shared).await.map_err(|error| {
+                Error::from(rutis::host::ErrorKind::PluginFailed(
+                    format!("workflow runs: {error}").into(),
+                ))
+            })?;
+            let owner = Arc::new(WorkflowRuns {
+                shared: shared.clone(),
+            });
+            ctx.provide_as::<WorkflowRuns>(owner)?;
+            parts.register(ctx, PartScope::Session, "WorkflowSession", |mount| {
+                Ok(Some(Box::new(crate::script_session::WorkflowSession::new(
+                    mount.names,
+                )?)))
+            })?;
+            methods.register(
+                ctx,
+                NAMESPACE,
+                vec![
+                    MethodDecl::new("workflow.list", false, Interruption::Report),
+                    MethodDecl::new("workflow.save", true, Interruption::Drain),
+                    MethodDecl::new("workflow.enable", true, Interruption::Drain),
+                    MethodDecl::new("workflow.start", true, Interruption::Drain),
+                    MethodDecl::new("workflow.submit", true, Interruption::Drain),
+                    MethodDecl::new("workflow.status", false, Interruption::Report),
+                    MethodDecl::new("workflow.control", true, Interruption::Drain),
+                    MethodDecl::new("workflow.stop", true, Interruption::Drain),
+                ],
+                handler(shared.clone()),
+            )?;
+            let timer = shared.clone();
+            shared.spawn_unheld(async move {
+                if !timer.activated().await {
+                    return;
+                }
+                loop {
+                    let next = tokio::select! {
+                        _ = timer.closing.cancelled() => return,
+                        next = timer.reports.next() => next,
+                    };
+                    let Some((run_id, tries)) = next else {
+                        return;
+                    };
+                    let reporting = timer.clone();
+                    let spawned = timer.spawn(async move {
+                        match script_report::deliver(&reporting, &run_id).await {
+                            Delivery::Retry => {
+                                if !reporting.closing.is_cancelled() {
+                                    reporting.reports.retry_later(&run_id, tries + 1);
+                                }
+                            }
+                            Delivery::Delivered | Delivery::Undeliverable => {}
+                        }
+                    });
+                    if !spawned {
+                        return;
+                    }
+                }
+            });
+            drop(startup_hold);
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// Reads the archive at startup: rebuilds a corrupt index, turns unfinished
+/// runs into a resumable state and arms the reports a previous process left
+/// pending. A run is never resumed automatically.
+async fn recover(shared: &Arc<Shared>) -> Result<(), WorkflowError> {
+    let index = match shared.archive.read_index() {
+        Ok(index) if shared.archive.index_path().exists() => index,
+        Ok(_) | Err(ArchiveError::InvalidData { .. }) => {
+            let rebuilt = shared.archive.rebuild_index()?;
+            for orphan in &rebuilt.orphans {
+                tracing::warn!(
+                    run = %orphan,
+                    "a workflow run directory has no run record and is ignored"
+                );
+            }
+            shared.archive.write_index(&rebuilt.index)?;
+            rebuilt.index
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for entry in &index.runs {
+        if entry.state.is_terminal() {
+            continue;
+        }
+        let Ok(mut run) = shared.archive.read_run(&entry.run_id) else {
+            continue;
+        };
+        match run.state {
+            RunState::Running => {
+                run.state = RunState::Paused;
+                run.updated_at = now();
+                shared.archive.write_run(&run)?;
+                shared.archive.update_index(&run)?;
+            }
+            RunState::Stopping => {
+                run.state = RunState::Stopped;
+                run.ended_at = Some(now());
+                run.updated_at = now();
+                shared.archive.write_run(&run)?;
+                shared.archive.update_index(&run)?;
+            }
+            _ => {
+                if entry.state != run.state {
+                    shared.archive.update_index(&run)?;
+                }
+            }
+        }
+    }
+    for entry in &index.runs {
+        if !entry.state.reports() {
+            continue;
+        }
+        if let Ok(run) = shared.archive.read_run(&entry.run_id)
+            && run.report.state == crate::run_archive::ReportState::Pending
+        {
+            shared.reports.schedule(&run.run_id);
+        }
+    }
+    Ok(())
+}
+
+pub fn install(builder: &mut AgentBuilder, product: Option<PathBuf>) {
+    builder
+        .catalog_mut()
+        .register_shared(dim_agent_runtime::names::name_of::<WorkflowRuns>());
+    builder.plugin(move |names| Ok(Box::new(WorkflowPlugin::new(names, product.clone())?)));
+}
+
+fn handler(shared: Arc<Shared>) -> Handler {
+    Arc::new(move |call, cancel, _progress| {
+        let shared = shared.clone();
+        Box::pin(async move { dispatch(&shared, call, &cancel).await })
+    })
+}
+
+async fn dispatch(
+    shared: &Arc<Shared>,
+    call: MethodCall,
+    cancel: &CancellationToken,
+) -> Result<Value, RpcError> {
+    shared.available().map_err(rpc)?;
+    let hold = shared
+        .activity
+        .take_hold()
+        .ok_or_else(|| RpcError::service("service_reloading", "Process admission is paused"))?;
+    let value = match call.method.as_str() {
+        "workflow.list" => {
+            let request: ListParams = params(call.params)?;
+            script_run::listing(shared, &request.cwd).map_err(rpc)?
+        }
+        "workflow.save" => {
+            let request: SaveParams = params(call.params)?;
+            let workspace = match (&request.source, &request.cwd) {
+                (RunSource::Project, Some(cwd)) => script_run::workspace(cwd).map_err(rpc)?,
+                (RunSource::Project, None) => {
+                    return Err(rpc(WorkflowError::invalid_params(
+                        "a project save needs cwd",
+                    )));
+                }
+                (_, _) => std::path::Path::new(""),
+            };
+            let path = crate::script_definition::save_script(
+                shared.archive.product(),
+                workspace,
+                crate::script_definition::SaveScript {
+                    source: request.source,
+                    name: request.name.clone(),
+                    script: request.script,
+                    overwrite: request.overwrite,
+                },
+            )
+            .map_err(rpc)?;
+            json!({"name": request.name, "path": path})
+        }
+        "workflow.enable" => {
+            let request: EnableParams = params(call.params)?;
+            let workspace = script_run::workspace(&request.cwd).map_err(rpc)?;
+            let config = crate::script_definition::enable_script(
+                shared.archive.product(),
+                workspace,
+                &request.name,
+                request.enabled,
+                request.expected_revision,
+            )
+            .map_err(rpc)?;
+            json!({
+                "name": request.name,
+                "enabled": request.enabled,
+                "revision": config.revision,
+            })
+        }
+        "workflow.start" => {
+            let request: StartParams = params(call.params)?;
+            let run = script_run::start(
+                shared,
+                StartRun {
+                    name: request.name,
+                    source: request.source,
+                    cwd: request.cwd,
+                    args: request.args.unwrap_or_else(|| json!({})),
+                    report_to: request.report_to,
+                    caller: script_run::management_caller(),
+                    started_by: StartedBy::Management,
+                    cancel: Some(cancel.clone()),
+                },
+            )
+            .await
+            .map_err(rpc)?;
+            json!({"run_id": run.run_id, "state": run.state})
+        }
+        "workflow.submit" => {
+            let request: SubmitParams = params(call.params)?;
+            let run = script_run::submit(
+                shared,
+                SubmitRun {
+                    script: request.script,
+                    args: request.args.unwrap_or_else(|| json!({})),
+                    cwd: request.cwd,
+                    report_to: request.report_to,
+                    caller: script_run::management_caller(),
+                    started_by: StartedBy::Management,
+                    cancel: Some(cancel.clone()),
+                },
+            )
+            .await
+            .map_err(rpc)?;
+            json!({"run_id": run.run_id, "state": run.state})
+        }
+        "workflow.status" => {
+            let request: StatusParams = params(call.params)?;
+            match request.run_id {
+                Some(run_id) => script_run::status(
+                    shared,
+                    &run_id,
+                    request.cursor.as_deref(),
+                    request.limit,
+                    None,
+                )
+                .map_err(rpc)?,
+                None => script_run::recent(shared, request.limit).map_err(rpc)?,
+            }
+        }
+        "workflow.control" => {
+            let request: ControlParams = params(call.params)?;
+            let run = script_run::control(shared, &request.run_id, request.action.into(), None)
+                .await
+                .map_err(rpc)?;
+            script_run::summary(shared, &run)
+        }
+        // Temporary alias of `workflow.control` with `stop`; the panel and CLI
+        // move to the control action before the alias leaves (#1588).
+        "workflow.stop" => {
+            let request: StopParams = params(call.params)?;
+            let run = script_run::control(shared, &request.run_id, Control::Stop, None)
+                .await
+                .map_err(rpc)?;
+            script_run::summary(shared, &run)
+        }
+        method => {
+            return Err(RpcError::service(
+                "unknown_method",
+                format!("unknown Workflow method {method}"),
+            ));
+        }
+    };
+    drop(hold);
+    Ok(value)
+}
+
+fn rpc(error: impl Into<WorkflowError>) -> RpcError {
+    let error: WorkflowError = error.into();
+    RpcError::service(&error.code, error.message)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListParams {
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveParams {
+    source: RunSource,
+    name: String,
+    script: String,
+    #[serde(default)]
+    overwrite: bool,
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EnableParams {
+    cwd: String,
+    name: String,
+    enabled: bool,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartParams {
+    name: String,
+    #[serde(default)]
+    source: Option<RunSource>,
+    cwd: String,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    report_to: Option<ReportTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitParams {
+    script: String,
+    cwd: String,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    report_to: Option<ReportTarget>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusParams {
+    #[serde(default)]
+    run_id: Option<String>,
+    #[serde(default)]
+    cursor: Option<String>,
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlParams {
+    run_id: String,
+    action: ControlAction,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopParams {
+    run_id: String,
+}

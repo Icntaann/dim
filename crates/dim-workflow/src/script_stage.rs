@@ -1,0 +1,462 @@
+//! The stage runner of the script runtime: one stage is one non-interactive
+//! Session of the process `sessions` service.
+//!
+//! A stage Session is launched under the run's `submission_id` as its
+//! `launchId`, so relaunching an activity whose Session was created but not
+//! recorded answers that same Session instead of creating a second one. The
+//! input carries the same submission id, which makes delivery, lookup and
+//! withdrawal idempotent across a resume.
+//!
+//! The Session is non-interactive, so the `workflow` tool is refused inside a
+//! stage and a stage cannot start another workflow.
+
+use crate::engine::{self, publication_unknown, reloading, uncertain_delivery};
+use crate::run_archive::{MAX_STAGE_OUTPUT_BYTES, RunArchive, RunRecord, StartedBy};
+use crate::script_engine::{
+    StageError, StageFuture, StageInput, StageLaunch, StageReference, StageRequest, StageRunner,
+    StageSession,
+};
+use dim_agent_types::{
+    ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, InputMode, ModelId, PermissionPolicy,
+    UserInput,
+};
+use rutis_bridge::session::HostDispatch;
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const POLL: Duration = Duration::from_secs(1);
+const HISTORY_LIMIT: u64 = 256;
+
+/// Runs stages as Sessions of the process `sessions` service.
+pub struct SessionStages {
+    archive: Arc<RunArchive>,
+    sessions: Arc<dyn HostDispatch>,
+}
+
+impl SessionStages {
+    pub fn new(archive: Arc<RunArchive>, sessions: Arc<dyn HostDispatch>) -> Self {
+        Self { archive, sessions }
+    }
+
+    async fn launch_session(
+        &self,
+        run: &RunRecord,
+        request: &StageRequest,
+        cancel: &CancellationToken,
+    ) -> StageLaunch {
+        if cancel.is_cancelled() {
+            return StageLaunch::Failed(StageError::Cancelled);
+        }
+        let launch = Launch {
+            launch_id: request.submission_id.clone(),
+            cwd: run.cwd.clone(),
+            agent: request.input.agent.clone(),
+            model: request.input.model.clone(),
+            policy: run.policy_cap.clone(),
+            starter: match run.started_by {
+                StartedBy::Tool => Some(Starter {
+                    session_id: run.caller.session_id.clone(),
+                    branch_id: run.caller.branch_id.clone(),
+                }),
+                StartedBy::Management => None,
+            },
+        };
+        let args = match serde_json::to_value(&launch) {
+            Ok(args) => args,
+            Err(error) => {
+                return StageLaunch::Failed(StageError::failed(format!(
+                    "the stage launch cannot be serialized: {error}"
+                )));
+            }
+        };
+        match engine::sessions(self.sessions.as_ref(), "launch", args).await {
+            Ok(Ok(Some(value))) => match value["sessionId"].as_str() {
+                Some(session_id) => StageLaunch::Session(StageSession {
+                    submission_id: request.submission_id.clone(),
+                    session_id: session_id.to_string(),
+                }),
+                None => StageLaunch::Failed(StageError::failed("the launch reply has no session")),
+            },
+            Ok(Ok(None)) => {
+                StageLaunch::Failed(StageError::failed("the launch reply has no session"))
+            }
+            Ok(Err(error)) => StageLaunch::Failed(StageError::failed(format!(
+                "the stage Session was not launched: {}",
+                error.recorded()
+            ))),
+            Err(message) => StageLaunch::Failed(StageError::failed(message)),
+        }
+    }
+
+    async fn session_exists(&self, session_id: &str) -> Option<bool> {
+        match engine::sessions(
+            self.sessions.as_ref(),
+            "exists",
+            json!({"sessionId": session_id}),
+        )
+        .await
+        {
+            Ok(Ok(Some(value))) => value["exists"].as_bool(),
+            _ => None,
+        }
+    }
+
+    /// Delivers the stage input unless the Session already holds it.
+    async fn ensure_input(
+        &self,
+        session_id: &str,
+        request: &StageRequest,
+    ) -> Result<(), StageError> {
+        match engine::lookup(
+            self.sessions.as_ref(),
+            session_id,
+            DEFAULT_BRANCH_ID,
+            &request.submission_id,
+        )
+        .await
+        {
+            Ok(Some(_)) => return Ok(()),
+            Ok(None) => {}
+            Err(error) if reloading(&error.code) => {}
+            Err(error) if error.code == "no_session" || error.code == "no_line" => {
+                return Err(StageError::Lost);
+            }
+            Err(error) => return Err(StageError::failed(error.message)),
+        }
+        let input = InputMessageData {
+            submission_id: Some(request.submission_id.clone()),
+            mode: Some(InputMode::Queue),
+            blocks: Vec::new(),
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: request.input.prompt.clone(),
+                }],
+            }),
+            handover: None,
+        };
+        match engine::deliver(
+            self.sessions.as_ref(),
+            session_id,
+            DEFAULT_BRANCH_ID,
+            input,
+            None,
+        )
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => Err(StageError::failed(error.message)),
+        }
+    }
+
+    async fn wait(
+        &self,
+        session: StageSession,
+        cancel: CancellationToken,
+    ) -> Result<String, StageError> {
+        let input_id = self.input_id(&session, &cancel).await?;
+        let mut history = Turn {
+            input_id,
+            after: 0,
+            through: None,
+            applied: false,
+            consumed: false,
+            deleted: false,
+            interrupted: false,
+            turn: None,
+            text: String::new(),
+            outcome: None,
+        };
+        loop {
+            if cancel.is_cancelled() {
+                history
+                    .cancel(self.sessions.as_ref(), &session.session_id)
+                    .await;
+                return Err(StageError::Cancelled);
+            }
+            match history
+                .read(self.sessions.as_ref(), &session.session_id)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if reloading(&error.code) || publication_unknown(&error.code) => {}
+                Err(error) if error.code == "session_closed" || error.code == "no_session" => {
+                    return Err(StageError::Lost);
+                }
+                Err(error) => {
+                    return Err(StageError::failed(format!(
+                        "the stage history cannot be read: {}",
+                        error.recorded()
+                    )));
+                }
+            }
+            if let Some(outcome) = history.outcome.take() {
+                return outcome;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    history.cancel(self.sessions.as_ref(), &session.session_id).await;
+                    return Err(StageError::Cancelled);
+                }
+                _ = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+
+    /// The input event the stage Session holds for this submission id.
+    async fn input_id(
+        &self,
+        session: &StageSession,
+        cancel: &CancellationToken,
+    ) -> Result<String, StageError> {
+        loop {
+            if cancel.is_cancelled() {
+                return Err(StageError::Cancelled);
+            }
+            match engine::lookup(
+                self.sessions.as_ref(),
+                &session.session_id,
+                DEFAULT_BRANCH_ID,
+                &session.submission_id,
+            )
+            .await
+            {
+                Ok(Some(input_id)) => return Ok(input_id),
+                Ok(None) => return Err(StageError::Lost),
+                Err(error) if reloading(&error.code) || uncertain_delivery(&error.code) => {}
+                Err(error) if error.code == "session_closed" || error.code == "no_session" => {
+                    return Err(StageError::Lost);
+                }
+                Err(error) => {
+                    return Err(StageError::failed(format!(
+                        "the stage input cannot be found: {}",
+                        error.code
+                    )));
+                }
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(StageError::Cancelled),
+                _ = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+}
+
+impl StageRunner for SessionStages {
+    fn launch<'a>(
+        &'a self,
+        request: StageRequest,
+        prior: Option<StageReference>,
+        cancel: CancellationToken,
+    ) -> StageFuture<'a, StageLaunch> {
+        Box::pin(async move {
+            if let Some(unsupported) = unsupported_option(&request.input) {
+                return StageLaunch::Failed(StageError::failed(unsupported));
+            }
+            let run = match self.archive.read_run(&request.run_id) {
+                Ok(run) => run,
+                Err(error) => {
+                    return StageLaunch::Failed(StageError::failed(format!(
+                        "the run record cannot be read: {}",
+                        error.code()
+                    )));
+                }
+            };
+            let session = match &prior {
+                Some(prior) => match &prior.session_id {
+                    Some(session_id) => match self.session_exists(session_id).await {
+                        Some(true) => StageSession {
+                            submission_id: request.submission_id.clone(),
+                            session_id: session_id.clone(),
+                        },
+                        Some(false) => return StageLaunch::Absent,
+                        None => {
+                            return StageLaunch::Failed(StageError::failed(
+                                "the stage Session cannot be checked",
+                            ));
+                        }
+                    },
+                    None => match self.launch_session(&run, &request, &cancel).await {
+                        StageLaunch::Session(session) => session,
+                        other => return other,
+                    },
+                },
+                None => match self.launch_session(&run, &request, &cancel).await {
+                    StageLaunch::Session(session) => session,
+                    other => return other,
+                },
+            };
+            if let Err(error) = self.ensure_input(&session.session_id, &request).await {
+                return StageLaunch::Failed(error);
+            }
+            StageLaunch::Session(session)
+        })
+    }
+
+    fn settle<'a>(
+        &'a self,
+        session: StageSession,
+        cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<String, StageError>> {
+        Box::pin(async move { self.wait(session, cancel).await })
+    }
+}
+
+/// The stage options the current Session launch cannot carry.
+fn unsupported_option(input: &StageInput) -> Option<String> {
+    let mut unsupported = Vec::new();
+    if input.tools.is_some() {
+        unsupported.push("tools");
+    }
+    if input.skills.is_some() {
+        unsupported.push("skills");
+    }
+    if unsupported.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "stage option {} is not supported by a stage Session",
+        unsupported.join(" and ")
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Launch {
+    launch_id: String,
+    cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<ModelId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<PermissionPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    starter: Option<Starter>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Starter {
+    session_id: String,
+    branch_id: String,
+}
+
+/// One stage's turn as the Session history reports it.
+struct Turn {
+    input_id: String,
+    after: u64,
+    through: Option<u64>,
+    applied: bool,
+    consumed: bool,
+    deleted: bool,
+    interrupted: bool,
+    turn: Option<String>,
+    text: String,
+    outcome: Option<Result<String, StageError>>,
+}
+
+impl Turn {
+    async fn read(
+        &mut self,
+        service: &dyn HostDispatch,
+        session_id: &str,
+    ) -> Result<(), engine::ReplyError> {
+        loop {
+            let mut args = json!({
+                "sessionId": session_id,
+                "branchId": DEFAULT_BRANCH_ID,
+                "after": self.after,
+                "limit": HISTORY_LIMIT,
+            });
+            if let Some(through) = self.through {
+                args["through"] = json!(through);
+            }
+            let page = match engine::sessions(service, "history", args).await {
+                Ok(Ok(Some(page))) => page,
+                Ok(Ok(None)) => return Err(closed()),
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Err(closed()),
+            };
+            let through = page["through"].as_u64().unwrap_or(self.after);
+            self.through = Some(through);
+            let events = page["events"].as_array().cloned().unwrap_or_default();
+            for event in &events {
+                self.after = event["sequence"].as_u64().unwrap_or(self.after);
+                self.apply(event);
+            }
+            if events.is_empty() || self.after >= through {
+                self.after = through;
+                self.through = None;
+                if !self.consumed && (self.deleted || (self.applied && self.interrupted)) {
+                    self.outcome = Some(Err(StageError::Cancelled));
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    fn apply(&mut self, event: &Value) {
+        let kind = event["type"].as_str().unwrap_or_default();
+        let name = event["name"].as_str().unwrap_or_default();
+        let data = &event["data"];
+        if kind == "input" && data["input_id"].as_str() == Some(self.input_id.as_str()) {
+            match name {
+                "applied" => self.applied = true,
+                "consumed" => self.consumed = true,
+                "deleted" => self.deleted = true,
+                _ => {}
+            }
+        }
+        if self.applied && !self.consumed && kind == "stop" && name == "interrupt" {
+            self.interrupted = true;
+        }
+        if !self.consumed || self.outcome.is_some() {
+            return;
+        }
+        if kind == "step" && name == "model-start" {
+            self.turn = data["turn_id"].as_str().map(str::to_string);
+            self.text.clear();
+        }
+        if kind == "step"
+            && name == "text"
+            && data["turn_id"].as_str() == self.turn.as_deref()
+            && let Some(delta) = data["delta"].as_str()
+            && self.text.len() <= MAX_STAGE_OUTPUT_BYTES
+        {
+            self.text.push_str(delta);
+        }
+        if kind == "turn" && name == "end" {
+            self.outcome = Some(match data["status"].as_str() {
+                Some("completed") => Ok(self.text.clone()),
+                Some("failed") => Err(StageError::failed(
+                    data["error"]
+                        .as_str()
+                        .unwrap_or("the stage turn failed")
+                        .to_string(),
+                )),
+                _ => Err(StageError::Cancelled),
+            });
+        }
+    }
+
+    /// Releases the stage Session: an unread input is withdrawn, a running
+    /// turn is stopped.
+    async fn cancel(&self, service: &dyn HostDispatch, session_id: &str) {
+        if !self.consumed {
+            let _ = engine::withdraw(service, session_id, DEFAULT_BRANCH_ID, &self.input_id).await;
+        }
+        let _ =
+            engine::stop_line(service, session_id, DEFAULT_BRANCH_ID, "workflow stopping").await;
+    }
+}
+
+fn closed() -> engine::ReplyError {
+    engine::ReplyError {
+        code: "session_closed".into(),
+        retryable: false,
+        owner_code: None,
+    }
+}

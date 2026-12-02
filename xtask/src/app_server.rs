@@ -320,8 +320,9 @@ pub async fn serve_home(
     dim_agent_scheduler::install_with(&mut builder, scheduler)?;
     // The product installs the native Workflow owner by default, so the
     // served profile does too; its `workflow` tool and management namespace
-    // belong to the plugin graph and documentation checks.
-    dim_workflow::install(&mut builder);
+    // belong to the plugin graph and documentation checks. Its run archive
+    // lives under the product home, which a model profile does not have.
+    dim_workflow::install(&mut builder, product.then(|| home.clone()));
     // The product installs EventHub (`crates/dimcode/src/main.rs`), so the
     // served profile installs it too; its entry text comes from the factory
     // configuration the product leaves at the shipped text (EventHub A.6).

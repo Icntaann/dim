@@ -46,6 +46,9 @@ pub const MAX_STAGE_OUTPUT_BYTES: usize = 32 * 1024;
 pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVITIES: u32 = 256;
 pub const MAX_CONCURRENT_STAGES: u32 = 8;
+/// How many runs may be `running` or `stopping` at once; a paused run does not
+/// count.
+pub const MAX_ACTIVE_RUNS: usize = 4;
 pub const MAX_RUN_MS: u64 = 24 * 60 * 60 * 1000;
 pub const MAX_STAGE_MS: u64 = 2 * 60 * 60 * 1000;
 pub const MAX_FAILURE_CODE_CHARS: usize = 64;
@@ -108,6 +111,18 @@ impl RunState {
     /// States that count against run admission; a paused run does not.
     pub fn is_active(self) -> bool {
         matches!(self, Self::Running | Self::Stopping)
+    }
+
+    /// The stored name of this state.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopping => "stopping",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+            Self::Completed => "completed",
+        }
     }
 
     pub fn reports(self) -> bool {
@@ -697,6 +712,11 @@ impl RunArchive {
         Self {
             product: product.into(),
         }
+    }
+
+    /// The product directory this archive belongs to.
+    pub fn product(&self) -> &Path {
+        &self.product
     }
 
     pub fn root(&self) -> PathBuf {
