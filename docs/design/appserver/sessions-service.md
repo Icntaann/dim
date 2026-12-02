@@ -31,11 +31,10 @@ for the old writer.
 ## 1. Summary
 
 Agents exposes the process service `sessions`, so a process plugin in any language can start and drive Sessions as
-Collaboration does. Its methods are `launch`, `exists`, `history`, `withdraw`, `defaultBranchId`,
-`delete` and `call`; a line's input, lookup, stop and idle are that line's own operations, reached through
-`call`.
+Collaboration does. Its methods are `launch`, `exists`, `history`, `defaultBranchId`, `delete` and `call`; a line's input, lookup,
+stop, idle and withdrawal are that line's own operations, reached through `call`.
 Each one maps onto Agents' existing Session creation and admission (`AgentIndex`) and the public Session facade.
-`withdraw` forwards to the InputQueue withdrawal service that S1 added, and `delete` to S5c's `AgentIndex::delete`.
+`delete` uses S5c's `AgentIndex::delete`; withdrawal is the branch's `inputQueue.withdraw`.
 
 - **Shape.** One named process service, `sessions`, with no instance key. It is a `dyn HostDispatch` at
   `host_key("sessions")`, shared across languages through the service catalog like `pluginFiles`. Agents' directory
@@ -57,8 +56,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
 - **Idle.** `idle` is the line's `timelineContext.idle`, reached through `sessions.call`: Loop has no open turn, nothing waits for publication, and
   dispatch has reached the tail. A pending approval or question keeps a turn open, so a caller bounds its wait with
   `stop`.
-- **Withdraw.** `withdraw` forwards to S1's branch withdrawal service. S1 owns the semantics; a deletion replies once
-  `input/deleted` is published, as `input` does.
+- **Withdraw.** `withdraw` is the line's `inputQueue.withdraw`, reached through `sessions.call`; S1 owns the
+  semantics. A deletion replies once `input/deleted` is published, as `input` does.
 - **Lifecycle.** Agents owns launched Sessions like any other Session; `sessions` neither closes nor unloads them.
   Loaded Sessions accumulated (§2, finding 6) until idle unload ([#126](https://github.com/arcships/dim/issues/126)):
   Agents now unloads a Session that no lease has held for the grace period, and the next call restores it (§8.6).
@@ -129,7 +128,7 @@ The call path from a consumer to a Session (a call path, not an assembly graph):
  +----------------------------+------------------------------------+
                               v
  Session facade: input, publication, idle, stop, sequence, query,
-                 get::<PermissionState>(branch), service::<withdrawal>(branch) (S1)
+                 get::<PermissionState>(branch), call/lineCall to inputQueue.withdraw (S1)
 ```
 
 | Part | Scope | Change |
@@ -139,7 +138,7 @@ The call path from a consumer to a Session (a call path, not an assembly graph):
 | Service catalog (App Server [lib.rs](../../../crates/dim-app-server/src/lib.rs)) | Process | `register_shared("sessions")` beside `pluginFiles`; one line in the assembly lane |
 | Rpc ([connection.rs](../../../crates/dim-app-server/src/connection.rs), [connection/tree.rs](../../../crates/dim-app-server/src/connection/tree.rs)) | Process | `session.create` shares the cwd rule with `launch`; `session.input_lookup` calls the Agents lookup |
 | Session facade, Permission, Loop | Session, branch | Unchanged; read through public calls |
-| InputQueue withdrawal service | Branch | Added by S1 |
+| InputQueue `withdraw` data face | Branch | Added by S1 |
 
 `AgentDirectory` is private owner state shared by the Agents directory, index and Agent scope through a typed key. It has no public catalog name; public Session operations use `sessions`. The private dependency still controls assembly and cleanup ordering.
 
@@ -449,10 +448,11 @@ the same turn. Errors: `session_closed`, `branch_missing`, `reloading`, and `fai
 
 ### 6.6 withdraw
 
-`{sessionId, branchId, inputId, reason?}` → `{status: "deleted", sequence}` or `{status: "notHeld"}`.
+`sessions.call({sessionId, lineId, service: "inputQueue", method: "withdraw", args: [{input_id, reason?}]})`
+→ `{status: "deleted", sequence}` or `{status: "notHeld"}`.
 
-Agents gets S1's InputQueue with `Session::service::<InputQueue>` on that branch, calls
-`withdraw(InputWithdrawData { input_id, reason, steer: None })` and returns its decision. S1 replies once it has written
+Agents routes the call to the branch's `inputQueue.withdraw` data face and returns its decision; it does not take
+the InputQueue object. S1 replies once it has written
 `input/deleted`, which is then committed but not necessarily published, so for `deleted` Agents waits for that
 publication before replying, as `input` does (D8); a branch that closes or fails first replies `publication_unknown`.
 S2 adds no semantics: no ownership check, since a caller withdraws by the `input_id` it received (contract §9.3), no
@@ -755,7 +755,7 @@ it was raised; §17 lists what S2 adapted.
 
 | Item | Content |
 | --- | --- |
-| Blocked by | `sessions.withdraw` must forward to InputQueue's decision; A.4 and Appendix E name the service but it does not exist (InputQueue has no public service today) |
+| Blocked by | Resolved by #2027-A: process callers use `sessions.call` to `inputQueue.withdraw`; the `sessions.withdraw` forwarder is retired |
 | Existing mechanisms considered | Writing `input/withdraw` from Agents: Agents would have to wait for and interpret InputQueue's result (§4 rules 1 and 7). `session.input.withdraw` through `sessionMethods`: a client method, not reachable from a process plugin without a connection |
 | Generic capability | A branch-scoped public service (a `PublicService` whose name is registered in the branch group) reachable from outside the branch through `Session::service`, with `withdraw(input_id, reason: Option<String>) -> Result<WithdrawOutcome, AgentError>`. It appends `input/withdraw` and resolves with InputQueue's decision for that command only: `Deleted { sequence }` once `input/deleted` is dispatched, or `NotHeld` with nothing written. It fails with `Closed`, `UnknownBranch`, `Reloading` (InputQueue reloading after the append; the successor decides from history) or `InvalidInput` (its own checks, including the `reason` limit, defined once with the event). It decides correctly on a restored Session, from the held set rebuilt from history |
 | Effect on sequence, batch, interrupt, reload | None beyond A.4: one command event, decided in sequence order |
@@ -975,10 +975,6 @@ pub struct HistoryRequest {
     pub at_least: Option<u64>, pub limit: Option<usize>,
 }
 pub struct HistoryPage { pub through: u64, pub events: Vec<Arc<AgentEvent>> }
-pub struct WithdrawRequest {
-    pub session_id: String, pub branch_id: String,
-    pub input_id: String, pub reason: Option<String>,
-}
 pub struct DefaultBranchReply { pub default_branch_id: String }
 pub enum SessionsError { /* one variant per code; selection codes and Routed for call */ }  // retryable() follows the code
 
@@ -986,7 +982,6 @@ impl AgentIndex {
     pub async fn launch(self: &Arc<Self>, request: LaunchRequest) -> Result<LaunchReply, SessionsError>;
     pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError>;
     pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError>;
-    pub async fn withdraw(&self, request: WithdrawRequest) -> Result<Withdrawal, SessionsError>; // Withdrawal from S1
     /// The line the Session's conversation is on (§6.10).
     pub async fn default_branch_id(&self, request: SessionRequest) -> Result<DefaultBranchReply, SessionsError>;
     /// `sessions.call`: loads and holds the Session for the call, selects the

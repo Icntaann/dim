@@ -58,7 +58,7 @@ flowchart LR
 | Session facade ([agent.rs](../../../crates/dim-agent-runtime/src/agent.rs), [branch.rs](../../../crates/dim-agent-runtime/src/branch.rs)) | Session, branch | Existing |
 | InputQueue | Branch | Change: consumes `input/withdraw`, writes `input/deleted`; withdrawal service |
 
-Contracts defined here are the `sessions` service with `LaunchRequest`, `InputWrite`, `RawBlock`, `HistoryRequest`, `HistoryPage`, `LookupReply`, `WithdrawRequest`, `WithdrawReply`, `PendingRequest`, `PendingReply` and `SessionsError`; the live keyed-block projection `session.keys` (Rpc built-in, `KeysRequest`, `KeysResult`, `KeyEntry`); the `SessionConfig` field `interactive` and the `interactive` parameter of `session.create`; the source marker, key and `submissionId` conventions; and the withdrawal contract. Contracts used are the runtime facade, Agents loading, the `input/message` data and consumption contract, the existing context-block element format and the Session input path.
+Contracts defined here are the `sessions` service with `LaunchRequest`, `InputWrite`, `RawBlock`, `HistoryRequest`, `HistoryPage`, `LookupReply` and `SessionsError`; InputQueue defines `InputWithdrawData` and `Withdrawal` for `inputQueue.withdraw`, and `PendingRequest`/`PendingReply` for `inputQueue.pending` (Appendix E); the live keyed-block projection `session.keys` (Rpc built-in, `KeysRequest`, `KeysResult`, `KeyEntry`); the `SessionConfig` field `interactive` and the `interactive` parameter of `session.create`; the source marker, key and `submissionId` conventions; and the withdrawal contract. Contracts used are the runtime facade, Agents loading, the `input/message` data and consumption contract, the existing context-block element format and the Session input path.
 
 ## 2. Data and state
 
@@ -122,7 +122,7 @@ sequenceDiagram
   end
 ```
 
-`input/withdraw { input_id, reason? }` is a command event, and `input/deleted { input_id }` is InputQueue's result fact. Legitimate producers write the command: clients through `session.input.withdraw`, which InputQueue provides through `sessionMethods` ([session-boundary](session-boundary.md#a1-method-contributions)), and process callers through `sessions.withdraw`. InputQueue consumes commands in sequence order and decides from its own decision state only ([time bus §4](../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)): the command takes effect only if InputQueue still holds that `input/message` unapplied. Once InputQueue has written `input/applied` for an input, the input belongs to Loop and cannot be withdrawn; Loop needs no change. For one input, at most one of `input/applied` and `input/deleted` exists.
+`input/withdraw { input_id, reason? }` is a command event, and `input/deleted { input_id }` is InputQueue's result fact. Legitimate producers write the command: clients through `session.input.withdraw`, which InputQueue provides through `sessionMethods` ([session-boundary](session-boundary.md#a1-method-contributions)), and process callers through `sessions.call` to `inputQueue.withdraw`. InputQueue consumes commands in sequence order and decides from its own decision state only ([time bus §4](../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)): the command takes effect only if InputQueue still holds that `input/message` unapplied. Once InputQueue has written `input/applied` for an input, the input belongs to Loop and cannot be withdrawn; Loop needs no change. For one input, at most one of `input/applied` and `input/deleted` exists.
 
 ## 4. Timing and conflicts
 
@@ -160,7 +160,7 @@ Queue inputs are consumed when Loop starts the turn they drive. Steer inputs are
 | `timelineContext.lookup(submissionId) -> BranchEvent \| null` | async | Find a committed input after an uncertain outcome; waits for its publication |
 | `sessions.history(HistoryRequest) -> HistoryPage` | async | Read history, optionally as a fixed prefix bounded by the published head |
 | `session.input.withdraw {sessionId, branchId, inputId, reason?}` | RPC | Client withdrawal; InputQueue's `sessionMethods` (namespace `session.input`) |
-| `sessions.withdraw(WithdrawRequest) -> WithdrawReply` | async | Write `input/withdraw` for an input the caller wrote, by its `input_id`, and return InputQueue's decision |
+| `inputQueue.withdraw(InputWithdrawData) -> Withdrawal` | async | Write `input/withdraw` for an input the caller wrote, by its `input_id`, and return InputQueue's decision; a process caller reaches it as `sessions.call({sessionId, lineId, service: "inputQueue", method: "withdraw", args})` |
 | `timelineContext.stop(reason) -> sequence` | async | Interrupt the branch's turn and answer its confirmed dispatched sequence |
 | `timelineContext.idle() -> sequence` | async | Wait until the branch is idle; the returned sequence is the last committed one, a whole-batch boundary |
 | `sessions.delete({sessionId}) -> {}` | async | Delete a Session: Agents closes it and removes its rows and files ([session deletion](../appserver/session-deletion-and-fork.md#3-deletion)) |
@@ -236,12 +236,11 @@ Withdrawn ([#24](https://github.com/arcships/dim/issues/24)): a caller withdraws
 | `launch` | async | `LaunchRequest` | `{sessionId, policy, worktree?}` | `rejected`, `agent_unknown`, `session_closed`, `branch_missing` (the starter), `branch_ended` (the starter), `reloading`, `failed` |
 | `exists` | async | `{sessionId}` | `{exists}` | `rejected`, `reloading` |
 | `history` | async | `HistoryRequest` | `HistoryPage` | `rejected`, `future_sequence`, `session_closed`, `branch_missing`, `reloading` |
-| `withdraw` | async | `WithdrawRequest` | `WithdrawReply` | `rejected`, `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `publication_unknown` |
 | `delete` | async | `{sessionId}` | `{}` | `rejected`, `reloading`, `failed` |
 | `defaultBranchId` | async | `{sessionId}` | `{defaultBranchId}` | `session_closed`, `reloading` |
 | `call` | async | `{sessionId, lineId?, service, method, args}` | the target operation's own reply | Selection: `no_session`, `session_closing`, `session_reloading` (retryable), `session_unavailable`, `no_line`, `no_service`, `not_data_face`, `method_not_routable`, `wrong_scope`. The target owner's failure: `routed`, with the owner's `name`, `message`, `owner_code` and `retryable` |
 
-Input, lookup, stop and idle on a line are that line's own operations, not `sessions` methods: `call` reaches them as `timelineContext.input`, `lookup`, `stop` and `idle` (§6). `call` selects the target by id at each call and holds no result of the selection ([ADR 027](../../adr/027-cross-scope-access-by-id.md), [#2127](https://github.com/arcships/dim/issues/2127)).
+Input, lookup, stop, idle and withdrawal on a line are that line's own operations, not `sessions` methods: `call` reaches them as `timelineContext.input`, `lookup`, `stop`, `idle` and `inputQueue.withdraw` (§6). `call` selects the target by id at each call and holds no result of the selection ([ADR 027](../../adr/027-cross-scope-access-by-id.md), [#2127](https://github.com/arcships/dim/issues/2127)).
 
 ```text
 // LaunchRequest
@@ -283,12 +282,6 @@ Input, lookup, stop and idle on a line are that line's own operations, not `sess
   "sequence": 0,                      // the carrying input/message event's sequence
   "inputId": "string",                // that event's id
   "text": "string" }                  // RawBlock.text, byte for byte
-// WithdrawRequest
-{ "sessionId": "string", "branchId": "string", "inputId": "string",
-  "reason?": "string" }                 // copied into input/withdraw; shown by clients
-// WithdrawReply
-{ "status": "deleted", "sequence": 0 }   // sequence of input/deleted
-| { "status": "notHeld" }                  // unknown, already applied or already deleted; InputQueue wrote nothing
 // SessionsError
 { "code": "rejected" | ..., "message": "string", "retryable": false }
 ```
@@ -355,7 +348,7 @@ Not in this contract: `createdBy` (the Session's origin) and the `client` parame
 | Held | InputQueue holds an input from its `input/message` until it writes `input/applied` or `input/deleted` for it. |
 | No effect | Unknown id, input already applied, or already deleted: InputQueue writes no result fact or replacement input and no failure event exists; the caller's reply is `notHeld` |
 | Client path | `session.input.withdraw {sessionId, branchId, inputId, reason?, steer?}`, provided by InputQueue through `sessionMethods` (namespace `session.input`; Session-scoped part `InputMethods`, implemented in S1, that calls the branch's withdrawal service), so Rpc names no owning service → `{status: "deleted", sequence}` or `{status: "notHeld"}`. With `steer` (a `UserInput`), only a `deleted` reply also carries `steer: {inputId, sequence}` for the committed replacement, and with it `warnings?: [{check, message}]` for the submit checks' work that did not happen (Hooks A.6.2), absent when there is none. The warnings describe the replacement this call wrote, so they appear only with its receipt: a reply that wrote no replacement carries neither |
-| Process and branch-part path | `sessions.withdraw` for process callers, InputQueue's branch withdrawal service for branch parts: by the `input_id` returned when the caller wrote the input |
+| Process and branch-part path | `sessions.call` to `inputQueue.withdraw` for process callers, `lineCall` to the branch's `inputQueue.withdraw` for branch parts: by the `input_id` returned when the caller wrote the input |
 | Write path | The service appends `input/withdraw`, then replies with InputQueue's decision for that command. InputQueue's recheck uses only its own decision state (held set), never a lock on another owner's facts |
 | Withdraw and re-submit as Steer | InputQueue accepts the replacement only when it accepts withdrawal of the old held input. The replacement Steer `input/message` and the old input's `input/deleted` commit in one atomic result batch, with `input/deleted` last. A `notHeld` decision creates no replacement |
 | After apply | An applied input cannot be withdrawn; Loop consumes it as usual and needs no change |

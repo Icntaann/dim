@@ -58,7 +58,7 @@ flowchart LR
 | Session 门面（[agent.rs](../../../../crates/dim-agent-runtime/src/agent.rs)、[branch.rs](../../../../crates/dim-agent-runtime/src/branch.rs)） | Session、分支 | 已存在 |
 | InputQueue | 分支 | 变更：消费 `input/withdraw`，写入 `input/deleted`；撤回服务 |
 
-本文定义的合同：`sessions` 服务及 `LaunchRequest`、`InputWrite`、`RawBlock`、`HistoryRequest`、`HistoryPage`、`LookupReply`、`WithdrawRequest`、`WithdrawReply`、`PendingRequest`、`PendingReply` 与 `SessionsError`；存活带 key 块投影 `session.keys`（Rpc 内建，`KeysRequest`、`KeysResult`、`KeyEntry`）；`SessionConfig` 字段 `interactive` 与 `session.create` 的 `interactive` 参数；来源标记、key 与 `submissionId` 约定；以及撤回合同。使用的合同：运行时门面、Agents 装载、`input/message` 数据与消费合同、现有的上下文块元素格式、以及 Session 输入路径。
+本文定义的合同：`sessions` 服务及 `LaunchRequest`、`InputWrite`、`RawBlock`、`HistoryRequest`、`HistoryPage`、`LookupReply` 与 `SessionsError`；InputQueue 为 `inputQueue.withdraw` 定义 `InputWithdrawData`、`Withdrawal`，为 `inputQueue.pending` 定义 `PendingRequest`、`PendingReply`（附录 E）；存活带 key 块投影 `session.keys`（Rpc 内建，`KeysRequest`、`KeysResult`、`KeyEntry`）；`SessionConfig` 字段 `interactive` 与 `session.create` 的 `interactive` 参数；来源标记、key 与 `submissionId` 约定；以及撤回合同。使用的合同：运行时门面、Agents 装载、`input/message` 数据与消费合同、现有的上下文块元素格式、以及 Session 输入路径。
 
 ## 2. 数据与状态
 
@@ -118,7 +118,7 @@ sequenceDiagram
   end
 ```
 
-`input/withdraw { input_id, reason? }` 是指令事件，`input/deleted { input_id }` 是 InputQueue 的结果事实。合法生产方写入该指令：客户端经 InputQueue 通过 `sessionMethods` 提供的 `session.input.withdraw`（[session-boundary](session-boundary.md#a1-方法贡献)），进程调用方经 `sessions.withdraw`。InputQueue 按序号顺序消费指令，且只依据自身的决策状态做决定（[时间总线 §4](../../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)）：只有当 InputQueue 仍持有该 `input/message` 且尚未应用时，指令才生效。一旦 InputQueue 为某输入写入了 `input/applied`，该输入就归 Loop 所有，无法再撤回；Loop 无需改动。对于一个输入，`input/applied` 与 `input/deleted` 至多存在其一。
+`input/withdraw { input_id, reason? }` 是指令事件，`input/deleted { input_id }` 是 InputQueue 的结果事实。合法生产方写入该指令：客户端经 InputQueue 通过 `sessionMethods` 提供的 `session.input.withdraw`（[session-boundary](session-boundary.md#a1-方法贡献)），进程调用方经 `sessions.call` 调 `inputQueue.withdraw`。InputQueue 按序号顺序消费指令，且只依据自身的决策状态做决定（[时间总线 §4](../../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)）：只有当 InputQueue 仍持有该 `input/message` 且尚未应用时，指令才生效。一旦 InputQueue 为某输入写入了 `input/applied`，该输入就归 Loop 所有，无法再撤回；Loop 无需改动。对于一个输入，`input/applied` 与 `input/deleted` 至多存在其一。
 
 ## 4. 时序与冲突
 
@@ -156,7 +156,7 @@ Queue 输入在 Loop 启动它所驱动的 turn 时被消费。Steer 输入在�
 | `timelineContext.lookup(submissionId) -> BranchEvent \| null` | async | 在结果不确定后查找已提交的输入；等待它发布 |
 | `sessions.history(HistoryRequest) -> HistoryPage` | async | 读取历史，可选为以已发布 head 为界的固定前缀 |
 | `session.input.withdraw {sessionId, branchId, inputId, reason?}` | RPC | 客户端撤回；InputQueue 的 `sessionMethods`（命名空间 `session.input`） |
-| `sessions.withdraw(WithdrawRequest) -> WithdrawReply` | async | 按 `input_id` 为调用方写入的输入写入 `input/withdraw`，并返回 InputQueue 的决定 |
+| `inputQueue.withdraw(InputWithdrawData) -> Withdrawal` | async | 按 `input_id` 为调用方写入的输入写入 `input/withdraw`，并返回 InputQueue 的决定；进程调用方通过 `sessions.call({sessionId, lineId, service: "inputQueue", method: "withdraw", args})` 到达 |
 | `timelineContext.stop(reason) -> sequence` | async | 中断该分支的 turn，返回已确认的分发序号 |
 | `timelineContext.idle() -> sequence` | async | 等待分支空闲；返回的序号是最后提交的序号，位于整批次边界 |
 | `sessions.delete({sessionId}) -> {}` | async | 删除一个 Session：Agents 关闭它，并删除它的行与文件（[Session 删除](../appserver/session-deletion-and-fork.md#3-删除)） |
@@ -232,7 +232,6 @@ Queue 输入在 Loop 启动它所驱动的 turn 时被消费。Steer 输入在�
 | `launch` | async | `LaunchRequest` | `{sessionId, policy, worktree?}` | `rejected`、`agent_unknown`、`session_closed`、`branch_missing`（启动方）、`branch_ended`（启动方）、`reloading`、`failed` |
 | `exists` | async | `{sessionId}` | `{exists}` | `rejected`、`reloading` |
 | `history` | async | `HistoryRequest` | `HistoryPage` | `rejected`、`future_sequence`、`session_closed`、`branch_missing`、`reloading` |
-| `withdraw` | async | `WithdrawRequest` | `WithdrawReply` | `rejected`、`session_closed`、`branch_missing`、`branch_ended`、`reloading`、`publication_unknown` |
 | `delete` | async | `{sessionId}` | `{}` | `rejected`、`reloading`、`failed` |
 | `defaultBranchId` | async | `{sessionId}` | `{defaultBranchId}` | `session_closed`、`reloading` |
 | `call` | async | `{sessionId, lineId?, service, method, args}` | 目标操作自己的回复 | 选不中：`no_session`、`session_closing`、`session_reloading`（可重试）、`session_unavailable`、`no_line`、`no_service`、`not_data_face`、`method_not_routable`、`wrong_scope`。目标所有者自己的失败：`routed`，带所有者的 `name`、`message`、`owner_code` 与 `retryable` |
@@ -277,12 +276,6 @@ Queue 输入在 Loop 启动它所驱动的 turn 时被消费。Steer 输入在�
   "sequence": 0,                      // 携带该块的 input/message 事件序号
   "inputId": "string",                // 该事件的 id
   "text": "string" }                  // RawBlock.text 原字节
-// WithdrawRequest
-{ "sessionId": "string", "branchId": "string", "inputId": "string",
-  "reason?": "string" }                 // 复制到 input/withdraw，由客户端显示
-// WithdrawReply
-{ "status": "deleted", "sequence": 0 }   // input/deleted 的序号
-| { "status": "notHeld" }                  // 未知、已应用或已删除；InputQueue 未写入任何内容
 // SessionsError
 { "code": "rejected" | ..., "message": "string", "retryable": false }
 ```
@@ -346,7 +339,7 @@ fork 复制源 Session 的整个 `SessionConfig`；权限预设随复制过来�
 | 持有 | InputQueue 从某输入的 `input/message` 起持有它，直到为其写入 `input/applied` 或 `input/deleted`。 |
 | 无效果 | 未知 id、输入已应用或已删除：InputQueue 不写入结果事实或替代输入，也没有失败事件；调用方收到的回复为 `notHeld` |
 | 客户端路径 | `session.input.withdraw {sessionId, branchId, inputId, reason?, steer?}`，由 InputQueue 经 `sessionMethods` 提供（命名空间 `session.input`；Session 级部分 `InputMethods`，S1 已实现，调用分支的撤回服务），因此 Rpc 不点名任何所属服务 → `{status: "deleted", sequence}` 或 `{status: "notHeld"}`。带 `steer`（一个 `UserInput`）时，只有 `deleted` 回复还带 `steer: {inputId, sequence}`，即已提交的替代输入，并随之带提交检查没有做的工作（Hooks A.6.2）对应的 `warnings?: [{check, message}]`，没有时缺省。这些警告描述的就是这次替代写入，并随它的回执出现：没有写入替代输入的回复两者都不带 |
-| 进程与分支部分路径 | 进程调用方使用 `sessions.withdraw`，分支部分使用 InputQueue 的分支撤回服务：按调用方写入输入时拿到的 `input_id` |
+| 进程与分支部分路径 | 进程调用方通过 `sessions.call` 调 `inputQueue.withdraw`，分支部分通过 `lineCall` 调输入队列的 `inputQueue.withdraw`：按调用方写入输入时拿到的 `input_id` |
 | 写入路径 | 该服务追加 `input/withdraw`，然后以 InputQueue 对该指令的决定作答。InputQueue 的复核只使用其自身的决策状态（持有集合），从不对另一所有者的事实加锁 |
 | 撤回并作为 Steer 重新提交 | InputQueue 只有接受旧的被持有输入的撤回时，才接受替代输入。替代 Steer `input/message` 与旧输入的 `input/deleted` 在同一个原子结果批次中提交，`input/deleted` 放在最后。`notHeld` 决定不创建替代输入 |
 | 应用之后 | 已应用的输入无法撤回；Loop 照常消费它，无需改动 |
@@ -458,7 +451,7 @@ InputQueue 仍是拥有决定的分支 Capability；InputMethods 仍是 Session 
 | `input` | 线数据面的 `timelineContext.input(InputMessageData)`，返回 `InputWrite { event, written }`（线已持有该标识时返回已提交的输入，`written: false`）；key 为 `InputBlock::Raw { key: Some(name), retire }` |
 | `lookup` | `timelineContext.lookup(submission_id)`，与 `session.input_lookup` 共用：读线的提交标识索引，等待找到的输入发布 |
 | `history` | `RoutedSession::line(branch).sequence()`，低于 `at_least` 时以 `future_sequence` 失败，然后 `AgentIndex::history_page(id, branch, after, limit, through)` |
-| `withdraw` | `Session::service::<InputQueue>(branch)` 后调用 `InputQueue::withdraw(InputWithdrawData { input_id, reason, steer }) -> Result<WithdrawalOutcome, AgentError>`：撤回结果自己的字段在顶层——`status` 为 `deleted` 并带 `sequence`，或 `notHeld`——所以普通撤回的回答与底座 `Withdrawal` 相同。带 Steer 时 owner 经 `submitChecksFace.check` 先跑 Session 的提交检查，再提交撤回和替代输入；被拒答 `input_blocked`，两者都不写。只有确实写入了替代输入的候选，回答才在 `status` 旁多出 `replacement` 与 `warnings`；没写替代囤的回答（包括 `notHeld`）两者都不带。`InputMethods` 保留提交事件并确认发布后才返回回执（A.4）。 |
+| `withdraw` | 线的 `InputQueue`：`sessions.call` / `lineCall` 调 `inputQueue.withdraw(InputWithdrawData { input_id, reason, steer }) -> Result<WithdrawalOutcome, AgentError>`：撤回结果自己的字段在顶层——`status` 为 `deleted` 并带 `sequence`，或 `notHeld`——所以普通撤回的回答与底座 `Withdrawal` 相同。带 Steer 时 owner 经 `submitChecksFace.check` 先跑 Session 的提交检查，再提交撤回和替代输入；被拒答 `input_blocked`，两者都不写。只有确实写入了替代输入的候选，回答才在 `status` 旁多出 `replacement` 与 `warnings`；没写替代囤的回答（包括 `notHeld`）两者都不带。`InputMethods` 保留提交事件并确认发布后才返回回执（A.4）。 |
 | `pending` | 分支的 `InputQueue`：`pending(PendingRequest { input_id, published_cutoff? }) -> PendingReply { pending }` 捕获已发布头（或使用 `published_cutoff`），等待分发达到它，然后回答 §2 的规则；它不持有的 id 为 `false` |
 | `stop`、`idle` | 线数据面的 `timelineContext.stop(reason)`、`timelineContext.idle()` |
 | `delete` | `AgentIndex::delete(id)`（S5c，crate 内部使用）：准入闸门、关闭、`SessionStore::delete_session`、遗忘 |

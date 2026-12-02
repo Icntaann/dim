@@ -6,13 +6,10 @@
 use super::AgentIndex;
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
-    host::ModelSelectionRequest,
-    input_queue::{InputQueue, Withdrawal},
-    permission::PermissionState,
-    timeline_tree::TimelineTree,
+    host::ModelSelectionRequest, permission::PermissionState, timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::{AgentError, Publication};
-use dim_agent_types::{AgentEvent, InputWithdrawData, ModelId, ModelSelection, PermissionPolicy};
+use dim_agent_runtime::AgentError;
+use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
 use rutis::Ctx;
 use rutis_bridge::session::{HostDispatch, Reply, Value, caller_row};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -297,18 +294,6 @@ pub struct HistoryPage {
     pub events: Vec<Arc<AgentEvent>>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WithdrawRequest {
-    pub session_id: String,
-    pub branch_id: String,
-    /// The `inputId` the caller received when it wrote the input.
-    pub input_id: String,
-    /// Copied into `input/withdraw` for clients to show.
-    #[serde(default)]
-    pub reason: Option<String>,
-}
-
 /// A Session service failure; generated exports throw this serde value.
 #[derive(Debug, Clone, Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
@@ -419,22 +404,6 @@ impl From<AgentError> for SessionsError {
             _ => Self::Failed { message },
         }
     }
-}
-
-/// Waits until `sequence` is published, so a read right after the reply sees
-/// it. A branch that closes or fails first leaves the write unconfirmed.
-async fn published(publication: &Publication, sequence: u64) -> Result<(), SessionsError> {
-    let _ = publication
-        .watch()
-        .wait_for(|&(published, closed)| published >= sequence || closed)
-        .await;
-    if publication.sequence() < sequence {
-        return Err(SessionsError::PublicationUnknown {
-            message: "committed, but publication was not confirmed; look it up after recovery"
-                .into(),
-        });
-    }
-    Ok(())
 }
 
 impl AgentIndex {
@@ -884,32 +853,6 @@ impl AgentIndex {
         })
         .await
     }
-
-    /// Withdraws an input the caller wrote, by its `inputId`, through the
-    /// branch's InputQueue, and returns InputQueue's decision. A deletion
-    /// replies once `input/deleted` is published.
-    pub async fn withdraw(&self, request: WithdrawRequest) -> Result<Withdrawal, SessionsError> {
-        self.until_unloaded(async {
-            let lease = self.acquire(&request.session_id).await?;
-            let publication = self
-                .line(&request.session_id, &request.branch_id)?
-                .publication();
-            let answer = lease
-                .session
-                .service::<InputQueue>(&request.branch_id)?
-                .withdraw(InputWithdrawData {
-                    input_id: request.input_id,
-                    reason: request.reason,
-                    steer: None,
-                })
-                .await?;
-            if let Withdrawal::Deleted { sequence } = answer.withdrawal {
-                published(&publication, sequence).await?;
-            }
-            Ok(answer.withdrawal)
-        })
-        .await
-    }
 }
 
 /// `sessions` by name for every language: each call decodes one request
@@ -919,7 +862,7 @@ pub(crate) struct SessionsService(pub(crate) Ctx);
 impl HostDispatch for SessionsService {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(json!({
-            "launch": "async", "exists": "async", "history": "async", "withdraw": "async",
+            "launch": "async", "exists": "async", "history": "async",
             "delete": "async", "defaultBranchId": "async", "call": "async",
         }))
     }
@@ -1077,20 +1020,18 @@ async fn call(
         "exists" => reply(index.exists(request(args)?).await?),
         "defaultBranchId" => reply(index.default_branch_id(request(args)?).await?),
         "history" => reply(index.history(request(args)?).await?),
-        "withdraw" => reply(match index.withdraw(request(args)?).await? {
-            Withdrawal::Deleted { sequence } => json!({"status": "deleted", "sequence": sequence}),
-            Withdrawal::NotHeld => json!({"status": "notHeld"}),
-        }),
         "delete" => {
             let SessionId { session_id } = request(args)?;
             index.delete(&session_id).await?;
             reply(json!({}))
         }
-        "call" => index
-            .call(request(args)?, row)
-            .await
-            .map_err(routed_error)
-            .map(call_reply),
+        "call" => {
+            let request = request(args)?;
+            index
+                .until_unloaded(async { index.call(request, row).await.map_err(routed_error) })
+                .await
+                .map(call_reply)
+        }
         _ => Err(SessionsError::rejected(format!(
             "unknown sessions method {method}"
         ))),

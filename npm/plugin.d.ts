@@ -264,8 +264,6 @@ export type {
   UiResources, PublishFile, ResourceRef, ResourceErrorThrown,
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
-export interface WithdrawRequest extends SessionRef { inputId: string; reason?: string | null }
-export type WithdrawReply = { status: 'deleted'; sequence: number } | { status: 'notHeld' };
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
 /** The failure a `sessions` call reports: the generated union, so each code carries
  * the details the server sends (`reason`, `line`, `service`, `name`, `data`), plus
@@ -284,7 +282,6 @@ export interface Sessions {
    * default and no history page. */
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
   history(request: HistoryRequest): Promise<SessionsResult<HistoryPage>>;
-  withdraw(request: WithdrawRequest): Promise<SessionsResult<WithdrawReply>>;
   delete(request: { sessionId: string }): Promise<SessionsResult<Record<string, never>>>;
   /** Calls a data face of a live Session, or of one of its lines, by id
    * (#2127). Agents loads and holds the Session for the call. A target that
