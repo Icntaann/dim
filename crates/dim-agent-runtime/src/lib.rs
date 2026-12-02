@@ -49,6 +49,7 @@ pub use timeline_context::*;
 pub use timeline_query::*;
 pub use timeline_store::*;
 pub use timeline_store_face::{
-    CommitFailure, TimelineAppend, TimelineCreateRequest, TimelinePositionRequest,
-    TimelineSessionRequest, TimelineStoreBinding, failure as timeline_store_failure,
+    CommitFailure, CommitListener, CommitNotice, CommitSubscription, StoreFault, TimelineAppend,
+    TimelineCreateRequest, TimelinePositionRequest, TimelineSessionRequest, TimelineStoreBinding,
+    TimelineStoreFace, failure as timeline_store_failure,
 };

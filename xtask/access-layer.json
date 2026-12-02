@@ -227,11 +227,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-runtime/src/timeline_store_face.rs",
-      "item": "TimelineStoreBinding"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-scheduler/src/loops.rs",
       "item": "LoopsFace"
     },
