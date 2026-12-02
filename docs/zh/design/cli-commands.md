@@ -40,22 +40,22 @@ live 尾部按已写出的程度渲染 Markdown：未写完的围栏开始记号
 before interruption            after settlement
 
 scrollback                     scrollback
- ▎ para one       committed     ▎ para one       committed (kept)
-live region                     ▎ para two       now committed
- ▎ para two       unfinished    footer           exactly once
- ▎ partial tail  live only
+ │ para one       committed     │ para one       committed (kept)
+live region                     │ para two       now committed
+ │ para two       unfinished    footer           exactly once
+ │ partial tail  live only
 ```
 
 ```text
 an open fence, mid-stream        scrollback     live region
-                                  ▎ line one    (committed, append-only)
-scrollback                        ▎ line two    (committed)
- ▎ line one    committed          ▎ line three  (drained this frame)
- ▎ line two    committed   ──▶
+                                  │ line one    (committed, append-only)
+scrollback                        │ line two    (committed)
+ │ line one    committed          │ line three  (drained this frame)
+ │ line two    committed   ──▶
 live region                       live region
- ▎ line three  draining            ▎ line four   (held back: youngest)
- ▎ line four   youngest            ▎ partial…    (unfinished line)
- ▎ partial…    unfinished
+ │ line three  draining            │ line four   (held back: youngest)
+ │ line four   youngest            │ partial…    (unfinished line)
+ │ partial…    unfinished
 ```
 
 已知边界：引用定义晚于引用本身到达的引用链接，在 scrollback 里按字面文本渲染，不回补链接
