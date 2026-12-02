@@ -88,6 +88,14 @@ impl Name {
     pub fn as_os(&self) -> &OsStr {
         &self.0
     }
+
+    pub fn to_str(&self) -> Option<&str> {
+        self.0.to_str()
+    }
+
+    pub fn into_os(self) -> OsString {
+        self.0
+    }
 }
 
 impl Serialize for Name {
