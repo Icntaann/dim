@@ -206,6 +206,7 @@ struct Registration {
 
 pub struct UiResources {
     session_id: String,
+    scope: Arc<SessionScope>,
     lifecycle: Arc<SessionLifecycle>,
     files: Arc<FileStorage>,
     resources: Arc<Mutex<HashMap<String, Registration>>>,
@@ -229,7 +230,7 @@ impl UiResources {
             ));
         }
         let _operation = self.reads.enter()?;
-        if self.lifecycle.phase() >= SessionPhase::Closing {
+        if self.scope.phase() >= SessionPhase::Closing {
             return Err(gone());
         }
         let path = self
@@ -278,7 +279,7 @@ impl UiResources {
         let key = id.clone();
         let mut entries = self.resources.lock().unwrap();
         if self.reads.stop.is_cancelled()
-            || self.lifecycle.phase() >= SessionPhase::Closing
+            || self.scope.phase() >= SessionPhase::Closing
             || caller.cancellation_token().is_cancelled()
         {
             return Err(gone());
@@ -334,7 +335,7 @@ impl UiResources {
 }
 impl UiResources {
     pub(crate) fn read(&self, id: &str) -> Result<Read, ResourceError> {
-        if self.lifecycle.phase() != SessionPhase::Active {
+        if self.scope.phase() != SessionPhase::Active {
             return Err(gone());
         }
         let entries = self.resources.lock().unwrap();
@@ -401,8 +402,10 @@ impl DynPlugin for UiResourcesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let scope = ctx.require_at(&self.identity)?;
             let service = Arc::new(UiResources {
-                session_id: ctx.require_at(&self.identity)?.session_id().clone(),
+                session_id: scope.session_id().clone(),
+                scope,
                 lifecycle: lifecycle.clone(),
                 files: ctx.require_at(&self.files)?,
                 resources: Arc::default(),

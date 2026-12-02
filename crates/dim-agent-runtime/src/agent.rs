@@ -273,7 +273,7 @@ impl Agent {
                         // report that completed by now keeps it out of the
                         // published set, and one that waits for this decision
                         // is a fault of the published Session (#1955).
-                        let faults = session.0.owner.lifecycle.faults.hold();
+                        let faults = session.0.owner.activity.faults().hold();
                         if faults.failure().is_some() {
                             Some(session.clone())
                         } else {
@@ -551,7 +551,7 @@ impl Session {
     fn activate(&self) {
         self.0.owner.lifecycle.advance(SessionPhase::Active);
         let weak = Arc::downgrade(&self.0);
-        let mut faults = self.0.owner.lifecycle.faults.watch();
+        let mut faults = self.0.owner.activity.faults().watch();
         let stop = self.0.owner.closing.clone();
         let supervisor = tokio::spawn(async move {
             loop {
@@ -586,7 +586,7 @@ impl Session {
         update: ConfigureUpdate,
         branch: &str,
     ) -> Result<ConfigureOutcome> {
-        if let Some(error) = self.0.owner.lifecycle.faults.failure() {
+        if let Some(error) = self.0.owner.activity.faults().failure() {
             return Err(error);
         }
         if self.0.owner.closing.is_cancelled() {
@@ -661,7 +661,7 @@ impl Session {
     }
     /// The runtime fault that stopped this Session, if any; separate from cleanup.
     pub fn failure(&self) -> Option<AgentError> {
-        self.0.owner.lifecycle.faults.failure()
+        self.0.owner.activity.faults().failure()
     }
     /// Resolves when this Session starts closing, including owner-initiated teardown.
     pub async fn closing(&self) {
@@ -765,7 +765,7 @@ impl Session {
             );
             let mut errors = vec![];
             this.0.tree.begin_close();
-            if let Some(error) = this.0.owner.lifecycle.faults.failure() {
+            if let Some(error) = this.0.owner.activity.faults().failure() {
                 for id in this.0.tree.published_ids() {
                     if let Ok(branch) = this.0.tree.published(&id) {
                         branch.0.mark_failure(&error);

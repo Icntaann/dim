@@ -130,7 +130,7 @@ pub struct Prompt {
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
-    session_lifecycle: Arc<SessionLifecycle>,
+    scope: Arc<dim_agent_runtime::SessionScope>,
     lifecycle: CancellationToken,
     branch_phase: Arc<BranchLifecycle>,
     opening: Arc<BranchOpening>,
@@ -288,7 +288,7 @@ impl Prompt {
 
     fn report_panic(&self, panic: Box<dyn std::any::Any + Send>) -> AgentError {
         let error = AgentError::fault("Prompt", panic_message(panic));
-        self.session_lifecycle.report_native_fault(error.clone());
+        self.scope.report_fault(error.clone().into());
         error
     }
 
@@ -725,7 +725,7 @@ pub struct PromptPlugin {
     initial: rutis::host::Key<InitialPromptConfiguration>,
     publisher: rutis::host::Key<ConfigurationPublisher>,
     lifecycle: rutis::host::Key<BranchLifecycle>,
-    session_lifecycle: rutis::host::Key<SessionLifecycle>,
+    scope: rutis::host::Key<dim_agent_runtime::SessionScope>,
     branch_phase: rutis::host::Key<BranchLifecycle>,
     opening: rutis::host::Key<BranchOpening>,
     guide: rutis::host::Key<GuideEntries>,
@@ -742,7 +742,7 @@ impl PromptPlugin {
             initial: names.key()?,
             publisher: names.key()?,
             lifecycle: names.key()?,
-            session_lifecycle: names.key()?,
+            scope: names.key()?,
             branch_phase: names.key()?,
             opening: rutis::host::Key::of().instance(names.instance(BRANCH_GROUP)?),
             guide: names.key()?,
@@ -764,7 +764,7 @@ impl DynPlugin for PromptPlugin {
             self.host.erase(),
             self.initial.erase(),
             self.publisher.erase(),
-            self.session_lifecycle.erase(),
+            self.scope.erase(),
             self.branch_phase.erase(),
             self.opening.erase(),
             self.guide.erase(),
@@ -778,7 +778,7 @@ impl DynPlugin for PromptPlugin {
             let initial = ctx.require_at(&self.initial)?;
             let publisher = ctx.require_at(&self.publisher)?;
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
-            let session_lifecycle = ctx.require_at(&self.session_lifecycle)?;
+            let scope = ctx.require_at(&self.scope)?;
             let branch_phase = ctx.require_at(&self.branch_phase)?;
             let opening = ctx.require_at(&self.opening)?;
             let guide = ctx.require_at(&self.guide)?;
@@ -794,7 +794,7 @@ impl DynPlugin for PromptPlugin {
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
-                session_lifecycle,
+                scope,
                 lifecycle: ctx.cancellation_token(),
                 branch_phase,
                 opening,
@@ -1059,7 +1059,7 @@ impl DynPlugin for PromptPlugin {
                                 | AgentError::InvalidInput(_)
                         )
                     {
-                        owner.session_lifecycle.report_native_fault(error);
+                        owner.scope.report_fault(error.into());
                         break;
                     }
                 }
