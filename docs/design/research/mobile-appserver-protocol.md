@@ -4,7 +4,7 @@
 
 ## 1. 规格的读法
 
-两个 JSON Schema 按 Draft 2020-12 编写。它们描述本次可转换的会话协议子集，每个 `$defs` 命名一种请求、回复、通知或数据结构。例如，手机 `LoadReply` 的 `result.messages[]` 引用 `Message`，其 `parts[]` 引用 `Part`。v4 的 `DisplayReply` 接受正式产品事件和显示摘要。选择回复 Schema 时要用同一连接上先前的请求方法和 ID。单凭 `{result:{}}` 无法辨别是哪种操作。
+基础和扩展 JSON Schema 按 Draft 2020-12 编写。它们描述本次可转换的会话协议子集，每个 `$defs` 命名一种请求、回复、通知或数据结构。例如，手机 `LoadReply` 的 `result.messages[]` 引用 `Message`，其 `parts[]` 引用 `Part`。v4 的 `DisplayReply` 接受正式产品事件和显示摘要。选择回复 Schema 时要用同一连接上先前的请求方法和 ID。单凭 `{result:{}}` 无法辨别是哪种操作。
 
 `required` 列出必填字段；其余已列字段可以省略。只有类型明确列出 `null` 才可发送空值，空数组是已知的空集合。Schema 是本次转换的输入/输出范围；真实端点新增的事件或可选扩展可能落在范围之外。遇到覆盖范围外的可见内容或必填语义，应报告该操作不完整。不得把它转换成一次成功的空读取。所有样例的目录、标识、时间和正文均为虚构值。[App Server 协议](../../../crates/dim-app-server/src/protocol.rs) · [产品事件及显示通知](../../../crates/dim-app-server/src/tree_protocol.rs) · [JSON Schema](https://json-schema.org/draft/2020-12)
 
@@ -124,7 +124,23 @@
 | 会话、聊天、审批和提问 | 13 | 23 |
 | 每个平台合计 | 77 | 40 |
 
-## 7. 验证
+## 7. 增强端协商与恢复
+
+手机和插件在每次连接上重新协商。下表中的新方法沿用 JSON-RPC 2.0，回复沿用本连接的请求 ID。已有方法的新增字段按请求选择。所有字段组、请求及回复定义见[扩展 Schema](mobile-protocol/mobile-extensions.schema.json)。
+
+| 能力或条件 | 字段与行为 |
+| --- | --- |
+| `input_accepted_v1` | `session.send_input` 携带持久化的 `clientMessageId`（UUID）和原目标。已有会话用 S/B，新建用 workspaceId 及可选模型。`accepted` 回显 UUID、实际 S/B 和已提交的 `inputEventId`。只有真实 `turn/start` 才发布运行通知。`notWritten` 表示确认写前拒绝；`created` 区分首发 `notSubmitted` 与 `unknown`，后者须给出原 B；`unknown` 保留草稿；`conflict` 要求显式解决意图冲突。换连接用原 UUID 调 `session.send_status`，只查原目标。旧版普通提交及新建首发若无法给出有因果依据的 runId，须在任何写入之前拒绝。 |
+| `input_accepted_v1` / `history_resume_v1` | `session.load` 可分别请求 `includeTarget:true` / `includeCheckpoint:true`。任一项被请求都回实际 `branchId`。只有请求了断点且能证明最近窗口完整覆盖其位置时才回 `checkpoint`。旧端继续取最近窗口和向前翻页。 |
+| `history_resume_v1` | `session.history.sync(S,B,checkpoint,page?)` 的 `delta` 回显原 `baseCheckpoint`，按序给出完整行的 `upsert` 或按 `messageId` 的 `remove`。客户端同事务保存变更与新断点。非末页的 `nextPage` 绑定本轮上界 H，即使 `changes` 为空，断点也须前进。`reset` 仅携原因，需重读最近窗口；失权直接报授权错误。 |
+| `approval_withdraw_v1` | `approval.cancelled` 撤下对应 S/B/请求的活动卡片，发送 `event/permission:withdrawn`。手机保持首个终态；迟到的 allow 不会生成第二个决定。 |
+| `attachment_slot_resume_v1` | `attachment.upload` 的新增字段 `attachmentIndex` 和 `contentDigest` 绑定原操作与附件位置；重放核对内容、大小和元数据，完整接收后验证 SHA-256。 |
+| v4 模型所有者支持原子前置条件 | `session.model.update` 可携 `expectedTarget.{providerId,modelId}`，由所有者在采用配置时检查。缺少该条件时关闭单独写推理档位或服务档位的入口。 |
+| `worktree_group_read_v1` / `catalog_merge_v1` | 前者按经核实的父项目归组，`session.catalog.cwd` 可带多个实际目录。手机 Session 可带 `workspaceRootHash/rootLabel/projectLabel`，worktree 带 `parentWorkspaceRootHash/branch/workspaceId`。打开路由保留原工作区。后者允许按 ID 合并局部页；局部缺行不能移除缓存。整表替换的旧端在视图可变且有续页时收到读取错误。根 fork 成功后用 `sessionIds` 精确查询新会话，再交接订阅。 |
+
+**空页后的重启。** 旧连接读取上界 148，原始批次已读至 124，手机收到 `changes:[]` 后保存 `C124`。同一连接续页携带 `P148`，v4 固定 `through:148`。手机退出后，期间提交了消息 149。新连接仅携 `C124`，v4 从 124 后取得新上界 149。旧末页与新请求具有相同 RPC ID 和 `baseCheckpoint:C124`；即使它在新末页前到达也须按连接代次丢弃。新页落盘后只有一条 149，最终断点为 `C149`。适配器的双向输出和手机重开后读到的持久状态可分别核对。[断点评审](https://github.com/arcships/dim/issues/2442#issuecomment-7336906680)
+
+## 8. 验证
 
 在仓库根目录运行以下命令。校验器逐条读取虚构时序，对两端 JSON 帧做 Schema 校验，并按连接上的请求 ID 检查回复类型。测试环境需 Python 3.10+ 与 `jsonschema[format]` 4.x。
 
@@ -132,4 +148,6 @@
 uv run --isolated --with 'jsonschema[format]>=4.18,<5' python docs/design/research/mobile-protocol/verify.py
 ```
 
-每步的 `given` 为输入，`expect` 为该步按顺序产生的输出，两者都标出 wire、Schema 定义和原始 frame。连接代次从 0 起。步骤的 reset 让指定一侧进入下一代并废弃旧 RPC ID。输入可附 generation 指明由哪一代连接读到；旧代帧只能丢弃，不能完成新代复用相同 ID 的请求。空输出表示该时刻不能向对端作出承诺。后续实现可按用例名输出每步的输出数组，元素形如 `{"wire":"mobile","frame":{...}}`，wire 取接收端 mobile 或 appserver，再把文件作为 `--actual` 参数传入，比较接收端、完整字段、值、数组顺序和应当没有输出的步骤。比较前测试驱动固定示例时钟和 RPC ID。发送待确认时没有 runId 回复是已记录的兼容缺口。另外提供必填字段缺失、非法 null、错误联合分支和互斥参数等单帧反例，以及每帧单独合法但违反请求协商或游标约束的请求/回复反例。输入标识被误填进 runId 时两者仍是合法字符串，这种错配由预期输出比对捕获。[报文样例](mobile-protocol/traces.json) · [非法报文](mobile-protocol/invalid-frames.json) · [校验器](mobile-protocol/verify.py)
+每步的 `given` 为输入，`expect` 为该步按顺序产生的输出，两者都标出 wire、Schema 定义和原始 frame。连接代次从 0 起。步骤的 reset 让指定一侧进入下一代并废弃旧 RPC ID。输入可附 generation 指明由哪一代连接读到；旧代帧只能丢弃，不能完成新代复用相同 ID 的请求。空输出表示该时刻不能向对端作出承诺。后续实现可按用例名输出每步的输出数组，元素形如 `{"wire":"mobile","frame":{...}}`，wire 取接收端 mobile 或 appserver，再把文件作为 `--actual` 参数传入，比较接收端、完整字段、值、数组顺序和应当没有输出的步骤。比较前测试驱动固定示例时钟和 RPC ID。`--actual adapter.json` 默认核对适配器的全部用例，包括基线与补充时序。对于 `actor:"phone"` 的手机用例，`wire:"mobile"` 表示手机业务连接，`expect` 是手机发出的请求。用 `--actor phone --actual phone.json` 单独比对手机观察结果。在声明 `stored` 的步骤，驱动读取本机实际持久库并返回 `{"frames":[...],"stored":{"checkpoint":"…","messages":[...]}}`；其余步骤仍返回帧数组。`messages` 是用例中当前账号、电脑、S/B 对应的有序完整行。重开步骤保留上次已提交的数据，延迟的旧连接回复保留原 `generation`。`*Fields` 定义单独校验扩展字段组，原方法的基础载荷仍需通过原有校验。[补充时序](mobile-protocol/mobile-extensions.traces.json) · [扩展载荷正反例](mobile-protocol/mobile-extensions.cases.json)
+
+发送待确认时没有 runId 回复是已记录的兼容缺口。另外提供必填字段缺失、非法 null、错误联合分支和互斥参数等单帧反例，以及每帧单独合法但违反请求协商或游标约束的请求/回复反例。输入标识被误填进 runId 时两者仍是合法字符串，这种错配由预期输出比对捕获。[报文样例](mobile-protocol/traces.json) · [非法报文](mobile-protocol/invalid-frames.json) · [校验器](mobile-protocol/verify.py)
