@@ -1970,6 +1970,13 @@ export interface Questions {
   pendingByBranch(): Promise<Record<string, PendingRequestSummary>>
 }
 
+/** Phase of one branch's lifecycle. */
+export type BranchPhase =
+  | /** Its capabilities are loading; it may still fail and never start. */ "loading"
+  | /** Fully started and published: background work may begin. */ "active"
+  | "closing"
+  | "closed"
+
 /**
  * Lifecycle of one branch: provided by its scope, advanced only by the
  * branch's [`crate::TimelineContext`]. Capabilities that spawn background
@@ -1980,6 +1987,17 @@ export interface BranchLifecycle {
   endedCommitted(): Promise<number | bigint | null>
   /** Whether `branch/end` committed. */
   isEnded(): Promise<boolean>
+  /**
+   * This branch's identity as data: the Session it belongs to and its own
+   * id, which is its line id. A branch part reads it while assembling,
+   * before the line's [`crate::TimelineContext`] row serves the same value.
+   */
+  identity(): Promise<import('./plugin.js').SessionRef>
+  /**
+   * Where this branch is in its lifecycle. The waits are [`Self::activated`]
+   * and [`Self::closing`].
+   */
+  phase(): Promise<BranchPhase>
   /**
    * Waits until the branch leaves `Loading`: true when it became Active,
    * false when it closes without ever starting.
@@ -2036,15 +2054,8 @@ export type FaultQuery = {
  * work when [`Self::closing`] returns. A Session whose assembly fails never
  * activates, and readiness of its assembly never depends on that work.
  *
- * Its Agent publishes it (`Active`) and the runtime records `Closed` after
- * close or failed assembly. Closing follows the Session's close admission:
- * the phase is `Closing` from the moment its closing token is cancelled, by
- * `Session::close`, by `Agent::close` or during assembly, so no observer sees
- * a closing Session as active.
- *
- * Owners of accepted detached work take a [`SessionHold`] with
- * [`Self::take_hold`], which keeps an idle release from ending that work;
- * parts in other languages use [`Self::hold`].
+ * It reads the Session's [`SessionActivity`]: the phase, the faults and the
+ * holds belong to the Session, and this face serves the waits and the report.
  */
 export interface SessionLifecycle {
   /**
@@ -2065,12 +2076,11 @@ export interface SessionLifecycle {
    */
   closing(): Promise<void>
   /**
-   * An activity hold for parts in other languages, as [`Self::take_hold`]
-   * takes one: the id of a hold the calling row owns. It lasts until
-   * [`Self::release`] releases it or the calling row unloads, which
-   * releases every hold the row still has. No hold (`None`, `null` in
-   * TypeScript) once the Session is closing or its idle release is
-   * decided.
+   * An activity hold for parts in other languages: the id of a hold the
+   * calling row owns. It lasts until [`Self::release`] releases it or the
+   * calling row unloads, which releases every hold the row still has. No
+   * hold (`None`, `null` in TypeScript) once the Session is closing or its
+   * idle release is decided.
    */
   hold(): Promise<number | bigint | null>
   /**
@@ -2083,6 +2093,15 @@ export interface SessionLifecycle {
    * @throws {AgentErrorThrown}
    */
   release(id: number | bigint): Promise<boolean>
+}
+
+/**
+ * How far one line's dispatch reached and the failure that stopped it, as a
+ * read answers it in any language.
+ */
+export type DispatchSnapshot = {
+  sequence: number | bigint
+  failure?: SessionFault | null
 }
 
 /** Delivers one branch's committed events on that branch's private channel. */
@@ -2114,9 +2133,32 @@ export interface Dispatcher {
    * rebuild's read reaches, and the position live delivery continues from.
    */
   committed(): Promise<number | bigint>
-  notify(): Promise<void>
   sequence(): Promise<number | bigint>
-  changed(): Promise<void>
+  /**
+   * Records the failure that stopped dispatch: a part reports through this
+   * operation in any language, and the first report wins.
+   */
+  fail(fault: SessionFault): Promise<void>
+  /** Wakes every observer of this line's dispatch progress. */
+  notify(): Promise<void>
+  /** How far dispatch reached and the failure that stopped it. */
+  dispatch(): Promise<DispatchSnapshot>
+  /**
+   * Waits until dispatch reached `sequence`: every fact up to it is
+   * delivered. It answers the failure that stopped dispatch, and `Closed`
+   * once the branch's dispatch is gone.
+   * @throws {SessionFaultThrown}
+   */
+  reached(sequence: number | bigint): Promise<void>
+}
+
+/**
+ * How far a Timeline's facts are durable, as a read answers it in any
+ * language.
+ */
+export type PublicationState = {
+  published: number | bigint
+  closed: boolean
 }
 
 export interface Timeline {
@@ -2128,6 +2170,13 @@ export interface Timeline {
    * @throws {AgentErrorThrown}
    */
   append(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }): Promise<import('./plugin.js').BranchEvent>
+  /**
+   * Appends one event stamped with the producer's `create_at`: the fact it
+   * records began before the producer could commit it, as a thinking block
+   * does with its first delta.
+   * @throws {AgentErrorThrown}
+   */
+  appendWithCreateAt(original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }, createAt: number | bigint): Promise<import('./plugin.js').BranchEvent>
   /**
    * Published sequence: what is durable and visible to the Dispatcher
    * and to readers outside the branch.
@@ -2141,11 +2190,58 @@ export interface Timeline {
   /** Pending events participate in idle/close accounting before publication. */
   hasPending(): Promise<boolean>
   /**
+   * The failure that stopped this Timeline, as data; a storage fault of the
+   * branch is its own.
+   */
+  failure(): Promise<SessionFault | null>
+  /**
+   * The last sequence a read may take: `through`, which may not pass the
+   * sequence this branch has assigned.
+   * @throws {AgentErrorThrown}
+   */
+  bound(through: number | bigint): Promise<number | bigint>
+  /**
    * Computes properties over one fixed branch or ancestry scope.
    * The optional start must name a position inside that scope.
    * @throws {AgentErrorThrown}
    */
   query(query: TimelineQuery): Promise<TimelineQueryReply>
+  /**
+   * Checks that `sequence` ends an atomic batch: a stored row's structure,
+   * not event content, so the store answers it and it is not a query
+   * (ADR 020 D4). The check stays out of the service surface because no
+   * other language reads batch structure.
+   * @throws {AgentErrorThrown}
+   */
+  batchEnd(sequence: number | bigint): Promise<void>
+  /**
+   * Returns the containing batch's end, including the branch's committed tail.
+   * @throws {AgentErrorThrown}
+   */
+  batchEndAt(sequence: number | bigint): Promise<number | bigint>
+  /**
+   * The branch chain the context covers, root first: each ancestor to its
+   * fixed cut and the local branch to `through`.
+   * @throws {AgentErrorThrown}
+   */
+  segments(through: number | bigint): Promise<[string, number | bigint][]>
+  /**
+   * This Timeline's publication progress: the published tail and whether it
+   * closed.
+   */
+  publicationState(): Promise<PublicationState>
+  /**
+   * Waits for the next publication change and answers the state after it;
+   * a Timeline whose channel ended answers its last state.
+   */
+  nextPublication(): Promise<PublicationState>
+  /**
+   * Waits until this Timeline published through `sequence`: every fact up to
+   * it is durable. It answers the failure that stopped the Timeline, and
+   * `Closed` once it closed before reaching the position.
+   * @throws {SessionFaultThrown}
+   */
+  published(sequence: number | bigint): Promise<void>
 }
 
 /** The scope a part is registered for. */
@@ -2169,6 +2265,13 @@ export interface PartRegistry {
    */
   registerDefinition(scope: PartScope, name: string, definition: import('@arcships/rutis').Plugin | ((ctx: any, config: any) => unknown) | { apply(ctx: any, config: any): unknown }): Promise<void>
 }
+
+/** Phase of one Session's lifecycle, ordered like [`BranchPhase`]. */
+export type SessionPhase =
+  | /** Its capabilities are loading; it may still fail and never be published. */ "loading"
+  | /** Built and published by its Agent: background work may begin. */ "active"
+  | "closing"
+  | "closed"
 
 export type AgentConfig = {
   name: string
@@ -2214,6 +2317,33 @@ export type RouteError =
 export interface SessionScope {
   /** This Session's id. */
   sessionId(): Promise<string>
+  /**
+   * This Session's phase: `Loading` until its Agent publishes it, `Active`
+   * while it runs, `Closing` from the moment its close starts, and `Closed`
+   * once the runtime settled it. A Session whose instance is gone reads
+   * `Closed`.
+   */
+  phase(): Promise<SessionPhase>
+  /**
+   * Reports a failure of this Session's own work. The Session's supervisor
+   * closes it afterwards; a report that arrives once it closed changes
+   * nothing.
+   */
+  reportFault(fault: SessionFault): Promise<void>
+  /**
+   * An activity hold for accepted detached work: while any hold exists, an
+   * idle release refuses. `hold` belongs to the calling row, so it lasts
+   * until [`Self::release`] releases it or the row unloads; `None` once the
+   * Session is closing or its idle release is decided. A hold reports and
+   * cancels nothing, and never delays or refuses a close.
+   */
+  hold(): Promise<number | bigint | null>
+  /**
+   * Releases a hold [`Self::hold`] returned to this row. A hold another row
+   * took answers `invalid`, an id already gone answers `false`.
+   * @throws {AgentErrorThrown}
+   */
+  release(id: number | bigint): Promise<boolean>
   /**
    * This Session as its own scope describes it: identity, whether it was
    * restored, the configuration it was created with, and the Agent that owns
@@ -2351,6 +2481,194 @@ export interface TimelineContext {
    * @throws {AgentErrorThrown}
    */
   waitPublished(sequence: number | bigint): Promise<void>
+}
+
+export type TraceStep = {
+  handler: string
+  result?: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean } | null
+}
+
+export type TimelineTrace = {
+  event_id: string
+  original: { type: string; name: string; data: unknown; tags?: string[]; context_render?: boolean; context_state?: boolean }
+  steps: TraceStep[]
+}
+
+/** One stored event and its atomic publication boundary. */
+export type StoredEvent = {
+  event: import('./plugin.js').BranchEvent
+  trace?: TimelineTrace | null
+  batchEnd: number | bigint
+}
+
+export type TimelineAppend = {
+  sessionId: string
+  branchId: string
+  batchId: string
+  events: StoredEvent[]
+}
+
+/**
+ * A store failure as data: the code a caller matches and the message the
+ * owner wrote.
+ */
+export type StoreFault = {
+  code: string
+  message: string
+}
+
+export type TimelineSessionRequest = {
+  sessionId: string
+}
+
+/** One commit outcome as the face reports it. */
+export type CommitNotice = {
+  subscriptionId: string
+  batchId: string
+  branchId: string
+  through: number | bigint
+  failure?: StoreFault | null
+}
+
+/** One `timelineStore` subscription. */
+export type CommitSubscription = {
+  subscriptionId: string
+}
+
+export type CloseCommits = {
+  subscriptionId: string
+}
+
+export type TimelineCreateRequest = {
+  sessionId: string
+  config: import('./plugin.js').SessionConfig
+}
+
+export type BranchRecord = {
+  id: string
+  parent?: string | null
+  branch_point?: number | bigint | null
+  create_anchor?: number | bigint | null
+}
+
+export type StoredBranch = {
+  info: BranchRecord
+  sequence: number | bigint
+}
+
+/** Storage address of one Timeline inside an Agent's shared store. */
+export type TimelineKey = {
+  sessionId: string
+  branchId: string
+}
+
+export type Page = {
+  sessionId: string
+  branchId: string
+  after: number | bigint
+  limit: number | bigint
+  through: number | bigint
+}
+
+export type Segment = {
+  branchId: string
+  from: number | bigint
+  through: number | bigint
+}
+
+export type Segments = {
+  sessionId: string
+  segments: Segment[]
+}
+
+/**
+ * One inclusive branch interval. Stored events stop at `stored_through`;
+ * the tail supplies the remaining committed events without overlap.
+ */
+export type TimelineReadSegment = {
+  branchId: string
+  from: number | bigint
+  through: number | bigint
+  storedThrough: number | bigint
+  tail: import('./plugin.js').BranchEvent[]
+}
+
+/** A complete logical scope, captured by the Timeline before storage I/O. */
+export type TimelineReadScope = {
+  key: TimelineKey
+  through: number | bigint
+  segments: TimelineReadSegment[]
+}
+
+export type Query = {
+  scope: TimelineReadScope
+  query: QuerySpec
+  page?: QueryPage | null
+}
+
+export type QueryResult = {
+  result: QueryOutput
+  next?: QueryCursor | null
+}
+
+export type TimelinePositionRequest = {
+  sessionId: string
+  branchId: string
+  sequence: number | bigint
+}
+
+export type Snapshot = {
+  sessionId: string
+  branchId: string
+  through: number | bigint
+  interpreter: string
+}
+
+/**
+ * The `timelineStore` data face: every store operation as typed data, served
+ * by the binding that owns the backend.
+ */
+export interface TimelineStoreFace {
+  /**
+   * Commits a batch that another language already validated.
+   * @throws {StoreFaultThrown}
+   */
+  append(request: TimelineAppend): Promise<void>
+  /**
+   * Subscribes the calling row to the commit completions of one Session: the
+   * subscription ends when the row unloads or the caller closes it.
+   * @throws {StoreFaultThrown}
+   */
+  commits(request: TimelineSessionRequest, listener: (arg0: CommitNotice) => void | Promise<void>): Promise<CommitSubscription>
+  /**
+   * Ends one commit subscription early.
+   * @throws {StoreFaultThrown}
+   */
+  closeCommits(request: CloseCommits): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  createSession(request: TimelineCreateRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  releaseSession(request: TimelineSessionRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  rollbackSession(request: TimelineSessionRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  sessionConfig(request: TimelineSessionRequest): Promise<import('./plugin.js').SessionConfig | null>
+  /** @throws {StoreFaultThrown} */
+  branches(request: TimelineSessionRequest): Promise<StoredBranch[]>
+  /** @throws {StoreFaultThrown} */
+  head(request: TimelineKey): Promise<number | bigint>
+  /** @throws {StoreFaultThrown} */
+  readPage(request: Page): Promise<StoredEvent[]>
+  /** @throws {StoreFaultThrown} */
+  readSegments(request: Segments): Promise<StoredEvent[][]>
+  /** @throws {StoreFaultThrown} */
+  query(request: Query): Promise<QueryResult>
+  /** @throws {StoreFaultThrown} */
+  trace(request: TimelinePositionRequest): Promise<TimelineTrace | null>
+  /** @throws {StoreFaultThrown} */
+  batchEnd(request: TimelinePositionRequest): Promise<void>
+  /** @throws {StoreFaultThrown} */
+  batchEndAt(request: TimelinePositionRequest): Promise<number | bigint>
 }
 
 /** A branch of a Session. */
@@ -2808,6 +3126,9 @@ export type ResourceErrorThrown = RustError<"ResourceError", string, ResourceErr
 /** What a method returning `Err(RouteError)` throws. */
 export type RouteErrorThrown = RustError<"RouteError", "noSession" | "sessionClosing" | "sessionReloading" | "sessionUnavailable" | "noLine" | "lineEnded" | "noService" | "notDataFace" | "methodNotRoutable" | "wrongScope" | "owner", RouteError>
 
+/** What a method returning `Err(SessionFault)` throws. */
+export type SessionFaultThrown = RustError<"SessionFault", "invalidInput" | "inputBlocked" | "closed" | "unknownBranch" | "branchEnded" | "branchRefused" | "storage" | "publicationUnknown" | "build" | "cancelled" | "reloading" | "ambiguousSubmission" | "partialSubmission" | "fault" | "framework" | "multiple", SessionFault>
+
 /** What a method returning `Err(SessionInstanceError)` throws. */
 export type SessionInstanceErrorThrown = RustError<"SessionInstanceError", "Create" | "NotReady" | "Cleanup", undefined>
 
@@ -2816,6 +3137,9 @@ export type SessionsErrorThrown = RustError<"SessionsError", "rejected" | "no_se
 
 /** What a method returning `Err(ShellCommandError)` throws. */
 export type ShellCommandErrorThrown = RustError<"ShellCommandError", string, ShellCommandError>
+
+/** What a method returning `Err(StoreFault)` throws. */
+export type StoreFaultThrown = RustError<"StoreFault", string, StoreFault>
 
 /** What a method returning `Err(TaskError)` throws. */
 export type TaskErrorThrown = RustError<"TaskError", "read" | "unknown" | "closed" | "running", TaskError>
@@ -2870,6 +3194,7 @@ export interface Services {
   sessionScope: SessionScope
   sessionLoader: SessionLoader
   timelineContext: TimelineContext
+  timelineStore: TimelineStoreFace
   sessionPermissions: SessionPermissions
   collaborationConfig: CollaborationConfig
   collaborationDirectory: CollaborationDirectory

@@ -761,7 +761,6 @@ impl Timeline {
         }
         self.0.store.batch_end_at(&self.0.key, sequence).await
     }
-    #[service(skip)]
     /// The branch chain the context covers, root first: each ancestor to its
     /// fixed cut and the local branch to `through`.
     pub fn segments(&self, through: u64) -> Result<Vec<(String, u64)>> {
@@ -920,7 +919,6 @@ impl Timeline {
             data.hot.pop_front();
         }
     }
-    #[service(skip)]
     fn watch(&self) -> watch::Receiver<(u64, bool)> {
         self.0.changed.subscribe()
     }
