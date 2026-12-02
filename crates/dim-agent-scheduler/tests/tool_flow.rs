@@ -269,12 +269,32 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
     let history = client.rpc("session.history", branch).await.unwrap();
     assert!(
         history["events"].as_array().unwrap().iter().any(|event| {
-            event["type"] == "turn"
-                && event["name"] == "end"
-                && event["data"]["status"] == "failed"
-                && event["data"]["error"] == "Tool was not offered in this request: wakeup"
+            event["type"] == "step"
+                && event["name"] == "tool-result"
+                && event["data"]["results"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| {
+                        item["call_id"] == "retired"
+                            && item["result"]["isError"] == true
+                            && item["result"]["content"] == "Unknown tool: wakeup"
+                    })
         }),
         "{history}"
+    );
+    assert!(
+        history["events"].as_array().unwrap().iter().any(|event| {
+            event["type"] == "turn"
+                && event["name"] == "end"
+                && event["data"]["status"] == "completed"
+        }),
+        "{history}"
+    );
+    assert_eq!(model.count(), 2);
+    assert_eq!(
+        model.tool_result("retired"),
+        Some(("Unknown tool: wakeup".into(), true))
     );
     model.push(vec![call(
         "c1",
