@@ -1184,3 +1184,90 @@ async fn restart_settles_a_running_run_as_interrupted() {
     );
     restarted.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_symlinked_cwd_starts_a_run() {
+    let home = home();
+    let link_dir = tempfile::tempdir().unwrap();
+    let link = link_dir.path().join("project");
+    std::os::unix::fs::symlink(home.path(), &link).unwrap();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, &link).await;
+
+    let canonical = std::fs::canonicalize(&link)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let settings_document = json!({
+        "definitions": {},
+        "projectEnabled": {canonical.clone(): {"review": true}},
+        "max_concurrent_runs": 4,
+        "max_concurrent_stages": 4
+    });
+    let read: Value = client
+        .rpc(
+            "settings.read",
+            json!({"source": "workflow", "scope": "user"}),
+        )
+        .await
+        .unwrap();
+    let _: Value = client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "workflow",
+                "scope": "user",
+                "expectedRevision": read["revision"],
+                "document": settings_document
+            }),
+        )
+        .await
+        .unwrap();
+
+    let definition = json!({
+        "schema": "dim.workflow/v1",
+        "name": "review",
+        "description": "Review",
+        "steps": [{"stage": {"id": "analyze", "prompt": "Analyze"}}]
+    });
+    let text = serde_json::to_string(&definition).unwrap();
+    let saved: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "project", "cwd": &link, "document": text}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["name"], json!("review"));
+
+    let listed: Value = client
+        .typed("workflow.list", json!({"cwd": &link}))
+        .await
+        .unwrap();
+    let entry = listed["definitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == json!("review") && entry["source"] == json!("project"))
+        .expect("the project definition lists");
+    assert_eq!(entry["enabled"], json!(true));
+
+    let started: Value = client
+        .typed(
+            "workflow.start",
+            json!({"name": "review", "cwd": &link, "params": {}}),
+        )
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let waited = wait_for(&mut client, run_id, |status| {
+        status["state"] == json!("completed")
+    })
+    .await;
+    assert_eq!(waited["stages"][0]["state"], json!("completed"));
+    assert_eq!(waited["stages"][0]["result_text"], json!("done"));
+    assert_eq!(waited["cwd"], json!(canonical));
+
+    server.shutdown();
+}
