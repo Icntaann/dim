@@ -267,10 +267,6 @@ managedSearch.search {query, count}
 - `ManagedProviders` 在 owner 内处理登录、凭据和租约。搜索调用迁到 `managedSearch` 后，批次按 §2.6 收敛旧登记（[#1398](https://github.com/arcships/dim/pull/1398)）。
 - Web 的搜索使用 `managedSearch`；进程内绑定直接调用同一类型化操作，wire 在边界解码与编码。绑定与 wire 共用取消行为，丢弃调用取消本次搜索，不取消调用方的父 token。Web 的 settings 仍走 `settings`。
 
-### 4.7 `wakeups`
-
-`wakeups` 进程数据面、原生绑定及对应 Session 方法已一并退役。遗留记录和历史输入的兼容合同见 [Scheduler §10](plugins/Scheduler.md#10-session-scoped-wakeup)。
-
 ### 4.7b `loops`
 
 注册为 shared，在 `host_key("loops")` 提供 dispatcher，原生 `Loops` 在类型键继续提供。按 Scheduler §12.6：

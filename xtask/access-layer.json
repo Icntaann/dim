@@ -510,7 +510,6 @@
     "agentConfig",
     "sessionConfig",
     "sessionIdentity",
-    "timelineIdentity",
-    "wakeups"
+    "timelineIdentity"
   ]
 }
