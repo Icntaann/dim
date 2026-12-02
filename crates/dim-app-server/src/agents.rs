@@ -2965,11 +2965,10 @@ impl DynPlugin for AgentsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut injects = Vec::new();
-        if let Some((store, native, storage, metadata)) = &self.stored {
+        if let Some((store, native, storage)) = &self.stored {
             injects.push(store.erase());
             injects.push(native.erase());
             injects.push(storage.erase());
-            injects.push(metadata.erase());
         }
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
