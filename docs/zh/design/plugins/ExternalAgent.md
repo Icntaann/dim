@@ -29,9 +29,9 @@ leader branch -> agent request -> Collaboration -> ExternalAgent -> hostPlatform
 
 | 使用的进程服务 | 对所有者的操作 |
 | --- | --- |
-| `collaborationMembers.register(kind, dispatch)`（提案） | Collaboration 提供注册操作。插件登记一个受行生命周期约束的处理函数，按 §6 的数据协议受理调用。成员类型仅用于路由。[rutis 贡献注册](../../../design/rutis-usage.md#r6-contributions-register-with-their-owner) |
+| `collaborationMembers.register(kind, dispatch)`（提案） | Collaboration 提供注册操作。插件登记一个受行生命周期约束的处理函数，按 §6 的数据协议受理调用。成员类型仅用于路由。[rutis 贡献注册](../rutis-usage.md#r6-贡献向所有者登记) |
 | `hostPlatform` | 使用工作区所在执行宿主提供的程序名与 argv、宿主隔离、标准输入输出管道和独立的有界 stderr。复用 write、readOutput、wait、kill、settle。[进程任务服务](../../../design/resource-faces.md#3-process-and-task-services) |
-| `settings`、`managementMethods` | 登记用户作用域的配置源和附录 A.1 的本机管理方法。revision 检查归 Settings。[Settings](../../../design/appserver/settings-service.md) · [管理方法](../../../typescript-plugin-authoring.md#process-owners-and-management-methods) |
+| `settings`、`managementMethods` | 登记用户作用域的配置源和附录 A.1 的本机管理方法。revision 检查归 Settings。[Settings](../appserver/settings-service.md) · [管理方法](../../../typescript-plugin-authoring.md#process-owners-and-management-methods) |
 | `pluginFiles` | 使用当前行的文件租约，原子读改写成员绑定。[进程插件存储](../../../typescript-plugin-authoring.md#process-storage) |
 
 插件通过上述所有者的登记提供能力。唯一提议新增的具名服务是 Collaboration 的成员注册面。Rust 和包插件按[服务数据面契约](../../../design/service-faces.md)使用同名、同操作的服务。成员协议只在登记处理函数和单次 run 的事件接收器处使用可调用引用。其余参数、结果、错误均为数据。持有文件租约或 Timeline 提交锁时不得发起回调。
@@ -53,7 +53,7 @@ leader branch -> agent request -> Collaboration -> ExternalAgent -> hostPlatform
 
 把每个原生询问的动作及可供审查的参数，经[成员审批通道](../../../design/subagent-tool-approval.md)送到**发起委派的分支**。leader 的决定工具遵守该分支自己的 Permission 和 Approval。ExternalAgent 按 leader、请求和原生询问 ID，将决定送回仍在等待的那一次询问。只映射单次允许或拒绝。协议无法表达该决定时拒绝或取消，过期和重复回答返回 `not_pending`。任务取消、结束或断连时撤销未答询问。厂商的自由输入问题有独立语义，不能当作权限询问代答。
 
-启用只使该集成可供委派。驱动使用可询问模式，或者使用在无法询问时会拒绝相应动作的非交互模式。不得自动同意、记住授权、关闭隔离或让自定义参数及环境覆盖这些选项。对于外部 agent 不发询问便执行的动作，实际限制来自执行宿主的隔离。Dim 的审批界面只能决定外部协议真正提交的询问。[批准范围](../../../adr/003-approval-scope.md)
+启用只使该集成可供委派。驱动使用可询问模式，或者使用在无法询问时会拒绝相应动作的非交互模式。不得自动同意、记住授权、关闭隔离或让自定义参数及环境覆盖这些选项。对于外部 agent 不发询问便执行的动作，实际限制来自执行宿主的隔离。Dim 的审批界面只能决定外部协议真正提交的询问。[批准范围](../../adr/003-approval-scope.md)
 
 ### 3.3 取消与关闭
 
@@ -130,7 +130,7 @@ leader branch -> agent request -> Collaboration -> ExternalAgent -> hostPlatform
 
 ### 9.1 Session 通知的 TypeScript 绑定
 
-可选通知 `externalAgent.activity` 携带 `{agentId, extSessionId, requestId, entry}`，通过 [Session 通知所有者](../../../design/appserver/session-notices.md) 到达已附着客户端。单条管理连接的回调不能向 leader 的订阅者广播。外来行须有受支持的发送接口后才能提供此视图。无需回放或增加 Timeline 事件。委派、审批、最终报告与按需读取进度可以独立交付。
+可选通知 `externalAgent.activity` 携带 `{agentId, extSessionId, requestId, entry}`，通过 [Session 通知所有者](../appserver/session-notices.md) 到达已附着客户端。单条管理连接的回调不能向 leader 的订阅者广播。外来行须有受支持的发送接口后才能提供此视图。无需回放或增加 Timeline 事件。委派、审批、最终报告与按需读取进度可以独立交付。
 
 ### 9.2 Collaboration 成员提供方
 
@@ -148,4 +148,4 @@ leader branch -> agent request -> Collaboration -> ExternalAgent -> hostPlatform
 
 ### A.1 管理方法
 
-通过 managementMethods 注册受保护的本机方法 `external_agents.list`（可请求刷新）、`external_agents.set_enabled`、`external_agents.configure`。list 返回用户配置 revision、可用状态、节点、探测到的 agent、协议、版本和启用状态。修改传节点、agent 及可选 `expectedRevision`，configure 接受可执行路径及驱动支持的选项。给定旧 revision 时明确报告冲突；省略时 owner 先读再 CAS。启用状态在下次准入生效，停用阻止新任务但保留绑定与清理操作。仅可信用户来源可配置程序。探测优先使用显式路径，否则查可信安装位置，不能从项目目录选择程序。机密配置遵守 [Settings 所有者契约](../../../design/appserver/settings-service.md#12-decision-secrets-belong-to-their-owner)，列表不返回值。客户端通过[公共契约](../../../design/clients.md)发现上述方法。
+通过 managementMethods 注册受保护的本机方法 `external_agents.list`（可请求刷新）、`external_agents.set_enabled`、`external_agents.configure`。list 返回用户配置 revision、可用状态、节点、探测到的 agent、协议、版本和启用状态。修改传节点、agent 及可选 `expectedRevision`，configure 接受可执行路径及驱动支持的选项。给定旧 revision 时明确报告冲突；省略时 owner 先读再 CAS。启用状态在下次准入生效，停用阻止新任务但保留绑定与清理操作。仅可信用户来源可配置程序。探测优先使用显式路径，否则查可信安装位置，不能从项目目录选择程序。机密配置遵守 [Settings 所有者契约](../appserver/settings-service.md#12-决定密钥归其所有者)，列表不返回值。客户端通过[公共契约](../clients.md)发现上述方法。
