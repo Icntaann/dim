@@ -378,8 +378,8 @@ Goal cleared on main.
 | 形式 | 调用 |
 | --- | --- |
 | `/loop` | 无：先打印用法，随后显示所示线上的 loop，或说它没有 |
-| `/loop PROMPT` | `session.loop.start`，带 prompt |
-| `/loop INTERVAL PROMPT` | `session.loop.start`，带间隔与 prompt |
+| `/loop PROMPT` | `session.loop.start` 带 prompt。首轮立即到期，此后每十分钟一次，回执显示间隔。 |
+| `/loop INTERVAL PROMPT` | `session.loop.start` 带间隔与 prompt。首轮立即到期，此后按取整后的间隔重复。 |
 | `/loop stop` | `session.loop.stop`，作用于该线唯一存活的 loop |
 | `/loop stop ID` | `session.loop.stop`，作用于该 loop |
 
@@ -391,7 +391,7 @@ Goal cleared on main.
 
 ```text
 palette: loop + Enter -> /loop |          (completion only)
-/loop check the deploy + Enter -> 开始自定节奏 loop
+/loop check the deploy + Enter -> 首轮立即到期，此后每十分钟一次
 /loop stop + Enter             -> 停止该线唯一存活的 loop
 
 Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]
