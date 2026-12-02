@@ -1349,10 +1349,7 @@ async fn a_relative_cwd_is_rejected_by_management_calls() {
         .unwrap_err();
     assert_rejected(error, "workflow.start");
 
-    let statuses: Value = client
-        .typed("workflow.status", json!({}))
-        .await
-        .unwrap();
+    let statuses: Value = client.typed("workflow.status", json!({})).await.unwrap();
     assert_eq!(statuses, json!([]), "no run starts from a relative cwd");
 
     let listed: Value = client
@@ -1364,8 +1361,7 @@ async fn a_relative_cwd_is_rejected_by_management_calls() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|entry| entry["name"] == json!("review")
-                && entry["source"] == json!("project")),
+            .any(|entry| entry["name"] == json!("review") && entry["source"] == json!("project")),
         "the authorized project itself stays intact and still lists through the absolute spelling"
     );
 
