@@ -121,10 +121,7 @@ next operation opens the directory the path names then, so a release withdraws
 no authorization and changes no index. A released root costs no descriptor until
 then, and an open that began before a release does not put its descriptor back.
 
-A root's slot is Open or Unavailable, at a generation. `update` and `remove`
-refuse to mutate a directory a root no longer serves at the generation the path
-was resolved at, so a path never writes into a directory another one replaced;
-a release, which names the same directory, does not. The generation advances
+A root's slot is Open or Unavailable, at a generation. The generation advances
 when an observation reads an identity for the path that differs from the one the
 root serves, and when it reads one after none was recorded. An observation that
 opens the path and reads the directory the root served before it restores the
