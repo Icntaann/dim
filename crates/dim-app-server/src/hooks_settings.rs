@@ -212,7 +212,7 @@ impl SettingsHookSources {
         &self,
         root: usize,
         projects: &HooksProjects,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> Result<HookSourceSnapshot, dim_agent_capabilities::host::HostError> {
         let workspace = self.settings.project_path(root).map_err(host_error)?;
         let workspace_key = workspace.to_string_lossy().into_owned();

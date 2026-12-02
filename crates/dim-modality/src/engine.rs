@@ -27,10 +27,7 @@ use dim_agent_capabilities::host_platform::{
 };
 use dim_agent_capabilities::methods::{Progress, RpcError};
 use dim_agent_types::ModelId;
-use dim_app_server::plugin_files::PluginFiles;
-use dim_app_server::plugin_files::{
-    NameRequest, PAGE_BYTES, PluginFileError, PluginFiles, Read as PluginRead,
-};
+use dim_app_server::plugin_files::{NameRequest, PAGE_BYTES, PluginFiles, Read as PluginRead};
 use dim_app_server::settings::SettingsService;
 use jiff::{SignedDuration, Timestamp};
 use rutis::Ctx;

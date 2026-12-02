@@ -270,14 +270,20 @@ pub async fn create(files: &PluginFiles, record: TaskRecord) -> Result<TaskRecor
 /// record; `record.revision` becomes one more than the current revision.
 pub async fn write(
     files: &PluginFiles,
-    mut record: TaskRecord,
+    record: TaskRecord,
     expect: Expect,
 ) -> Result<Write, StoreError> {
     let name = record_name(&record.task_id);
+    let record = Arc::new(Mutex::new(Some(record)));
     let value = files
         .with_lock(
             WithLock { name },
             move |text| {
+                let mut record = record
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("one task record write");
                 Box::pin(async move {
                     let current = match text.as_deref() {
                         Some(text) => match parse(text) {

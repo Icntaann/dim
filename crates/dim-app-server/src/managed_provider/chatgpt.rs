@@ -1022,6 +1022,7 @@ impl Held {
     }
     async fn write(&self, store: &Store) -> Result<()> {
         let bytes = serde_json::to_vec(store).map_err(|_| ManagedError::InvalidStore)?;
+        let bytes = Arc::new(Mutex::new(Some(bytes)));
         match self
             .files
             .update(
@@ -1029,7 +1030,10 @@ impl Held {
                     path: self.path.clone(),
                     claim_id: Some(self.claim),
                 },
-                move |_| Box::pin(async move { Ok(Some(Bytes::new(bytes))) }),
+                move |_| {
+                    let bytes = bytes.clone();
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                },
             )
             .await
         {

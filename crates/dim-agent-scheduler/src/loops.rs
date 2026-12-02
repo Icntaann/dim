@@ -336,16 +336,22 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
 
 /// Applies `change` to the records under the file lock. `change` returns
 /// whether it modified them; an unmodified list is not written back.
-async fn update<R: Send + Serialize + serde::de::DeserializeOwned + 'static>(
+async fn update<R: Send + 'static>(
     files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Loop>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
-    let value = files
+    let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
+    files
         .with_lock(
             WithLock {
                 name: LOOPS_FILE.into(),
             },
             move |current| {
+                let slot = slot.clone();
+                let change = change.lock().unwrap().take().expect("one loop change");
                 Box::pin(async move {
                     let mut loops = match decode(current.as_deref()) {
                         Ok(loops) => loops,
@@ -366,17 +372,21 @@ async fn update<R: Send + Serialize + serde::de::DeserializeOwned + 'static>(
                             });
                         }
                     };
+                    *slot.lock().unwrap() = Some(value);
                     Ok(Some(WithLockChange {
                         text,
-                        value: serde_json::to_value(value)
-                            .map_err(|error| PluginFileError::Io(error.to_string()))?,
+                        value: serde_json::Value::Null,
                     }))
                 })
             },
         )
         .await
         .map_err(scheduler_error)?;
-    serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
+    Ok(result
+        .lock()
+        .unwrap()
+        .take()
+        .expect("one loop change value"))
 }
 
 fn stamp(instant: Timestamp) -> String {

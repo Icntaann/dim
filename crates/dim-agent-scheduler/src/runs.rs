@@ -34,7 +34,9 @@ impl From<PluginFileError> for SchedulerError {
         match error {
             PluginFileError::InvalidData => Self::invalid_data(error.to_string()),
             PluginFileError::Io(_) => Self::new("io", error.to_string()),
-            PluginFileError::Locked => Self::new("locked", error.to_string()),
+            PluginFileError::Cancelled => Self::new("cancelled", error.to_string()),
+            PluginFileError::Rejected { message, .. } => SchedulerError::invalid_data(message),
+            PluginFileError::Unsynced(_) => Self::new("unsynced", error.to_string()),
             PluginFileError::Closed | PluginFileError::InvalidPath => {
                 Self::new("service_unavailable", error.to_string())
             }
@@ -386,16 +388,22 @@ fn scheduler_error(error: PluginFileError) -> SchedulerError {
 
 /// Applies `change` to the history under the file lock. `change` returns
 /// whether it modified the runs; an unmodified history is not written back.
-pub async fn update<R: Send + Serialize + serde::de::DeserializeOwned + 'static>(
+pub async fn update<R: Send + 'static>(
     files: &PluginFiles,
     change: impl FnOnce(&mut Vec<Delivery>) -> Result<(bool, R), SchedulerError> + Send + 'static,
 ) -> Result<R, SchedulerError> {
-    let value = files
+    let result: std::sync::Arc<std::sync::Mutex<Option<R>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let slot = result.clone();
+    let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
+    files
         .with_lock(
             WithLock {
                 name: RUNS_FILE.into(),
             },
             move |current| {
+                let slot = slot.clone();
+                let change = change.lock().unwrap().take().expect("one run change");
                 Box::pin(async move {
                     let mut runs = match decode(current.as_deref()) {
                         Ok(runs) => runs,
@@ -406,28 +414,27 @@ pub async fn update<R: Send + Serialize + serde::de::DeserializeOwned + 'static>
                             });
                         }
                     };
-                    match change(&mut runs) {
-                        Ok((true, value)) => Ok(Some(WithLockChange {
-                            text: Some(encode(runs)),
-                            value: serde_json::to_value(value)
-                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
-                        })),
-                        Ok((false, value)) => Ok(Some(WithLockChange {
-                            text: None,
-                            value: serde_json::to_value(value)
-                                .map_err(|error| PluginFileError::Io(error.to_string()))?,
-                        })),
-                        Err(error) => Err(PluginFileError::Rejected {
-                            reason: "scheduler".into(),
-                            message: error.to_string(),
-                        }),
-                    }
+                    let (text, value) = match change(&mut runs) {
+                        Ok((true, value)) => (Some(encode(runs)), value),
+                        Ok((false, value)) => (None, value),
+                        Err(error) => {
+                            return Err(PluginFileError::Rejected {
+                                reason: "scheduler".into(),
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    *slot.lock().unwrap() = Some(value);
+                    Ok(Some(WithLockChange {
+                        text,
+                        value: serde_json::Value::Null,
+                    }))
                 })
             },
         )
         .await
         .map_err(scheduler_error)?;
-    serde_json::from_value(value).map_err(|error| SchedulerError::invalid_data(error.to_string()))
+    Ok(result.lock().unwrap().take().expect("one run change value"))
 }
 
 /// Marks the named records released: each keeps its place, its fields and the

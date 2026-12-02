@@ -15,13 +15,13 @@
 //! prefix below. A replacement writes a temporary file named after its key in
 //! that physically protected namespace, so only the key's holder touches it.
 //! Listing hides those resources; removing a directory removes them with it.
-use rutis::host::{CtxHost, ErrorKind};
+use rutis::host::ErrorKind;
 use rutis::{Ctx, Disposer, Plugin};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
-    fs::{File, Permissions, TryLockError},
-    io::{self, Read, Seek, SeekFrom, Write},
+    fs::{File, Permissions as FsPermissions, TryLockError},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, Weak},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -32,9 +32,10 @@ use uuid::Uuid;
 
 mod service;
 pub use service::{
-    AddRoot, AddedRoot, Bytes, ClaimRequest, Claimed, Entry, EntryKind, FileError, ImportRequest,
-    Listing, Name, PathRequest, Permissions, ReadReply, ReadRequest, ReleaseRequest, RemoveTarget,
-    RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WriteRequest, Written,
+    AddRoot, AddedRoot, Bytes, ClaimRequest, Claimed, Entry, FileError, ImportRequest, Listing,
+    Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, ReleaseRequest,
+    RemoveTarget, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT,
+    WriteRequest, Written,
 };
 
 /// Read-only lifetime observations for filesystem flow tests.
@@ -595,10 +596,10 @@ impl FileStorage {
         let relative = path.relative.clone();
         let owner = self.owner()?;
         let cancel = cancel.clone();
-        let (parent, name) = tokio::task::spawn_blocking(move || {
+        let (parent, name) = tokio::task::spawn_blocking(move || -> Result<(File, OsString)> {
             owner.check(&cancel)?;
             let (root, _) = owner.root_handle(root)?;
-            native::parent(root, &relative)
+            Ok(native::parent(root, &relative)?)
         })
         .await??;
         Ok((operation, parent, name))
@@ -620,22 +621,6 @@ impl FileStorage {
             action(root, generation, owner, cancel)
         })
         .await?
-    }
-
-    /// Rejects larger files before allocation and enforces the limit while reading.
-    /// Exceeding the byte limit returns Io(InvalidData), without partial bytes.
-    pub(crate) async fn read_limited(
-        &self,
-        path: &FilePath,
-        limit: usize,
-        cancel: &CancellationToken,
-    ) -> Result<Vec<u8>> {
-        let relative = path.relative.clone();
-        self.run(path, cancel, move |root, _, owner, cancel| {
-            let (parent, name) = native::parent(root, &relative)?;
-            read(&parent, &name, &owner, &cancel, limit)
-        })
-        .await
     }
 
     /// Makes `path` an existing business directory and every missing parent
@@ -857,7 +842,7 @@ mod roots {
 }
 
 pub(crate) enum ReplacementMode {
-    Native(Option<Permissions>),
+    Native(Option<FsPermissions>),
     #[cfg(not(unix))]
     ReadOnly,
 }
@@ -1076,7 +1061,7 @@ fn lock_key(
 fn create_temporary(
     parent: &File,
     name: &OsString,
-    permissions: Option<&Permissions>,
+    permissions: Option<&FsPermissions>,
 ) -> Result<(File, File)> {
     for attempt in 0..2 {
         let (locks, temporary) = native::directories(parent)?;
@@ -2121,7 +2106,7 @@ mod native {
         name: &OsString,
         _: &File,
         _: &OsString,
-        permissions: Option<&Permissions>,
+        permissions: Option<&FsPermissions>,
     ) -> io::Result<File> {
         let mode = permissions.map_or(0o666, |permissions| permissions.mode() & 0o777);
         regular(open(
@@ -2152,7 +2137,7 @@ mod native {
         }
         Ok(Some(unsafe { stat.assume_init() }))
     }
-    pub fn permissions(parent: &File, name: &OsString) -> io::Result<Option<Permissions>> {
+    pub fn permissions(parent: &File, name: &OsString) -> io::Result<Option<FsPermissions>> {
         let Some(stat) = stat(parent, name)? else {
             return Ok(None);
         };
@@ -2176,7 +2161,7 @@ mod native {
             reason = "`st_mode` is `u16` on macOS and `u32` on Linux: the cast is needed on one and lints on the other"
         )]
         let mode = stat.st_mode as u32 & 0o7777;
-        Ok(Some(Permissions::from_mode(mode)))
+        Ok(Some(FsPermissions::from_mode(mode)))
     }
     pub fn sync_replacement(_: &File, source: &File, target: &File) -> io::Result<()> {
         let target_sync = target.sync_all();
@@ -2273,7 +2258,7 @@ mod native {
                 0o755
             );
             for (name, permissions, expected) in [
-                ("private", Some(Permissions::from_mode(0o600)), 0o600),
+                ("private", Some(FsPermissions::from_mode(0o600)), 0o600),
                 ("new", None, 0o644),
             ] {
                 let name = OsString::from(name);
@@ -2293,7 +2278,7 @@ mod native {
         }
         let directory = std::env::temp_dir().join(format!("file-storage-{}", Uuid::new_v4()));
         std::fs::create_dir(&directory).unwrap();
-        std::fs::set_permissions(&directory, Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&directory, FsPermissions::from_mode(0o755)).unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -2465,7 +2450,7 @@ mod unsupported {
     pub fn linked(_: &File, _: &OsStr, _: &File) -> io::Result<bool> {
         Err(unsupported())
     }
-    pub fn permissions(_: &File, _: &OsString) -> io::Result<Option<Permissions>> {
+    pub fn permissions(_: &File, _: &OsString) -> io::Result<Option<FsPermissions>> {
         Err(unsupported())
     }
     pub fn replace(_: &File, _: &File, _: &OsString, _: &File, _: &OsString) -> io::Result<()> {

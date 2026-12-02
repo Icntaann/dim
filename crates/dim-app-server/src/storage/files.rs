@@ -975,7 +975,7 @@ impl Files {
         &self,
         storage: &Arc<FileStorage>,
         name: &Path,
-        cancel: &CancellationToken,
+        _cancel: &CancellationToken,
     ) -> ControlFlow<()> {
         let base = match storage.root_path(RootRef { root: self.root }).await {
             Ok(reply) => PathBuf::from(reply.path),

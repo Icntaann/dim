@@ -348,6 +348,14 @@ impl From<std::io::Error> for FileError {
     }
 }
 
+impl From<tokio::task::JoinError> for FileError {
+    fn from(error: tokio::task::JoinError) -> Self {
+        Self::Io {
+            message: error.to_string(),
+        }
+    }
+}
+
 impl From<rutis::host::CallError> for FileError {
     fn from(error: rutis::host::CallError) -> Self {
         let reason = error
@@ -371,10 +379,6 @@ struct Held {
 }
 
 impl FileStorage {
-    fn owner(&self) -> StorageResult<Arc<Self>> {
-        self.own.upgrade().ok_or(FileStorageError::Closed)
-    }
-
     async fn open_parent(
         &self,
         path: &FilePath,
@@ -440,10 +444,12 @@ impl FileStorage {
         };
         let parent = held.parent.try_clone()?;
         let name = held.name.clone();
+        let creating = permissions.clone();
         let (temporary, mut temp) = tokio::task::spawn_blocking(move || {
-            super::create_temporary(&parent, &name, permissions.as_ref())
+            super::create_temporary(&parent, &name, creating.as_ref())
         })
         .await??;
+        let committing = temporary.try_clone()?;
         let mut size = 0u64;
         let result: Result<(), FileError> = async {
             loop {
@@ -468,14 +474,15 @@ impl FileStorage {
             let name = held.name.clone();
             let owner = owner.clone();
             let cancel = cancel.clone();
+            let committing = committing.try_clone()?;
             tokio::task::spawn_blocking(move || {
                 if let Some(permissions) = permissions {
                     temp.set_permissions(permissions)?;
                 }
                 temp.sync_all()?;
                 owner.check(&cancel)?;
-                super::native::replace(&temp, &temporary, &name, &parent, &name)?;
-                super::native::sync_replacement(&temp, &temporary, &parent)
+                super::native::replace(&temp, &committing, &name, &parent, &name)?;
+                super::native::sync_replacement(&temp, &committing, &parent)
                     .map_err(FileStorageError::Unsynced)
             })
             .await??;
@@ -538,18 +545,6 @@ impl FileStorage {
             ));
         }
         Ok(())
-    }
-}
-
-fn missing(error: std::io::Error) -> FileError {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        FileError::MissingParent {
-            message: "the parent directory does not exist".into(),
-        }
-    } else {
-        FileError::Io {
-            message: error.to_string(),
-        }
     }
 }
 
@@ -696,7 +691,7 @@ impl FileStorage {
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         let held = self.hold(parent, name, &cancel).await?;
-        let mut source = source;
+        let source = source;
         let size = self
             .replace_stream(&held, request.permissions.mode(), &cancel, move || source())
             .await?;
@@ -844,7 +839,8 @@ impl FileStorage {
             Uuid::new_v4()
         )
         .into_bytes();
-        let marker = create_marker(parent.clone(), nonce.clone(), owner, cancel.clone()).await?;
+        let marker =
+            create_marker(parent.try_clone()?, nonce.clone(), owner, cancel.clone()).await?;
         let id = Uuid::new_v4();
         let claim = Arc::new(Claim {
             path,
@@ -894,10 +890,11 @@ impl FileStorage {
         F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
         let owner = self.owner()?;
-        let parent = parent.try_clone()?;
-        let name = name.clone();
+        let reading = parent.try_clone()?;
+        let reading_name = name.clone();
+        let reading_cancel = cancel.clone();
         let current = tokio::task::spawn_blocking(move || {
-            match super::read(&parent, &name, &owner, cancel, usize::MAX) {
+            match super::read(&reading, &reading_name, &owner, &reading_cancel, usize::MAX) {
                 Err(FileStorageError::Io(error))
                     if error.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -915,7 +912,7 @@ impl FileStorage {
             return Err(FileError::too_large("the new content exceeds 8 MiB"));
         }
         let owner = self.owner()?;
-        let parent = parent.clone();
+        let parent = parent.try_clone()?;
         let name = name.clone();
         let cancel = cancel.clone();
         tokio::task::spawn_blocking(move || {

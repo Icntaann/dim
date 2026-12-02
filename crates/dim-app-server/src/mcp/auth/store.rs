@@ -141,8 +141,6 @@ pub(super) struct Store {
     files: Arc<FileStorage>,
     ctx: Ctx,
     root: usize,
-    #[cfg(feature = "testing")]
-    home: std::path::PathBuf,
 }
 
 /// The store held for one read-modify-write, including any token request
@@ -152,6 +150,8 @@ pub(super) struct Locked {
     files: Arc<FileStorage>,
     path: String,
     pub document: Document,
+    #[cfg(feature = "testing")]
+    home: std::path::PathBuf,
 }
 impl Locked {
     /// Commits once started: the replace ignores cancellation. A replace in
@@ -166,7 +166,10 @@ impl Locked {
             .insert("version".into(), VERSION.into());
         let mut bytes = serde_json::to_vec_pretty(&value).map_err(|_| McpAuthError::Unavailable)?;
         bytes.push(b'\n');
+        #[cfg(feature = "testing")]
+        testing::pause(&self.home).await;
         let claim = self.claim;
+        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
         match self
             .files
             .update(
@@ -174,7 +177,10 @@ impl Locked {
                     path: self.path.clone(),
                     claim_id: Some(claim),
                 },
-                move |_| Box::pin(async move { Ok(Some(Bytes::new(bytes))) }),
+                move |_| {
+                    let bytes = bytes.clone();
+                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                },
             )
             .await
         {
@@ -206,16 +212,20 @@ impl Store {
     }
 
     async fn path(&self) -> Result<String, McpAuthError> {
-        Ok(self
-            .files
-            .root_path(RootRef { root: self.root })
-            .await
-            .map_err(|_| McpAuthError::Unavailable)?
-            .path)
+        Ok(std::path::PathBuf::from(
+            self.files
+                .root_path(RootRef { root: self.root })
+                .await
+                .map_err(|_| McpAuthError::Unavailable)?
+                .path,
+        )
+        .join(FILE)
+        .to_string_lossy()
+        .into_owned())
     }
 
     /// A lock-free read: writes are atomic replaces.
-    pub async fn read(&self, cancel: &CancellationToken) -> Result<Document, McpAuthError> {
+    pub async fn read(&self, _cancel: &CancellationToken) -> Result<Document, McpAuthError> {
         let path = self.path().await?;
         decode(
             self.files
@@ -241,6 +251,11 @@ impl Store {
         let document = self.read(cancel).await?;
         Ok(Locked {
             claim: claimed.claim_id,
+            #[cfg(feature = "testing")]
+            home: std::path::Path::new(&path)
+                .parent()
+                .expect("a file path has a parent")
+                .to_path_buf(),
             files: self.files.clone(),
             path,
             document,
