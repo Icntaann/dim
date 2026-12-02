@@ -140,8 +140,7 @@ compacted context baseline.
 | `B:Approval` | Answer a `PermissionRequest` decision for the pending admission. |
 | `B:Permission` | Register the `hooks` advisor the admission decision asks (`PreToolUse`). |
 | `S:HooksRuntime` | Read sources, build payloads and run the point's handlers. |
-| `B:BranchLifecycle` | This branch\'s phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`).
-| `B:BranchLifecycle` | This branch\'s phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`).
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:Dispatcher` | Follow the events that open each hook point. |
 | `B:Timeline` | Query the specific facts each hook point needs and append output. |
 | `S:ToolRegistry` | Read a tool's declaration for its matcher alias when the branch adopted no tool part. |
