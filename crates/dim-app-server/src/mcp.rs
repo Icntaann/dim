@@ -1824,7 +1824,8 @@ impl DynPlugin for McpPlugin {
             settings.register::<McpProjectEnablement>(ctx)?;
             settings.register::<McpPluginServers>(ctx)?;
             settings.register::<McpSecrets>(ctx)?;
-            let auth = McpAuth::new(files, self.home_root).map_err(ErrorKind::PluginFailed)?;
+            let auth = McpAuth::new(files, ctx.clone(), self.home_root)
+                .map_err(ErrorKind::PluginFailed)?;
             let service = Arc::new(McpService {
                 settings,
                 credentials,
