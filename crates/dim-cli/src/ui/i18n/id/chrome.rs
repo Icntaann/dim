@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Selesai",
+        "Account sharing changed." => "Status berbagi akun berubah.",
+        "Dim account remote access" => "Akses jarak jauh akun Dim",
+        "Add device" => "Tambah perangkat",
+        "Authorized devices" => "Perangkat yang diizinkan",
+        "Allow connections" => "Izinkan koneksi",
+        "Revoke all local pairings" => "Cabut semua pemasangan lokal",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Putuskan terminal LAN dan Tailscale dan wajibkan pemasangan ulang?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "Akses jarak jauh akun tidak tersedia dalam versi ini."
+        }
+        "Authorize and enable" => "Izinkan dan aktifkan",
+        "Enable a connection method first." => "Aktifkan metode koneksi terlebih dahulu.",
+        "No authorized devices" => "Belum ada perangkat yang diizinkan",
+        "Revoke access" => "Cabut akses",
+        "Device authorization" => "Izin perangkat",
+        "Revoke access?" => "Cabut akses?",
+        "Show QR code" => "Tampilkan kode QR",
+        "Account invitation" => "Undangan akun",
+        "Generate a new code" => "Buat kode baru",
+        "Device authorized" => "Perangkat diizinkan",
+        "Enlarge the terminal to show the QR code." => {
+            "Perbesar terminal untuk menampilkan kode QR."
+        }
+        "Space toggle · Enter open · Esc back" => "Spasi alihkan · Enter buka · Esc kembali",
+        "↑↓ move · Enter select · Esc back" => "↑↓ pindah · Enter pilih · Esc kembali",
+        "Sharing helper stopped." => "Proses berbagi berhenti.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Paket Dim Anda telah kedaluwarsa. Model yang dihosting Dim tidak tersedia."
         }

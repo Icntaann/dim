@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
 use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles};
 use dim_agent_capabilities::images::RequestImageBudget;
@@ -6,7 +7,7 @@ use dim_agent_capabilities::input_queue::{
     CheckInterrupted, SubmitCheckRequest, SubmitChecks, SubmitDecision, SubmitEntry, append_blocks,
 };
 use dim_agent_capabilities::prompt::Prompt;
-use dim_agent_capabilities::timeline_tree::TreeCommands;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BranchOptions, InputCommit, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
     QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
@@ -353,7 +354,7 @@ impl Connection {
         // its fixed head, which only the tree knows.
         let head = match &line {
             Some(line) => line.sequence(),
-            None => session.ended_head(branch).ok_or_else(RpcError::closed)?,
+            None => ended_head(&session, branch)?.ok_or_else(RpcError::closed)?,
         };
         let position = dispatched
             .as_ref()
@@ -391,7 +392,7 @@ impl Connection {
                         if changed.is_err() {
                             // The line ended while the call waited: its stored
                             // head is complete and a read of it serves that.
-                            if session.ended_head(branch).is_none() {
+                            if ended_head(&session, branch)?.is_none() {
                                 return Err(RpcError::closed());
                             }
                             break;
@@ -402,7 +403,7 @@ impl Connection {
         }
         if window {
             let tree = session
-                .session_service::<TreeCommands>()
+                .session_service::<TimelineTree>()
                 .map_err(history_error)?;
             let turn = if params.latest_turn {
                 turn_window(&tree, branch, through).await?
@@ -416,7 +417,7 @@ impl Connection {
             // The line selected above serves the read, also once it is
             // closing; selecting it again could miss a line that is ending
             // ([#2227]).
-            let open = match session.ended_head(branch) {
+            let open = match ended_head(&session, branch)? {
                 Some(_) => None,
                 None => match &line {
                     Some(line) => Some(line.clone()),
@@ -464,9 +465,9 @@ impl Connection {
             });
         }
         let tree = session
-            .session_service::<TreeCommands>()
+            .session_service::<TimelineTree>()
             .map_err(history_error)?;
-        let open = match session.ended_head(branch) {
+        let open = match ended_head(&session, branch)? {
             Some(_) => None,
             None => match &line {
                 Some(line) => Some(line.clone()),
@@ -522,7 +523,7 @@ impl Connection {
         // archive of it stays readable ([#2227]).
         let head = match self.line(&session, branch) {
             Ok(line) => line.sequence(),
-            Err(error) => session.ended_head(branch).ok_or(error)?,
+            Err(error) => ended_head(&session, branch)?.ok_or(error)?,
         };
         if params.sequence > head {
             return Err(RpcError::invalid("Future detail position"));
@@ -562,18 +563,18 @@ impl Connection {
                 Ok(reply) => Ok(reply),
                 Err(AgentError::BranchEnded(_) | AgentError::UnknownBranch(_)) => {
                     session
-                        .session_service::<TreeCommands>()
+                        .session_service::<TimelineTree>()
                         .map_err(history_error)?
-                        .query(branch.to_owned(), query)
+                        .read(branch.to_owned(), query)
                         .await
                 }
                 other => other,
             },
             Err(_) => {
                 session
-                    .session_service::<TreeCommands>()
+                    .session_service::<TimelineTree>()
                     .map_err(history_error)?
-                    .query(branch.to_owned(), query)
+                    .read(branch.to_owned(), query)
                     .await
             }
         }
@@ -621,7 +622,7 @@ impl Connection {
     pub(super) async fn keys(&self, rpc: &RpcService, params: Keys) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id.as_deref().expect("validated branchId");
-        let ended = session.ended_head(branch);
+        let ended = ended_head(&session, branch)?;
         let line = match ended {
             Some(_) => None,
             None => Some(self.line(&session, branch)?),
@@ -655,7 +656,7 @@ impl Connection {
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
                     let tree = session
-                        .session_service::<TreeCommands>()
+                        .session_service::<TimelineTree>()
                         .map_err(history_error)?;
                     scan_keys(
                         &HistoryRead::Ended(&tree, self.protocol_version()),
@@ -668,7 +669,7 @@ impl Connection {
             }
         } else {
             let tree = session
-                .session_service::<TreeCommands>()
+                .session_service::<TimelineTree>()
                 .map_err(history_error)?;
             scan_keys(
                 &HistoryRead::Ended(&tree, self.protocol_version()),
@@ -703,10 +704,10 @@ impl Connection {
         // The default and the rows come from one tree snapshot: the advertised
         // default is an open identity in the directory the same answer carries
         // (design §14).
-        let (default_branch_id, rows) = session.default_and_directory();
+        let directory = crate::session_tree::directory(&session).map_err(RpcError::from)?;
         Ok(Reply::Branches(wire::BranchesResult {
-            branches: rows.into_iter().map(Into::into).collect(),
-            default_branch_id,
+            branches: directory.lines.into_iter().map(Into::into).collect(),
+            default_branch_id: directory.default,
         }))
     }
 
@@ -717,7 +718,7 @@ impl Connection {
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
         let tree = session
-            .session_service::<TreeCommands>()
+            .session_service::<TimelineTree>()
             .map_err(RpcError::from)?;
         let read = tree
             .display(params.branch_id)
@@ -725,7 +726,6 @@ impl Connection {
             .map_err(RpcError::from)?;
         let mut entry = wire::BranchDirectoryView::from(read.entry);
         entry.purpose = read.purpose;
-        entry.cut_messages = read.cut_messages;
         entry.end = read.end;
         Ok(Reply::BranchGet(entry))
     }
@@ -743,7 +743,7 @@ impl Connection {
         let session = self.session(rpc, &params.session_id)?;
         let branch = params.branch_id;
         let tree = session
-            .session_service::<TreeCommands>()
+            .session_service::<TimelineTree>()
             .map_err(RpcError::from)?;
         let live = match params.through {
             Some(_) => None,
@@ -752,21 +752,23 @@ impl Connection {
             // waiting on a publication the close holds back, so this read is
             // answered from the tree at the published head without replaying
             // or waiting.
-            None if tree.end_committed(&branch).map_err(RpcError::from)? => None,
+            None if tree.end_committed(branch.clone()).map_err(RpcError::from)? => None,
             None => match session.service::<Prompt>(&branch) {
-                Ok(prompt) => match prompt.adopted_configuration().await {
-                    // The line ended or began closing after the check above:
-                    // its own facts still answer at its fixed head.
-                    Err(AgentError::BranchEnded(_))
-                    | Err(AgentError::Cancelled(_))
-                    | Err(AgentError::Closed(_)) => None,
-                    read => Some(read),
-                },
+                Ok(prompt) => {
+                    match dim_agent_capabilities::prompt::adopted_configuration(&prompt).await {
+                        // The line ended or began closing after the check above:
+                        // its own facts still answer at its fixed head.
+                        Err(AgentError::BranchEnded(_))
+                        | Err(AgentError::Cancelled(_))
+                        | Err(AgentError::Closed(_)) => None,
+                        read => Some(read),
+                    }
+                }
                 // A line that is ending has already lost its scope when the
                 // parent has not recorded the end yet: its own facts still
                 // answer at its head. An active line that is reloading keeps
                 // its error instead of being answered from the tree.
-                Err(error) => match tree.end_committed(&branch) {
+                Err(error) => match tree.end_committed(branch.clone()) {
                     Ok(true) => None,
                     _ => return Err(RpcError::from(error)),
                 },
@@ -774,10 +776,13 @@ impl Connection {
         };
         let (configuration, through) = match live {
             Some(read) => read.map_err(RpcError::from)?,
-            None => tree
-                .adopted_configuration(branch.clone(), params.through)
-                .await
-                .map_err(RpcError::from)?,
+            None => {
+                let adopted = tree
+                    .adopted_configuration(branch.clone(), params.through)
+                    .await
+                    .map_err(RpcError::from)?;
+                (adopted.configuration, adopted.through)
+            }
         };
         Ok(Reply::ModelGet(ModelGetResult {
             branch_id: branch,
@@ -816,12 +821,13 @@ impl Connection {
         params: BranchEnd,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        session
-            .end_branch(
-                &params.branch_id,
+        crate::session_tree::tree(&session)?
+            .end(
+                params.branch_id,
                 BranchSource::Host {
                     operation_id: uuid::Uuid::new_v4().to_string(),
                 },
+                None,
             )
             .await
             .map_err(RpcError::from)?;
@@ -838,9 +844,9 @@ impl Connection {
         params: BranchSetDefault,
     ) -> Result<Reply, RpcError> {
         let session = self.session(rpc, &params.session_id)?;
-        let default_branch_id = session
-            .set_default_branch(
-                &params.branch_id,
+        let default_branch_id = crate::session_tree::tree(&session)?
+            .set_default(
+                params.branch_id,
                 BranchSource::User {
                     operation_id: uuid::Uuid::new_v4().to_string(),
                 },
@@ -881,10 +887,11 @@ impl Connection {
         .map_err(RpcError::from)?;
         boundary.map_err(RpcError::invalid)?;
         if let Some(provider) = rpc.ctx.get::<crate::provider::ProviderService>() {
-            let (adopted, _) = session
-                .session_service::<TreeCommands>()?
+            let adopted = session
+                .session_service::<TimelineTree>()?
                 .adopted_configuration(params.parent_branch_id.clone(), Some(params.at))
-                .await?;
+                .await?
+                .configuration;
             let metadata = match &adopted {
                 Some(model) => model.metadata.as_ref(),
                 None => session.config().model.metadata.as_ref(),
@@ -930,24 +937,28 @@ impl Connection {
                     .collect()
             }
         };
-        let id = session
-            .branch(
-                params.parent_branch_id,
-                params.at,
-                BranchOptions {
-                    prompt: params.prompt,
-                    source: BranchSource::User {
-                        operation_id: uuid::Uuid::new_v4().to_string(),
+        let tree = crate::session_tree::tree(&session)?;
+        let id = tree
+            .create(
+                dim_agent_capabilities::timeline_tree::CreateLine {
+                    parent: params.parent_branch_id,
+                    at: params.at,
+                    options: BranchOptions {
+                        prompt: params.prompt,
+                        source: BranchSource::User {
+                            operation_id: uuid::Uuid::new_v4().to_string(),
+                        },
                     },
+                    open: None,
                 },
+                dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
             .await
             .map_err(RpcError::from)?;
-        let branch = session
-            .branches()
-            .into_iter()
-            .find(|branch| branch.id == id)
-            .expect("successful creation is published");
+        let branch = tree
+            .line(id)
+            .map(|entry| entry.info)
+            .map_err(RpcError::from)?;
         Ok(Reply::BranchCreate(wire::CreateResult {
             branch: branch.into(),
             warnings,
@@ -1006,7 +1017,7 @@ fn keys_too_large(bytes: usize) -> RpcError {
 /// its first request consumed or, when it has yet to take one, the newest
 /// message at or below the start.
 async fn turn_window(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     branch: &str,
     through: u64,
 ) -> Result<crate::storage::TurnWindow, RpcError> {
@@ -1036,7 +1047,7 @@ async fn turn_window(
         }),
     };
     let turned = tree
-        .query(
+        .read(
             branch.to_owned(),
             query(
                 QueryFilter::In {
@@ -1078,7 +1089,7 @@ async fn turn_window(
     });
     let rows = if turn_start < through {
         let step = tree
-            .query(branch.to_owned(), first_model)
+            .read(branch.to_owned(), first_model)
             .await
             .map_err(history_error)?;
         let QueryOutput::Rows { rows } = step.result else {
@@ -1115,7 +1126,7 @@ async fn turn_window(
         adopted.page.as_mut().unwrap().limit = std::num::NonZeroU64::new(128).unwrap();
         while adopted.from.as_ref().unwrap().sequence <= adopted.through.unwrap() {
             let reply = tree
-                .query(branch.to_owned(), adopted.clone())
+                .read(branch.to_owned(), adopted.clone())
                 .await
                 .map_err(history_error)?;
             let QueryOutput::Rows { rows } = reply.result else {
@@ -1133,7 +1144,7 @@ async fn turn_window(
                 .collect::<Vec<_>>();
             if !ids.is_empty() {
                 let inputs = tree
-                    .query(
+                    .read(
                         branch.to_owned(),
                         query(
                             QueryFilter::In {
@@ -1163,7 +1174,7 @@ async fn turn_window(
     }
     if !consumed {
         let newest = tree
-            .query(
+            .read(
                 branch.to_owned(),
                 query(
                     QueryFilter::And {
@@ -1211,18 +1222,18 @@ async fn turn_window(
 /// the tree that owns its fixed head (ADR 021 D2).
 enum HistoryRead<'a> {
     Open(&'a dim_agent_runtime::Line, u32),
-    Ended(&'a TreeCommands, u32),
+    Ended(&'a TimelineTree, u32),
 }
 
 impl HistoryRead<'_> {
-    async fn query(
+    async fn read(
         &self,
         branch: &str,
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self {
             Self::Open(line, _) => line.query(query).await,
-            Self::Ended(tree, _) => tree.query(branch.to_owned(), query).await,
+            Self::Ended(tree, _) => tree.read(branch.to_owned(), query).await,
         }
     }
 
@@ -1244,7 +1255,7 @@ async fn scan_keys(
     let mut found: HashMap<String, (u64, usize, wire::KeyEntry)> = HashMap::new();
     let mut closed: HashSet<String> = HashSet::new();
     let opened = read
-        .query(
+        .read(
             branch,
             TimelineQuery {
                 scope: TimelineQueryScope::Branch,
@@ -1288,7 +1299,7 @@ async fn scan_keys(
     let mut after = None;
     loop {
         let page = read
-            .query(
+            .read(
                 branch,
                 TimelineQuery {
                     scope: TimelineQueryScope::Branch,
@@ -1527,7 +1538,7 @@ async fn display_transcript(
     for (compaction, filter) in filters {
         let mut query = template.clone();
         query.query.filter = Some(filter);
-        let page = read.query(branch, query).await.map_err(history_error)?;
+        let page = read.read(branch, query).await.map_err(history_error)?;
         more |= page.next.is_some();
         let QueryOutput::Rows { rows } = page.result else {
             unreachable!("transcript positions")
@@ -1565,7 +1576,7 @@ async fn display_transcript(
             });
             query.query.select = QuerySelect::Events;
             query.query.order_by.clear();
-            let page = read.query(branch, query).await.map_err(history_error)?;
+            let page = read.read(branch, query).await.map_err(history_error)?;
             let QueryOutput::Events { events } = page.result else {
                 unreachable!("selected transcript events")
             };
@@ -1780,7 +1791,7 @@ async fn window_items(
         wire::ProductEvent::query_filter()
     };
     let reply = read
-        .query(
+        .read(
             branch,
             TimelineQuery {
                 scope: TimelineQueryScope::Branch,
@@ -1872,7 +1883,7 @@ async fn compaction_items(
     };
     let mut visible = Vec::new();
     let reply = read
-        .query(
+        .read(
             branch,
             TimelineQuery {
                 scope: TimelineQueryScope::Branch,
@@ -1958,7 +1969,7 @@ async fn compaction_items(
     }
     if !other.is_empty() {
         let reply = read
-            .query(
+            .read(
                 branch,
                 TimelineQuery {
                     scope: TimelineQueryScope::Branch,

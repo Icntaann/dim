@@ -19,7 +19,7 @@ struct Params {
 }
 
 pub(super) async fn read(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     value: Value,
     cancel: &CancellationToken,
 ) -> std::result::Result<Value, RpcError> {
@@ -93,7 +93,7 @@ pub(super) async fn read(
     };
     let selected = tokio::select! {
         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-        result = tree.query(p.branch_id.clone(), query.clone()) => result?,
+        result = tree.read(p.branch_id.clone(), query.clone()) => result?,
     };
     let QueryOutput::Rows { rows } = selected.result else {
         unreachable!("input fields")
@@ -159,7 +159,7 @@ pub(super) async fn read(
         loop {
             let applied = tokio::select! {
                 _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                result = tree.query(p.branch_id.clone(), query.clone()) => result?,
+                result = tree.read(p.branch_id.clone(), query.clone()) => result?,
             };
             let QueryOutput::Rows { rows } = applied.result else {
                 unreachable!("applied input identities")

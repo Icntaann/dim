@@ -411,7 +411,7 @@ impl ToolBinding {
                 return Ok(());
             }
         }
-        match prompt.adopt_tools(adoption.clone(), cancel.clone()).await? {
+        match crate::prompt::adopt_tools(prompt, adoption.clone(), cancel.clone()).await? {
             ToolAdoptOutcome::Adopted { sequence } => {
                 let mut state = self.state.lock().unwrap();
                 state.pins.push((sequence, sets));
@@ -551,7 +551,7 @@ impl DynPlugin for ToolBindingPlugin {
                     if registered.is_ok() {
                         opening_tasks.spawn(async move {
                             let result = AssertUnwindSafe(async {
-                                prompt.initial_completion().await?;
+                                crate::prompt::initial_completion(&prompt).await?;
                                 owner.reconcile(&prompt, &timeline, &cancel).await
                             })
                             .catch_unwind()

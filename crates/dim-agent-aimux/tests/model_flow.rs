@@ -7,6 +7,7 @@ use axum::{
     routing::{any, post},
 };
 use dim_agent_aimux::{AimuxModels, AimuxPlugin, ConfiguredModelsPlugin, config::ModelConfigFile};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{adapters::MockTools, defaults, history::HistoryRenderer, host::*};
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{testing::MinimalHost, *};

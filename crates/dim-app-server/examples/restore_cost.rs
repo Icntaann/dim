@@ -354,15 +354,20 @@ async fn grow(
         if std::env::var_os("RESTORE_COST_CHILD").is_some() {
             let at = session.sequence("main")?;
             let child = session
-                .branch(
-                    "main".into(),
-                    at,
-                    BranchOptions {
-                        prompt: "child turn".into(),
-                        source: BranchSource::Host {
-                            operation_id: format!("child-{target}"),
+                .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+                .create(
+                    dim_agent_capabilities::timeline_tree::CreateLine {
+                        parent: "main".into(),
+                        at,
+                        options: BranchOptions {
+                            prompt: "child turn".into(),
+                            source: BranchSource::Host {
+                                operation_id: format!("child-{target}"),
+                            },
                         },
+                        open: None,
                     },
+                    dim_agent_capabilities::timeline_tree::never_cancelled(),
                 )
                 .await?;
             session.idle(&child).await?;

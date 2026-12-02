@@ -1,5 +1,38 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Terminé",
+        "Account sharing changed." => "Le partage du compte a changé.",
+        "Dim account remote access" => "Accès à distance via le compte Dim",
+        "Add device" => "Ajouter un appareil",
+        "Authorized devices" => "Appareils autorisés",
+        "Allow connections" => "Autoriser les connexions",
+        "Revoke all local pairings" => "Révoquer tous les jumelages locaux",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Déconnecter les terminaux LAN et Tailscale et exiger un nouveau jumelage ?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "Le partage via un compte est indisponible dans cette version."
+        }
+        "Authorize and enable" => "Autoriser et activer",
+        "Enable a connection method first." => "Activez d’abord un mode de connexion.",
+        "No authorized devices" => "Aucun appareil autorisé",
+        "Revoke access" => "Révoquer l’accès",
+        "Device authorization" => "Autorisation de l’appareil",
+        "Revoke access?" => "Révoquer l’accès ?",
+        "Show QR code" => "Afficher le QR code",
+        "Account invitation" => "Invitation du compte",
+        "Generate a new code" => "Générer un nouveau code",
+        "Device authorized" => "Appareil autorisé",
+        "Enlarge the terminal to show the QR code." => {
+            "Agrandissez le terminal pour afficher le QR code."
+        }
+        "Space toggle · Enter open · Esc back" => {
+            "Espace basculer · Entrée ouvrir · Échap retour"
+        }
+        "↑↓ move · Enter select · Esc back" => {
+            "↑↓ naviguer · Entrée sélectionner · Échap retour"
+        }
+        "Sharing helper stopped." => "Le processus de partage s’est arrêté.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Votre abonnement Dim a expiré. Les modèles hébergés par Dim sont indisponibles."
         }

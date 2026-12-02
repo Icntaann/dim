@@ -2,67 +2,189 @@ use super::{
     i18n::t,
     list_panel::{Event, Item, ListPanel},
     prompts::Effect,
-    render::panel::{confirm_panel, wrap},
+    render::panel::{bordered, confirm_panel, wrap},
     terminal::{KeyCode, KeyEvent},
     theme::Palette,
 };
 use crate::{
     devices::{display_ip, link_label},
-    sharing::Status,
+    sharing::{self, Status},
 };
+use serde::Deserialize;
 use std::{
-    path::PathBuf,
-    sync::mpsc::{Receiver, channel},
+    path::{Path, PathBuf},
+    sync::mpsc::{Receiver, TryRecvError, channel},
+    time::{Duration, Instant},
 };
 
-enum Page {
-    Settings,
-    Name(String),
-    Reset,
-    Code(PairingCode),
-    Expired,
-    Addresses(String),
-    Tailnet,
-    Edit(&'static str, String),
+const ACCOUNT: &str = "Dim account remote access";
+#[derive(Default, Deserialize)]
+struct Account {
+    #[serde(default)]
+    changed: bool,
+    available: bool,
+    owner: Option<String>,
+    account: Option<String>,
+    enabled: bool,
+    authorized: bool,
+    #[serde(default)]
+    devices: Vec<Device>,
+    invitation: Option<Invitation>,
 }
-#[derive(serde::Deserialize)]
+
+#[derive(Clone, Deserialize)]
+struct Device {
+    id: String,
+    label: String,
+    generation: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Invitation {
+    pair_code: String,
+    expires_at: jiff::Timestamp,
+    qr_payload: String,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PairingCode {
     code: String,
     expires_at: jiff::Timestamp,
 }
+
+enum Page {
+    Home,
+    AfterLogin,
+    Lan,
+    Tailnet,
+    Account,
+    Consent,
+    Add,
+    Methods(Box<Page>),
+    Devices,
+    Device(Device),
+    Revoke(Device),
+    Name(String),
+    Edit(&'static str, String),
+    Reset,
+    Addresses(&'static str),
+    NativeCode(&'static str, PairingCode),
+    Invite(Invitation, bool),
+    Expired(&'static str),
+}
+#[derive(Clone, Copy, PartialEq)]
+enum HostAction {
+    Status,
+    Authorize,
+    Enable,
+    Disable,
+    Devices,
+    Invite,
+    Revoke,
+}
+impl HostAction {
+    fn arg(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Authorize => "authorize",
+            Self::Enable => "enable",
+            Self::Disable => "disable",
+            Self::Devices => "devices",
+            Self::Invite => "invite",
+            Self::Revoke => "revoke",
+        }
+    }
+    fn writing(self) -> bool {
+        !matches!(self, Self::Status | Self::Devices)
+    }
+}
 enum Reply {
-    Status(Status),
-    Code(PairingCode),
+    Native(Status),
+    Code(&'static str, PairingCode),
+    Host(HostAction, Account),
+}
+type Pending = Receiver<Result<Reply, String>>;
+
+fn host_command(home: &Path, args: &[String]) -> crate::Result<Account> {
+    let out = sharing::command(home)?
+        .arg("account-host")
+        .args(args)
+        .output()?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr)
+            .trim()
+            .to_owned()
+            .into());
+    }
+    Ok(serde_json::from_slice(&out.stdout)?)
+}
+fn worker(run: impl FnOnce() -> crate::Result<Reply> + Send + 'static) -> Pending {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run().map_err(|e| crate::sanitize::safe_line(&e.to_string())));
+    });
+    rx
+}
+
+fn info_row(text: impl Into<String>) -> Item {
+    let mut item = Item::heading(text);
+    item.sticky = true;
+    item
 }
 
 pub struct RemoteAccess {
     home: PathBuf,
-    list: ListPanel,
-    status: Option<Status>,
-    error: Option<String>,
     page: Page,
-    refresh_after: std::time::Instant,
-    loading: Option<(Receiver<Result<Reply, String>>, bool)>,
+    list: ListPanel,
+    native: Option<Status>,
+    account: Option<Account>,
+    devices: Vec<Device>,
+    return_invitation: Option<Invitation>,
+    devices_loaded: bool,
+    native_pending: Option<(Pending, bool)>,
+    account_pending: Option<(Pending, HostAction)>,
+    error: Option<String>,
+    refresh: Instant,
 }
+
 impl RemoteAccess {
     pub fn new(home: PathBuf) -> Self {
-        let mut panel = Self {
-            home,
-            list: Self::list(),
-            status: None,
-            error: None,
-            page: Page::Settings,
-            refresh_after: std::time::Instant::now(),
-            loading: None,
-        };
-        panel.request(vec!["status".into()]);
+        Self::open(home, Page::Home)
+    }
+    pub fn account_details(home: PathBuf) -> Self {
+        Self::open(home, Page::Account)
+    }
+    pub fn after_login(home: PathBuf) -> Self {
+        Self::open(home, Page::AfterLogin)
+    }
+    fn open(home: PathBuf, page: Page) -> Self {
+        let mut panel = Self::empty(home, page);
+        panel.native_request(vec!["status".into()], None);
+        panel.host(HostAction::Status, None);
         panel
     }
-    fn list() -> ListPanel {
+    fn empty(home: PathBuf, page: Page) -> Self {
+        Self {
+            home,
+            page,
+            list: Self::list("Remote access"),
+            native: None,
+            account: None,
+            devices: vec![],
+            return_invitation: None,
+            devices_loaded: false,
+            native_pending: None,
+            account_pending: None,
+            error: None,
+            refresh: Instant::now(),
+        }
+    }
+    fn list(title: &'static str) -> ListPanel {
         ListPanel::new(
-            "Remote access",
-            t("↑↓ move · Enter select · Esc close"),
+            title,
+            t("↑↓ move · Enter select · Esc back"),
             "Loading…",
             "",
             "",
@@ -70,146 +192,526 @@ impl RemoteAccess {
         )
         .without_filter()
     }
-    fn request(&mut self, args: Vec<String>) {
-        let writing = args[0] != "status";
+    fn route(&mut self, page: Page, focus: Option<&str>) {
+        if self
+            .account_pending
+            .as_ref()
+            .is_some_and(|(_, a)| matches!(a, HostAction::Devices))
+        {
+            self.account_pending = None;
+        }
+        self.page = page;
+        self.error = None;
+        self.rebuild(focus);
+    }
+    fn native_request(&mut self, args: Vec<String>, method: Option<&'static str>) {
         let home = self.home.clone();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            let result = if args[0] == "pair-code" {
-                crate::sharing::setting(&home, &args).map(Reply::Code)
+        let writing = args[0] != "status";
+        let rx = worker(move || {
+            if let Some(id) = method {
+                Ok(Reply::Code(id, sharing::setting(&home, &args)?))
             } else {
-                crate::sharing::setting(&home, &args).map(Reply::Status)
+                Ok(Reply::Native(sharing::setting(&home, &args)?))
             }
-            .map_err(|error| error.to_string());
-            let _ = tx.send(result);
         });
-        self.loading = Some((rx, writing));
-        self.settings();
+        self.native_pending = Some((rx, writing));
+        self.redraw();
     }
-    pub fn tick(&mut self) -> bool {
-        if matches!(&self.page, Page::Code(code) if jiff::Timestamp::now() >= code.expires_at) {
-            self.page = Page::Expired;
-            return true;
+    fn host(&mut self, action: HostAction, device: Option<&Device>) {
+        let mut args = vec![action.arg().into()];
+        if action != HostAction::Status {
+            let Some(owner) = self.account.as_ref().and_then(|s| s.owner.clone()) else {
+                return;
+            };
+            args.push(owner);
         }
-        let Some((rx, _)) = &self.loading else {
-            if matches!(self.page, Page::Settings)
-                && self.status.as_ref().is_some_and(|s| s.enabled)
-                && std::time::Instant::now() >= self.refresh_after
-            {
-                self.request(vec!["status".into()]);
-            }
-            return false;
-        };
-        let Ok(result) = rx.try_recv() else {
-            return false;
-        };
-        self.loading = None;
-        match result {
-            Ok(Reply::Code(result)) => {
-                self.error = None;
-                self.page = Page::Code(result);
-            }
-            Ok(Reply::Status(status)) => {
-                self.error = status.error.clone();
-                self.status = Some(status)
-            }
-            Err(err) => self.error = Some(err),
+        if let Some(d) = device {
+            args.extend([d.id.clone(), d.generation.clone()])
         }
-        self.refresh_after = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        if matches!(self.page, Page::Settings) {
-            self.settings();
-        }
-        true
+        let home = self.home.clone();
+        self.account_pending = Some((
+            worker(move || Ok(Reply::Host(action, host_command(&home, &args)?))),
+            action,
+        ));
+        self.redraw();
     }
-    fn settings(&mut self) {
-        self.page = Page::Settings;
+    fn writing(&self) -> bool {
+        self.native_pending.as_ref().is_some_and(|(_, w)| *w)
+            || self
+                .account_pending
+                .as_ref()
+                .is_some_and(|(_, a)| a.writing())
+    }
+    fn redraw(&mut self) {
         let selected = self.list.selected_id();
+        self.rebuild(selected.as_deref());
+    }
+    fn on(&self, id: &str) -> bool {
+        match id {
+            "rcp" => self.account.as_ref().is_some_and(|s| s.enabled),
+            "lan" => self.native.as_ref().is_some_and(|s| s.lan_enabled),
+            "tailscale" => self.native.as_ref().is_some_and(|s| s.tailnet_enabled),
+            _ => false,
+        }
+    }
+    fn methods(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        [("rcp", ACCOUNT), ("lan", "LAN"), ("tailscale", "Tailscale")]
+            .into_iter()
+            .filter(|(id, _)| self.on(id))
+    }
+    fn rebuild(&mut self, focus: Option<&str>) {
         let mut items = Vec::new();
         let mut notes = Vec::new();
-        if let Some(s) = &self.status {
-            items.push(Item::new(
-                "toggle",
-                t("Allow connections to this computer"),
-                if s.enabled { t("on") } else { t("off") },
-            ));
-            items.push(Item::new("name", t("Computer name"), &s.name));
-            for link in &s.types {
-                let state = match link.error.as_deref().unwrap_or(&link.state) {
-                    "ready" => t("Ready"),
-                    "starting" => t("Starting…"),
-                    "tailscaled-unavailable" => t("Tailscale is not running"),
-                    "tailnet-not-ready" => t("Sign in to Tailscale"),
-                    "node-key-expired" => t("Tailscale node key expired"),
-                    "choose an allowed tailnet node or tag" => t("Choose an allowed node or tag"),
-                    other => other,
-                };
-                items.push(Item::new(
-                    format!("link:{}", link.id),
-                    link_label(&link.id),
-                    crate::sanitize::safe_line(state),
-                ));
-            }
-            if s.enabled {
-                items.push(Item::new("code", t("New pairing code"), "›"));
-            }
-            items.push(Item::new("reset", t("Revoke all pairings"), "›"));
-        }
-        if let Some(message) = &self.error {
-            notes.push(message.clone());
-            items.push(Item::new("reload", t("Reload"), ""));
-        }
-        self.list = Self::list().with_notes(notes);
-        self.list.set_items(Ok(items), selected.as_deref());
-    }
-    fn tailnet(&mut self) {
-        let Some(link) = self
-            .status
-            .as_ref()
-            .and_then(|s| s.types.iter().find(|l| l.id == "tailscale"))
-        else {
-            self.settings();
-            return;
+        let row = |id: &str, label: &str, v: &str| Item::new(id, t(label), v);
+        let toggle = |id: &str, label: &str| {
+            let loaded = if id == "rcp" {
+                self.account.is_some()
+            } else {
+                self.native.is_some()
+            };
+            row(
+                id,
+                label,
+                if !loaded {
+                    "…"
+                } else if self.on(id) {
+                    t("on")
+                } else {
+                    t("off")
+                },
+            )
         };
-        self.list = Self::list();
-        self.list.set_title("Tailscale");
-        let mut items = vec![
-            Item::new(
-                "backend",
-                t("Backend"),
-                link.config.node.as_deref().unwrap_or("system"),
-            ),
-            Item::new(
-                "allow",
-                t("Allowed node or tag"),
-                link.config.allow.as_deref().unwrap_or("—"),
-            ),
-        ];
-        if link.routes.iter().any(|r| display_ip(r).is_some()) {
-            items.push(Item::new(
-                "addresses",
-                t("Addresses"),
-                link.routes.len().to_string(),
-            ))
+        let title = match &self.page {
+            Page::Home => {
+                items.extend([
+                    toggle("lan", "LAN"),
+                    toggle("tailscale", "Tailscale"),
+                    toggle("rcp", ACCOUNT),
+                    row("add", "Add device", "›"),
+                    row(
+                        "devices",
+                        "Authorized devices",
+                        &if self.devices_loaded {
+                            self.devices.len().to_string()
+                        } else {
+                            "›".into()
+                        },
+                    ),
+                ]);
+                "Remote access"
+            }
+            Page::Lan => {
+                items.push(toggle("lan", "Allow connections"));
+                if let Some(s) = &self.native {
+                    items.push(row(
+                        "name",
+                        "Computer name",
+                        &crate::sanitize::safe_line(&s.name),
+                    ));
+                    if s.lan_enabled {
+                        items.push(row("addresses", "Addresses", "›"));
+                    }
+                    if let Some(err) = s
+                        .types
+                        .iter()
+                        .find(|l| l.id == "lan")
+                        .and_then(|l| l.error.as_deref())
+                    {
+                        notes.push(crate::sanitize::safe_line(err));
+                    }
+                }
+                items.push(row("reset", "Revoke all local pairings", "›"));
+                "LAN"
+            }
+            Page::Tailnet => {
+                items.push(toggle("tailscale", "Allow connections"));
+                if let Some(s) = &self.native {
+                    items.push(row(
+                        "backend",
+                        "Backend",
+                        s.tailnet_config.node.as_deref().unwrap_or("system"),
+                    ));
+                    items.push(row(
+                        "allow",
+                        "Allowed node or tag",
+                        s.tailnet_config.allow.as_deref().unwrap_or("—"),
+                    ));
+                    if let Some(link) = s.types.iter().find(|l| l.id == "tailscale") {
+                        if !link.routes.is_empty() {
+                            items.push(row("addresses", "Addresses", "›"));
+                        }
+                        if let Some(message) = &link.error {
+                            notes.push(
+                                t(match message.as_str() {
+                                    "tailscaled-unavailable" => "Tailscale is not running",
+                                    "tailnet-not-ready" => "Sign in to Tailscale",
+                                    "node-key-expired" => "Tailscale node key expired",
+                                    "choose an allowed tailnet node or tag" => {
+                                        "Choose an allowed node or tag"
+                                    }
+                                    s => s,
+                                })
+                                .to_owned(),
+                            );
+                        }
+                    }
+                }
+                "Tailscale"
+            }
+            Page::Account | Page::AfterLogin => {
+                if let Some(a) = &self.account {
+                    if let Some(label) = &a.account {
+                        items.push(info_row(crate::sanitize::safe_line(label)));
+                    }
+                    if !a.available {
+                        notes.push(t("Account sharing is unavailable in this build.").into());
+                    } else if a.owner.is_none() {
+                        items.push(row("rcp", "Sign in", "›"));
+                    }
+                }
+                ACCOUNT
+            }
+            Page::Consent => {
+                if let Some(label) = self.account.as_ref().and_then(|a| a.account.as_ref()) {
+                    items.push(info_row(crate::sanitize::safe_line(label)));
+                }
+                items.extend([
+                    row("confirm", "Authorize and enable", ""),
+                    row("cancel", "Cancel", ""),
+                ]);
+                ACCOUNT
+            }
+            Page::Add => {
+                if self.methods().next().is_none()
+                    && self.native.is_some()
+                    && self.account.is_some()
+                {
+                    notes.push(t("Enable a connection method first.").into());
+                    items.push(row("choose", "Connection method", "›"));
+                }
+                "Add device"
+            }
+            Page::Methods(_) => {
+                items.extend(self.methods().map(|(id, label)| row(id, label, "")));
+                "Connection method"
+            }
+            Page::NativeCode(id, code) => {
+                items.push(info_row(&code.code));
+                if let Some(link) = self
+                    .native
+                    .iter()
+                    .flat_map(|s| &s.types)
+                    .find(|l| l.id == *id)
+                {
+                    items.extend(
+                        link.routes
+                            .iter()
+                            .filter_map(|r| display_ip(r))
+                            .map(info_row),
+                    );
+                }
+                notes.push(t("Valid for five minutes and one computer.").into());
+                if self.methods().count() > 1 {
+                    items.push(row("switch", "Connection method", link_label(id)));
+                }
+                "Pairing code"
+            }
+            Page::Devices => {
+                items.extend(
+                    self.devices
+                        .iter()
+                        .map(|d| Item::new(&d.id, crate::sanitize::safe_line(&d.label), "›")),
+                );
+                if self.devices.is_empty() && self.account_pending.is_none() && self.error.is_none()
+                {
+                    notes.push(
+                        if self.account.as_ref().is_some_and(|a| !a.available) {
+                            t("Account sharing is unavailable in this build.")
+                        } else {
+                            t("No authorized devices")
+                        }
+                        .into(),
+                    );
+                }
+                "Authorized devices"
+            }
+            Page::Device(d) => {
+                items.extend([
+                    info_row(crate::sanitize::safe_line(&d.label)),
+                    info_row(t(ACCOUNT)),
+                ]);
+                items.push(row("revoke", "Revoke access", "›"));
+                "Device authorization"
+            }
+            Page::Revoke(d) => {
+                items.push(info_row(crate::sanitize::safe_line(&d.label)));
+                items.extend([
+                    row("cancel", "Cancel", ""),
+                    row("confirm", "Revoke access", ""),
+                ]);
+                "Revoke access?"
+            }
+            Page::Invite(invite, false) => {
+                items.push(info_row(crate::sanitize::safe_line(&invite.pair_code)));
+                if self.methods().count() > 1 {
+                    items.push(row("switch", "Connection method", t(ACCOUNT)));
+                }
+                if !invite.qr_payload.is_empty() {
+                    items.push(row("qr", "Show QR code", "›"));
+                }
+                items.push(row("devices", "Authorized devices", "›"));
+                "Account invitation"
+            }
+            Page::Expired(_) => {
+                notes.push(t("Pairing code expired.").into());
+                items.push(row("again", "Generate a new code", ""));
+                "Add device"
+            }
+            _ => return,
+        };
+        if let Some(err) = &self.error {
+            notes.push(t(err).to_owned());
+            if matches!(
+                self.page,
+                Page::Home | Page::Devices | Page::Account | Page::Add
+            ) {
+                items.push(row("retry", "Reload", ""));
+            }
         }
-        self.list.set_items(Ok(items), None);
-        self.page = Page::Tailnet;
+        if self.writing() || matches!(self.page, Page::Devices) && self.account_pending.is_some() {
+            notes.push(t("Loading…").into());
+        }
+        self.list = Self::list(title).with_notes(notes);
+        self.list.set_items(Ok(items), focus);
+        self.home_hint();
+    }
+    fn home_hint(&mut self) {
+        if matches!(self.page, Page::Home) {
+            let method = self
+                .list
+                .selected_id()
+                .is_some_and(|id| matches!(id.as_str(), "lan" | "tailscale" | "rcp"));
+            self.list.set_hint(
+                if method {
+                    t("Space toggle · Enter open · Esc back")
+                } else {
+                    t("↑↓ move · Enter select · Esc back")
+                }
+                .into(),
+            );
+        }
+    }
+    fn preferred_invite(&mut self) {
+        let first = self.methods().next();
+        if let Some((id, _)) = first {
+            self.add(id);
+        }
+    }
+    fn toggle(&mut self, id: &str) -> Effect {
+        if id == "rcp" {
+            let Some(a) = &self.account else {
+                return Effect::None;
+            };
+            if !a.available {
+                self.route(Page::Account, None);
+            } else if a.enabled {
+                self.host(HostAction::Disable, None);
+            } else if a.owner.is_none() {
+                if sharing::proxy().is_some() {
+                    self.route(Page::Account, None);
+                    self.error = Some(sharing::unavailable("Sign in"));
+                    self.redraw();
+                    return Effect::None;
+                }
+                return Effect::RemoteAccessLogin;
+            } else if a.authorized {
+                self.host(HostAction::Enable, None);
+            } else {
+                self.route(Page::Consent, None);
+            }
+        } else if self.native.is_some() {
+            self.native_request(
+                vec![
+                    "method".into(),
+                    id.into(),
+                    if self.on(id) { "off" } else { "on" }.into(),
+                ],
+                None,
+            )
+        }
+        Effect::None
+    }
+    fn add(&mut self, method: &'static str) {
+        match method {
+            "rcp" => self.host(HostAction::Invite, None),
+            id => self.native_request(vec!["pair-code".into()], Some(id)),
+        }
+    }
+    fn back(&mut self) -> Effect {
+        match &self.page {
+            Page::Home => return Effect::Close,
+            Page::Lan => self.route(Page::Home, Some("lan")),
+            Page::Tailnet => self.route(Page::Home, Some("tailscale")),
+            Page::Account | Page::AfterLogin | Page::Consent => self.route(Page::Home, Some("rcp")),
+            Page::Devices => {
+                if let Some(invite) = self.return_invitation.take()
+                    && self.on("rcp")
+                {
+                    self.route(Page::Invite(invite, false), Some("devices"));
+                } else {
+                    self.route(Page::Home, Some("devices"));
+                }
+            }
+            Page::Add => self.route(Page::Home, Some("add")),
+            Page::Device(d) => {
+                let id = d.id.clone();
+                self.route(Page::Devices, Some(&id));
+            }
+            Page::Revoke(d) => self.route(Page::Device(d.clone()), Some("revoke")),
+            Page::Reset => self.route(Page::Lan, Some("reset")),
+            Page::Name(_) => self.route(Page::Lan, Some("name")),
+            Page::Edit(setting, _) => self.route(Page::Tailnet, Some(setting)),
+            Page::Addresses(id) => self.route(
+                if *id == "lan" {
+                    Page::Lan
+                } else {
+                    Page::Tailnet
+                },
+                Some("addresses"),
+            ),
+            Page::Invite(_, true) => {
+                if let Page::Invite(_, show) = &mut self.page {
+                    *show = false;
+                }
+                self.redraw();
+            }
+            Page::Methods(_) => {
+                if let Page::Methods(previous) = std::mem::replace(&mut self.page, Page::Add) {
+                    self.route(*previous, Some("switch"));
+                }
+            }
+            Page::Invite(_, false) => self.route(Page::Home, Some("add")),
+            Page::Expired(_) | Page::NativeCode(..) => self.route(Page::Home, Some("add")),
+        }
+        Effect::None
+    }
+    fn devices(&mut self) {
+        self.route(Page::Devices, None);
+        if self.account.as_ref().is_some_and(|a| a.authorized) {
+            self.host(HostAction::Devices, None);
+        }
+    }
+    fn pick(&mut self, id: &str) -> Effect {
+        match (&self.page, id) {
+            (Page::Home, "lan") => self.route(Page::Lan, None),
+            (Page::Home, "tailscale") => self.route(Page::Tailnet, None),
+            (Page::Home, "rcp") => self.route(Page::Account, None),
+            (Page::Home, "add") => {
+                self.route(Page::Add, None);
+                self.preferred_invite();
+            }
+            (Page::Add, "choose") => self.route(Page::Home, Some("lan")),
+            (Page::Add, "retry") => {
+                self.error = None;
+                if self.native.is_none() {
+                    self.native_request(vec!["status".into()], None);
+                }
+                if self.account.is_none() {
+                    self.host(HostAction::Status, None);
+                }
+                self.preferred_invite();
+            }
+            (Page::Invite(_, false), "devices") => {
+                if let Page::Invite(invite, _) = std::mem::replace(&mut self.page, Page::Devices) {
+                    self.return_invitation = Some(invite);
+                }
+                self.devices();
+            }
+            (Page::Invite(..) | Page::NativeCode(..), "switch") => {
+                let prev = std::mem::replace(&mut self.page, Page::Add);
+                let id = if let Page::NativeCode(id, _) = &prev {
+                    *id
+                } else {
+                    "rcp"
+                };
+                self.route(Page::Methods(Box::new(prev)), Some(id));
+            }
+            (Page::Home, "devices") | (Page::Devices, "retry") => self.devices(),
+            (Page::Account | Page::Home, "retry") => {
+                self.native_request(vec!["status".into()], None);
+                self.host(HostAction::Status, None);
+            }
+            (Page::Account, "rcp") | (Page::Lan, "lan") | (Page::Tailnet, "tailscale") => {
+                return self.toggle(id);
+            }
+            (Page::Lan, "name") => {
+                if let Some(s) = &self.native {
+                    self.route(Page::Name(s.name.clone()), None);
+                }
+            }
+            (Page::Lan, "addresses") => self.route(Page::Addresses("lan"), None),
+            (Page::Tailnet, "addresses") => self.route(Page::Addresses("tailscale"), None),
+            (Page::Lan, "reset") => self.route(Page::Reset, None),
+            (Page::Tailnet, "backend" | "allow") => {
+                if let Some(s) = &self.native {
+                    let (key, value) = if id == "backend" {
+                        (
+                            "backend",
+                            s.tailnet_config.node.as_deref().unwrap_or("system"),
+                        )
+                    } else {
+                        ("allow", s.tailnet_config.allow.as_deref().unwrap_or(""))
+                    };
+                    self.route(Page::Edit(key, value.into()), None);
+                }
+            }
+            (Page::Consent, "confirm") => self.host(HostAction::Authorize, None),
+            (Page::Consent | Page::Revoke(_), "cancel") => return self.back(),
+            (Page::Methods(_), "rcp") => self.add("rcp"),
+            (Page::Methods(_), "lan") => self.add("lan"),
+            (Page::Methods(_), "tailscale") => self.add("tailscale"),
+            (Page::Expired(method), "again") => self.add(method),
+            (Page::Invite(_, false), "qr") => {
+                if let Page::Invite(_, show) = &mut self.page {
+                    *show = true;
+                }
+            }
+            (Page::Devices, _) => {
+                if let Some(d) = self.devices.iter().find(|d| d.id == id) {
+                    self.route(Page::Device(d.clone()), None);
+                }
+            }
+            (Page::Device(d), "revoke") => self.route(Page::Revoke(d.clone()), Some("cancel")),
+            (Page::Revoke(d), "confirm") => {
+                let d = d.clone();
+                self.host(HostAction::Revoke, Some(&d));
+            }
+            _ => {}
+        }
+        Effect::None
     }
     pub fn paste(&mut self, text: &str) {
-        if let Page::Name(name) | Page::Edit(_, name) = &mut self.page {
-            name.extend(text.chars().filter(|c| !c.is_control()));
+        if let Page::Name(s) | Page::Edit(_, s) = &mut self.page {
+            s.extend(text.chars().filter(|c| !c.is_control()));
         }
     }
     pub fn handle_key(&mut self, key: KeyEvent) -> Effect {
+        if self.writing() {
+            return Effect::None;
+        }
+        if key.code == KeyCode::Esc {
+            return self.back();
+        }
         match &mut self.page {
-            Page::Edit(setting, value) => match key.code {
-                KeyCode::Esc => self.tailnet(),
+            Page::Name(value) | Page::Edit(_, value) => match key.code {
                 KeyCode::Enter => {
-                    let args = vec![
-                        "tailscale".into(),
-                        (*setting).into(),
-                        value.trim().to_owned(),
-                    ];
-                    self.request(args);
+                    let v = value.trim().to_owned();
+                    let args = if let Page::Edit(key, _) = self.page {
+                        vec!["tailscale".into(), key.into(), v]
+                    } else {
+                        vec!["rename".into(), v]
+                    };
+                    self.native_request(args, None);
                 }
                 KeyCode::Backspace => {
                     value.pop();
@@ -217,307 +719,275 @@ impl RemoteAccess {
                 KeyCode::Char(c) if !c.is_control() => value.push(c),
                 _ => {}
             },
-            Page::Tailnet => match self.list.handle_key(key) {
-                Event::Close => self.settings(),
-                Event::Pick { id, .. } => {
-                    if let Some(link) = self
-                        .status
-                        .as_ref()
-                        .and_then(|s| s.types.iter().find(|l| l.id == "tailscale"))
-                    {
-                        self.page = match id.as_str() {
-                            "backend" => Page::Edit(
-                                "backend",
-                                link.config.node.clone().unwrap_or_else(|| "system".into()),
-                            ),
-                            "allow" => {
-                                Page::Edit("allow", link.config.allow.clone().unwrap_or_default())
-                            }
-                            _ => Page::Addresses("tailscale".into()),
-                        }
-                    }
-                }
-                _ => {}
-            },
-            Page::Name(name) => match key.code {
-                KeyCode::Esc => self.settings(),
-                KeyCode::Enter => {
-                    let name = name.clone();
-                    self.request(vec!["rename".into(), name])
-                }
-                KeyCode::Backspace => {
-                    name.pop();
-                }
-                KeyCode::Char(c) if !c.is_control() => name.push(c),
-                _ => {}
-            },
             Page::Reset => match key.code {
-                KeyCode::Char('y') => self.request(vec!["reset".into()]),
-                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Enter => self.settings(),
+                KeyCode::Char('y') => self.native_request(vec!["reset".into()], None),
+                KeyCode::Enter | KeyCode::Char('n') => return self.back(),
                 _ => {}
             },
-            Page::Code(_) | Page::Expired => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                    self.settings()
+            Page::Addresses(_) | Page::Invite(_, true) => {
+                if key.code == KeyCode::Enter {
+                    return self.back();
                 }
             }
-            Page::Addresses(kind) => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter) {
-                    if *kind == "tailscale" {
-                        self.tailnet()
-                    } else {
-                        self.settings()
-                    }
-                }
-            }
-            Page::Settings => match self.list.handle_key(key) {
-                Event::Close => return Effect::Close,
-                Event::Pick { id, .. }
-                    if !self.loading.as_ref().is_some_and(|(_, writing)| *writing) =>
+            Page::Home if key.code == KeyCode::Char(' ') => {
+                if let Some(id) = self
+                    .list
+                    .selected_id()
+                    .filter(|id| matches!(id.as_str(), "rcp" | "lan" | "tailscale"))
                 {
-                    match id.as_str() {
-                        "toggle" => {
-                            let on = self.status.as_ref().is_some_and(|s| s.enabled);
-                            self.request(vec![if on { "disable" } else { "enable" }.into()])
-                        }
-                        "name" => {
-                            if let Some(s) = &self.status {
-                                self.page = Page::Name(s.name.clone())
-                            }
-                        }
-                        "reset" => self.page = Page::Reset,
-                        "code" => self.request(vec!["pair-code".into()]),
-                        "link:tailscale" => self.tailnet(),
-                        method if method.starts_with("link:") => {
-                            self.page = Page::Addresses(method["link:".len()..].into())
-                        }
-                        "reload" => self.request(vec!["status".into()]),
-                        _ => {}
-                    }
+                    return self.toggle(&id);
                 }
-                _ => {}
-            },
+            }
+            _ => {
+                if let Event::Pick { id, .. } = self.list.handle_key(key) {
+                    return self.pick(&id);
+                }
+                self.home_hint();
+            }
         }
         Effect::None
     }
-    pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
-        let wrap_width = width.saturating_sub(4).max(1);
-        let (title, body, hint) = match &self.page {
-            Page::Settings
-                if self
-                    .loading
-                    .as_ref()
-                    .is_some_and(|(_, writing)| *writing || self.status.is_none()) =>
-            {
-                return Self::list().render(width, rows, p);
+    pub fn tick(&mut self) -> bool {
+        let now = jiff::Timestamp::now();
+        let expired = match &self.page {
+            Page::Invite(i, _) if now >= i.expires_at => Some("rcp"),
+            Page::NativeCode(m, c) if now >= c.expires_at => Some(*m),
+            _ => None,
+        };
+        if let Some(m) = expired {
+            self.route(Page::Expired(m), None);
+            return true;
+        }
+        let mut changed = false;
+        let waiting_for_method = matches!(self.page, Page::Add) && self.methods().next().is_none();
+        for host in [false, true] {
+            let polled = if host {
+                self.account_pending.as_ref().map(|(r, _)| r.try_recv())
+            } else {
+                self.native_pending.as_ref().map(|(r, _)| r.try_recv())
+            };
+            let result = match polled {
+                None | Some(Err(TryRecvError::Empty)) => continue,
+                Some(Err(TryRecvError::Disconnected)) => Err(t("Sharing helper stopped.").into()),
+                Some(Ok(value)) => value,
+            };
+            let write = if host {
+                self.account_pending
+                    .take()
+                    .is_some_and(|(_, a)| a.writing())
+            } else {
+                self.native_pending.take().is_some_and(|(_, w)| w)
+            };
+            match result {
+                Ok(Reply::Native(s)) => {
+                    self.native = Some(s);
+                    if write {
+                        self.error = None;
+                        match self.page {
+                            Page::Name(_) | Page::Reset | Page::Edit(..) => {
+                                self.back();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Reply::Code(id, c)) => self.route(Page::NativeCode(id, c), None),
+                Ok(Reply::Host(action, mut a)) => {
+                    let owner_changed = self
+                        .account
+                        .as_ref()
+                        .is_some_and(|previous| previous.owner != a.owner);
+                    if owner_changed || !a.enabled {
+                        self.return_invitation = None;
+                    }
+                    if owner_changed {
+                        self.devices.clear();
+                        self.devices_loaded = false;
+                    }
+                    let changed = a.changed
+                        || owner_changed
+                            && matches!(
+                                self.page,
+                                Page::Consent
+                                    | Page::Devices
+                                    | Page::Device(_)
+                                    | Page::Revoke(_)
+                                    | Page::Invite(..)
+                            );
+                    let enabled = a.enabled;
+                    let invite = a.invitation.take();
+                    let devices = std::mem::take(&mut a.devices);
+                    self.account = Some(a);
+                    if changed || matches!(self.page, Page::Invite(..)) && !enabled {
+                        self.devices.clear();
+                        self.devices_loaded = false;
+                        self.route(Page::Home, Some("rcp"));
+                        self.error = Some(t("Account sharing changed.").into());
+                        self.redraw();
+                        return true;
+                    }
+                    if action == HostAction::Status && matches!(self.page, Page::AfterLogin) {
+                        self.route(Page::Account, None);
+                        if self
+                            .account
+                            .as_ref()
+                            .is_some_and(|a| a.available && a.owner.is_some() && !a.enabled)
+                        {
+                            self.toggle("rcp");
+                        }
+                    }
+                    if matches!(
+                        action,
+                        HostAction::Devices | HostAction::Invite | HostAction::Revoke
+                    ) {
+                        self.devices = devices;
+                        self.devices_loaded = true;
+                    }
+                    match action {
+                        HostAction::Invite => {
+                            if let Some(i) = invite {
+                                self.route(Page::Invite(i, false), Some("qr"));
+                            }
+                        }
+                        HostAction::Enable | HostAction::Authorize | HostAction::Disable => {
+                            self.route(Page::Home, Some("rcp"))
+                        }
+                        HostAction::Revoke => self.route(Page::Devices, None),
+                        HostAction::Status
+                            if (matches!(self.page, Page::Devices)
+                                || matches!(self.page, Page::Home) && !self.devices_loaded)
+                                && self.account.as_ref().is_some_and(|s| s.authorized) =>
+                        {
+                            self.host(HostAction::Devices, None)
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    if host && let Page::Revoke(d) = &self.page {
+                        self.route(Page::Device(d.clone()), Some("revoke"));
+                    }
+                    self.error = Some(e);
+                }
             }
-            Page::Settings | Page::Tailnet => return self.list.render(width, rows, p),
-            Page::Edit(setting, value) => (
-                if *setting == "allow" {
+            self.refresh = Instant::now() + Duration::from_secs(3);
+            changed = true;
+        }
+        if changed {
+            if waiting_for_method && matches!(self.page, Page::Add) && !self.writing() {
+                self.preferred_invite();
+            }
+            self.redraw();
+        }
+        if !self.writing() && Instant::now() >= self.refresh {
+            self.refresh = Instant::now() + Duration::from_secs(3);
+            if matches!(
+                self.page,
+                Page::Home
+                    | Page::Account
+                    | Page::Add
+                    | Page::Invite(..)
+                    | Page::Consent
+                    | Page::Devices
+                    | Page::Device(_)
+                    | Page::Revoke(_)
+            ) && self.account_pending.is_none()
+            {
+                self.host(HostAction::Status, None);
+            }
+            if matches!(
+                self.page,
+                Page::Home | Page::Lan | Page::Tailnet | Page::Addresses(_) | Page::NativeCode(..)
+            ) && self.native_pending.is_none()
+            {
+                self.native_request(vec!["status".into()], None);
+            }
+        }
+        changed
+    }
+    pub fn render(&self, width: usize, rows: usize, p: &Palette) -> Vec<String> {
+        let cols = width.saturating_sub(4).max(1);
+        let addresses = |id: &str| {
+            self.native
+                .iter()
+                .flat_map(|s| &s.types)
+                .filter(|l| l.id == id)
+                .flat_map(|l| &l.routes)
+                .filter_map(|r| display_ip(r))
+                .flat_map(|ip| wrap(ip, cols))
+                .collect::<Vec<_>>()
+        };
+        let (title, mut body, hint) = match &self.page {
+            Page::Name(name) => (
+                t("Computer name"),
+                wrap(name, cols),
+                t("Enter save · Esc cancel"),
+            ),
+            Page::Edit(key, value) => (
+                if *key == "allow" {
                     t("Allowed node or tag")
                 } else {
                     t("Backend (system or node hostname)")
                 },
-                wrap(value, wrap_width),
-                t("Enter save · Esc cancel"),
-            ),
-            Page::Name(name) => (
-                t("Computer name"),
-                wrap(name, wrap_width),
+                wrap(value, cols),
                 t("Enter save · Esc cancel"),
             ),
             Page::Reset => (
-                t("Revoke all pairings"),
+                t("Revoke all local pairings"),
                 wrap(
-                    t("Disconnect all shared terminals and require pairing again?"),
-                    wrap_width,
+                    t("Disconnect LAN and Tailscale terminals and require pairing again?"),
+                    cols,
                 ),
                 t("y confirm · Esc cancel"),
             ),
-            Page::Code(code) => (
-                t("Pairing code"),
-                [
-                    wrap(&code.code, wrap_width),
-                    wrap(t("Valid for five minutes and one computer."), wrap_width),
-                ]
-                .concat(),
-                t("Esc back"),
-            ),
-            Page::Expired => (
-                t("Pairing code"),
-                wrap(t("Pairing code expired."), wrap_width),
-                t("Esc back"),
-            ),
-            Page::Addresses(kind) => {
+            Page::Addresses(id) => (link_label(id), addresses(id), t("Esc back")),
+            Page::Invite(invite, true) => {
                 let mut body = Vec::new();
-                if let Some(link) = self
-                    .status
-                    .as_ref()
-                    .and_then(|s| s.types.iter().find(|l| l.id == *kind))
+                if let Ok(code) = qrcode::QrCode::new(invite.qr_payload.as_bytes())
+                    && code.width() + 8 <= cols
+                    && (code.width() + 8).div_ceil(2) + 2 <= rows
                 {
-                    for ip in link.routes.iter().filter_map(|addr| display_ip(addr)) {
-                        body.extend(wrap(ip, wrap_width));
+                    let n = code.width() as isize;
+                    let dark = |x: isize, y: isize| {
+                        x >= 0
+                            && y >= 0
+                            && x < n
+                            && y < n
+                            && code[(x as usize, y as usize)] == qrcode::Color::Dark
+                    };
+                    for y in (-4..n + 4).step_by(2) {
+                        let mut line = String::new();
+                        for x in -4..n + 4 {
+                            line.push(match (dark(x, y), dark(x, y + 1)) {
+                                (true, true) => '█',
+                                (true, false) => '▀',
+                                (false, true) => '▄',
+                                _ => ' ',
+                            });
+                        }
+                        body.push(format!("\x1b[30;107m{line}\x1b[0m"));
                     }
+                    return bordered(
+                        &body,
+                        width,
+                        None,
+                        &p.border,
+                        Some(t("Account invitation")),
+                        Some(t("Esc back")),
+                    );
+                } else {
+                    body = wrap(t("Enlarge the terminal to show the QR code."), cols);
                 }
-                (link_label(kind), body, t("Esc back"))
+                (t("Account invitation"), body, t("Esc back"))
             }
+            _ => return self.list.render(width, rows, p),
         };
+        if let Some(e) = &self.error {
+            body.extend(wrap(t(e), cols))
+        }
         confirm_panel(title, &body, &[], 0, hint, width, p)
     }
 }
 
 #[cfg(test)]
-impl RemoteAccess {
-    /// A panel showing `status` without asking the sharing helper.
-    fn fixture(status: Status) -> Self {
-        let mut panel = Self {
-            home: PathBuf::new(),
-            list: Self::list(),
-            status: Some(status),
-            error: None,
-            page: Page::Settings,
-            refresh_after: std::time::Instant::now(),
-            loading: None,
-        };
-        panel.settings();
-        panel
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ui::render::panel::strip_escapes;
-    use crate::ui::theme::palette::terminal_palette;
-    use crate::ui::theme::{Appearance, ColorMode};
-
-    fn status() -> Status {
-        Status {
-            name: "office-pc".into(),
-            enabled: true,
-            types: vec![crate::sharing::LinkStatus {
-                id: "lan".into(),
-                state: "ready".into(),
-                routes: vec!["192.168.1.42:7443".into(), "192.168.2.42:7443".into()],
-                config: Default::default(),
-                error: None,
-            }],
-            error: None,
-        }
-    }
-
-    fn drawn(panel: &RemoteAccess, width: usize) -> String {
-        let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
-        panel
-            .render(width, 24, &palette)
-            .iter()
-            .map(|row| strip_escapes(row))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// #2356: the hint under the list is not a place for the secret or the
-    /// address list.
-    #[test]
-    fn the_settings_page_keeps_the_token_and_addresses_out_of_the_hint() {
-        let drawn = drawn(&RemoteAccess::fixture(status()), 80);
-        assert!(!drawn.contains("DIM1-"), "{drawn}");
-        assert!(!drawn.contains("192.168.1.42:7443"), "{drawn}");
-        assert!(!drawn.contains("192.168.2.42:7443"), "{drawn}");
-        assert!(drawn.contains("LAN"), "{drawn}");
-    }
-
-    #[test]
-    fn returning_from_the_name_editor_shows_the_latest_toggle_state() {
-        let mut panel = RemoteAccess::fixture(status());
-        let key = |code| KeyEvent::new(code, crate::ui::terminal::Modifiers::NONE);
-        panel.handle_key(key(KeyCode::Down));
-        panel.handle_key(key(KeyCode::Enter));
-        let (tx, rx) = channel();
-        panel.loading = Some((rx, false));
-        let mut disabled = status();
-        disabled.enabled = false;
-        disabled.types.clear();
-        assert!(tx.send(Ok(Reply::Status(disabled))).is_ok());
-        assert!(panel.tick());
-        assert!(drawn(&panel, 80).contains("Enter save"));
-        panel.handle_key(key(KeyCode::Esc));
-        let screen = drawn(&panel, 80);
-        assert!(
-            screen
-                .lines()
-                .any(|line| line.contains("Allow connections to this computer")
-                    && line.contains("off")),
-            "{screen}"
-        );
-        assert!(!screen.contains("New pairing code"), "{screen}");
-    }
-
-    #[test]
-    fn a_status_reply_keeps_the_open_tailscale_menu_and_its_keyboard_actions() {
-        let mut initial = status();
-        initial.types[0].id = "tailscale".into();
-        let mut panel = RemoteAccess::fixture(initial);
-        let (tx, rx) = channel();
-        panel.loading = Some((rx, false));
-        panel.tailnet();
-        let mut latest = status();
-        latest.types[0].id = "tailscale".into();
-        assert!(tx.send(Ok(Reply::Status(latest))).is_ok());
-        assert!(panel.tick());
-        assert!(drawn(&panel, 80).contains("Allowed node or tag"));
-        panel.handle_key(KeyEvent::new(
-            KeyCode::Enter,
-            crate::ui::terminal::Modifiers::NONE,
-        ));
-        assert!(drawn(&panel, 80).contains("Backend (system or node hostname)"));
-    }
-
-    #[test]
-    fn the_code_page_shows_the_code_and_its_limits() {
-        let mut panel = RemoteAccess::fixture(status());
-        panel.page = Page::Code(PairingCode {
-            code: "9K7M-4F82-YRTH".into(),
-            expires_at: jiff::Timestamp::MAX,
-        });
-        let screen = drawn(&panel, 80);
-        assert!(screen.contains("9K7M-4F82-YRTH"), "{screen}");
-        assert!(screen.contains("five minutes"), "{screen}");
-        if let Page::Code(code) = &mut panel.page {
-            code.expires_at = jiff::Timestamp::MIN;
-        }
-        assert!(panel.tick());
-        let screen = drawn(&panel, 80);
-        assert!(screen.contains("Pairing code expired."), "{screen}");
-        assert!(!screen.contains("9K7M-4F82-YRTH"));
-    }
-
-    #[test]
-    fn the_addresses_page_lists_every_address_on_its_own_row() {
-        let mut panel = RemoteAccess::fixture(status());
-        panel.page = Page::Addresses("lan".into());
-        let drawn = drawn(&panel, 80);
-        assert!(!drawn.contains(":7443"), "{drawn}");
-        assert!(drawn.contains("192.168.1.42"), "{drawn}");
-        assert!(drawn.contains("192.168.2.42"), "{drawn}");
-    }
-
-    #[test]
-    fn a_narrow_panel_keeps_the_ipv6_address_readable() {
-        let endpoint = "[fd7a:115c:a1e0:ab12:4843:cd96:6260:1]:7443";
-        let mut status = status();
-        status.types[0].routes = vec![endpoint.into()];
-        let mut panel = RemoteAccess::fixture(status);
-        panel.page = Page::Addresses("lan".into());
-        let drawn = drawn(&panel, 40);
-        let recoverable: String = drawn
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '[' | ']'))
-            .collect();
-        assert!(!drawn.contains("7443"), "{drawn}");
-        assert!(
-            recoverable.contains("fd7a:115c:a1e0:ab12:4843:cd96:6260:1"),
-            "{drawn}"
-        );
-    }
-}
+mod tests;

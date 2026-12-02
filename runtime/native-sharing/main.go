@@ -6,17 +6,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"syscall"
+	"time"
 
-	"github.com/arcships/rutis-network/discovery/mdns"
-	"github.com/arcships/rutis-network/link/tailscale"
-	"github.com/arcships/rutis-network/link/tcp"
+	"github.com/arcships/rutis-network/link/rcp"
+	"github.com/arcships/rutis/go/rutis"
 	"github.com/arcships/rutis/go/rutis/advanced"
+	"golang.org/x/term"
 )
 
 func sibling(name string) string {
@@ -45,7 +48,15 @@ func main() {
 }
 func run(ctx context.Context, args []string) error {
 	if len(args) > 0 && args[0] != "--home" {
-		return advanced.ServeArgs(args, mdns.Plugin, tcp.Dial, tcp.Listen, tailscale.Plugin, tailnetSessionRow, terminalSessionRow, registrationRow)
+		plugins := []*rutis.Definition{rcp.Plugin(nil), rcpMonitorRow, rcpSessionRow, terminalSessionRow}
+		for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
+			for _, plugin := range sharingMethods[id].plugins {
+				if !slices.Contains(plugins, plugin) {
+					plugins = append(plugins, plugin)
+				}
+			}
+		}
+		return advanced.ServeArgs(args, plugins...)
 	}
 	if len(args) < 3 {
 		return errors.New("usage: dim-sharing --home DIR status|enable|disable|rename NAME|pair-code|reset|forget TARGET|tailscale allow|backend VALUE|discover|connect ADDRESS [--pair] [--no-remember] [-- CLI_ARGS...]")
@@ -67,6 +78,44 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	switch op {
+	case "account-connect":
+		if len(rest) == 0 || rest[0] == "" || len(rest) > 1 && rest[1] != "--" {
+			return errors.New("use share account connect SELECTOR [-- CLI_ARGS...]")
+		}
+		reply, err := savedController(ctx, dir, "paired-computers", "", "", "")
+		if err != nil {
+			return err
+		}
+		for _, d := range reply.devices {
+			if accountSelector(d.Routes[0].Endpoint, d.Identity) == rest[0] {
+				args := []string{"--home", filepath.Dir(filepath.Dir(dir))}
+				if len(rest) > 1 {
+					args = append(args, rest[2:]...)
+				}
+				return connectAccount(ctx, dir, d.Routes[0].Endpoint, d.Identity, args, nil)
+			}
+		}
+		return errors.New("use the current computer selector from share account computers")
+	case "account-host":
+		limited, stop := context.WithTimeout(ctx, 30*time.Second)
+		defer stop()
+		view, err := hostSession(limited, dir, rest, nil, nil, readHostLogin)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(os.Stdout).Encode(view)
+	case "account-client", "account-control":
+		if len(rest) != 0 || term.IsTerminal(int(os.Stdin.Fd())) || term.IsTerminal(int(os.Stdout.Fd())) {
+			return errors.New("account operations require a local request and reply pipe")
+		}
+		if op == "account-control" {
+			limited, stop := context.WithTimeout(ctx, 30*time.Second)
+			defer stop()
+			return accountControl(limited, dir, os.Stdin, os.Stdout)
+		}
+		limited, stop := context.WithTimeout(ctx, 3*time.Minute)
+		defer stop()
+		return controllerSession(limited, dir, os.Stdin, os.Stdout)
 	case "serve":
 		if len(rest) != 1 {
 			return errors.New("missing App Server endpoint")
@@ -125,11 +174,16 @@ func run(ctx context.Context, args []string) error {
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(code)
-	case "status", "enable", "disable", "rename", "reset", "tailscale":
+	case "status", "enable", "disable", "rename", "reset", "tailscale", "method":
 		var s settings
 		var err error
 		if op == "status" {
 			s, err = readSettings(dir)
+		} else if op == "method" {
+			if len(rest) != 2 || (rest[1] != "on" && rest[1] != "off") {
+				return errors.New("use share method METHOD on|off")
+			}
+			s, err = mutate(dir, "method-"+rest[1], rest[0])
 		} else if op == "tailscale" {
 			if len(rest) != 2 || (rest[0] != "allow" && rest[0] != "backend") {
 				return errors.New("use share tailscale allow NODE|tag:TAG or share tailscale backend system|HOSTNAME")

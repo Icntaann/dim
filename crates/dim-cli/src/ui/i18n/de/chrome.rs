@@ -1,5 +1,34 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Fertig",
+        "Account sharing changed." => "Die Kontofreigabe hat sich geändert.",
+        "Dim account remote access" => "Fernzugriff über das Dim-Konto",
+        "Add device" => "Gerät hinzufügen",
+        "Authorized devices" => "Autorisierte Geräte",
+        "Allow connections" => "Verbindungen zulassen",
+        "Revoke all local pairings" => "Alle lokalen Kopplungen widerrufen",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN- und Tailscale-Terminals trennen und erneut koppeln?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "Kontofreigabe ist in dieser Version nicht verfügbar."
+        }
+        "Authorize and enable" => "Autorisieren und aktivieren",
+        "Enable a connection method first." => "Zuerst eine Verbindungsmethode aktivieren.",
+        "No authorized devices" => "Keine autorisierten Geräte",
+        "Revoke access" => "Zugriff widerrufen",
+        "Device authorization" => "Geräteautorisierung",
+        "Revoke access?" => "Zugriff widerrufen?",
+        "Show QR code" => "QR-Code anzeigen",
+        "Account invitation" => "Kontoeinladung",
+        "Generate a new code" => "Neuen Code erzeugen",
+        "Device authorized" => "Gerät autorisiert",
+        "Enlarge the terminal to show the QR code." => "Terminal für den QR-Code vergrößern.",
+        "Space toggle · Enter open · Esc back" => {
+            "Leertaste umschalten · Enter öffnen · Esc zurück"
+        }
+        "↑↓ move · Enter select · Esc back" => "↑↓ wählen · Enter bestätigen · Esc zurück",
+        "Sharing helper stopped." => "Freigabeprozess beendet.",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "Dein Dim-Abo ist abgelaufen. Von Dim gehostete Modelle sind nicht verfügbar."
         }

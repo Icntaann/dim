@@ -3,6 +3,7 @@
 
 use crate::compaction_support;
 use crate::process_support;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,

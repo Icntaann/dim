@@ -28,6 +28,7 @@ export async function readByCalls(
     method: 'withdraw',
     args: [{ input_id: inputId }],
   })
+  // The plain reply keeps the base shape: `status` at the top level.
   const status: string = withdrawn.status
   const sequence = await scope.lineCall({
     lineId: 'main',

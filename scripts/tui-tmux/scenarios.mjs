@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {rpc} from './native-rpc.mjs';
 import {draftDelivery} from './draft-delivery.mjs';
+import {waitUntil} from './harness.mjs';
 
 const ANSWER = 'The fixture answer is deterministic.';
 
@@ -727,57 +728,60 @@ const scenarios = [
     },
   },
   {
-    name: 'scrollback_click_places_draft_cursor',
+    name: 'scrollback_keeps_native_mouse_with_a_draft',
     area: 'composer',
-    title: 'Scrollback captures clicks only while editing and inserts at the clicked cell',
+    title: 'Scrollback leaves the wheel and drag selection to tmux with an empty composer and with an unsent draft',
     async run(tui) {
-      await tui.setup({respond: () => ({text: ANSWER})});
-      const terminal = await tui.launch(['--scrollback'], {waitForComposer: true, cols: 60});
-      const mouseEnabled = () => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, '#{mouse_any_flag}']).trim() === '1';
-      assert(!mouseEnabled(), 'empty scrollback draft preserves native selection');
-      const prefix = 'a'.repeat(60);
-      terminal.send(`${prefix}界bc`);
-      terminal.key('C-j');
-      terminal.send('last line');
-      await terminal.waitFor('last line');
-      assert(mouseEnabled(), 'editing enables terminal mouse reporting');
-      const lines = terminal.capture({join: false}).split('\n');
-      const row = lines.findIndex((line) => line.includes('界bc'));
-      assert(row > 0 && lines[row - 1].includes('aaaa'), 'target is on a wrapped row');
-      const report = `\x1b[<0;${lines[row].indexOf('界') + 3};${row + 1}`;
-      terminal.bytes(Buffer.from(`${report}M${report}m`));
-      terminal.send('X');
+      const markers = Array.from({length: 60}, (_, i) => `history-marker-${String(i).padStart(2, '0')}`);
+      await tui.setup({respond: () => ({text: markers.join('\n\n')})});
+      const terminal = await tui.launch(['--scrollback'], {waitForComposer: true, cols: 70, rows: 24});
+      tui.tmuxRun(['set-option', '-g', 'mouse', 'on']);
+      terminal.send('fill history');
       terminal.key('Enter');
-      await terminal.waitFor(ANSWER);
-      assert.equal(lastTurnText(tui.model), `${prefix}界Xbc\nlast line`);
-      assert(!mouseEnabled(), 'submitting releases the mouse');
-      const draft = Array.from({length: 18}, (_, i) => `draft-row-${i}`);
-      terminal.bytes(Buffer.from(draft.map((line) => `\x1b[200~${line}\x1b[201~`).join('\n')));
-      await terminal.waitFor('draft-row-17');
-      const visible = terminal.capture({join: false}).split('\n');
-      const first = visible.findIndex((line) => line.includes('draft-row-'));
-      assert(first >= 0 && !visible[first].includes('draft-row-0'), 'the editor is scrolled');
-      const oldCell = `\x1b[<0;${visible[first].indexOf('draft-row-') + 1};${first + 1}`;
-      terminal.bytes(Buffer.from(`\x1b[200~\nnew-row\x1b[201~${oldCell}M${oldCell}mX`));
-      await terminal.waitFor('new-rowX');
-      const before = terminal.capture({join: false}).split('\n')[first];
-      terminal.paste('\nlast-row');
-      await terminal.waitFor('last-row');
-      const after = terminal.capture({join: false}).split('\n')[first];
-      assert.notEqual(before, after, 'the old screen cell now shows another draft row');
-      terminal.bytes(Buffer.from(`${oldCell}M${oldCell}mY`));
-      const edited = await terminal.waitFor(/last-rowY|Ydraft-row-/);
-      assert(edited.includes('last-rowY'), edited);
-      terminal.bytes(Buffer.from(`${oldCell}M${oldCell}mZ`));
-      const target = after.match(/draft-row-(\d+)/);
-      assert(target, after);
-      await terminal.waitFor(`Z${target[0]}`);
-      draft[Number(target[1])] = `Z${target[0]}`;
-      terminal.key('Enter');
-      await waitForRequest(tui.model, (request) => userText(request) === `${draft.join('\n')}\nnew-rowX\nlast-rowY`);
+      await terminal.waitFor('history-marker-59');
+      const draft = 'keep this unsent draft';
+      const display = (format) => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, format]).trim();
+      const client = terminal.attachClient();
+      try {
+        await waitUntil(() => display('#{client_width}') !== '', {describe: 'the tmux client attached'});
+        const requests = turnRequests(tui.model).length;
+        for (const withDraft of [false, true]) {
+          if (withDraft) {
+            terminal.send(draft);
+            await terminal.waitFor(draft);
+          }
+          const label = withDraft ? 'unsent draft' : 'empty composer';
+          assert.equal(display('#{mouse_any_flag}'), '0', `${label}: scrollback does not request mouse reporting`);
+          client.write('\x1b[<64;5;5M'.repeat(3));
+          await waitUntil(() => Number(display('#{scroll_position}') || 0) > 0, {describe: `${label}: the wheel moved tmux history`});
+          terminal.key('q');
+          await waitUntil(() => display('#{pane_in_mode}') === '0', {describe: `${label}: back to the live view`});
+          tui.tmuxRun(['delete-buffer'], {allowFailure: true});
+          const rows = terminal.capture({join: false}).split('\n');
+          const row = rows.findIndex((line) => line.includes('history-marker-'));
+          assert(row >= 0, `${label}: a marker is on screen\n${rows.join('\n')}`);
+          const column = rows[row].indexOf('history-marker-');
+          const marker = rows[row].slice(column, column + 'history-marker-00'.length);
+          const press = `\x1b[<0;${column + 1};${row + 1}M`;
+          const drag = `\x1b[<32;${column + marker.length + 1};${row + 1}M`;
+          const release = `\x1b[<0;${column + marker.length + 1};${row + 1}m`;
+          for (const report of [press, drag, release]) {
+            client.write(report);
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          await waitUntil(
+            () => tui.tmuxRun(['show-buffer'], {allowFailure: true}).includes(marker),
+            {describe: `${label}: dragging copied ${marker}`},
+          );
+          assert.equal(turnRequests(tui.model).length, requests, `${label}: no model request during the gestures`);
+        }
+        await terminal.waitFor(draft);
+        terminal.key('Enter');
+        await waitForRequest(tui.model, (request) => userText(request) === draft);
+      } finally {
+        client.close();
+      }
       await exitWith(terminal);
-      const raw = terminal.raw();
-      assert(raw.slice(raw.lastIndexOf('\x1b[?2026l\x1b[0m')).includes('\x1b[?1006l\x1b[?1003l\x1b[?1002l'), 'exit resets mouse reporting even after mouse-off was queued');
     },
   },
   {
@@ -1694,6 +1698,61 @@ const scenarios = [
     },
   },
   {
+    name: 'settings_refresh_open_tailnet_addresses',
+    area: 'commands',
+    title: 'Open Tailscale address and pairing-code pages follow listener readiness',
+    requiresSharing: true,
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const terminal = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 90, rows: 36});
+      const share = (...args) => JSON.parse(tui.runCommand(['--home', tui.home, 'share', ...args]));
+      share('tailscale', 'backend', 'settings-test');
+      share('method', 'tailscale', 'on');
+      const file = path.join(tui.home, 'rust', 'sharing', 'listener.json');
+      const deadline = Date.now() + 15000;
+      while (share('status').types[0]?.state !== 'needs-config') {
+        assert.ok(Date.now() < deadline, 'the isolated listener settled');
+        await sleep(100);
+      }
+      const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const address = '100.64.0.42';
+      const publish = ready => {
+        const link = {...snapshot.types[0], state: ready ? 'ready' : 'unavailable',
+          routes: ready ? [address] : [], error: ready ? undefined : 'node-key-expired'};
+        fs.writeFileSync(file + '.next', JSON.stringify({...snapshot, types: [link]}), {mode: 0o600});
+        fs.renameSync(file + '.next', file);
+      };
+      publish(true);
+      terminal.send('/settings');
+      terminal.key('Enter');
+      await terminal.waitFor('Language');
+      terminal.key('End', 'Enter');
+      await terminal.waitFor(/Tailscale\s+on/);
+      terminal.key('Home', 'Down', 'Enter');
+      await terminal.waitFor('Allowed node or tag');
+      terminal.key('End', 'Enter');
+      await terminal.waitFor(address);
+      publish(false);
+      await terminal.waitForAbsent(address);
+      await terminal.waitFor('Esc back');
+      publish(true);
+      await terminal.waitFor(address);
+      terminal.key('Escape', 'Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('End', 'Up', 'Enter');
+      await terminal.waitFor('Valid for five minutes');
+      await terminal.waitFor(address);
+      const code = /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){2,3}\b/.exec(terminal.capture())?.[0];
+      assert.ok(code, 'the pairing page displays a complete code');
+      publish(false);
+      await terminal.waitForAbsent(address);
+      assert.ok(terminal.capture().includes(code), 'expiry preserves the displayed invitation');
+      publish(true);
+      await terminal.waitFor(address);
+      assert.ok(terminal.capture().includes(code), 'renewal preserves the same invitation');
+    },
+  },
+  {
     name: 'settings_manage_inbound_sharing',
     area: 'commands',
     title: 'Settings controls inbound access, issues a readable one-time code and revokes pairings',
@@ -1716,44 +1775,50 @@ const scenarios = [
       assert.equal(status().enabled, false);
       await terminal.waitFor('Remote access');
       terminal.key('Enter');
-      await terminal.waitFor('Allow connections to this computer');
-      terminal.key('Enter');
-      await terminal.waitFor('New pairing code');
+      await terminal.waitFor('Dim account remote access');
+      await terminal.waitFor(/LAN\s+off/);
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+on/);
+      assert.equal(status().tailnetEnabled, false);
       assert.ok(!('code' in status()) && !('token' in status()));
-      terminal.key('Down', 'Enter');
+      terminal.key('Enter', 'Down', 'Enter');
       await terminal.waitFor('Enter save');
       terminal.send('-fixture');
       terminal.key('Enter');
-      await terminal.waitFor('New pairing code');
       await terminal.waitFor('-fixture');
-      terminal.key('End', 'Up', 'Enter');
+      await terminal.waitFor('Revoke all local pairings');
+      terminal.key('Escape', 'End', 'Up', 'Enter');
       await terminal.waitFor('Valid for five minutes');
       const pattern = /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){3}\b/;
       const code = pattern.exec(terminal.capture())?.[0];
       assert.ok(code, 'a person can read the complete code from the settings page');
       const clientHome = path.join(tui.home, 'pairing-client');
-      terminal.key('Escape', 'Home', 'Down', 'Down', 'Enter');
-      await terminal.waitFor('127.0.0.1');
       const address = /\b127\.0\.0\.1\b(?!:)/.exec(terminal.capture())?.[0];
-      assert.ok(address, 'the host shows a LAN IP that can be typed without a port');
+      assert.ok(address, 'the invitation shows an IP without a port');
       assert.notEqual(status().addresses[0], address + ':7443');
       const connectArgs = ['--home', clientHome, 'share', 'connect', address, '--', 'mcp', 'list'];
       execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: code.toLowerCase() + '\n', timeout: 20000, stdio: 'pipe'});
       execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: '', timeout: 20000, stdio: 'pipe'});
-      terminal.key('Escape', 'End', 'Enter');
-      await terminal.waitFor('Disconnect all shared terminals');
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Home', 'Enter', 'End', 'Enter');
+      await terminal.waitFor('Disconnect LAN and Tailscale');
       terminal.key('y');
-      await terminal.waitFor('Allow connections to this computer');
-      terminal.key('Home', 'Enter');
-      await terminal.waitFor('off');
+      await terminal.waitFor('Allow connections');
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+off/);
       assert.equal(status().enabled, false);
-      terminal.key('End', 'Enter');
-      await terminal.waitFor('Disconnect all shared terminals');
+      terminal.key('Enter', 'End', 'Enter');
+      await terminal.waitFor('Disconnect LAN and Tailscale');
       terminal.key('y');
-      await terminal.waitFor('Allow connections to this computer');
+      await terminal.waitFor('Allow connections');
       assert.equal(status().enabled, false);
-      terminal.key('Home', 'Enter');
-      await terminal.waitFor('New pairing code');
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+on/);
       terminal.key('End', 'Up', 'Enter');
       await terminal.waitFor('five minutes');
       const replacement = pattern.exec(terminal.capture())?.[0];

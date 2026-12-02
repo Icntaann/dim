@@ -33,6 +33,7 @@ pub(crate) fn link_label(kind: &str) -> &str {
     match kind {
         "lan" => "LAN",
         "tailscale" => "Tailscale",
+        "rcp" => crate::ui::i18n::t("Dim account remote access"),
         other => other,
     }
 }
@@ -70,6 +71,8 @@ pub(crate) struct Device {
     pub label: String,
     pub routes: Vec<DeviceRoute>,
     pub verified: bool,
+    #[serde(default, rename = "localPairing")]
+    pub local_pairing: bool,
     pub identity: Option<String>,
 }
 

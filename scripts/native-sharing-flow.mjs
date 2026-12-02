@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createPrivateKey, randomUUID, X509Certificate } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
 import { once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
@@ -57,6 +57,78 @@ async function rejectDifferentComputer(start, home, address, code) {
   const [exit] = await closed;
   assert.notEqual(exit, 0);
   assert.match(diagnostic, /pin-mismatch/);
+}
+
+async function verifyBoundEnrollment(port, ca, secret, issuer) {
+  const csr = Buffer.from('MH8wMwIBADAAMCowBQYDK2VwAyEAcAjCjkBjL5AeQ2XZaTzFlhTrUKOriSL0KQBHna/Zhn+gADAFBgMrZXADQQCOPTs/S2+hwKe4c+K9VxSI+f2K1ImTwM6KYtpvjmDNj2GMOScRfBCntZLnQyEt75tjJw43C3d3PVC26sKCzeQN', 'base64');
+  const sockets = [];
+  async function open() {
+    const socket = tls.connect({ host: '127.0.0.1', port, ca, minVersion: 'TLSv1.3',
+      servername: new X509Certificate(ca).subjectAltName.slice(4) });
+    sockets.push(socket);
+    await once(socket, 'secureConnect');
+    const binding = socket.exportKeyingMaterial(32, 'EXPORTER-Channel-Binding', Buffer.alloc(0));
+    const proof = createHmac('sha256', secret).update('Dim LAN enrollment v1\0').update(binding).update(csr).digest('base64');
+    return { socket, proof };
+  }
+  async function enroll({ socket, proof }) {
+    const body = Buffer.from(JSON.stringify({ operation: 'enroll-bound-v1', csr: csr.toString('base64'), proof }));
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(body.length);
+    socket.write(Buffer.concat([header, body]));
+    let reply = Buffer.alloc(0);
+    for await (const chunk of socket) {
+      reply = Buffer.concat([reply, chunk]);
+      if (reply.length >= 4 && reply.length === 4 + reply.readUInt32BE(0)) return JSON.parse(reply.subarray(4));
+    }
+    assert.fail('registration closed before the response');
+  }
+  try {
+    const [first, concurrent] = await Promise.all([open(), open()]);
+    assert.notEqual(first.proof, concurrent.proof);
+    for (const reply of await Promise.all([enroll(first), enroll(concurrent)])) {
+      assert.ok(new X509Certificate(Buffer.from(reply.certificate, 'base64')).verify(issuer.publicKey));
+    }
+    const fresh = await open();
+    assert.notEqual(first.proof, fresh.proof);
+    assert.notEqual(concurrent.proof, fresh.proof);
+    assert.deepEqual(await enroll({ socket: fresh.socket, proof: first.proof }), { error: 'admission-denied' });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+  }
+}
+
+async function verifyUpload(proxy, second, sessionId) {
+  const upload = 'native.uploadSessionFile';
+  assert.ok(second.hello.features.includes(upload));
+  const bytes = Buffer.alloc(16 * 1024 * 1024);
+  for (let offset = 0; offset < bytes.length; offset++) bytes[offset] = offset % 251;
+  const header = {sessionId, name: '记录 1.bin', byteLength: bytes.length, image: false};
+  const refused = await rpc(proxy);
+  const tooLarge = await refused.call(upload, {...header, byteLength: bytes.length + 1});
+  assert.equal(tooLarge.error.data.appError, 'attachment_too_large');
+  refused.stream.destroy();
+  const short = await rpc(proxy);
+  const shortReady = short.receive(message => message.method === upload + '.ready');
+  short.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
+  await shortReady;
+  short.stream.end(bytes.subarray(0, 100));
+  const partial = await short.receive(message => message.id === 2);
+  assert.equal(partial.error.code, -32602);
+  assert.match(partial.error.message, /ended before the declared length/);
+  short.stream.destroy();
+  const binary = await rpc(proxy);
+  const admitted = binary.receive(message => message.method === upload + '.ready');
+  binary.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
+  await admitted;
+  binary.stream.write(bytes.subarray(0, 17));
+  assert.ok((await second.call('session.active', {})).result.some(s => s.sessionId === sessionId));
+  binary.stream.write(bytes.subarray(17));
+  const receipt = await binary.receive(message => message.id === 2);
+  assert.ok(receipt.result, JSON.stringify(receipt.error));
+  assert.equal(receipt.result.bytes, bytes.length);
+  assert.deepEqual(await readFile(receipt.result.path), bytes);
+  binary.stream.destroy();
 }
 
 test('a remembered shared link carries independent native streams, large frames and revocation', { skip: windows, timeout: 90_000 }, async (t) => {
@@ -161,6 +233,7 @@ test('a remembered shared link carries independent native streams, large frames 
   assert.equal(paired.version, 3);
   assert.ok(!JSON.stringify(paired).includes(code));
   const savedSecret = paired.devices[pin].credential.secret;
+  await verifyBoundEnrollment(port, ca, Buffer.from(savedSecret, 'base64'), issuer);
   paired.devices[pin].credential.secret = Buffer.alloc(24).toString('base64');
   delete paired.devices[pin].certificate;
   await writeFile(knownFile, JSON.stringify(paired));
@@ -253,33 +326,7 @@ test('a remembered shared link carries independent native streams, large frames 
   const complete = await second.call('workspace.files.complete', {cwd: folder, query: 'readme'});
   assert.deepEqual(complete.result.candidates.map(({insertText, absolutePath, dir, image}) =>
     [insertText, absolutePath, dir, image]), [['readme.txt', await realpath(file), false, false]]);
-  const upload = 'native.uploadSessionFile';
-  assert.ok(second.hello.features.includes(upload));
-  const bytes = Buffer.alloc(16 * 1024 * 1024);
-  for (let offset = 0; offset < bytes.length; offset++) bytes[offset] = offset % 251;
-  const header = {sessionId, name: '记录 1.bin', byteLength: bytes.length, image: false};
-  const refused = await rpc(proxy);
-  const tooLarge = await refused.call(upload, {...header, byteLength: bytes.length + 1});
-  assert.equal(tooLarge.error.data.appError, 'attachment_too_large');
-  refused.stream.destroy();
-  const short = await rpc(proxy);
-  const shortReady = short.receive(message => message.method === upload + '.ready');
-  short.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
-  await shortReady;
-  short.stream.end(bytes.subarray(0, 100));
-  short.stream.destroy();
-  const binary = await rpc(proxy);
-  const admitted = binary.receive(message => message.method === upload + '.ready');
-  binary.stream.write(JSON.stringify({jsonrpc: '2.0', id: 2, method: upload, params: header}) + '\n');
-  await admitted;
-  binary.stream.write(bytes.subarray(0, 17));
-  assert.equal((await second.call('session.active', {})).result[0].sessionId, sessionId);
-  binary.stream.write(bytes.subarray(17));
-  const receipt = await binary.receive(message => message.id === 2);
-  assert.ok(receipt.result, JSON.stringify(receipt.error));
-  assert.equal(receipt.result.bytes, bytes.length);
-  assert.deepEqual(await readFile(receipt.result.path), bytes);
-  binary.stream.destroy();
+  await verifyUpload(proxy, second, sessionId);
   const active = (await second.call('session.active', {})).result;
   assert.deepEqual(active.map(s => [s.sessionId, s.cwd, s.running]), [[session.sessionId, await realpath(temp), false]]);
   const notice = first.receive(message => message.method === 'session.event' && message.params.sessionId === session.sessionId);
@@ -312,13 +359,14 @@ test('a remembered shared link carries independent native streams, large frames 
     const pairingCode = await issue();
     const stage = await mkdtemp(path.join(temp, 'handoff-'));
     const saved = await readFile(knownFile, 'utf8');
+    let completed;
     const pending = run(['--home', path.join(a, 'rust'), 'connect', address, '--pair', '--', 'mcp', 'list'],
-      pairingCode + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')});
-    for (let i = 0; i < 100; i++) {
-      if ((await readdir(stage)).includes('dialing')) break;
+      pairingCode + '\n', heldHelper, {DIM_TEST_STAGE: stage, DIM_TEST_TRANSPORT: path.join(path.dirname(helper), 'dim-terminal-transport')})
+      .then(result => (completed = result));
+    while (!(await readdir(stage)).includes('dialing')) {
+      assert.ok(!completed, completed?.err || 'connection ended before the business dial');
       await delay(50);
     }
-    assert.ok((await readdir(stage)).includes('dialing'), 'registration completed before the business dial was held');
     return async reason => {
       if (reason === 'offline') await writeFile(path.join(stage, 'drop'), '');
       await writeFile(path.join(stage, 'resume'), '');
@@ -433,6 +481,82 @@ test('a remembered shared link carries independent native streams, large frames 
   assert.notEqual(spent.code, 0);
   assert.match(spent.err, /invalid or expired/i);
   await share('disable');
+});
+
+test('an additional sharing row can enroll, reconnect and unload independently', { timeout: 180_000 }, async t => {
+  const { temp, a, b, start, run } = await environment(t);
+  const binary = path.join(temp, 'dim-sharing' + suffix);
+  const transport = 'dim-terminal-transport' + suffix;
+  await copyFile(path.join(path.dirname(helper), transport), path.join(temp, transport));
+  const build = spawn('go', ['build', '-mod=readonly', '-trimpath', '-ldflags=-s -w',
+    '-tags', 'sharingmethodfixture', '-o', binary, '.'], {
+    cwd: path.resolve(import.meta.dirname, '../runtime/native-sharing'), env: { ...process.env, CGO_ENABLED: '0' },
+    stdio: 'inherit', signal: t.signal,
+  });
+  assert.equal((await once(build, 'close'))[0], 0);
+  const endpoint = windows ? String.raw`\\.\pipe\dim-test-${randomUUID()}` : path.join(b, 'daemon.sock');
+  const app = start(['app-server', '--home', b, '--model-config', model, '--sharing-helper', binary,
+    windows ? '--pipe' : '--unix', endpoint, '--no-ws']);
+  const appClosed = once(app, 'close');
+  app.stderr.resume();
+  await once(app.stdout, 'data');
+  async function share(...args) {
+    const reply = await run(['--home', b, ...args], '', binary);
+    assert.equal(reply.code, 0, reply.err);
+    return JSON.parse(reply.out);
+  }
+  const tunnels = [];
+  async function tunnel(method, address, code = '') {
+    const child = start(['--home', a, 'tunnel', method + '://' + address], binary);
+    const closed = once(child, 'close');
+    tunnels.push({ child, closed });
+    child.stdin.write(JSON.stringify({ code, remember: true }) + '\n');
+    const ready = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const { value, done } = await ready.next();
+    assert.equal(done, false, 'tunnel closed before authentication');
+    const target = JSON.parse(value);
+    assert.equal(target.link, method);
+    const client = await rpc(target.endpoint);
+    t.after(() => client.stream.destroy());
+    return { client, closed };
+  }
+  try {
+    const initial = await share('method', 'lan', 'on');
+    assert.deepEqual(initial.types.map(row => row.id), ['lan']);
+    const settingsFile = path.join(b, 'sharing', 'sharing.json');
+    assert.equal(JSON.parse(await readFile(settingsFile, 'utf8')).version, 3);
+    const lan = await tunnel('lan', initial.addresses[0], (await share('pair-code')).code);
+    const { result: { sessionId } } = await lan.client.call('session.create', { cwd: temp });
+    const enabled = await share('method', 'test-tcp', 'on');
+    assert.deepEqual(enabled.types.map(row => row.id), ['lan', 'test-tcp']);
+    assert.deepEqual(enabled.addresses, initial.addresses);
+    assert.deepEqual(enabled.types[1].config, { profile: 'test-tcp' });
+    const extra = await tunnel('test-tcp', enabled.types[1].routes[0], (await share('pair-code')).code);
+    assert.equal((await extra.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
+    const picker = await run(['--home', a, 'known', '--picker'], '', binary);
+    assert.equal(picker.code, 0, picker.err);
+    assert.ok(JSON.parse(picker.out).methods.includes('test-tcp'));
+    const savedSettings = JSON.parse(await readFile(settingsFile, 'utf8'));
+    assert.equal(savedSettings.version, 4);
+    assert.deepEqual(savedSettings.methods, ['lan', 'test-tcp']);
+    const one = await share('method', 'test-tcp', 'off');
+    assert.deepEqual(one.types.map(row => row.id), ['lan']);
+    await extra.closed;
+    assert.equal((await lan.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
+    const again = await share('method', 'test-tcp', 'on');
+    const reconnected = await tunnel('test-tcp', again.types[1].routes[0]);
+    const onlyExtra = await share('method', 'lan', 'off');
+    assert.deepEqual(onlyExtra.types.map(row => row.id), ['test-tcp']);
+    await lan.closed;
+    assert.equal((await reconnected.client.call('session.attach', { sessionId })).result.sessionId, sessionId);
+  } finally {
+    for (const { child } of tunnels) child.stdin.end();
+    await Promise.all(tunnels.map(tunnel => tunnel.closed));
+    const stopped = await run(['--home', b, 'daemon', 'stop'], '', cli, { DIMCODE_TERMINAL_PROXY: endpoint });
+    assert.equal(stopped.code, 0, stopped.err);
+    assert.match(stopped.out, /Daemon stopped/);
+    assert.equal((await appClosed)[0], 0);
+  }
 });
 
 test('a saved address can be paired with a replacement after forgetting the old computer', {timeout: 90_000}, async t => {
@@ -616,7 +740,7 @@ test('daemon stop reports the same cleanup result through direct and shared conn
 });
 
 test('paired LAN and tailnet routes reconnect to the same native server', {
-  skip: !process.env.DIM_TEST_TAILNET, timeout: 120_000,
+  skip: !process.env.DIM_TEST_TAILNET, timeout: 180_000,
 }, async t => {
   const {temp, a, b, env, start, run} = await environment(t);
   const busy = createServer();
@@ -687,6 +811,7 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
     const ready = JSON.parse(value);
     assert.equal(ready.identity, pin);
     assert.equal(ready.link, kind);
+    if (addr.startsWith('tailscale://')) assert.equal(ready.address, addr);
     const client = await rpc(ready.endpoint);
     try {
       return await use(client);
@@ -739,6 +864,313 @@ test('paired LAN and tailnet routes reconnect to the same native server', {
   const store = JSON.parse(await readFile(path.join(a, 'rust', 'sharing', 'devices.json')));
   assert.deepEqual(Object.keys(store.devices), [pin]);
   assert.equal(store.devices[pin].preferred, 'tailscale');
-  await tunnel(name, 'tailscale', async client =>
-    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId));
+  await tunnel(name, 'tailscale', async client => {
+    const off = await share(b, 'method', 'lan', 'off');
+    assert.deepEqual(off.types.map(row => row.id), ['tailscale']);
+    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId);
+    await share(b, 'method', 'lan', 'on');
+  });
+  await tunnel(address, 'lan', async client => {
+    const off = await share(b, 'method', 'tailscale', 'off');
+    assert.deepEqual(off.types.map(row => row.id), ['lan']);
+    assert.equal((await client.call('session.attach', {sessionId})).result.sessionId, sessionId);
+    await share(b, 'method', 'tailscale', 'on');
+  });
+
+  await t.test('same-node handoff and live listener readiness', {
+    skip: !process.env.DIM_TEST_TAILNET_CONTROL,
+  }, async () => {
+    const guest = path.join(temp, 'guest');
+    await share(guest, 'tailscale', 'backend', 'guest');
+    const via = process.env.DIM_TEST_TAILNET_HANDOFF;
+    async function changeTailnet(action) {
+      const response = await fetch(process.env.DIM_TEST_TAILNET_CONTROL + '/' + action, {method: 'POST'});
+      assert.equal(response.status, 204);
+    }
+    const claim = () => run(['--home', guest, 'share', 'connect', via, '--', 'mcp', 'list'], wrongCode + '\n');
+    const forgotten = await run(['--home', a, 'share', 'forget', name]);
+    assert.equal(forgotten.code, 0, forgotten.err);
+    await share(b, 'tailscale', 'allow', 'handoff');
+    const viaCode = await share(b, 'pair-code');
+    const viaPair = await connect(via, viaCode.code + '\n');
+    assert.equal(viaPair.code, 0, viaPair.err);
+    for (const allow of ['handoff', 'tag:dim-handoff']) {
+      await share(b, 'tailscale', 'allow', allow);
+      await tunnel(via, 'tailscale', async first => {
+        await changeTailnet('cancel-candidate');
+        const cancelled = await claim();
+        assert.notEqual(cancelled.code, 0);
+        assert.doesNotMatch(cancelled.err, /invalid or expired/i);
+        assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+        const refused = await claim();
+        assert.notEqual(refused.code, 0);
+        assert.match(refused.err, /invalid or expired/i);
+        assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+        await tunnel(via, 'tailscale', async second =>
+          assert.equal((await second.call('session.attach', {sessionId})).result.sessionId, sessionId));
+        assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+      });
+    }
+    for (const [op, state] of [['expire', 'unavailable'], ['renew', 'ready']]) {
+      await changeTailnet(op);
+      const deadline = Date.now() + 35_000;
+      for (;;) {
+        const link = (await share(b, 'status')).types.find(row => row.id === 'tailscale');
+        if (link?.state === state) {
+          if (op === 'expire') {
+            assert.equal(link.error, 'node-key-expired');
+            assert.deepEqual(link.routes, []);
+          } else {
+            assert.ok(link.routes.length);
+          }
+          break;
+        }
+        assert.ok(Date.now() < deadline, JSON.stringify(link));
+        await delay(200);
+      }
+    }
+  });
+});
+
+test('the negotiated RCP limit carries a larger native request and reply over a relay', {
+  skip: windows || !process.env.DIM_TEST_RCP_RELAY, timeout: 30_000,
+}, async t => {
+  const { temp, b, start } = await environment(t);
+  const target = path.join(temp, 'server.sock'), proxy = path.join(temp, 'proxy.sock');
+  const ready = path.join(temp, 'ready');
+  await mkdir(b, { mode: 0o700 });
+  const server = start(['app-server', '--home', b, '--no-ws', '--unix', target, '--model-config', model]);
+  await once(server.stdout, 'data');
+  const roles = ['daemon', 'client'];
+  const keys = roles.map(() => generateKeyPairSync('x25519').privateKey.export({format: 'jwk'}));
+  const binding = randomBytes(32).toString('base64');
+  const kernel = path.join(path.dirname(helper), 'dim-terminal-transport');
+  const mounted = [];
+  try {
+    for (const [i, role] of roles.entries()) {
+      const credentialFile = path.join(temp, role + '-grant.json');
+      const address = new URL(process.env.DIM_TEST_RCP_RELAY);
+      address.searchParams.set('role', role);
+      await writeFile(credentialFile, JSON.stringify({
+        role, address, binding, expiresAt: new Date(Date.now() + 60_000),
+        privateKey: Buffer.from(keys[i].d, 'base64url').toString('base64'),
+        peerKey: Buffer.from(keys[1 - i].x, 'base64url').toString('base64'),
+      }), {mode: 0o600});
+      const isolate = {'rutis/sessions': 'device', accountLink: 'device'};
+      const manifest = path.join(temp, role + '.json');
+      await writeFile(manifest, JSON.stringify({id: role, runtimes: {go: {binaries: [helper]}}, rows: [
+        {id: 'terminal', name: 'go:dim-rcp-sessions', isolate,
+          config: i === 0 ? {role, endpoint: target, accountDir: b, workingDirectory: temp} : {role, endpoint: proxy, accountDir: temp, ready}},
+        {id: 'link', name: 'go:link-rcp', isolate,
+          config: {linkId: 'device', credentialFile, lifecycleService: 'accountLink', maxMessage: i === 0 ? 4096 : 8192}},
+        {id: 'monitor', name: 'go:dim-rcp-monitor', isolate, config: {host: i === 0}},
+      ]}));
+      const child = start(['rcp', manifest], kernel);
+      const closed = once(child, 'close');
+      mounted.push({child, closed});
+      const lines = createInterface({input: child.stdout});
+      const status = await Promise.race([once(lines, 'line').then(([line]) => JSON.parse(line)), closed.then(() => null)]);
+      assert.equal(status?.phase, 'mounted');
+    }
+    for (let i = 0; i < 150; i++) {
+      if ((await readdir(temp)).includes('ready')) break;
+      await delay(50);
+    }
+    const direct = await rpc(target), remote = await rpc(proxy);
+    try {
+      assert.equal(remote.hello.instanceId, direct.hello.instanceId);
+      const id = 'large-' + 'x'.repeat(96 * 1024);
+      remote.stream.write(JSON.stringify({jsonrpc: '2.0', id, method: 'session.active', params: {}}) + '\n');
+      const reply = await remote.receive(message => message.id === id);
+      const expected = await direct.call('session.active', {});
+      assert.deepEqual(expected.result, []);
+      assert.deepEqual(reply.result, expected.result);
+      assert.deepEqual((await remote.call('session.active', {})).result, reply.result);
+    } finally {
+      direct.stream.destroy();
+      remote.stream.destroy();
+    }
+  } finally {
+    for (const {child} of mounted) child.stdin.end();
+    await Promise.all(mounted.map(({closed}) => closed));
+  }
+  const file = path.join(temp, 'client-grant.json');
+  const grant = JSON.parse(await readFile(file, 'utf8'));
+  for (const [reason, expected] of [
+    ['version', 'incompatible RCP version'], ['credential', 'device authorization refused'],
+  ]) {
+    const address = new URL(grant.address);
+    address.pathname = '/' + reason;
+    address.searchParams.set('ticket', randomBytes(24).toString('hex'));
+    grant.address = address.toString();
+    await writeFile(file, JSON.stringify(grant), {mode: 0o600});
+    const child = start(['rcp', path.join(temp, 'client.json')], kernel);
+    let diagnostics = '';
+    for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { diagnostics += chunk; });
+    const [code] = await once(child, 'close');
+    assert.notEqual(code, 0);
+    assert.ok(diagnostics.includes(expected), 'missing link refusal diagnostic: ' + reason);
+    for (const sensitive of [address.searchParams.get('ticket'), grant.privateKey, grant.binding]) {
+      assert.ok(!diagnostics.includes(sensitive), 'refusal included connection credentials');
+    }
+  }
+});
+
+test('account device lifecycle isolates two active computers', {
+  skip: !process.env.DIM_TEST_RCP_HOMES, timeout: 120_000,
+}, async t => {
+  const root = process.env.DIM_TEST_RCP_HOMES;
+  const {start, run, temp} = await environment(t);
+  let tui;
+  if (process.env.DIM_TEST_RCP_TMUX === '1') {
+    const {TmuxCase} = await import('./tui-tmux/harness.mjs');
+    tui = new TmuxCase({name: 'rcp-native-terminal', binary: cli, root: path.join(temp, 'ui')});
+    await tui.setup({respond: () => ({text: 'Account terminal reply.'})});
+    t.after(() => tui.close());
+  }
+  const home = name => path.join(root, name, 'rust');
+  const target = path.join(home('host'), 'daemon.sock');
+  const server = start(['app-server', '--home', home('host'), '--model-config', tui?.modelFile ?? model, '--no-ws', '--unix', target, '--sharing-helper', helper]);
+  await once(server.stdout, 'data');
+  const tunnels = [];
+  async function tunnel(name) {
+    const child = start(['--home', home(name), 'tunnel', 'rcp://host'], helper);
+    const closed = once(child, 'close');
+    tunnels.push({child, closed});
+    child.stdin.write('{"code":"","remember":false}\n');
+    const lines = createInterface({input: child.stdout});
+    const ready = await Promise.race([once(lines, 'line').then(([s]) => JSON.parse(s)), closed.then(() => null)]);
+    if (!ready) return null;
+    return { ...await rpc(ready.endpoint), endpoint: ready.endpoint };
+  }
+  const direct = await rpc(target);
+  let first, second;
+  try {
+    const picker = await run(['--home', home('first'), 'discover', '--picker'], '', helper);
+    assert.equal(picker.code, 0, picker.err);
+    const found = JSON.parse(picker.out);
+    const selected = found.devices.find(d => d.routes.some(route => route.type === 'rcp'));
+    assert.equal(selected.label, 'host');
+    assert.equal(selected.verified, true);
+    assert.ok(!selected.localPairing);
+    assert.ok(!found.methods.includes('rcp'));
+    const endpoint = selected.routes.find(r => r.type === 'rcp').endpoint;
+    const selector = '@' + createHash('sha256').update(endpoint + '\0' + selected.identity).digest('base64url');
+    const connect = target => run(['--home', path.dirname(home('first')), 'share', 'account', 'connect', target, '--', 'mcp', 'list']);
+    assert.notEqual((await connect(selected.label)).code, 0);
+    const command = await connect(selector);
+    assert.equal(command.code, 0, command.err);
+    first = await tunnel('first');
+    second = await tunnel('second');
+    assert.equal(first.hello.instanceId, direct.hello.instanceId);
+    assert.deepEqual(second.hello.features, direct.hello.features);
+    const created = await first.call('session.create', {cwd: temp});
+    const sessionId = created.result.sessionId;
+    assert.equal((await first.call('session.attach', {sessionId})).result.sessionId, sessionId);
+    const notice = first.receive(m => m.method === 'session.event' && m.params.sessionId === sessionId);
+    assert.ok((await second.call('session.submit', {sessionId, text: 'Native account test'})).result);
+    await notice;
+    const stopped = await second.call('session.stop', {sessionId});
+    assert.ifError(stopped.error);
+    const catalog = await direct.call('session.catalog', {limit: 20});
+    assert.ok(catalog.result.sessions.some(row => row.sessionId === sessionId));
+    const failure = 'absent.native.account';
+    assert.deepEqual((await first.call(failure, {})).error, (await direct.call(failure, {})).error);
+    await verifyUpload(first.endpoint, second, sessionId);
+    await verifyUpload(target, direct, sessionId);
+    const status = async (...args) => {
+      const result = await run(['--home', home('host'), 'account-host', ...args], '', helper);
+      assert.equal(result.code, 0, result.err);
+      return JSON.parse(result.out);
+    };
+    const {owner} = await status('status');
+    const {devices} = await status('devices', owner);
+    const saved = path.join(home('host'), 'sharing', 'rcp-host.json');
+    const state = JSON.parse(await readFile(saved));
+    state.Token.access_token = 'renewed-test-token';
+    await writeFile(saved + '.next', JSON.stringify(state), {mode: 0o600});
+    await rename(saved + '.next', saved);
+    const offline = path.join(root, 'manager-outage');
+    await writeFile(offline, '');
+    await delay(4300);
+    await rm(offline);
+    await delay(4500);
+    for (const peer of [first, second]) {
+      assert.deepEqual((await peer.call('session.active', {})).result, (await direct.call('session.active', {})).result);
+    }
+    await writeFile(path.join(root, 'pause-next'), '');
+    const pending = tunnel('third');
+    const limit = Date.now() + 7000;
+    while (!(await readdir(root)).includes('pair-paused')) {
+      assert.ok(Date.now() < limit, 'expected an authorized pair to reach the relay');
+      await delay(30);
+    }
+    const third = devices.find(d => d.id === 'third');
+    await status('revoke', owner, third.id, third.generation);
+    await writeFile(path.join(root, 'resume-pair'), '');
+    assert.equal(await pending, null, 'a revoked pending pair must not expose the terminal');
+    const device = devices.find(d => d.id === 'first');
+    const ended = once(first.stream, 'close');
+    const revokedAt = Date.now();
+    await status('revoke', owner, device.id, device.generation);
+    await ended;
+    assert.ok(Date.now() - revokedAt < 8000, 'locally revoked terminal remained connected during a manager outage');
+    assert.ok((await second.call('session.active', {})).result);
+    await rm(offline);
+    assert.equal(await tunnel('first'), null);
+    assert.deepEqual((await second.call('session.active', {})).result, (await direct.call('session.active', {})).result);
+    if (tui) {
+      second.stream.destroy();
+      tunnels[1].child.stdin.end();
+      await tunnels[1].closed;
+      const term = await tui.launch(['--fullscreen'], {
+        command: [cli, '--home', path.dirname(home('second')), '--model-config', tui.modelFile],
+        waitForComposer: true, cols: 110, rows: 40,
+      });
+      async function computers() {
+        term.key('C-o');
+        await term.waitFor(/Commands|Suggestions|Command Palette/);
+        term.send('devices');
+        term.key('Enter');
+        await term.waitFor(/\bhost\s+Dim account remote access[^\n]*\n[^\n]*Add by address/);
+      }
+      await computers();
+      term.key('End', 'Up', 'Enter');
+      await term.waitFor('host · Sessions');
+      term.key('End', 'Enter');
+      await term.waitFor('Enter a path…');
+      term.key('End', 'Enter');
+      await term.waitFor('Directory path');
+      term.send(temp);
+      term.key('Enter');
+      await term.waitFor('Enter a path…');
+      term.key('End', 'Up', 'Enter');
+      await term.waitFor('host:');
+      await term.sendPrompt('Message from the account terminal');
+      await term.waitFor('Account terminal reply.');
+      await computers();
+      term.key('Home', 'Enter');
+      await term.waitForAbsent('host:');
+      await term.waitFor('local / fixture-model');
+      for (let i = 0; i < 4 && term.capture().includes('closes at /'); i++) {
+        term.key('Escape');
+        await delay(50);
+      }
+      await term.waitForAbsent('closes at /');
+      await term.untilComposer();
+      await computers();
+      term.key('End', 'Up', 'Enter');
+      await term.waitFor('host · Sessions');
+      term.key('Home', 'Enter');
+      await term.waitFor('host:');
+      await term.waitFor('Message from the account terminal');
+      const active = await direct.call('session.active', {});
+      const cwd = await realpath(temp);
+      assert.ok(active.result.some(s => s.cwd === cwd));
+    }
+  } finally {
+    for (const peer of [direct, first, second]) peer?.stream.destroy();
+    for (const {child} of tunnels) child.stdin.end();
+    await Promise.all(tunnels.map(t => t.closed));
+  }
 });

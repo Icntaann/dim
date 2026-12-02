@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     host::ModelSelectionRequest,
     input_queue::{InputQueue, Withdrawal},
     permission::PermissionState,
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{AgentError, Publication};
 use dim_agent_types::{AgentEvent, InputWithdrawData, ModelId, ModelSelection, PermissionPolicy};
@@ -847,9 +847,9 @@ impl AgentIndex {
     ) -> Result<DefaultBranchReply, SessionsError> {
         self.until_unloaded(async {
             let lease = self.acquire(&request.session_id).await?;
-            let tree = lease.session.session_service::<TreeCommands>()?;
+            let tree = lease.session.session_service::<TimelineTree>()?;
             Ok(DefaultBranchReply {
-                default_branch_id: tree.default_branch()?,
+                default_branch_id: tree.directory().default,
             })
         })
         .await
@@ -881,13 +881,10 @@ impl AgentIndex {
                         .session(&request.session_id)
                         .ok_or_else(|| SessionsError::from(error.clone()))?;
                     session
-                        .ended_head(&request.branch_id)
-                        .or_else(|| {
-                            session
-                                .session_service::<TreeCommands>()
-                                .ok()?
-                                .head(&request.branch_id)
-                        })
+                        .session_service::<TimelineTree>()
+                        .ok()
+                        .and_then(|tree| tree.line(request.branch_id.clone()).ok())
+                        .map(|entry| entry.head)
                         .ok_or_else(|| SessionsError::from(error))?
                 }
             };
@@ -980,10 +977,10 @@ impl AgentIndex {
                     steer: None,
                 })
                 .await?;
-            if let Withdrawal::Deleted { sequence } = answer {
+            if let Withdrawal::Deleted { sequence } = answer.withdrawal {
                 published(&publication, sequence).await?;
             }
-            Ok(answer)
+            Ok(answer.withdrawal)
         })
         .await
     }
@@ -1075,7 +1072,9 @@ fn routed_error(error: dim_agent_runtime::RouteError) -> SessionsError {
         RouteError::SessionUnavailable { reason, .. } => {
             SessionsError::SessionUnavailable { message, reason }
         }
-        RouteError::NoLine { line, .. } => SessionsError::NoLine { message, line },
+        RouteError::NoLine { line, .. } | RouteError::LineEnded { line, .. } => {
+            SessionsError::NoLine { message, line }
+        }
         RouteError::NoService { service } => SessionsError::NoService { message, service },
         RouteError::Owner {
             name,

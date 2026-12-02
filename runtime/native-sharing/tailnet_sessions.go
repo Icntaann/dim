@@ -17,6 +17,8 @@ import (
 	"github.com/arcships/rutis/go/rutis"
 )
 
+const tailnetAdmissionTimeout = 10 * time.Second
+
 type tailnetSessionConfig struct {
 	Pair     *pairInput            `json:"pair,omitempty"`
 	Terminal terminalSessionConfig `json:"terminal"`
@@ -95,7 +97,9 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 	raw, bridge := net.Pipe()
 	ctx, cancel := context.WithCancel(s.terminal.row)
 	stop := context.AfterFunc(ctx, func() { raw.Close(); bridge.Close() })
+	sent := make(chan struct{})
 	s.terminal.row.Go(func(context.Context) error {
+		defer close(sent)
 		defer bridge.Close()
 		buf := make([]byte, 32<<10)
 		for {
@@ -107,9 +111,14 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 	})
 	s.terminal.row.Go(func(context.Context) error {
 		defer func() {
+			raw.Close()
+			select {
+			case <-sent:
+			case <-ctx.Done():
+			case <-time.After(tailnetAdmissionTimeout):
+			}
 			cancel()
 			stop()
-			raw.Close()
 			bridge.Close()
 			far.Close(tcp.CloseReason{Kind: "done"})
 			if s.token != nil {
@@ -142,7 +151,7 @@ func (s *tailnetSessions) Open(_ context.Context, far tcp.Far) (tcp.Near, error)
 }
 
 func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, error) {
-	if err := raw.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+	if err := raw.SetDeadline(time.Now().Add(tailnetAdmissionTimeout)); err != nil {
 		return nil, err
 	}
 	var conn *tls.Conn
@@ -177,7 +186,7 @@ func (s *tailnetSessions) admit(ctx context.Context, raw net.Conn) (net.Conn, er
 		}
 		code := byte(1)
 		switch {
-		case !st.Enabled:
+		case !st.methodEnabled(s.terminal.config.Link):
 			code = 2
 		case st.Identity.generation() != s.terminal.config.Generation:
 			code = 3
@@ -217,7 +226,7 @@ func (s *tailnetSessions) pairOverTLS(conn *tls.Conn) error {
 	out := json.NewEncoder(conn)
 	in := json.NewDecoder(io.LimitReader(conn, 2048))
 	if s.token == nil {
-		offer, pending, err := offerPairing(s.terminal.config.SettingsDir, s.terminal.config.Generation)
+		offer, pending, err := offerPairing(s.terminal.config.SettingsDir, s.terminal.config.Generation, s.terminal.config.Link)
 		if err != nil {
 			return err
 		}

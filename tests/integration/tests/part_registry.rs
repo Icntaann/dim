@@ -3,6 +3,7 @@
 //! the plugin's unload takes them out of every instance. A minimal host has
 //! a registry of its own; a plugin of the host hands it to the test, which
 //! mounts producers that register there.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, BranchLifecycle, BranchOptions, Names, PartRegistry, PartScope,

@@ -166,11 +166,11 @@ impl DevicePanel {
                 if let Some(ip) = device.routes.iter().find_map(|r| display_ip(&r.endpoint)) {
                     detail.push(ip);
                 }
-                detail.push(if device.verified {
-                    t("Remembered")
-                } else {
-                    t("Pairing required")
-                });
+                if device.local_pairing {
+                    detail.push(t("Remembered"));
+                } else if !device.verified {
+                    detail.push(t("Pairing required"));
+                }
                 items.push(Item::new(
                     format!("device:{}", device.identity.as_ref().unwrap_or(&addr)),
                     crate::sanitize::safe_line(&device.label),
@@ -216,7 +216,7 @@ impl DevicePanel {
         };
         let selected = self.list.selected_id()?;
         let pin = selected.strip_prefix("device:")?;
-        devices.iter().filter(|d| d.verified).find_map(|d| {
+        devices.iter().filter(|d| d.local_pairing).find_map(|d| {
             let identity = d.identity.as_deref()?;
             (identity == pin).then_some((identity, d.label.as_str()))
         })

@@ -3,6 +3,7 @@
 //! `session.question` and the answer is the call's tool result, committed by
 //! ToolExecutor. Interrupt, reload, close and branches settle through the
 //! existing tool-call lifecycle.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
     defaults,

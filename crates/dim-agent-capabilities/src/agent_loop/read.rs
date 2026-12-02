@@ -1,6 +1,6 @@
 use crate::{
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, params},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -20,7 +20,7 @@ struct Params {
 }
 
 pub struct LoopMethodsPlugin {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
 }
 impl LoopMethodsPlugin {
@@ -72,7 +72,7 @@ impl DynPlugin for LoopMethodsPlugin {
                         };
                         let found = tokio::select! {
                             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                            result = tree.query(p.branch_id.clone(), consumed.clone()) => result?,
+                            result = tree.read(p.branch_id.clone(), consumed.clone()) => result?,
                         };
                         through = Some(found.through);
                         let QueryOutput::Rows { rows } = found.result else { unreachable!("consumed input position") };
@@ -89,7 +89,7 @@ impl DynPlugin for LoopMethodsPlugin {
                         consumed.query.pick = Some(QueryPick::Last);
                         let opened = tokio::select! {
                             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                            result = tree.query(p.branch_id.clone(), consumed) => result?,
+                            result = tree.read(p.branch_id.clone(), consumed) => result?,
                         };
                         let QueryOutput::Rows {rows} = opened.result else { unreachable!("input turn identity") };
                         let Some(row) = rows.first() else { return Err(AgentError::fault("LoopMethods", "consumed input has no turn start").into()); };
@@ -123,7 +123,7 @@ impl DynPlugin for LoopMethodsPlugin {
                     };
                     let result = tokio::select! {
                         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                        result = tree.query(p.branch_id.clone(), query) => result?,
+                        result = tree.read(p.branch_id.clone(), query) => result?,
                     };
                     let QueryOutput::Rows { rows } = result.result else { unreachable!("turn fields") };
                     let turn = rows.into_iter().next().map(|row| {
@@ -160,7 +160,7 @@ impl DynPlugin for LoopMethodsPlugin {
                         };
                         let current = tokio::select! {
                             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                            result = tree.query(p.branch_id.clone(), request.clone()) => result?,
+                            result = tree.read(p.branch_id.clone(), request.clone()) => result?,
                         };
                         let QueryOutput::Rows { rows } = current.result else { unreachable!("request identity") };
                         if let Some(row) = rows.first() {
@@ -176,7 +176,7 @@ impl DynPlugin for LoopMethodsPlugin {
                                 request.page = None;
                                 let sum = tokio::select! {
                                     _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                                    result = tree.query(p.branch_id.clone(), request.clone()) =>
+                                    result = tree.read(p.branch_id.clone(), request.clone()) =>
                                         result?,
                                 };
                                 let QueryOutput::Count { count: total } = sum.result else { unreachable!("character total") };

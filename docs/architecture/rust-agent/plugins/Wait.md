@@ -13,7 +13,7 @@ timeout or an interruption.
 
 | Service | Purpose |
 | --- | --- |
-| `S:TreeCommands` | Resolve the calling branch and its Wait service per call. |
+| `S:SessionScope` | Reach the calling line's own face by id. |
 | `S:ToolRegistry` | Register `wait`, until this part unloads. |
 
 ### Events and lifetime

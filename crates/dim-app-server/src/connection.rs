@@ -1,3 +1,4 @@
+use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
     ServerConfig,
     agents::{AgentIndex, DeleteOutcome, SessionUse},
@@ -69,7 +70,7 @@ fn summary_record(
     host: &crate::agents::AgentHost,
     session: &Session,
 ) -> dim_agent_runtime::Result<(SessionInfo, crate::agents::SummaryCutoff)> {
-    let default = session.default_branch()?;
+    let default = default_line(session)?;
     let line = crate::agents::AgentIndex::host_line(host, session.id(), &default)?;
     let status = line.context().state()?;
     let cutoff = crate::agents::SummaryCutoff {
@@ -349,7 +350,12 @@ impl Connection {
         if session.is_closing() || !usage.is_exclusive(self.is_attached(session.id())) {
             return Err(conflict());
         }
-        for branch in session.branches() {
+        // A line that ended keeps no work: its history must not block a
+        // temporary route.
+        for branch in lines(session)?
+            .into_iter()
+            .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
+        {
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
             let dispatched = line.dispatch_watch().borrow().clone();
             let publication = line.publication();
@@ -715,7 +721,7 @@ impl Connection {
         if self.projection_carries_the_root_alone() {
             Ok(ROOT_BRANCH_ID.to_owned())
         } else {
-            session.default_branch()
+            default_line(session)
         }
     }
     /// Whether this connection's negotiated protocol projects only the root's
@@ -1510,7 +1516,7 @@ impl Connection {
                         result = async {
                             // A line the user ended has no idle to wait for:
                             // the answer is the end itself ([#2227]).
-                            if session.ended_head(&branch).is_some() {
+                            if ended_head(&session, &branch).unwrap_or(None).is_some() {
                                 return Err(RpcError::from(
                                     dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
                                 ));
@@ -1679,7 +1685,7 @@ impl Connection {
                 {
                     continue;
                 }
-                let running = session.branches().iter().any(|branch| {
+                let running = lines(&session).unwrap_or_default().iter().any(|branch| {
                     AgentIndex::host_line(&host, session.id(), &branch.id)
                         .and_then(|line| line.context().state())
                         .is_ok_and(|state| state.running)

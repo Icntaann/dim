@@ -104,7 +104,7 @@ enter.
 | Service | Purpose |
 | --- | --- |
 | `P:HostPlatform` | Home, shell, environment and process supervision. |
-| `S:TreeCommands` | Resolve the calling branch per call. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `S:SessionScope` | `describe()`: the working directory and collaboration role the tools are configured from, and the Session's identity for its own calls. |
 | `S:SessionMethods` | Register the `session.exec.output` namespace, until this part unloads. |
 | `P:MentionIndex` | The owner's walked index, shared with `workspace.files.search`. |
@@ -446,7 +446,7 @@ Known limits:
 ### Rule check
 
 The read-only [`session.exec.output`](../../../design/background-task-output.md)
-method resolves the requested branch through TreeCommands and reads that branch's
+method resolves the requested branch through TimelineTree and reads that branch's
 BackgroundExec capture. It accepts only `{sessionId, branchId, taskId}` and returns
 `{text}`. It does not open a client-supplied or historical path, append events,
 acquire Session holds or start background work. Its sibling
@@ -671,7 +671,7 @@ its queue and occupancy; the owner records every shell task's terminal and is th
 one stop entry for both task kinds. See [Shell exec recovery](../../../design/shell-exec-recovery.md)
 for the profile and generation handoff.
 
-`start` carries an optional task `title` into `exec/started` alongside the unchanged command-derived `description`. `session.exec.pending` returns that same title in each `PendingExec` item. The fact and inventory field are optional strings: missing values deserialize as absent and absent values are omitted on serialization. Existing persisted facts and inventories without a title remain readable. Persistence uses [native format v48](../../../design/appserver/native-storage-format.md#v48-task-titles), a marker-only, one-way upgrade that makes older strict readers reject the store at startup; ShellInput's command facts have no supplied title. This adds no state owner or service face and changes neither execution nor cancellation. The existing `toolHost`, `treeCommands` and `backgroundExec` faces retain their operations.
+`start` carries an optional task `title` into `exec/started` alongside the unchanged command-derived `description`. `session.exec.pending` returns that same title in each `PendingExec` item. The fact and inventory field are optional strings: missing values deserialize as absent and absent values are omitted on serialization. Existing persisted facts and inventories without a title remain readable. Persistence uses [native format v48](../../../design/appserver/native-storage-format.md#v48-task-titles), a marker-only, one-way upgrade that makes older strict readers reject the store at startup; ShellInput's command facts have no supplied title. This adds no state owner or service face and changes neither execution nor cancellation. The existing `toolHost`, `timelineTree` and `backgroundExec` faces retain their operations.
 
 ### Data face
 

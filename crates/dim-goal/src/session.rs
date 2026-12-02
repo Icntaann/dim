@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
 use dim_agent_runtime::{Names, SessionScope, TimelineKey};
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub struct GoalSession {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     guide: Key<GuideEntries>,
@@ -117,7 +117,15 @@ impl DynPlugin for GoalSession {
                             let id = owner.branch_of(&params)?;
                             return tokio::select! {
                                 result = async {
-                                    match owner.tree.get(&id) {
+                                    match owner.tree.line(id.clone()) {
+                                        // A line that ended keeps no live owner: its
+                                        // committed Goal is read from history.
+                                        Ok(entry)
+                                            if entry.state
+                                                != dim_agent_runtime::BranchDirectoryState::Open =>
+                                        {
+                                            crate::read::current(&owner.tree, &id, &cancel).await
+                                        }
                                         Ok(_) => {
                                             let key = TimelineKey {
                                                 session_id: owner.identity.session_id().clone(),
@@ -125,7 +133,7 @@ impl DynPlugin for GoalSession {
                                             };
                                             owner.changes.current(&key).await
                                         }
-                                        Err(dim_agent_runtime::AgentError::BranchEnded(_)) => {
+                                        Err(dim_agent_runtime::AgentError::UnknownBranch(_)) => {
                                             crate::read::current(&owner.tree, &id, &cancel).await
                                         }
                                         Err(error) => Err(error),
@@ -144,7 +152,7 @@ impl DynPlugin for GoalSession {
 }
 
 struct Owner {
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
     identity: Arc<SessionScope>,
     changes: Changes,
 }
@@ -155,7 +163,7 @@ impl Owner {
     fn branch_of(&self, params: &Value) -> Result<String, RpcError> {
         match named_branch(params)? {
             Some(branch) => Ok(branch),
-            None => Ok(self.tree.default_branch()?),
+            None => Ok(self.tree.directory().default),
         }
     }
 
@@ -164,6 +172,18 @@ impl Owner {
     /// parameters and never reads the fold.
     async fn call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let branch = self.branch_of(&params)?;
+        // A change goes to a line that still takes one.
+        if self
+            .tree
+            .line(branch.clone())
+            .is_ok_and(|entry| entry.state != dim_agent_runtime::BranchDirectoryState::Open)
+        {
+            return Err(RpcError::app(
+                -32000,
+                "branch_ended",
+                format!("Line {branch} has ended. Read it to see what it did."),
+            ));
+        }
         let op = method
             .strip_prefix("session.goal.")
             .ok_or_else(|| RpcError::invalid(format!("unknown method {method}")))?;
@@ -205,7 +225,7 @@ impl Owner {
         };
         // The branch is checked through the tree first, so a missing or ended
         // branch answers as it does to every other write.
-        self.tree.get(&branch).map_err(RpcError::from)?;
+        self.tree.line(branch.clone()).map_err(RpcError::from)?;
         let sequence = self
             .changes
             .change(

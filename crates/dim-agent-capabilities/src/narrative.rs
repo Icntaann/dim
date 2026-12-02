@@ -9,7 +9,7 @@
 //! nothing else, and counts with the rules context assembly uses: an input
 //! counts once it is consumed, a reply counts when its output completed or as
 //! the partial text it left, and a tool result is told as its `content`.
-use crate::{context_policy::check_cancel, host::HostError, timeline_tree::TreeCommands};
+use crate::{context_policy::check_cancel, host::HostError, timeline_tree::TimelineTree};
 use dim_agent_runtime::{
     QueryEvent, QueryFilter, QueryOperand, QueryOrder, QueryOrderKey, QueryOutput, QueryPage,
     QuerySelect, QuerySpec, TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
@@ -104,33 +104,36 @@ impl Person {
 /// `turn` is the reader's own turn in progress on that line; a reader of
 /// another agent's line has none.
 pub async fn read(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     branch_id: &str,
     turn: Option<&str>,
     person: Person,
     query: &Query,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
-    let branch = tree.get(branch_id).map_err(HostError::from_agent)?;
+    let head = tree
+        .line(branch_id.to_owned())
+        .map_err(HostError::from_agent)?
+        .head;
     let cancelled = || HostError::Cancelled(query.reader.into());
     if query.open.is_none() && (query.about.is_some() || query.tool.is_some()) {
         return tokio::select! {
             _ = cancel.cancelled() => Err(cancelled()),
-            result = search::run(tree, &branch, branch_id, person, query, cancel) => result,
+            result = search::run(tree, branch_id, head, person, query, cancel) => result,
         };
     }
     if query.open.is_some() {
         return tokio::select! {
             _ = cancel.cancelled() => Err(cancelled()),
-            answer = search::open(tree, &branch, branch_id, person, query, cancel) => answer,
+            answer = search::open(tree, branch_id, head, person, query, cancel) => answer,
         };
     }
     tokio::select! {
         _ = cancel.cancelled() => Err(cancelled()),
         answer = search::index(
             tree,
-            &branch,
             branch_id,
+            head,
             turn.unwrap_or_default(),
             person,
             query,

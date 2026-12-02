@@ -1,5 +1,30 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完成",
+        "Account sharing changed." => "帳號共享狀態已變更。",
+        "Dim account remote access" => "Dim 帳號遠端存取",
+        "Add device" => "新增裝置",
+        "Authorized devices" => "已授權裝置",
+        "Allow connections" => "允許連線",
+        "Revoke all local pairings" => "撤銷所有本機配對",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "中斷區域網路及 Tailscale 終端機並要求重新配對？"
+        }
+        "Account sharing is unavailable in this build." => "此版本尚未設定帳號遠端存取。",
+        "Authorize and enable" => "授權並開啟",
+        "Enable a connection method first." => "請先開啟一種連線方式。",
+        "No authorized devices" => "尚無已授權裝置",
+        "Revoke access" => "撤銷授權",
+        "Device authorization" => "裝置授權",
+        "Revoke access?" => "撤銷授權？",
+        "Show QR code" => "顯示 QR 碼",
+        "Account invitation" => "帳號邀請",
+        "Generate a new code" => "重新產生",
+        "Device authorized" => "裝置已獲授權",
+        "Enlarge the terminal to show the QR code." => "放大終端機以顯示 QR 碼。",
+        "Space toggle · Enter open · Esc back" => "空白鍵 切換 · Enter 詳情 · Esc 返回",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 選擇 · Enter 確定 · Esc 返回",
+        "Sharing helper stopped." => "共享程序已停止。",
         "Your Dim plan has expired; Dim-hosted models are unavailable" => {
             "你的 Dim 方案已到期，無法使用 Dim 託管的模型。"
         }

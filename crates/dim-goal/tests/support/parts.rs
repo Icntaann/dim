@@ -8,7 +8,7 @@
 )]
 use dim_agent_capabilities::host::ToolExecutionContext;
 use dim_agent_capabilities::methods::RpcError;
-use dim_agent_capabilities::timeline_tree::TreeCommands;
+use dim_agent_capabilities::timeline_tree::{TimelineTree, TreeTestExt};
 use dim_agent_capabilities::{
     defaults,
     file_storage::FileStoragePlugin,
@@ -50,7 +50,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Default)]
 pub struct Probe {
     timelines: Mutex<HashMap<String, Arc<Timeline>>>,
-    commands: Mutex<HashMap<String, Arc<TreeCommands>>>,
+    commands: Mutex<HashMap<String, Arc<TimelineTree>>>,
     dispatchers: Mutex<HashMap<String, Arc<Dispatcher>>>,
     tools: Mutex<Option<Arc<ToolRegistry>>>,
     guide: Mutex<Option<Arc<GuideEntries>>>,
@@ -77,13 +77,13 @@ impl Probe {
     pub fn has(&self, branch: &str) -> bool {
         self.timelines.lock().unwrap().contains_key(branch)
     }
-    pub fn commands(&self, branch: &str) -> Arc<TreeCommands> {
+    pub fn commands(&self, branch: &str) -> Arc<TimelineTree> {
         self.commands
             .lock()
             .unwrap()
             .get(branch)
             .cloned()
-            .unwrap_or_else(|| panic!("branch {branch} has no TreeCommands"))
+            .unwrap_or_else(|| panic!("branch {branch} has no TimelineTree"))
     }
     pub fn dispatcher(&self, branch: &str) -> Arc<Dispatcher> {
         self.dispatchers
@@ -171,7 +171,7 @@ impl DynPlugin for ProbeSession {
 struct ProbeBranch {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
-    commands: Key<TreeCommands>,
+    commands: Key<TimelineTree>,
     dispatcher: Key<Dispatcher>,
     identity: Key<BranchLifecycle>,
 }
@@ -1195,11 +1195,7 @@ impl Env {
     /// Opens a real child branch of `parent` at its head, with `prompt` and
     /// `source`, as the branch tool or Goal's own creation does.
     pub async fn open_branch(&self, parent: &str, prompt: &str, source: BranchSource) -> String {
-        let id = self
-            .create_branch(parent, prompt, source)
-            .await
-            .id()
-            .to_owned();
+        let id = self.create_branch(parent, prompt, source).await;
         tokio::time::timeout(Duration::from_secs(15), async {
             while !self.probe.has(&id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1213,23 +1209,18 @@ impl Env {
     /// Opens a real child branch of `parent` and returns it before its parts
     /// finish loading, so a case can act inside that window: the handle commits
     /// through the branch's own Timeline.
-    pub async fn create_branch(
-        &self,
-        parent: &str,
-        prompt: &str,
-        source: BranchSource,
-    ) -> dim_agent_runtime::Branch {
+    pub async fn create_branch(&self, parent: &str, prompt: &str, source: BranchSource) -> String {
         let at = self.timeline(parent).sequence();
         let command = self.probe.commands(parent);
         command
-            .branch(
+            .line_create(
                 parent.to_owned(),
                 at,
                 BranchOptions {
                     prompt: prompt.into(),
                     source,
                 },
-                CancellationToken::new(),
+                dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
             .await
             .expect("the branch opens")
@@ -1239,7 +1230,7 @@ impl Env {
     pub async fn end_branch(&self, id: &str, source: BranchSource) {
         self.probe
             .commands("main")
-            .end(id.to_owned(), source)
+            .line_end_with_final(id.to_owned(), source, None)
             .await
             .expect("the branch ends");
     }

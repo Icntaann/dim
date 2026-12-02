@@ -924,11 +924,9 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
         .await
         .unwrap();
     entered.notified().await;
-    let command = session
-        .service::<AgentLoop>("main")
-        .unwrap()
-        .compact()
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     release.notify_one();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -3680,17 +3678,26 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             steer: None,
         };
 
-        let (answer, replacement) = queue.withdraw_checked(withdraw(&first.id)).await.unwrap();
-        let Withdrawal::Deleted { sequence } = answer else {
-            panic!("held input not deleted: {answer:?}")
+        let outcome = queue.withdraw(withdraw(&first.id)).await.unwrap();
+        let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
+            panic!("held input not deleted: {outcome:?}")
         };
+        let replacement = outcome.replacement;
         assert!(replacement.is_none());
         assert_eq!(
-            queue.withdraw_checked(withdraw(&first.id)).await.unwrap().0,
+            queue
+                .withdraw(withdraw(&first.id))
+                .await
+                .unwrap()
+                .withdrawal,
             Withdrawal::NotHeld
         );
         assert_eq!(
-            queue.withdraw_checked(withdraw("unknown")).await.unwrap().0,
+            queue
+                .withdraw(withdraw("unknown"))
+                .await
+                .unwrap()
+                .withdrawal,
             Withdrawal::NotHeld
         );
         let mut dispatch = session.dispatch_watch("main").unwrap();
@@ -3707,10 +3714,10 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         }
         assert_eq!(
             queue
-                .withdraw_checked(withdraw(&steered.id))
+                .withdraw(withdraw(&steered.id))
                 .await
                 .unwrap()
-                .0,
+                .withdrawal,
             Withdrawal::NotHeld
         );
         let user = UserInput {
@@ -3718,8 +3725,8 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
                 text: "second, now as steer".into(),
             }],
         };
-        let (answer, replacement) = queue
-            .withdraw_checked(InputWithdrawData {
+        let outcome = queue
+            .withdraw(InputWithdrawData {
                 steer: Some(InputMessageData {
                     user: Some(user),
                     mode: Some(InputMode::Steer),
@@ -3729,11 +3736,11 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             })
             .await
             .unwrap();
-        assert!(matches!(answer, Withdrawal::Deleted { .. }));
-        let replacement = replacement.unwrap();
+        assert!(matches!(outcome.withdrawal, Withdrawal::Deleted { .. }));
+        let replacement = outcome.replacement.unwrap();
         assert!(
             queue
-                .withdraw_checked(InputWithdrawData {
+                .withdraw(InputWithdrawData {
                     steer: Some(InputMessageData::text("x", Some(InputMode::Queue))),
                     ..withdraw(&second.id)
                 })
@@ -4276,18 +4283,18 @@ async fn a_withdrawn_handover_input_is_deleted_once() {
             .unwrap();
         queue_consumed_through(&session, handover.sequence).await;
         let queue = session.service::<InputQueue>("main").unwrap();
-        let (answer, replacement) = queue
-            .withdraw_checked(InputWithdrawData {
+        let outcome = queue
+            .withdraw(InputWithdrawData {
                 input_id: handover.id.clone(),
                 reason: Some("user removed it".into()),
                 steer: None,
             })
             .await
             .unwrap();
-        let Withdrawal::Deleted { sequence } = answer else {
-            panic!("held handover input not deleted: {answer:?}")
+        let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
+            panic!("held handover input not deleted: {outcome:?}")
         };
-        assert!(replacement.is_none());
+        assert!(outcome.replacement.is_none());
         let events = deleted(&session, &handover.id).await;
         let first = events
             .iter()

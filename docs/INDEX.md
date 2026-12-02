@@ -10,6 +10,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [CLI feature list](feature-list.md)
 - [在两台电脑之间切换 Dim Alpha](design/research/native-terminal-targets.md)（中文，#2269）
 - [远程共享：连接方式、身份与凭据](design/remote-sharing.md)（中文，提案）：连接方式由 rutis 链路插件拥有、两层职责与连接安全、首次连接与凭据、迁移与分期
+- [手机会话与 App Server v4 的读写转换](design/research/mobile-appserver-protocol.md) · [手机远控的生命周期与网络恢复](design/research/mobile-remote-lifecycle.md)（中文，协议与接入需求）
 - [Model preferences and Agent configuration](design/model-configuration.md)
 - [Model startup](design/model-startup.md): temporary model, effort and multi-protocol connections with branch/member/compaction inheritance
 - [Agent tool modes](design/agent-tool-modes.md) (#2135): normal, codemode and shell as one choice per Session, the visible and delegated tool surfaces, and the shell tool's place in the product assembly

@@ -11,7 +11,7 @@ PAGE = 1024
 async def apply(ctx, config):
     dispatcher = ctx.use("dispatcher")
     timeline = ctx.use("timeline")
-    tree = ctx.use("treeCommands")
+    context = ctx.use("timelineContext")
     identity = await ctx.use("timelineContext").identity()
     session, branch = identity["sessionId"], identity["branchId"]
     seen = []
@@ -25,7 +25,7 @@ async def apply(ctx, config):
         if live and key == "turn/end" and not state["written"]:
             state["written"] = True
             marker = f'<py-marker session="{session}" branch="{branch}" seen="{",".join(seen)}"/>'
-            return tree.input(branch, {"blocks": [{"type": "raw", "text": marker}], "mode": "queue"})
+            return context.input({"blocks": [{"type": "raw", "text": marker}], "mode": "queue"})
         return None
 
     async def release(event):
@@ -66,6 +66,6 @@ async def apply(ctx, config):
 
 part = define_plugin(
     apply,
-    inject=["dispatcher", "timeline", "timelineContext", "treeCommands"],
+    inject=["dispatcher", "timeline", "timelineContext"],
     name="PythonBranchPart",
 )

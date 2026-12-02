@@ -5,6 +5,7 @@
 //! `dimcode` executable installs it through [`row`].
 mod http;
 mod models;
+pub mod remote_host;
 mod session_title;
 mod store;
 mod usage;

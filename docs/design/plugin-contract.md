@@ -59,7 +59,7 @@ process (root)                 process parts: storage, catalogs, connections, Ag
 | --- | --- | --- | --- |
 | Process (root) | Host start | Host shutdown | — (process parts provide their own) |
 | Agent (`agent`) | Agents creates an Agent | Agent close, host shutdown | Host-internal |
-| Session (`session`) | An Agent creates or restores a Session | Session close, idle unload | `sessionScope`, `sessionLifecycle`, `treeCommands` |
+| Session (`session`) | An Agent creates or restores a Session | Session close, idle unload | `sessionScope`, `sessionLifecycle`, `timelineTree` |
 | Branch (`branch`) | TimelineTree creates a branch | The branch ends, or its Session closes | `timeline`, `dispatcher`, `branchLifecycle`, `timelineContext` |
 
 Visibility follows the tree, as in [principles §2](../architecture/rust-agent/principles.md):
@@ -67,7 +67,7 @@ Visibility follows the tree, as in [principles §2](../architecture/rust-agent/p
 | Direction | How |
 | --- | --- |
 | Up (an enclosing instance, the process) | Inject the service by name |
-| Down (Session to branch) | `treeCommands`: input by branch id, branch creation. Never by injecting a branch service |
+| Down (Session to branch) | `timelineTree`: input by branch id, branch creation. Never by injecting a branch service |
 | Sideways (sibling branches, other Sessions) | Not visible. Go through a common ancestor's business service, such as `sessions` |
 
 The scope roots, the facades and their publication rules are mechanisms. Each Session and branch is
@@ -110,7 +110,7 @@ Dim service names follow the identity and shape rules in [rutis usage §3](rutis
 | `workflowFiles` | process | App Server | yes | Marked `#[rutis::service]` |
 | `eventHub` | process | EventHub | designed, not implemented | A producer declares a source and publishes an event; EventHub delivers it to the Sessions subscribed, through Agents' `sessions` ([EventHub](plugins/EventHub.md)) |
 | `collaborationMembers:<kind>` | process | the member provider | designed, not implemented | [ExternalAgent](plugins/ExternalAgent.md); registers with Collaboration when built (rutis usage R6) |
-| `treeCommands` | `session` | TimelineTree | yes | `input` by branch id, `create`, `list`, `info` |
+| `timelineTree` | `session` | TimelineTree | yes | `input` by branch id, `create`, `list`, `info` |
 | `sessionScope` | `session` | SessionScope | yes | `describe()`: `{sessionId, restored, config, agent}` - the Session's identity, whether it was restored, the configuration it was created with and the Agent that owns it; `lineCall` resolves one of its own lines |
 | `sessionLifecycle` | `session` | SessionScope | yes | `activated`, `closing`, `unloading`, `hold`, `release`: `unloading()` says the Session is leaving by idle release rather than a business close; a hold is an id the calling row owns, ended by `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
 | `timeline` | `branch` | BranchScope | yes, except `before` | `append`, the published sequence and the event query (§5.4); the query reaches other languages with its declaration |
@@ -129,7 +129,7 @@ ToolRegistry or PromptRegistry, or on the method table of its scope, `sessionMet
 `managementMethods` (process, served to protected-local v3 only), which Rpc reads per call. Each contribution follows its owner's data-face contract and registration lifetime.
 
 Two mechanism contracts tie the facades to core parts: a branch is published only with a `LoopState`
-provider, and a Session only with a `TimelineTreeControl` provider. Loop and TimelineTree are therefore
+provider, and a Session only with a `TimelineLifecycle` provider. Loop and TimelineTree are therefore
 core parts, written in Rust. This design does not change that.
 
 ## 5. Events

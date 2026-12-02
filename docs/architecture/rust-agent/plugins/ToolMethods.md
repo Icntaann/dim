@@ -8,7 +8,7 @@ ToolExecution's Session part registers `session.tool.get`. The caller-visible co
 
 | Service | Purpose |
 | --- | --- |
-| `S:TreeCommands` | Read the addressed branch’s own facts, including ended branches. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `S:SessionMethods` | Register and withdraw the admitted read method. |
 
 It writes no event, holds no StateCell and starts no task. Each admitted request owns its

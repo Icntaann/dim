@@ -57,11 +57,30 @@ enum ShellDialect {
 }
 
 /// Identifies the call an event belongs to.
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallContext {
     pub turn_id: String,
     pub request_id: String,
     pub call_id: String,
+}
+
+/// One command a caller runs on a line, through that line's shell.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShellCommandRequest {
+    pub command: String,
+    pub context: CallContext,
+    pub timeout_ms: u64,
+    pub run_in_background: bool,
+}
+
+/// Why a shell command did not run: the session it belonged to is gone.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[error("{reason}")]
+pub struct ShellCommandError {
+    pub reason: String,
 }
 
 struct QueuedCommand {
@@ -112,8 +131,12 @@ pub struct ShellSession {
     /// Owns every shell task's terminal, notice and recovery.
     background: Arc<BackgroundExec>,
     tasks: Arc<tokio::sync::Mutex<TaskTracker>>,
+    /// This line's own session, for the operations that queue onto it: the
+    /// queue processor is a task over the shared instance.
+    this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
+#[rutis::service]
 impl ShellSession {
     /// The branch must mount BackgroundExec: it owns every shell task's
     /// terminal, completion notice and recovery.
@@ -144,11 +167,52 @@ impl ShellSession {
             session_id,
             background,
             tasks: Arc::new(tokio::sync::Mutex::new(TaskTracker::new())),
+            this: std::sync::OnceLock::new(),
         }
     }
 
+    /// Binds the shared instance, so an operation a caller reaches by id can
+    /// queue onto the same shell.
+    fn bind(self: &Arc<Self>) {
+        let _ = self.this.set(Arc::downgrade(self));
+    }
+
+    /// Runs one command for a caller that reaches this line by id: the same
+    /// queue and timeout as [`Self::run`], cancelled when the caller drops the
+    /// call rather than by a token.
+    pub async fn run_command(
+        &self,
+        request: ShellCommandRequest,
+    ) -> Result<ToolResult, ShellCommandError> {
+        let this = self
+            .this
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| ShellCommandError {
+                reason: "shell session closed".into(),
+            })?;
+        this.run_in_queue(request).await
+    }
+
+    async fn run_in_queue(
+        self: &Arc<Self>,
+        request: ShellCommandRequest,
+    ) -> Result<ToolResult, ShellCommandError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        self.run(
+            request.command,
+            request.context,
+            request.timeout_ms,
+            request.run_in_background,
+            cancel,
+        )
+        .await
+        .map_err(|reason| ShellCommandError { reason })
+    }
+
     /// Runs a command. Serialized through the queue.
-    pub async fn run(
+    async fn run(
         self: &Arc<Self>,
         command: String,
         context: CallContext,
@@ -1221,6 +1285,7 @@ impl DynPlugin for ShellSessionPlugin {
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));
             let session = Arc::new(session);
+            session.bind();
             let service = session.clone();
             ctx.effect(move || async move {
                 service.lifecycle.cancel();
@@ -1242,6 +1307,14 @@ impl DynPlugin for ShellSessionPlugin {
                 service.handle_shell_exit(generation, None).await;
                 Ok(())
             })?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<ShellSession>::of()
+                    .instance(rutis::host::CtxHost::instance(ctx)),
+                session.clone(),
+            )?;
             ctx.provide_at(self.session.clone(), session)?;
             Ok(Effect::Done)
         })

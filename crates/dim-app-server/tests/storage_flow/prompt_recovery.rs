@@ -50,20 +50,19 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .collect::<Vec<_>>();
         store.take_node_loads();
         assert_eq!(
-            prompt
-                .clone()
-                .configure_loaded(
-                    Some(ModelSelection {
-                        provider_id: "test".into(),
-                        model_id: "echo".into(),
-                        capability_snapshot: None,
-                        config: None,
-                        metadata: None,
-                    }),
-                    entries.clone()
-                )
-                .await
-                .unwrap(),
+            dim_agent_capabilities::prompt::configure_loaded(
+                prompt.clone(),
+                Some(ModelSelection {
+                    provider_id: "test".into(),
+                    model_id: "echo".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                entries.clone()
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
         assert_eq!(
@@ -78,9 +77,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .map(|(_, (target, _))| (target.clone(), None))
             .collect();
         assert_eq!(
-            prompt
-                .clone()
-                .configure_loaded(None, revoked)
+            dim_agent_capabilities::prompt::configure_loaded(prompt.clone(), None, revoked)
                 .await
                 .unwrap(),
             ConfigureOutcome::Adopted
@@ -145,10 +142,13 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         drop(connection);
         let result = settled(
             "a failed result does not acknowledge the adoption",
-            session
-                .service::<Prompt>("main")
-                .unwrap()
-                .configure_loaded(None, vec![(target, Some(updated.clone()))]),
+            dim_agent_capabilities::prompt::configure_loaded(
+                session
+                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .unwrap(),
+                None,
+                vec![(target, Some(updated.clone()))],
+            ),
         )
         .await;
         assert!(

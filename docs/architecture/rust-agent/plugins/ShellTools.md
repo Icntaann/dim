@@ -18,7 +18,7 @@ The part is mounted by the profile's ShellTools feature. The tool's risk is
 | --- | --- |
 | `S:ToolRegistry` | Register `execute` for the Session. |
 | `P:HostPlatform` | The environment line in the tool description. |
-| `S:TreeCommands` | Resolve the calling branch's `ShellSession`. |
+| `S:SessionScope` | Reach the calling line's shell by id. |
 
 ### Tests
 

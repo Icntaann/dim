@@ -5,15 +5,18 @@ import type { BranchEvent, Services } from '../../npm/plugin.js'
 export const part = definePlugin({
   name: 'BranchPartFixture',
   provides: {},
-  inject: ['dispatcher', 'timeline', 'timelineContext', 'treeCommands', 'branchLine'],
+  inject: ['dispatcher', 'timeline', 'timelineContext', 'branchLine'],
   async apply(ctx) {
     const dispatcher = ctx.use<Services['dispatcher']>('dispatcher')
     const timeline = ctx.use<Services['timeline']>('timeline')
-    const tree = ctx.use<Services['treeCommands']>('treeCommands')
+    const context = ctx.use<Services['timelineContext']>('timelineContext')
     const line = ctx.use<Services['branchLine']>('branchLine')
-    const lineState = async () => JSON.stringify({
-      resolved: await line.resolved(), ending: await line.ending(), cursor: await line.cursor('main'),
-    })
+    const lineState = async () => {
+      const view = await line.view()
+      return JSON.stringify({
+        resolved: [view.role, view.parent], ending: view.ending, cursor: view.cursors['main'] ?? null,
+      })
+    }
     const { branchId } = await ctx.use<Services['timelineContext']>('timelineContext').identity()
     const seen: string[] = []
     let written = false
@@ -27,13 +30,13 @@ export const part = definePlugin({
       if (key === 'input/message' && JSON.stringify(event.data).includes('c5-rebuilt')) reported = true
       if (live && key === 'turn/end' && !written) {
         written = true
-        void lineState().then(state => tree.input(branchId, {
+        void lineState().then(state => context.input({
           blocks: [{ type: 'raw', text: `<c5-marker branch="${branchId}" seen="${seen.join(',')}"/>${state}` }],
           mode: 'queue',
         }))
       } else if (live && key === 'turn/end' && replayingMarker && !reported) {
         reported = true
-        void lineState().then(state => tree.input(branchId, {
+        void lineState().then(state => context.input({
           blocks: [{ type: 'raw', text: `<c5-rebuilt from="${cutoff}" folded="${seen.length}"/>${state}` }],
           mode: 'queue',
         }))
