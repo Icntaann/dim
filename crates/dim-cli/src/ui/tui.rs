@@ -1275,7 +1275,7 @@ fn take_thought_assembly_bytes() -> usize {
 }
 
 /// The fence machine factory of a thought planner: rows are the thinking
-/// rows the batch path commits (the `▎` bar in front), so committed and live
+/// rows the batch path commits (the `│` rail in front), so committed and live
 /// rows share one shape.
 fn thought_fence_factory(
     markdown: MarkdownRenderer,
@@ -10452,6 +10452,24 @@ impl Document for App {
                         .copied()
                         .unwrap_or(self.thinking_detail == Detail::Expanded))
         })
+    }
+
+    fn has_detail_rail(&self, block: Option<usize>, row: usize) -> bool {
+        match block {
+            Some(id) => {
+                row >= 2
+                    && id.checked_sub(self.dropped()).is_some_and(|index| {
+                        matches!(
+                            self.active_history().get(index),
+                            Some(
+                                Block::Thinking { expanded: true, .. }
+                                    | Block::Compaction { expanded: true, .. }
+                            )
+                        )
+                    })
+            }
+            None => self.live_thought(row).is_some_and(|(_, start)| row > start),
+        }
     }
 
     fn collapsible_body(
@@ -20299,6 +20317,13 @@ mod tests {
         }
     }
 
+    fn thought_body_fixture_row(row: &str) -> Option<&str> {
+        // These fixtures contain no literal rail. The welcome box has both edges.
+        row.trim_start()
+            .strip_prefix('│')
+            .filter(|body| !body.trim_end().ends_with('│'))
+    }
+
     #[test]
     fn expanded_thinking_streams_into_native_history_without_repeating_on_completion() {
         let paragraphs = (1..=45)
@@ -20349,9 +20374,8 @@ mod tests {
                         );
                         let visible = transcript
                             .lines()
-                            .filter(|row| row.trim_start().starts_with('▎'))
-                            .filter(|row| !row.contains('◆'))
-                            .flat_map(|row| row.trim_start().trim_start_matches('▎').chars())
+                            .filter_map(thought_body_fixture_row)
+                            .flat_map(str::chars)
                             .filter(|ch| !ch.is_whitespace())
                             .collect::<String>();
                         let whole = paragraphs[..end]
@@ -20378,11 +20402,9 @@ mod tests {
                     // no bar or title rows of the thought reach scrollback
                     // (the banner rows there scrolled off the viewport).
                     assert!(
-                        drawn
-                            .emu
-                            .scrollback
-                            .iter()
-                            .all(|row| !row.trim_start().starts_with('▎') && !row.contains('◆')),
+                        drawn.emu.scrollback.iter().all(|row| {
+                            !row.contains('◆') && thought_body_fixture_row(row).is_none()
+                        }),
                         "{:?}",
                         drawn.emu.scrollback
                     );
@@ -20713,8 +20735,7 @@ mod tests {
             let body = |transcript: String| {
                 transcript
                     .lines()
-                    .filter_map(|row| row.trim_start().strip_prefix('▎'))
-                    .filter(|row| !row.contains('◆'))
+                    .filter_map(thought_body_fixture_row)
                     .flat_map(str::chars)
                     .filter(|c| !c.is_whitespace() && *c != '\0')
                     .collect::<String>()
@@ -20725,16 +20746,19 @@ mod tests {
                 .filter(|c| !c.is_whitespace())
                 .collect();
             if closes {
-                assert_eq!(body(drawn.transcript()), expected);
+                let transcript = drawn.transcript();
+                assert_eq!(body(transcript.clone()), expected, "{transcript}");
             } else {
                 // A non-closing paragraph never commits while it streams:
                 // no bar or title rows of the thought reach scrollback.
                 assert!(
-                    drawn
-                        .emu
-                        .scrollback
-                        .iter()
-                        .all(|row| !row.trim_start().starts_with('▎') && !row.contains('◆')),
+                    drawn.emu.scrollback.iter().all(|row| {
+                        !row.contains('◆')
+                            && row
+                                .trim_start()
+                                .strip_prefix('│')
+                                .is_none_or(|body| body.trim_end().ends_with('│'))
+                    }),
                     "{:?}",
                     drawn.emu.scrollback
                 );
@@ -20759,12 +20783,9 @@ mod tests {
                         assert_eq!(body(drawn.transcript()), expected);
                     } else {
                         assert!(
-                            drawn
-                                .emu
-                                .scrollback
-                                .iter()
-                                .all(|row| !row.trim_start().starts_with('▎')
-                                    && !row.contains('◆')),
+                            drawn.emu.scrollback.iter().all(|row| {
+                                !row.contains('◆') && thought_body_fixture_row(row).is_none()
+                            }),
                             "{:?}",
                             drawn.emu.scrollback
                         );
@@ -20798,7 +20819,7 @@ mod tests {
                 .emu
                 .scrollback
                 .iter()
-                .all(|row| !row.trim_start().starts_with('\u{258e}')),
+                .all(|row| thought_body_fixture_row(row).is_none()),
             "{:?}",
             drawn.emu.scrollback
         );
@@ -21401,19 +21422,19 @@ mod tests {
         ),
         (
             9,
-            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,192672332b4b34aa,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
+            "cbf29ce484222325,c6702771e5a60729,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,c48a3b72482c826b,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,ea02dbe078c897bd,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,1df29227f628a7c2,cbf29ce484222325",
         ),
         (
             10,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,fffadb159b778871,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,54f6f9f0774a265e,cbf29ce484222325,fddb16732ae9368e,cbf29ce484222325,031c27f6bd4ca755,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,ad75666d5a4cfbb5,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             11,
-            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,f567f6ffe8e31de4,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
+            "cbf29ce484222325,0a47c9461d512d50,55b7977a62fcd6d3,c0f4f6c667cb6e47,6033172cbe7f02aa,25a0b5163572d70e,cbf29ce484222325",
         ),
         (
             12,
-            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,c256680ea0c417c4,cbf29ce484222325",
+            "cbf29ce484222325,a16d476d3e9ebe23,12402b24d29aa21a,a4372f212b343d1b,299e94a2fc22f9c1,6ff56ce2c049247d,0d6dc56a2e517969,cbf29ce484222325,6800b0d3bfb25def,cbf29ce484222325",
         ),
         (
             13,
@@ -21622,8 +21643,11 @@ mod tests {
                 "fullscreen={fullscreen}: {transcript}"
             );
             assert!(
-                transcript.contains("    let x = 1;"),
-                "fullscreen={fullscreen}: the fence row is indented: {transcript}"
+                transcript.lines().any(|row| {
+                    let row = row.trim_start();
+                    row.starts_with('│') && row.contains("    let x = 1;")
+                }),
+                "fullscreen={fullscreen}: the indented fence row has a thin rail: {transcript}"
             );
             // The frame rows themselves carry the markup: bold as an SGR
             // effect, inline code with its own treatment.

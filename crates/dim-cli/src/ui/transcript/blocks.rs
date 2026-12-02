@@ -1010,8 +1010,8 @@ mod tests {
         assert!(joined.contains("quoted words"), "{joined}");
         assert!(joined.contains('\u{2502}'), "{joined}");
         assert!(
-            plain.iter().all(|row| row.starts_with('\u{258e}')),
-            "every row behind the bar: {plain:?}"
+            plain.iter().all(|row| row.starts_with('│')),
+            "every row behind the thin rail: {plain:?}"
         );
         assert!(rows.join("\n").contains('\x1b'), "rows carry ANSI styling");
     }

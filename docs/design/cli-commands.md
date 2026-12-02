@@ -178,22 +178,22 @@ footer prints exactly once.
 before interruption            after settlement
 
 scrollback                     scrollback
- ▎ para one       committed     ▎ para one       committed (kept)
-live region                     ▎ para two       now committed
- ▎ para two       unfinished    footer           exactly once
- ▎ partial tail  live only
+ │ para one       committed     │ para one       committed (kept)
+live region                     │ para two       now committed
+ │ para two       unfinished    footer           exactly once
+ │ partial tail  live only
 ```
 
 ```text
 an open fence, mid-stream        scrollback     live region
-                                  ▎ line one    (committed, append-only)
-scrollback                        ▎ line two    (committed)
- ▎ line one    committed          ▎ line three  (drained this frame)
- ▎ line two    committed   ──▶
+                                  │ line one    (committed, append-only)
+scrollback                        │ line two    (committed)
+ │ line one    committed          │ line three  (drained this frame)
+ │ line two    committed   ──▶
 live region                       live region
- ▎ line three  draining            ▎ line four   (held back: youngest)
- ▎ line four   youngest            ▎ partial…    (unfinished line)
- ▎ partial…    unfinished
+ │ line three  draining            │ line four   (held back: youngest)
+ │ line four   youngest            │ partial…    (unfinished line)
+ │ partial…    unfinished
 ```
 
 Known boundary: a reference link whose definition arrives after the reference
@@ -520,7 +520,7 @@ in both modes: one task per row, not a horizontal list of labels.
 
 Queue is the operator's message-management surface, not the branch's internal
 input queue. It includes only held inputs with user content and no source raw
-blocks. Automation inputs, including scheduled jobs, wakeups and loop rounds,
+blocks. Automation inputs, including scheduled jobs and loop rounds,
 remain internally pending but are absent from the strip, `/queue`, their counts
 and their empty-state decisions. User text is never parsed to classify its source;
 pasting a scheduler marker remains a user message. Hook and Skill context appended
@@ -602,11 +602,11 @@ The strip shows at most five messages and keeps the height it reached while the
 user queue drains. Hidden automation inputs reserve no rows and add no count.
 
 ```text
-Internal pending: [scheduled delivery, user message, wakeup]
+Internal pending: [scheduled delivery, user message, loop round]
 ┌─ Queue (1) ────────────────────────────────┐
 │ › Held · user message                     │
 └───────────────────────────────────────────┘
-Internal pending: [scheduled delivery, wakeup]
+Internal pending: [scheduled delivery, loop round]
                   (no Queue strip)
 ```
 
