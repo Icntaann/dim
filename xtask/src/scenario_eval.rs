@@ -1885,6 +1885,10 @@ fn validate_roster(
 /// both are the renderer's own keys there — so neither may be rostered.
 /// `previous` is the restored messages length of the line's previous
 /// request on this branch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per input a folded request validates against"
+)]
 fn validate_folded_request(
     object: &serde_json::Map<String, Value>,
     current: bool,
@@ -18989,9 +18993,9 @@ mod tests {
                     ),
                 ],
             );
-            view_to_judge(&reads, path).expect(&format!(
-                "{format}: the extension line's own pair restores like any field"
-            ));
+            view_to_judge(&reads, path).unwrap_or_else(|error| {
+                panic!("{format}: the extension line's own pair restores like any field: {error}")
+            });
         }
     }
 
