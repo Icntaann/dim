@@ -371,11 +371,6 @@
       "item": "ScheduleJobsFace"
     },
     {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-scheduler/src/wakeups.rs",
-      "item": "WakeupsFace"
-    },
-    {
       "kind": "rust-only-field",
       "file": "crates/dim-app-server/src/agents/sessions.rs",
       "item": "SessionPermissions::0"
@@ -515,6 +510,7 @@
     "agentConfig",
     "sessionConfig",
     "sessionIdentity",
-    "timelineIdentity"
+    "timelineIdentity",
+    "wakeups"
   ]
 }

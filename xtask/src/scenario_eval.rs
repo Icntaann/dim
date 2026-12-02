@@ -518,9 +518,9 @@ const RUN_TOOLS: &[&str] = &[
     "settings",
     "skill",
     "wait",
-    "wakeup",
     "web_fetch",
     "web_search",
+    "workflow",
 ];
 /// The mount list of a run's Sessions: the product's whole tool set
 /// without the `plugin` tool, plus the reply tools the scenario's sources
