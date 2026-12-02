@@ -219,7 +219,7 @@ stop
 
 `resume` 是 `control` 的动作，不单独提供动作。
 
-`status.limit` 取值 1 到 100，默认 50。
+`status.limit` 取值 1 到 50，默认 50；单页最多 50 个阶段。
 
 ### 4.2 工具返回
 
@@ -426,6 +426,8 @@ lost
 ```
 
 `source` 只表示定义来源：`submit`、`project`、`user`。`started_by` 表示发起方式：`tool` 或 `management`。
+
+`policy_cap` 是这个运行的有效策略上限。工具发起的运行，第一个阶段启动时带上发起分支，会话服务按该分支当时的策略封顶；运行把这次启动得到的实际策略写入 `policy_cap`，之后每个阶段都用它作为请求策略，不再带发起分支，也不再重新判定。阶段会话在启动后不可改，改权限必须新开运行。重启后的运行没有已记录的 `policy_cap` 时，第一个新建的阶段会话重新记录一次。
 
 `report.state`：
 
@@ -840,7 +842,7 @@ dimcode workflow control RUN_ID ACTION
 
 ### 12.5 实时事件
 
-运行状态、阶段状态、日志、阶段标题和报告状态变化后，先写运行档案，再通过发起会话的 `workflow.event` 通知发送。
+运行状态、阶段状态、日志、阶段标题和报告状态变化后，先写运行档案，再通过发起会话的事件通知（`session.notice`，`source` 为 `workflow`）发送。
 
 事件类型：
 
@@ -865,13 +867,14 @@ attempt?
 preview?
 ```
 
-通知结构：
+通知结构：它复用 Session 连接上的 `session.notice`，不需要新订阅方法。连接到这个 Session 的客户端自动收到，`kind` 固定为 `event`，`data` 是事件本身：
 
 ```json
 {
-  "session_id": "...",
-  "branch_id": "...",
-  "event": {
+  "sessionId": "...",
+  "source": "workflow",
+  "kind": "event",
+  "data": {
     "version": 1,
     "run_id": "run_...",
     "sequence": 42,
@@ -885,7 +888,7 @@ preview?
 }
 ```
 
-`workflow.event` 是 Session 连接上的通知，不需要新订阅方法。连接到这个 Session 的客户端自动收到。
+`state` 是事件所指对象的状态：`run.changed` 和 `progress.*` 是运行状态，`activity.changed` 是阶段状态，`report.changed` 是报告状态。事件发给发起这个运行的 Session；管理接口发起的运行没有发起会话时，发给报告目标会话，两者都没有时不发送。
 
 规则：
 
@@ -1021,7 +1024,7 @@ preview?
 仍然需要写清楚：
 
 1. 阶段选项中的智能体、模型、工具和技能如何校验、限制和继承。
-2. `workflow.event` 在 App Server 的通知类型、客户端处理和重连缓冲。
+2. 事件在客户端侧的缓冲和按序号丢弃，以及重连后先读快照的顺序。
 3. 旧数据删除按哪些提交拆分，以及工作流 fixture 的替换范围。
 4. 文件写入基准结果，决定是否维持文件方案。
 5. `runs/index.json` 的损坏报告和重建耗时上限。

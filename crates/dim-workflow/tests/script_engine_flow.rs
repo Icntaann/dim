@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_workflow::run_archive::{
     ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, Failure, RunArchive,
     RunLimits, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
@@ -10,9 +11,10 @@ use dim_workflow::script_engine::{
     StageFuture, StageInput, StageLaunch, StageReference, StageRequest, StageRunner, StageSession,
     stage_input_hash,
 };
+use dim_workflow::script_events::{EVENT_VERSION, EventSink, EventType, Events, WorkflowEvent};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -71,6 +73,7 @@ struct FakeState {
     peak: Mutex<usize>,
     cancelled: Mutex<usize>,
     hold: Mutex<bool>,
+    policies: Mutex<std::collections::VecDeque<PermissionPolicy>>,
     notify: Notify,
 }
 
@@ -114,6 +117,14 @@ impl Fake {
 
     fn hold(&self) {
         *self.state.hold.lock().unwrap() = true;
+    }
+
+    /// The effective policies created stage Sessions report back, one per
+    /// launch.
+    fn policies(&self, policies: [PermissionPolicy; 2]) {
+        let mut queue = self.state.policies.lock().unwrap();
+        queue.clear();
+        queue.extend(policies);
     }
 
     fn release(&self) {
@@ -165,10 +176,13 @@ impl StageRunner for Fake {
                     return StageLaunch::Absent;
                 };
                 self.state.attached.lock().unwrap().push(session_id.clone());
-                return StageLaunch::Session(StageSession {
-                    submission_id: request.submission_id,
-                    session_id,
-                });
+                return StageLaunch::Session {
+                    session: StageSession {
+                        submission_id: request.submission_id,
+                        session_id,
+                    },
+                    policy: None,
+                };
             }
             let session_id = format!("session-{}", sessions.len());
             sessions.insert(request.submission_id.clone(), session_id.clone());
@@ -178,10 +192,13 @@ impl StageRunner for Fake {
                 .lock()
                 .unwrap()
                 .push(request.submission_id.clone());
-            StageLaunch::Session(StageSession {
-                submission_id: request.submission_id,
-                session_id,
-            })
+            StageLaunch::Session {
+                session: StageSession {
+                    submission_id: request.submission_id,
+                    session_id,
+                },
+                policy: self.state.policies.lock().unwrap().pop_front(),
+            }
         })
     }
 
@@ -333,6 +350,170 @@ async fn a_script_runs_stages_and_returns_its_result() {
             state: RunState::Completed
         })
     ));
+}
+
+/// Records what was announced and, for each announcement, the state the
+/// archive already held when the sink saw it.
+#[derive(Default)]
+struct Announced {
+    product: PathBuf,
+    events: Mutex<Vec<WorkflowEvent>>,
+    at_emit: Mutex<Vec<(EventType, String)>>,
+}
+
+impl Announced {
+    fn new(product: &Path) -> Self {
+        Self {
+            product: product.to_path_buf(),
+            ..Self::default()
+        }
+    }
+
+    fn events(&self) -> Vec<WorkflowEvent> {
+        self.events.lock().unwrap().clone()
+    }
+
+    fn at_emit(&self) -> Vec<(EventType, String)> {
+        self.at_emit.lock().unwrap().clone()
+    }
+}
+
+impl EventSink for Announced {
+    fn emit(&self, session_id: &str, event: &WorkflowEvent) {
+        assert_eq!(
+            session_id, "session-1",
+            "an event goes to the Session that started the run"
+        );
+        let archive = RunArchive::new(&self.product);
+        let stored = match event.kind {
+            EventType::ActivityChanged => archive
+                .read_activity(
+                    &event.run_id,
+                    event.call_index.expect("an activity event names its call"),
+                    event.attempt.expect("an activity event names its attempt"),
+                )
+                .ok()
+                .map(|activity| activity.state.name().to_string()),
+            EventType::RunChanged => archive
+                .read_run(&event.run_id)
+                .ok()
+                .map(|run| run.state.name().to_string()),
+            _ => None,
+        };
+        if let Some(stored) = stored {
+            self.at_emit.lock().unwrap().push((event.kind, stored));
+        }
+        self.events.lock().unwrap().push(event.clone());
+    }
+}
+
+#[tokio::test]
+async fn every_change_is_announced_after_the_archive_holds_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "await workflow.stage({ prompt: \"Review a\", label: \"review:a\" });\n\
+         workflow.log(\"reviewed a\");\n\
+         return { ok: true };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let announced = Arc::new(Announced::new(temp.path()));
+    let events = Arc::new(Events::new(announced.clone()));
+    events.track(&run);
+    let engine =
+        RunEngine::new(temp.path(), Arc::new(Fake::default())).with_observer(events.clone());
+
+    engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    let announced_events = announced.events();
+    assert_eq!(
+        announced_events
+            .iter()
+            .map(|event| event.kind)
+            .collect::<Vec<_>>(),
+        vec![
+            EventType::ActivityChanged,
+            EventType::ActivityChanged,
+            EventType::ActivityChanged,
+            EventType::ProgressLog,
+            EventType::RunChanged,
+        ]
+    );
+    assert_eq!(
+        announced_events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    assert!(
+        announced_events
+            .iter()
+            .all(|event| event.version == EVENT_VERSION)
+    );
+    assert!(announced_events.iter().all(|event| event.run_id == "run-1"));
+    assert_eq!(announced_events[0].state, "queued");
+    assert_eq!(announced_events[1].state, "running");
+    assert_eq!(announced_events[2].state, "completed");
+    assert_eq!(announced_events[2].preview.as_deref(), Some("review:a"));
+    assert_eq!(announced_events[3].preview.as_deref(), Some("reviewed a"));
+    assert_eq!(announced_events[4].state, "completed");
+
+    assert_eq!(
+        announced.at_emit(),
+        vec![
+            (EventType::ActivityChanged, "queued".into()),
+            (EventType::ActivityChanged, "running".into()),
+            (EventType::ActivityChanged, "completed".into()),
+            (EventType::RunChanged, "completed".into()),
+        ],
+        "an announced state is the state the archive already holds"
+    );
+    assert_eq!(events.sequence("run-1"), 5);
+    assert_eq!(
+        events.sequence("run-2"),
+        0,
+        "a run without events answers 0"
+    );
+}
+
+#[tokio::test]
+async fn the_first_stage_policy_is_recorded_and_later_stages_never_replace_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "await workflow.stage({ prompt: \"Review a\" });\n\
+         await workflow.stage({ prompt: \"Review b\" });\n\
+         return { ok: true };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    let first = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let second = PermissionPolicy {
+        preset: PermissionPreset::ReadOnly,
+        ..PermissionPolicy::default()
+    };
+    fake.policies([first.clone(), second]);
+
+    RunEngine::new(temp.path(), Arc::new(fake.clone()))
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Completed);
+    assert_eq!(fake.launches().len(), 2);
+    assert_eq!(
+        stored.policy_cap,
+        Some(first),
+        "the first launch's effective policy caps every later stage"
+    );
 }
 
 #[tokio::test]

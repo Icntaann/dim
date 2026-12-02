@@ -30,7 +30,7 @@ use crate::run_archive::{
     RunLimits, RunRecord, RunState, now,
 };
 use crate::script_definition::ScriptDefinition;
-use dim_agent_types::ModelId;
+use dim_agent_types::{ModelId, PermissionPolicy};
 use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Object, Promise, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -233,8 +233,12 @@ pub struct StageReference {
 /// What a [`StageRunner`] answers when one stage is launched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLaunch {
-    /// The stage Session exists, either created now or attached to.
-    Session(StageSession),
+    /// The stage Session exists, either created now or attached to. `policy`
+    /// is the effective policy of a Session this call created.
+    Session {
+        session: StageSession,
+        policy: Option<PermissionPolicy>,
+    },
     /// No Session exists for the reference; the engine may dispatch again.
     Absent,
     /// The stage settled before a Session existed.
@@ -332,8 +336,7 @@ pub enum ProgressEvent {
 /// Display-only notifications for one run.
 ///
 /// The archive is written before any of these are called. Every method has an
-/// empty default so a run needs no observer, and a later phase adds Session
-/// events and the report ticket here without changing the engine.
+/// empty default so a run needs no observer.
 pub trait RunObserver: Send + Sync {
     /// Amends the terminal run record before it is written.
     fn terminal(&self, _run: &mut RunRecord, _outcome: &RunOutcome) {}
@@ -343,13 +346,16 @@ pub trait RunObserver: Send + Sync {
 
     /// Called for one progress annotation.
     fn progress(&self, _run_id: &str, _event: &ProgressEvent) {}
+
+    /// Called after a run record whose state changed was written.
+    fn run_changed(&self, _run: &RunRecord) {}
 }
 
 /// Executes scripts of one product directory's run archive.
 pub struct RunEngine {
     archive: Arc<RunArchive>,
     runner: Arc<dyn StageRunner>,
-    observer: Option<Arc<dyn RunObserver>>,
+    observers: Vec<Arc<dyn RunObserver>>,
 }
 
 impl RunEngine {
@@ -357,12 +363,12 @@ impl RunEngine {
         Self {
             archive: Arc::new(RunArchive::new(product)),
             runner,
-            observer: None,
+            observers: Vec::new(),
         }
     }
 
     pub fn with_observer(mut self, observer: Arc<dyn RunObserver>) -> Self {
-        self.observer = Some(observer);
+        self.observers.push(observer);
         self
     }
 
@@ -391,6 +397,7 @@ impl RunEngine {
                 run.state = RunState::Running;
                 run.updated_at = now();
                 self.write_run(&run)?;
+                self.publish(&run);
             }
             RunState::Stopping => return self.settle_stopped(run),
             state => return Err(EngineError::RunNotActive { state }),
@@ -399,6 +406,7 @@ impl RunEngine {
             run.state = RunState::Stopping;
             run.updated_at = now();
             self.write_run(&run)?;
+            self.publish(&run);
             return self.settle_stopped(run);
         }
         let source = self.archive.read_script(run_id)?;
@@ -420,6 +428,9 @@ impl RunEngine {
         let records = self.archive.list_activities(run_id)?;
         let attempt = Arc::new(Attempt::new(self, &run, &definition, records, control));
         let outcome = attempt.run(&definition, &args, control).await;
+        if run.policy_cap.is_none() {
+            run.policy_cap = attempt.policy_cap();
+        }
         self.settle(run, outcome)
     }
 
@@ -451,6 +462,7 @@ impl RunEngine {
                 run.state = RunState::Paused;
                 run.updated_at = now();
                 self.write_run(&run)?;
+                self.publish(&run);
                 Ok(RunOutcome::Paused)
             }
             AttemptOutcome::Stopped => {
@@ -469,6 +481,7 @@ impl RunEngine {
             run.state = RunState::Stopping;
             run.updated_at = now();
             self.write_run(&run)?;
+            self.publish(&run);
         }
         run.state = RunState::Stopped;
         run.ended_at = Some(now());
@@ -501,11 +514,20 @@ impl RunEngine {
     }
 
     fn finish(&self, mut run: RunRecord, outcome: RunOutcome) -> Result<RunOutcome, EngineError> {
-        if let Some(observer) = &self.observer {
+        for observer in &self.observers {
             observer.terminal(&mut run, &outcome);
         }
         self.write_run(&run)?;
+        self.publish(&run);
         Ok(outcome)
+    }
+
+    /// Announces a written run record, so an observer never reads a state the
+    /// archive does not hold yet.
+    fn publish(&self, run: &RunRecord) {
+        for observer in &self.observers {
+            observer.run_changed(run);
+        }
     }
 
     fn write_run(&self, run: &RunRecord) -> Result<(), EngineError> {
@@ -548,7 +570,7 @@ struct Progress {
 struct Attempt {
     archive: Arc<RunArchive>,
     runner: Arc<dyn StageRunner>,
-    observer: Option<Arc<dyn RunObserver>>,
+    observers: Vec<Arc<dyn RunObserver>>,
     run_id: String,
     limits: RunLimits,
     phases: Vec<String>,
@@ -560,6 +582,12 @@ struct Attempt {
     replay: Mutex<Replay>,
     progress: Mutex<Progress>,
     stages: Mutex<Vec<JoinHandle<()>>>,
+    /// Serializes activity writes with the notification of each write, so an
+    /// announced order is the stored order.
+    writes: Mutex<()>,
+    /// The effective policy of the first stage launch, which caps every later
+    /// stage and settles into the run record.
+    policy_cap: Mutex<Option<PermissionPolicy>>,
     fault: AtomicBool,
 }
 
@@ -578,7 +606,7 @@ impl Attempt {
         Self {
             archive: engine.archive.clone(),
             runner: engine.runner.clone(),
-            observer: engine.observer.clone(),
+            observers: engine.observers.clone(),
             run_id: run.run_id.clone(),
             limits: run.limits.clone(),
             phases: definition
@@ -611,6 +639,8 @@ impl Attempt {
                 log_bytes: 0,
             }),
             stages: Mutex::new(Vec::new()),
+            writes: Mutex::new(()),
+            policy_cap: Mutex::new(None),
             fault: AtomicBool::new(false),
         }
     }
@@ -756,9 +786,10 @@ impl Attempt {
     }
 
     fn write(&self, activity: &ActivityRecord) -> bool {
+        let _order = self.writes.lock().expect("activity writes");
         match self.archive.write_activity(activity) {
             Ok(()) => {
-                if let Some(observer) = &self.observer {
+                for observer in &self.observers {
                     observer.activity(activity);
                 }
                 true
@@ -768,6 +799,38 @@ impl Attempt {
                 false
             }
         }
+    }
+
+    /// Records the effective policy of the first stage launch this run made.
+    ///
+    /// Every later stage is capped by it, so a change of the starting branch's
+    /// policy cannot raise a stage. A run whose record already carries a cap,
+    /// or one that is no longer running, keeps its record.
+    fn adopt_policy(&self, policy: Option<PermissionPolicy>) {
+        let Some(policy) = policy else {
+            return;
+        };
+        {
+            let mut adopted = self.policy_cap.lock().expect("stage policy");
+            if adopted.is_some() {
+                return;
+            }
+            *adopted = Some(policy.clone());
+        }
+        let Ok(mut run) = self.archive.read_run(&self.run_id) else {
+            return;
+        };
+        if run.policy_cap.is_some() || run.state != RunState::Running {
+            return;
+        }
+        run.policy_cap = Some(policy);
+        run.updated_at = now();
+        let _ = self.archive.write_run(&run);
+    }
+
+    /// The policy this attempt adopted, for the terminal run write.
+    fn policy_cap(&self) -> Option<PermissionPolicy> {
+        self.policy_cap.lock().expect("stage policy").clone()
     }
 
     async fn stage(self: &Arc<Self>, request_json: &str) -> String {
@@ -1040,7 +1103,8 @@ impl Attempt {
                 )
                 .await;
             match launch {
-                StageLaunch::Session(session) => {
+                StageLaunch::Session { session, policy } => {
+                    self.adopt_policy(policy);
                     return self.settle_stage(dispatch, session, timed_out).await;
                 }
                 StageLaunch::Failed(error) => return self.finish(dispatch, error),
@@ -1081,7 +1145,10 @@ impl Attempt {
             .launch(dispatch.request.clone(), None, cancel)
             .await
         {
-            StageLaunch::Session(session) => self.settle_stage(dispatch, session, timed_out).await,
+            StageLaunch::Session { session, policy } => {
+                self.adopt_policy(policy);
+                self.settle_stage(dispatch, session, timed_out).await
+            }
             StageLaunch::Failed(error) => self.finish(dispatch, error),
             StageLaunch::Absent => self.finish(dispatch, StageError::Lost),
         }
@@ -1164,7 +1231,7 @@ impl Attempt {
             progress.logs += 1;
             progress.log_bytes += message.len();
         }
-        if let Some(observer) = &self.observer {
+        for observer in &self.observers {
             observer.progress(&self.run_id, &ProgressEvent::Log(message.to_string()));
         }
         ok_reply("")
@@ -1175,7 +1242,7 @@ impl Attempt {
             return error_reply(&error);
         }
         self.progress.lock().expect("script progress").current_phase = Some(title.to_string());
-        if let Some(observer) = &self.observer {
+        for observer in &self.observers {
             observer.progress(&self.run_id, &ProgressEvent::Phase(title.to_string()));
         }
         ok_reply("")

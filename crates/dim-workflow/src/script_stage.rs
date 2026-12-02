@@ -50,21 +50,7 @@ impl SessionStages {
         if cancel.is_cancelled() {
             return StageLaunch::Failed(StageError::Cancelled);
         }
-        let launch = Launch {
-            launch_id: request.submission_id.clone(),
-            cwd: run.cwd.clone(),
-            agent: request.input.agent.clone(),
-            model: request.input.model.clone(),
-            policy: run.policy_cap.clone(),
-            starter: match run.started_by {
-                StartedBy::Tool => Some(Starter {
-                    session_id: run.caller.session_id.clone(),
-                    branch_id: run.caller.branch_id.clone(),
-                }),
-                StartedBy::Management => None,
-            },
-        };
-        let args = match serde_json::to_value(&launch) {
+        let args = match serde_json::to_value(stage_launch(run, request)) {
             Ok(args) => args,
             Err(error) => {
                 return StageLaunch::Failed(StageError::failed(format!(
@@ -73,13 +59,29 @@ impl SessionStages {
             }
         };
         match engine::sessions(self.sessions.as_ref(), "launch", args).await {
-            Ok(Ok(Some(value))) => match value["sessionId"].as_str() {
-                Some(session_id) => StageLaunch::Session(StageSession {
-                    submission_id: request.submission_id.clone(),
-                    session_id: session_id.to_string(),
-                }),
-                None => StageLaunch::Failed(StageError::failed("the launch reply has no session")),
-            },
+            Ok(Ok(Some(value))) => {
+                let Some(session_id) = value["sessionId"].as_str() else {
+                    return StageLaunch::Failed(StageError::failed(
+                        "the launch reply has no session",
+                    ));
+                };
+                let policy =
+                    match serde_json::from_value::<PermissionPolicy>(value["policy"].clone()) {
+                        Ok(policy) => policy,
+                        Err(error) => {
+                            return StageLaunch::Failed(StageError::failed(format!(
+                                "the launch reply has no effective policy: {error}"
+                            )));
+                        }
+                    };
+                StageLaunch::Session {
+                    session: StageSession {
+                        submission_id: request.submission_id.clone(),
+                        session_id: session_id.to_string(),
+                    },
+                    policy: Some(policy),
+                }
+            }
             Ok(Ok(None)) => {
                 StageLaunch::Failed(StageError::failed("the launch reply has no session"))
             }
@@ -264,13 +266,16 @@ impl StageRunner for SessionStages {
                     )));
                 }
             };
-            let session = match &prior {
+            let (session, policy) = match &prior {
                 Some(prior) => match &prior.session_id {
                     Some(session_id) => match self.session_exists(session_id).await {
-                        Some(true) => StageSession {
-                            submission_id: request.submission_id.clone(),
-                            session_id: session_id.clone(),
-                        },
+                        Some(true) => (
+                            StageSession {
+                                submission_id: request.submission_id.clone(),
+                                session_id: session_id.clone(),
+                            },
+                            None,
+                        ),
                         Some(false) => return StageLaunch::Absent,
                         None => {
                             return StageLaunch::Failed(StageError::failed(
@@ -279,19 +284,19 @@ impl StageRunner for SessionStages {
                         }
                     },
                     None => match self.launch_session(&run, &request, &cancel).await {
-                        StageLaunch::Session(session) => session,
+                        StageLaunch::Session { session, policy } => (session, policy),
                         other => return other,
                     },
                 },
                 None => match self.launch_session(&run, &request, &cancel).await {
-                    StageLaunch::Session(session) => session,
+                    StageLaunch::Session { session, policy } => (session, policy),
                     other => return other,
                 },
             };
             if let Err(error) = self.ensure_input(&session.session_id, &request).await {
                 return StageLaunch::Failed(error);
             }
-            StageLaunch::Session(session)
+            StageLaunch::Session { session, policy }
         })
     }
 
@@ -335,6 +340,31 @@ struct Launch {
     policy: Option<PermissionPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     starter: Option<Starter>,
+}
+
+/// The launch one stage asks for.
+///
+/// The first stage of a tool-started run names the starting branch, so the
+/// Session service caps it by that branch's current policy; the run then
+/// records the effective policy and every later stage carries it instead. A
+/// later change of the starting branch's policy therefore cannot raise a stage.
+fn stage_launch(run: &RunRecord, request: &StageRequest) -> Launch {
+    let policy = run.policy_cap.clone();
+    let starter = match run.started_by {
+        StartedBy::Tool if policy.is_none() => Some(Starter {
+            session_id: run.caller.session_id.clone(),
+            branch_id: run.caller.branch_id.clone(),
+        }),
+        _ => None,
+    };
+    Launch {
+        launch_id: request.submission_id.clone(),
+        cwd: run.cwd.clone(),
+        agent: request.input.agent.clone(),
+        model: request.input.model.clone(),
+        policy,
+        starter,
+    }
 }
 
 #[derive(Serialize)]
@@ -458,5 +488,74 @@ fn closed() -> engine::ReplyError {
         code: "session_closed".into(),
         retryable: false,
         owner_code: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_archive::{CallerRef, RunSource, ScriptSnapshot};
+    use dim_agent_types::PermissionPreset;
+
+    fn run(started_by: StartedBy, cap: Option<PermissionPolicy>) -> RunRecord {
+        let mut run = RunRecord::new(
+            "run-1",
+            "review-changes",
+            RunSource::Submit,
+            started_by,
+            "/workspace",
+            CallerRef {
+                session_id: "session-1".into(),
+                branch_id: "main".into(),
+                call_id: "call-1".into(),
+            },
+            ScriptSnapshot::new("a".repeat(64)),
+        );
+        run.policy_cap = cap;
+        run
+    }
+
+    fn request() -> StageRequest {
+        StageRequest {
+            run_id: "run-1".into(),
+            call_index: 0,
+            attempt: 0,
+            submission_id: "run-1:0:0".into(),
+            label: None,
+            phase: None,
+            input: StageInput {
+                prompt: "Review a".into(),
+                ..StageInput::default()
+            },
+        }
+    }
+
+    #[test]
+    fn the_first_stage_names_the_starter_and_later_stages_carry_the_recorded_policy() {
+        let first = stage_launch(&run(StartedBy::Tool, None), &request());
+        assert!(
+            first.starter.is_some(),
+            "the first launch is capped by its starter"
+        );
+        assert!(first.policy.is_none());
+        assert_eq!(first.launch_id, "run-1:0:0");
+
+        let cap = PermissionPolicy {
+            preset: PermissionPreset::FullAccess,
+            ..PermissionPolicy::default()
+        };
+        let later = stage_launch(&run(StartedBy::Tool, Some(cap.clone())), &request());
+        assert!(
+            later.starter.is_none(),
+            "a stage after the cap is not re-capped by the starter's current policy"
+        );
+        assert_eq!(later.policy, Some(cap));
+    }
+
+    #[test]
+    fn a_management_started_stage_never_names_a_starter() {
+        let launch = stage_launch(&run(StartedBy::Management, None), &request());
+        assert!(launch.starter.is_none());
+        assert!(launch.policy.is_none());
     }
 }

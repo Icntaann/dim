@@ -20,10 +20,8 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-/// The activity page bound of one status read.
-pub const MAX_ACTIVITY_PAGE: u32 = 50;
-/// The activity and recent-run limit bound of a request.
-pub const MAX_LIMIT: u32 = 100;
+/// The activity page and recent-run limit bound of one request.
+pub const MAX_LIMIT: u32 = 50;
 /// The default page size of one status read.
 pub const DEFAULT_LIMIT: u32 = 50;
 /// The result preview a status read carries.
@@ -155,6 +153,7 @@ async fn create_and_run(
     }
     shared.archive.create_run(&run, script, args)?;
     let _ = shared.archive.update_index(&run);
+    shared.events.track(&run);
     if !spawn(shared, &run.run_id, Arc::new(RunControl::new())) {
         let mut failed = run.clone();
         failed.state = RunState::Failed;
@@ -284,6 +283,7 @@ pub(crate) async fn control(
             }
             run.state = RunState::Running;
             run.updated_at = now();
+            shared.events.track(&run);
             write(shared, &run)?;
             if !spawn(shared, run_id, Arc::new(RunControl::new())) {
                 return Err(WorkflowError::service_reloading());
@@ -343,6 +343,7 @@ fn require_state(
 fn write(shared: &Shared, run: &RunRecord) -> Result<(), WorkflowError> {
     shared.archive.write_run(run)?;
     let _ = shared.archive.update_index(run);
+    shared.events.run_changed(run);
     Ok(())
 }
 
@@ -403,7 +404,7 @@ pub(crate) fn summary(shared: &Shared, run: &RunRecord) -> Value {
         "created_at": run.created_at,
         "updated_at": run.updated_at,
         "ended_at": run.ended_at,
-        "event_sequence": 0,
+        "event_sequence": shared.events.sequence(&run.run_id),
         "report": {"state": run.report.state},
         "result": result(shared, run),
         "error": run.error,
@@ -430,7 +431,7 @@ fn page(
     cursor: Option<&str>,
     limit: Option<u32>,
 ) -> Result<Value, WorkflowError> {
-    let limit = limit_value(limit)?.min(MAX_ACTIVITY_PAGE);
+    let limit = limit_value(limit)? as usize;
     let after = match cursor {
         Some(cursor) => Some(parse_cursor(cursor)?),
         None => None,
@@ -444,14 +445,14 @@ fn page(
             None => true,
         })
         .collect();
-    let items: Vec<Value> = remaining
+    let shown = &remaining[..remaining.len().min(limit)];
+    let items: Vec<Value> = shown
         .iter()
-        .take(limit as usize)
         .map(|activity| activity_value(activity))
         .collect();
-    let truncated = remaining.len() > items.len();
+    let truncated = remaining.len() > shown.len();
     let next_cursor = truncated
-        .then(|| remaining.get(items.len() - 1))
+        .then(|| shown.last())
         .flatten()
         .map(|activity| format!("{}:{}", activity.call_index, activity.attempt));
     Ok(json!({

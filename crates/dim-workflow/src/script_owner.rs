@@ -12,6 +12,7 @@ use crate::run_archive::{
     now,
 };
 use crate::script_engine::{RunControl, RunEngine};
+use crate::script_events::{Events, SessionNotices};
 use crate::script_report::{self, Delivery, ReportSink, Reports};
 use crate::script_run::{self, Control, StartRun, SubmitRun};
 use crate::script_stage::SessionStages;
@@ -157,6 +158,7 @@ pub struct Shared {
     /// One control per run this process is executing.
     pub runs: std::sync::Mutex<BTreeMap<String, Arc<RunControl>>>,
     pub reports: Arc<Reports>,
+    pub events: Arc<Events>,
 }
 
 impl Shared {
@@ -459,12 +461,14 @@ impl DynPlugin for WorkflowPlugin {
             };
             let archive = Arc::new(RunArchive::new(product));
             let reports = Arc::new(Reports::default());
+            let events = Arc::new(Events::new(Arc::new(SessionNotices::new(ctx))));
             let engine = Arc::new(
                 RunEngine::new(
                     archive.product(),
                     Arc::new(SessionStages::new(archive.clone(), sessions.clone())),
                 )
-                .with_observer(Arc::new(ReportSink)),
+                .with_observer(Arc::new(ReportSink))
+                .with_observer(events.clone()),
             );
             let shared = Arc::new(Shared {
                 archive,
@@ -476,6 +480,7 @@ impl DynPlugin for WorkflowPlugin {
                 admission: tokio::sync::Mutex::new(()),
                 runs: std::sync::Mutex::new(BTreeMap::new()),
                 reports,
+                events,
             });
             let cleanup = shared.clone();
             ctx.effect(move || async move {

@@ -180,9 +180,9 @@ pause/resume, recovery and anti-patterns.
 
 ## 11. Requirements raised to mechanism owners
 
-- **Session:** expose workflow run/activity/progress/report changes as the `workflow.event`
-  notification on the owning Session connection, with per-run sequence and a status snapshot
-  for reconnect.
+- **Session:** expose workflow run/activity/progress/report changes as a Session notice
+  (`source` `workflow`, `kind` `event`) on the owning Session connection, with per-run sequence
+  and a status snapshot for reconnect.
 - **Permission:** treat `submit` as a normal high-risk tool action; no separate approval path.
 - **Plugin files:** keep atomic whole-file replacement and directory creation for run snapshots,
   activities, result and index.

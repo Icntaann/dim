@@ -11,7 +11,8 @@ use crate::engine;
 use crate::run_archive::{ReportRecord, ReportState, RunRecord, RunState, now};
 use crate::script_engine::{RunObserver, RunOutcome};
 use crate::script_owner::Shared;
-use dim_agent_types::{ContentBlock, InputMessageData, InputMode, UserInput};
+use dim_agent_types::markup::escaped;
+use dim_agent_types::{InputBlock, InputMessageData, InputMode};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -19,6 +20,8 @@ use tokio::sync::Notify;
 
 /// The final-result preview a report carries.
 pub const REPORT_PREVIEW_BYTES: usize = 4 * 1024;
+/// How many activity states a report lists before it summarizes the rest.
+pub const REPORT_ACTIVITY_LINES: usize = 20;
 /// The retry delays of one undelivered report, in seconds; the last one
 /// repeats.
 const BACKOFF_SECONDS: [u64; 6] = [5, 15, 60, 300, 900, 1800];
@@ -154,10 +157,12 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
     let input = InputMessageData {
         submission_id: Some(submission_id),
         mode: Some(InputMode::Steer),
-        blocks: Vec::new(),
-        user: Some(UserInput {
-            content: vec![ContentBlock::Text { text }],
-        }),
+        blocks: vec![InputBlock::Raw {
+            text,
+            key: None,
+            retire: false,
+        }],
+        user: None,
         handover: None,
     };
     match engine::deliver(
@@ -178,13 +183,37 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
 }
 
 /// The text the report target receives.
+///
+/// It is the `<dim-workflow kind="report">` input the Session guide explains:
+/// the run's outcome, each stage's state, a bounded preview of the final result
+/// and, on the last line, what to do next.
 pub fn report_text(shared: &Shared, run: &RunRecord) -> String {
-    let mut text = format!(
+    let mut body = format!(
         "Workflow \"{}\" {}: {}",
         run.name,
         run.state.name(),
         run.run_id
     );
+    let activities = shared
+        .archive
+        .list_activities(&run.run_id)
+        .unwrap_or_default();
+    for activity in activities.iter().take(REPORT_ACTIVITY_LINES) {
+        body.push_str(&format!(
+            "\n{}: {}",
+            activity
+                .label
+                .clone()
+                .unwrap_or_else(|| activity.call_index.to_string()),
+            activity.state.name()
+        ));
+    }
+    if activities.len() > REPORT_ACTIVITY_LINES {
+        body.push_str(&format!(
+            "\n… {} more stages",
+            activities.len() - REPORT_ACTIVITY_LINES
+        ));
+    }
     match run.state {
         RunState::Completed => {
             let result = shared
@@ -194,22 +223,26 @@ pub fn report_text(shared: &Shared, run: &RunRecord) -> String {
                 .map(|result| serde_json::to_string(&result.value).unwrap_or_default())
                 .unwrap_or_default();
             if !result.is_empty() {
-                text.push('\n');
-                text.push_str(&truncate(&result, REPORT_PREVIEW_BYTES));
+                body.push_str("\nresult: ");
+                body.push_str(&truncate(&result, REPORT_PREVIEW_BYTES));
             }
         }
         _ => {
             if let Some(error) = &run.error {
-                text.push('\n');
-                text.push_str(&format!("{}: {}", error.code, error.message));
+                body.push_str(&format!("\nerror: {}: {}", error.code, error.message));
             }
         }
     }
-    text.push_str(&format!(
+    body.push_str(&format!(
         "\nEvery stage result is in the run archive; use the workflow tool with action \"status\" and run_id {} to read them.",
         run.run_id
     ));
-    text
+    format!(
+        "<dim-workflow kind=\"report\" run=\"{}\" status=\"{}\">{}</dim-workflow>",
+        escaped(&run.run_id),
+        escaped(run.state.name()),
+        escaped(&body)
+    )
 }
 
 async fn settle(shared: &Shared, mut run: RunRecord, state: ReportState) -> Delivery {
@@ -219,6 +252,7 @@ async fn settle(shared: &Shared, mut run: RunRecord, state: ReportState) -> Deli
         return Delivery::Retry;
     }
     let _ = shared.archive.update_index(&run);
+    shared.events.report_changed(&run);
     match state {
         ReportState::Delivered => Delivery::Delivered,
         _ => Delivery::Undeliverable,

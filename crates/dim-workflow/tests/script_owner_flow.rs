@@ -2,6 +2,7 @@
 
 mod support;
 
+use dim_client::Message;
 use dim_workflow::run_archive::{
     CallerRef, RunArchive, RunRecord, RunSource, ScriptSnapshot, StartedBy,
 };
@@ -309,6 +310,233 @@ async fn a_project_script_is_started_only_after_the_workspace_enables_it() {
     server.shutdown();
 }
 
+/// The raw text of every input block the Session's main branch stored.
+async fn input_blocks(client: &mut dim_client::Client, session: &str) -> Vec<String> {
+    let page: Value = client
+        .rpc(
+            "session.history",
+            json!({"sessionId": session, "branchId": "main", "after": 0, "limit": 256}),
+        )
+        .await
+        .unwrap();
+    page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == json!("input") && event["name"] == json!("message"))
+        .flat_map(|event| {
+            event["data"]["blocks"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .filter(|block| block["type"] == json!("raw"))
+        .filter_map(|block| block["text"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_announces_every_change_on_the_session_that_started_it() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path()).await;
+    client
+        .rpc("session.attach", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    let body = "const first = await workflow.stage({ prompt: \"review a\", label: \"review:a\" });\n\
+                workflow.log(\"reviewed a\");\n\
+                return { first };";
+    let submitted: Value = client
+        .typed(
+            "workflow.submit",
+            json!({
+                "script": script_with("review-changes", body),
+                "cwd": home.path(),
+                "report_to": {"session_id": session, "branch_id": "main"},
+            }),
+        )
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap().to_string();
+
+    let events = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut events: Vec<Value> = Vec::new();
+        loop {
+            let Message::Notice { method, params } = client.next().await.unwrap() else {
+                continue;
+            };
+            if method != "session.notice" || params["source"] != json!("workflow") {
+                continue;
+            }
+            assert_eq!(params["sessionId"], json!(session));
+            assert_eq!(params["kind"], json!("event"));
+            let event = params["data"].clone();
+            assert_eq!(event["version"], json!(1));
+            assert_eq!(event["run_id"], json!(run_id));
+            assert!(event["at"].as_str().is_some(), "{event}");
+            let settled =
+                event["type"] == json!("report.changed") && event["state"] == json!("delivered");
+            events.push(event);
+            if settled {
+                return events;
+            }
+        }
+    })
+    .await
+    .expect("the run announces its delivered report");
+
+    let seen: Vec<(String, String)> = events
+        .iter()
+        .map(|event| {
+            (
+                event["type"].as_str().unwrap().to_string(),
+                event["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        vec![
+            ("activity.changed".into(), "queued".into()),
+            ("activity.changed".into(), "running".into()),
+            ("activity.changed".into(), "completed".into()),
+            ("progress.log".into(), "running".into()),
+            ("run.changed".into(), "completed".into()),
+            ("report.changed".into(), "pending".into()),
+            ("report.changed".into(), "delivered".into()),
+        ]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["sequence"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        (1..=7).collect::<Vec<u64>>()
+    );
+    assert_eq!(events[2]["call_index"], json!(0));
+    assert_eq!(events[2]["attempt"], json!(0));
+    assert_eq!(events[2]["preview"], json!("review:a"));
+    assert_eq!(events[3]["preview"], json!("reviewed a"));
+
+    let status: Value = client
+        .typed("workflow.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(status["run"]["state"], json!("completed"));
+    assert_eq!(
+        status["run"]["event_sequence"],
+        json!(7),
+        "a status read answers the last sequence the process published"
+    );
+
+    let marker = format!("<dim-workflow kind=\"report\" run=\"{run_id}\" status=\"completed\">");
+    let reports: Vec<String> = input_blocks(&mut client, &session)
+        .await
+        .into_iter()
+        .filter(|text| text.starts_with(&marker))
+        .collect();
+    assert_eq!(reports.len(), 1, "the run reports once: {reports:?}");
+    assert!(
+        reports[0].ends_with(&format!(
+            "\nEvery stage result is in the run archive; use the workflow tool with action &quot;status&quot; and run_id {run_id} to read them.</dim-workflow>"
+        )),
+        "the report keeps its guidance as the last line: {}",
+        reports[0]
+    );
+    assert!(reports[0].contains("review:a: completed"), "{}", reports[0]);
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_save_needs_a_workspace_and_enabling_guards_the_revision() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, home.path()).await;
+    let script = script_with("local-check", "return { ok: true };");
+
+    let saved: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "user", "name": "local-check", "script": script}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        saved["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("workflow/scripts/local-check.js"),
+        "a user save needs no workspace: {saved}"
+    );
+
+    let error = client
+        .rpc(
+            "workflow.save",
+            json!({"source": "project", "name": "local-check", "script": script}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cwd"), "{error}");
+
+    let saved: Value = client
+        .typed(
+            "workflow.save",
+            json!({"source": "project", "cwd": home.path(), "name": "local-check", "script": script}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        saved["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(".dimcode/workflows/local-check.js"),
+        "{saved}"
+    );
+
+    let error = client
+        .rpc(
+            "workflow.enable",
+            json!({"cwd": home.path(), "name": "local-check", "enabled": true, "expected_revision": 3}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("conflict"), "{error}");
+
+    let enabled: Value = client
+        .typed(
+            "workflow.enable",
+            json!({"cwd": home.path(), "name": "local-check", "enabled": true, "expected_revision": 0}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enabled["enabled"], json!(true));
+    assert_eq!(
+        enabled["revision"],
+        json!(1),
+        "a missing enabled file is the empty configuration"
+    );
+
+    let broken = home.path().join("workflow/enabled.json");
+    std::fs::write(&broken, b"not json").unwrap();
+    let error = client
+        .rpc(
+            "workflow.enable",
+            json!({"cwd": home.path(), "name": "local-check", "enabled": false}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid_data"), "{error}");
+    assert_eq!(
+        std::fs::read(&broken).unwrap(),
+        b"not json",
+        "a corrupt enabled file is refused, never replaced"
+    );
+    server.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_recovers_an_unfinished_run_as_paused() {
     let home = home();
@@ -339,5 +567,10 @@ async fn startup_recovers_an_unfinished_run_as_paused() {
         .unwrap();
     assert_eq!(status["run"]["state"], json!("paused"));
     assert_eq!(status["run"]["result"], Value::Null);
+    assert_eq!(
+        status["run"]["event_sequence"],
+        json!(0),
+        "a restarted process has announced nothing about this run"
+    );
     server.shutdown();
 }

@@ -15,6 +15,7 @@ pub mod run_archive;
 pub mod script;
 pub mod script_definition;
 pub mod script_engine;
+pub mod script_events;
 pub mod script_owner;
 pub mod script_report;
 pub mod script_run;
