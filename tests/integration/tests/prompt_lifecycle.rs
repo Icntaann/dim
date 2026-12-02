@@ -1403,7 +1403,6 @@ impl DynPlugin for SlowOpening {
                 "SlowOpening".to_owned(),
                 vec!["branch/resume".to_owned(), "test/opening".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let (opening, completed, timeline, dispatcher) = (
                         opening.clone(),
                         completed.clone(),
@@ -1764,7 +1763,6 @@ impl DynPlugin for ChildOpeningRefusal {
                 "ChildOpeningRefusal".to_owned(),
                 vec!["branch/start".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let has_parent = matches!(
                         &event.kind,
                         EventKind::BranchStart(start) if start.parent.is_some()

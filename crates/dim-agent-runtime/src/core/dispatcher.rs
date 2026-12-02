@@ -255,13 +255,15 @@ impl Dispatcher {
         name: String,
         keys: Vec<String>,
         handler: Arc<
-            dyn Fn(AgentEvent) -> BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync,
+            dyn Fn(Arc<AgentEvent>) -> BoxFuture<'static, std::result::Result<(), Error>>
+                + Send
+                + Sync,
         >,
     ) -> Result<()> {
         let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
         self.subscribe(ctx, name, &keys, move |event| {
             let handler = handler.clone();
-            Box::pin(async move { handler((*event).clone()).await.map_err(AgentError::from) })
+            Box::pin(async move { handler(event).await.map_err(AgentError::from) })
         })
     }
     /// Last sequence assigned on this branch, published or not: the end a

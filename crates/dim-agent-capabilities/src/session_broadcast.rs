@@ -213,7 +213,6 @@ impl DynPlugin for SessionBroadcastPlugin {
                 "SessionBroadcast".to_owned(),
                 vec!["*".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let record = SessionBroadcastEvent::Event {
                         branch_id: branch_id.clone(),
                         event,

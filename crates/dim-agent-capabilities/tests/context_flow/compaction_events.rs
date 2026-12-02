@@ -193,7 +193,6 @@ impl DynPlugin for RewriteCompaction {
                 "test.compaction-history".to_owned(),
                 vec!["*".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     observed.lock().unwrap().push(event);
                     Box::pin(async { Ok(()) })
                 }),

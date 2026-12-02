@@ -854,7 +854,6 @@ impl DynPlugin for PromptPlugin {
                     recovery::KEY.to_owned(),
                 ],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let prompt = prompt.clone();
                     let gate = handler_gate.clone();
                     Box::pin(async move {

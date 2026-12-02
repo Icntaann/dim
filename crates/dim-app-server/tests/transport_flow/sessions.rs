@@ -406,7 +406,6 @@ impl rutis::host::DynPlugin for PendingDispatchPart {
                 "pending-dispatch-gate".to_owned(),
                 vec!["input/message".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let gate = gate.clone();
                     Box::pin(async move {
                         if matches!(&event.kind, EventKind::InputMessage(data)
@@ -427,7 +426,6 @@ impl rutis::host::DynPlugin for PendingDispatchPart {
                     "pending-snapshot-gate".to_owned(),
                     vec!["input/message".to_owned()],
                     Arc::new(move |event| {
-                        let event = Arc::new(event);
                         let marker = marker.clone();
                         let snapshot = snapshot.clone();
                         Box::pin(async move {
@@ -481,7 +479,6 @@ impl rutis::host::DynPlugin for PendingClosePart {
                 "pending-close-gate".to_owned(),
                 vec!["stop/interrupt".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let gate = gate.clone();
                     Box::pin(async move {
                         if matches!(&event.kind,

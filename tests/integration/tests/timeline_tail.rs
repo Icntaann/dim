@@ -1027,9 +1027,16 @@ async fn consume_live_error_finishes_the_current_fact_and_stops_its_suffix() {
         .unwrap();
     let first = batch[0].sequence;
     let second = batch[1].sequence;
-    bounded(async { dispatcher.reached(first).await })
-        .await
-        .expect("dispatch reached the first fact");
+    bounded(async {
+        loop {
+            let state = dispatcher.dispatch();
+            if state.failure.is_some() && state.sequence >= first {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await;
     assert!(
         dispatcher
             .dispatch()

@@ -1437,7 +1437,6 @@ impl DynPlugin for ContextUsagePlugin {
                         "turn/end".to_owned(),
                     ],
                     Arc::new(move |event| {
-                        let event = Arc::new(event);
                         let owner = notify.clone();
                         Box::pin(async move {
                             owner.associate(&event);

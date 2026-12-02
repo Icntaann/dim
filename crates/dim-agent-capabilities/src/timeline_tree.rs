@@ -3416,7 +3416,6 @@ impl DynPlugin for TreeTimelinePlugin {
                     "turn/end".to_owned(),
                 ],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let branch = &lifecycle.identity().branch_id;
                     let closed = || AgentError::Closed("TimelineTree".into());
                     let result = match &event.kind {

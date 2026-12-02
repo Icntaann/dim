@@ -159,7 +159,6 @@ impl DynPlugin for DomainProbe {
                 "test.input-domain".to_owned(),
                 vec!["input/*".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     seen.lock().unwrap().push(event.kind.key().to_owned());
                     Box::pin(async { Ok(()) })
                 }),
@@ -219,7 +218,6 @@ impl DynPlugin for PhaseProbe {
                 "test.phase-probe".to_owned(),
                 vec!["*".to_owned()],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     seen.lock()
                         .unwrap()
                         .push((event.kind.key().to_owned(), state.get().phase));

@@ -119,7 +119,6 @@ impl rutis::host::DynPlugin for ProbePlugin {
                     "permission/changed".to_owned(),
                 ],
                 Arc::new(move |event| {
-                    let event = Arc::new(event);
                     let gate = match &event.kind {
                         EventKind::InputMessage(data) => matches!(
                             data.user.as_ref().map(|user| user.content.as_slice()),
