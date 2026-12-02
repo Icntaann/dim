@@ -1,0 +1,563 @@
+//! The `dim.workflow/script/v1` script definition boundary and saved-script
+//! locations.
+//!
+//! A script is one UTF-8 `.js` file whose first statement is `export const
+//! meta = <strict JSON>`; the rest of the file is the JavaScript body. The
+//! metadata object is extracted by balanced-brace scanning and parsed as JSON,
+//! so reading a definition never executes it. A run copies the original source
+//! bytes, and [`ScriptDefinition::source_hash`] is the integrity check for that
+//! copy.
+//!
+//! Saved scripts live at `<product>/workflow/scripts/<name>.js` (user) and
+//! `<workspace>/.dimcode/workflows/<name>.js` (project). Project scripts are
+//! enabled per workspace in `<product>/workflow/enabled.json`.
+
+use crate::storage::{self, ReadError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const META_SCHEMA: &str = "dim.workflow/script/v1";
+pub const ENABLED_FORMAT: &str = "dim.workflow.enabled/v1";
+pub const SCRIPT_SUFFIX: &str = ".js";
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+pub const MAX_META_BYTES: usize = 64 * 1024;
+pub const MAX_SOURCE_BYTES: usize = MAX_BODY_BYTES + MAX_META_BYTES;
+pub const MAX_ARGS_BYTES: usize = 256 * 1024;
+pub const MAX_NAME_CHARS: usize = 64;
+pub const MAX_DESCRIPTION_CHARS: usize = 256;
+pub const MAX_PHASES: usize = 32;
+pub const MAX_PHASE_TITLE_CHARS: usize = 64;
+pub const MAX_PHASE_DETAIL_CHARS: usize = 256;
+pub const MAX_WHEN_TO_USE_CHARS: usize = 256;
+pub const MAX_ENABLED_BYTES: usize = 4 * 1024 * 1024;
+
+const USER_SCRIPTS: &str = "workflow/scripts";
+const PROJECT_SCRIPTS: &str = ".dimcode/workflows";
+const ENABLED_FILE: &str = "workflow/enabled.json";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ScriptDefinitionError {
+    #[error("the script must be UTF-8 without a byte order mark")]
+    Encoding,
+    #[error("{what} exceeds {limit} bytes")]
+    LimitExceeded { what: &'static str, limit: usize },
+    #[error("invalid script meta: {0}")]
+    Meta(String),
+    #[error("invalid script arguments: {0}")]
+    Args(String),
+    #[error("the name {0:?} must match [a-z0-9][a-z0-9-]{{0,63}}")]
+    InvalidName(String),
+    #[error("the workspace {0} must be an absolute UTF-8 path")]
+    Workspace(PathBuf),
+    #[error("the enabled settings at {path} are invalid: {message}")]
+    InvalidData { path: PathBuf, message: String },
+    #[error("the enabled revision is {actual}, not the expected {expected}")]
+    RevisionConflict { expected: u64, actual: u64 },
+    #[error("the script {0} was not found")]
+    NotFound(PathBuf),
+    #[error("{path}: {source}")]
+    Io { path: PathBuf, source: io::Error },
+}
+
+impl ScriptDefinitionError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Encoding => "invalid_script",
+            Self::LimitExceeded { .. } => "limit_exceeded",
+            Self::Meta(_) => "invalid_meta",
+            Self::Args(_) => "invalid_args",
+            Self::InvalidName(_) | Self::Workspace(_) => "invalid_definition",
+            Self::InvalidData { .. } => "invalid_data",
+            Self::RevisionConflict { .. } => "conflict",
+            Self::NotFound(_) => "definition_not_found",
+            Self::Io { .. } => "storage_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptPhase {
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptMeta {
+    pub name: String,
+    pub description: String,
+    pub phases: Vec<ScriptPhase>,
+    pub when_to_use: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptDefinition {
+    pub meta: ScriptMeta,
+    pub source: String,
+    pub source_hash: String,
+    body_start: usize,
+}
+
+impl ScriptDefinition {
+    /// Parses one `.js` definition without executing it.
+    pub fn parse(bytes: &[u8]) -> Result<Self, ScriptDefinitionError> {
+        if bytes.len() > MAX_SOURCE_BYTES {
+            return Err(ScriptDefinitionError::LimitExceeded {
+                what: "script source",
+                limit: MAX_SOURCE_BYTES,
+            });
+        }
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return Err(ScriptDefinitionError::Encoding);
+        }
+        let source = std::str::from_utf8(bytes).map_err(|_| ScriptDefinitionError::Encoding)?;
+        let mut at = skip_whitespace(bytes, 0);
+        for token in ["export", "const", "meta"] {
+            at = skip_whitespace(
+                bytes,
+                token_end(bytes, at, token).ok_or_else(|| {
+                    ScriptDefinitionError::Meta(
+                        "the script must start with `export const meta = {...}`".into(),
+                    )
+                })?,
+            );
+        }
+        if bytes.get(at) != Some(&b'=') {
+            return Err(ScriptDefinitionError::Meta(
+                "`export const meta` must be followed by `=`".into(),
+            ));
+        }
+        at = skip_whitespace(bytes, at + 1);
+        if bytes.get(at) != Some(&b'{') {
+            return Err(ScriptDefinitionError::Meta(
+                "the meta value must be a JSON object".into(),
+            ));
+        }
+        let end = object_end(bytes, at)
+            .ok_or_else(|| ScriptDefinitionError::Meta("the meta object is not closed".into()))?;
+        if end - at + 1 > MAX_META_BYTES {
+            return Err(ScriptDefinitionError::LimitExceeded {
+                what: "script meta",
+                limit: MAX_META_BYTES,
+            });
+        }
+        let file: MetaFile = serde_json::from_slice(&bytes[at..=end]).map_err(|error| {
+            ScriptDefinitionError::Meta(format!("the meta value must be strict JSON: {error}"))
+        })?;
+        let meta = validate_meta(file)?;
+        let mut body_start = skip_whitespace(bytes, end + 1);
+        if bytes.get(body_start) == Some(&b';') {
+            body_start = skip_whitespace(bytes, body_start + 1);
+        }
+        if bytes.len() - body_start > MAX_BODY_BYTES {
+            return Err(ScriptDefinitionError::LimitExceeded {
+                what: "script body",
+                limit: MAX_BODY_BYTES,
+            });
+        }
+        Ok(Self {
+            meta,
+            source: source.to_string(),
+            source_hash: source_hash(bytes),
+            body_start,
+        })
+    }
+
+    /// Reads and parses one saved script file.
+    pub fn read(path: &Path) -> Result<Self, ScriptDefinitionError> {
+        match storage::read_bounded(path, MAX_SOURCE_BYTES) {
+            Ok(Some(text)) => Self::parse(text.as_bytes()),
+            Ok(None) => Err(ScriptDefinitionError::NotFound(path.to_path_buf())),
+            Err(ReadError::TooLarge { limit }) => Err(ScriptDefinitionError::LimitExceeded {
+                what: "script source",
+                limit,
+            }),
+            Err(ReadError::NotUtf8) => Err(ScriptDefinitionError::Encoding),
+            Err(ReadError::Io(source)) => Err(ScriptDefinitionError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
+
+    /// The JavaScript body after the meta statement.
+    pub fn body(&self) -> &str {
+        &self.source[self.body_start..]
+    }
+}
+
+pub fn source_hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// Whether `name` is a definition name: `[a-z0-9][a-z0-9-]{0,63}`.
+pub fn is_valid_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    match bytes.next() {
+        Some(byte) if byte.is_ascii_lowercase() || byte.is_ascii_digit() => {}
+        _ => return false,
+    }
+    name.len() <= MAX_NAME_CHARS
+        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Serializes run arguments and checks the `256 KiB` argument bound.
+pub fn args_json(args: &Value) -> Result<String, ScriptDefinitionError> {
+    let text = serde_json::to_string(args).map_err(|error| {
+        ScriptDefinitionError::Args(format!("the arguments cannot be serialized: {error}"))
+    })?;
+    if text.len() > MAX_ARGS_BYTES {
+        return Err(ScriptDefinitionError::LimitExceeded {
+            what: "script arguments",
+            limit: MAX_ARGS_BYTES,
+        });
+    }
+    Ok(text)
+}
+
+/// The user script path `<product>/workflow/scripts/<name>.js`.
+pub fn user_script_path(product: &Path, name: &str) -> Result<PathBuf, ScriptDefinitionError> {
+    script_path(&product.join(USER_SCRIPTS), name)
+}
+
+/// The project script path `<workspace>/.dimcode/workflows/<name>.js`.
+pub fn project_script_path(workspace: &Path, name: &str) -> Result<PathBuf, ScriptDefinitionError> {
+    if !workspace.is_absolute() || workspace.to_str().is_none() {
+        return Err(ScriptDefinitionError::Workspace(workspace.to_path_buf()));
+    }
+    script_path(&workspace.join(PROJECT_SCRIPTS), name)
+}
+
+fn script_path(directory: &Path, name: &str) -> Result<PathBuf, ScriptDefinitionError> {
+    if !is_valid_name(name) {
+        return Err(ScriptDefinitionError::InvalidName(name.to_string()));
+    }
+    Ok(directory.join(format!("{name}{SCRIPT_SUFFIX}")))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnabledConfig {
+    pub format: String,
+    pub revision: u64,
+    pub project: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for EnabledConfig {
+    fn default() -> Self {
+        Self {
+            format: ENABLED_FORMAT.to_string(),
+            revision: 0,
+            project: BTreeMap::new(),
+        }
+    }
+}
+
+impl EnabledConfig {
+    pub fn is_enabled(&self, workspace: &str, name: &str) -> bool {
+        self.project
+            .get(workspace)
+            .is_some_and(|names| names.iter().any(|item| item == name))
+    }
+
+    fn change(&mut self, workspace: &str, name: &str, enabled: bool) -> bool {
+        let names = self.project.entry(workspace.to_string()).or_default();
+        if enabled {
+            if names.iter().any(|item| item == name) {
+                return false;
+            }
+            names.push(name.to_string());
+            names.sort();
+            return true;
+        }
+        let Some(index) = names.iter().position(|item| item == name) else {
+            return false;
+        };
+        names.remove(index);
+        if names.is_empty() {
+            self.project.remove(workspace);
+        }
+        true
+    }
+
+    fn validate(&self, path: &Path) -> Result<(), ScriptDefinitionError> {
+        if self.format != ENABLED_FORMAT {
+            return Err(invalid_data(
+                path,
+                format!(
+                    "the format must be {ENABLED_FORMAT:?}, not {:?}",
+                    self.format
+                ),
+            ));
+        }
+        for (workspace, names) in &self.project {
+            if !Path::new(workspace).is_absolute() {
+                return Err(invalid_data(
+                    path,
+                    format!("the workspace {workspace:?} must be absolute"),
+                ));
+            }
+            let mut seen = HashSet::new();
+            for name in names {
+                if !is_valid_name(name) {
+                    return Err(invalid_data(
+                        path,
+                        format!("the name {name:?} is not a definition name"),
+                    ));
+                }
+                if !seen.insert(name) {
+                    return Err(invalid_data(
+                        path,
+                        format!("the name {name:?} is listed twice for {workspace:?}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `<product>/workflow/enabled.json`: per-workspace project enablement.
+pub struct EnabledStore {
+    path: PathBuf,
+}
+
+impl EnabledStore {
+    pub fn new(product: &Path) -> Self {
+        Self {
+            path: product.join(ENABLED_FILE),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Reads the file; a missing file is the empty configuration.
+    pub fn read(&self) -> Result<EnabledConfig, ScriptDefinitionError> {
+        let text = match storage::read_bounded(&self.path, MAX_ENABLED_BYTES) {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(EnabledConfig::default()),
+            Err(ReadError::TooLarge { .. }) => {
+                return Err(invalid_data(
+                    &self.path,
+                    format!("the file exceeds {MAX_ENABLED_BYTES} bytes"),
+                ));
+            }
+            Err(ReadError::NotUtf8) => {
+                return Err(invalid_data(&self.path, "the file is not UTF-8"));
+            }
+            Err(ReadError::Io(source)) => {
+                return Err(ScriptDefinitionError::Io {
+                    path: self.path.clone(),
+                    source,
+                });
+            }
+        };
+        let config: EnabledConfig = serde_json::from_str(&text)
+            .map_err(|error| invalid_data(&self.path, format!("the file is not JSON: {error}")))?;
+        config.validate(&self.path)?;
+        Ok(config)
+    }
+
+    pub fn write(&self, config: &EnabledConfig) -> Result<(), ScriptDefinitionError> {
+        config.validate(&self.path)?;
+        let mut bytes = serde_json::to_vec_pretty(config).map_err(|error| {
+            invalid_data(
+                &self.path,
+                format!("the configuration cannot be serialized: {error}"),
+            )
+        })?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_ENABLED_BYTES {
+            return Err(ScriptDefinitionError::LimitExceeded {
+                what: "enabled settings",
+                limit: MAX_ENABLED_BYTES,
+            });
+        }
+        storage::write_atomic(&self.path, &bytes).map_err(|source| ScriptDefinitionError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
+    /// Sets one project script's enablement and returns the stored configuration.
+    ///
+    /// `expected_revision` makes the write conditional; a mismatch returns
+    /// [`ScriptDefinitionError::RevisionConflict`] and changes nothing.
+    pub fn set(
+        &self,
+        workspace: &Path,
+        name: &str,
+        enabled: bool,
+        expected_revision: Option<u64>,
+    ) -> Result<EnabledConfig, ScriptDefinitionError> {
+        let Some(workspace) = workspace.to_str().filter(|_| workspace.is_absolute()) else {
+            return Err(ScriptDefinitionError::Workspace(workspace.to_path_buf()));
+        };
+        if !is_valid_name(name) {
+            return Err(ScriptDefinitionError::InvalidName(name.to_string()));
+        }
+        let mut config = self.read()?;
+        if let Some(expected) = expected_revision
+            && expected != config.revision
+        {
+            return Err(ScriptDefinitionError::RevisionConflict {
+                expected,
+                actual: config.revision,
+            });
+        }
+        if config.change(workspace, name, enabled) {
+            config.revision = config.revision.saturating_add(1);
+            self.write(&config)?;
+        }
+        Ok(config)
+    }
+}
+
+fn invalid_data(path: &Path, message: impl Into<String>) -> ScriptDefinitionError {
+    ScriptDefinitionError::InvalidData {
+        path: path.to_path_buf(),
+        message: message.into(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetaFile {
+    schema: String,
+    name: String,
+    description: String,
+    #[serde(default)]
+    phases: Vec<PhaseFile>,
+    #[serde(default)]
+    when_to_use: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PhaseFile {
+    title: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+fn validate_meta(file: MetaFile) -> Result<ScriptMeta, ScriptDefinitionError> {
+    if file.schema != META_SCHEMA {
+        return Err(ScriptDefinitionError::Meta(format!(
+            "the schema must be {META_SCHEMA:?}, not {:?}",
+            file.schema
+        )));
+    }
+    if !is_valid_name(&file.name) {
+        return Err(ScriptDefinitionError::Meta(format!(
+            "the name {:?} must match [a-z0-9][a-z0-9-]{{0,63}}",
+            file.name
+        )));
+    }
+    if !in_chars(&file.description, 1, MAX_DESCRIPTION_CHARS) {
+        return Err(ScriptDefinitionError::Meta(format!(
+            "the description must be 1 to {MAX_DESCRIPTION_CHARS} characters"
+        )));
+    }
+    if file.phases.len() > MAX_PHASES {
+        return Err(ScriptDefinitionError::Meta(format!(
+            "phases must contain at most {MAX_PHASES} items"
+        )));
+    }
+    let mut titles = HashSet::new();
+    let mut phases = Vec::with_capacity(file.phases.len());
+    for phase in file.phases {
+        if !in_chars(&phase.title, 1, MAX_PHASE_TITLE_CHARS) {
+            return Err(ScriptDefinitionError::Meta(format!(
+                "a phase title must be 1 to {MAX_PHASE_TITLE_CHARS} characters"
+            )));
+        }
+        if let Some(detail) = &phase.detail
+            && !in_chars(detail, 1, MAX_PHASE_DETAIL_CHARS)
+        {
+            return Err(ScriptDefinitionError::Meta(format!(
+                "a phase detail must be 1 to {MAX_PHASE_DETAIL_CHARS} characters"
+            )));
+        }
+        if !titles.insert(phase.title.clone()) {
+            return Err(ScriptDefinitionError::Meta(format!(
+                "the phase title {:?} is used twice",
+                phase.title
+            )));
+        }
+        phases.push(ScriptPhase {
+            title: phase.title,
+            detail: phase.detail,
+        });
+    }
+    if let Some(text) = &file.when_to_use
+        && !in_chars(text, 1, MAX_WHEN_TO_USE_CHARS)
+    {
+        return Err(ScriptDefinitionError::Meta(format!(
+            "when_to_use must be 1 to {MAX_WHEN_TO_USE_CHARS} characters"
+        )));
+    }
+    Ok(ScriptMeta {
+        name: file.name,
+        description: file.description,
+        phases,
+        when_to_use: file.when_to_use,
+    })
+}
+
+fn in_chars(text: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&text.chars().count())
+}
+
+fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+        at += 1;
+    }
+    at
+}
+
+fn token_end(bytes: &[u8], at: usize, token: &str) -> Option<usize> {
+    if !bytes[at..].starts_with(token.as_bytes()) {
+        return None;
+    }
+    let end = at + token.len();
+    match bytes.get(end) {
+        None => Some(end),
+        Some(byte) if byte.is_ascii_whitespace() || *byte == b'=' => Some(end),
+        Some(_) => None,
+    }
+}
+
+fn object_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, byte) in bytes[start..].iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if *byte == b'\\' {
+                escaped = true;
+            } else if *byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}

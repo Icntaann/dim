@@ -14,6 +14,10 @@ name = "definition_flow"
 path = "tests/definition_flow.rs"
 
 [[test]]
+name = "script_foundation"
+path = "tests/script_foundation.rs"
+
+[[test]]
 name = "workflow_flow"
 path = "tests/workflow_flow.rs"
 
@@ -30,6 +34,7 @@ saphyr.workspace = true
 saphyr-parser.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10.9"
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
