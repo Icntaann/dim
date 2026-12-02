@@ -195,14 +195,11 @@ Reuse the existing public SDK and Node flows for this evidence.
 
 The generated permission export is covered by `node_session_permissions_reads_live_policy_and_survives_index_reload` and the packed SDK fixture: live branch updates, host defaults, owner errors and serde error data, missing Permission during index reload, and unchanged consumer generation. Existing S2 flows protect the legacy error envelope. Scheduler reads no permission state, so no Scheduler acceptance depends on the export ([Scheduler §3.3](plugins/Scheduler.md#33-permission-of-a-run)).
 
-The file binding has a real Node source/authority flow,
-`node_workflow_files_enforces_project_and_original_row_package_authority`, and
-packed SDK checks for all four generated methods. It covers raw Bytes, directory
-kinds, fixed-prefix writes and preserved modes, package read-only/row isolation,
-host-root validation, traversal/numeric-root/symlink refusal, protected Settings
-enablement and dependency reload. The non-UTF-8 name case is Linux-only and is not
-covered by local macOS verification. Definition parsing, precedence, collisions and
-accepted snapshots belong to the business package’s acceptance.
+The file binding has a real Node source/authority flow for PluginFiles and packed
+SDK checks for all four generated methods. It covers raw Bytes, directory kinds,
+fixed-prefix writes and preserved modes, row isolation, host-root validation,
+traversal/numeric-root/symlink refusal and dependency reload. The non-UTF-8 name
+case is Linux-only and is not covered by local macOS verification.
 
 Native input flows cover a row reload during Session restoration, index reload
 during publication, row reload before append, input from a cleanup during unload,
