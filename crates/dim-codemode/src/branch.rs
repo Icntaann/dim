@@ -58,8 +58,8 @@ impl DynPlugin for CodeModeBranchPlugin {
                 runs: runs.clone(),
             });
             let key = CodeModeRunKey::new(
-                lifecycle.session_id().clone(),
-                lifecycle.branch_id().clone(),
+                lifecycle.identity().session_id,
+                lifecycle.identity().branch_id,
             );
             runs.insert(key.clone(), branch);
             let cleanup = runs.clone();

@@ -233,9 +233,9 @@ impl DynPlugin for GoalBranch {
             let (write_status, _) = watch::channel(Ok(()));
             let owner = Arc::new(Owner {
                 scope,
-                branch_id: lifecycle.branch_id().clone(),
+                branch_id: lifecycle.identity().branch_id,
                 #[cfg(feature = "testing")]
-                session_id: lifecycle.session_id().clone(),
+                session_id: lifecycle.identity().session_id,
                 timeline,
                 dispatcher: dispatcher.clone(),
                 tree,
@@ -254,8 +254,8 @@ impl DynPlugin for GoalBranch {
                 write: tokio::sync::Mutex::new(()),
             });
             let key = TimelineKey {
-                session_id: lifecycle.session_id().clone(),
-                branch_id: lifecycle.branch_id().clone(),
+                session_id: lifecycle.identity().session_id,
+                branch_id: lifecycle.identity().branch_id,
             };
             let registered = self.changes.register(key.clone(), &owner);
             let cleanup = owner.clone();

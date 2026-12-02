@@ -1117,7 +1117,7 @@ impl DynPlugin for BackgroundExecPlugin {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             guide.register(
                 ctx,
-                GuideScope::Branch(lifecycle.branch_id().clone()),
+                GuideScope::Branch(lifecycle.identity().branch_id),
                 GuideEntry {
                     markers: vec!["dim-notification".into()],
                     order: 10,

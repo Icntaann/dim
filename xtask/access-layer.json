@@ -202,26 +202,6 @@
     },
     {
       "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::branch_id"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::phase"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::session_id"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/config.rs",
-      "item": "BranchLifecycle::watch"
-    },
-    {
-      "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/dispatcher.rs",
       "item": "Dispatcher::fail"
     },

@@ -228,7 +228,8 @@ pub struct SessionDescription {
 }
 
 /// Phase of one branch's lifecycle.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum BranchPhase {
     /// Its capabilities are loading; it may still fail and never start.
     #[default]
@@ -240,7 +241,8 @@ pub enum BranchPhase {
 }
 
 /// Phase of one Session's lifecycle, ordered like [`BranchPhase`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum SessionPhase {
     /// Its capabilities are loading; it may still fail and never be published.
     #[default]
@@ -402,25 +404,19 @@ impl BranchLifecycle {
     pub(crate) fn ended_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
         self.ended.clone()
     }
-    /// The Session this branch belongs to. Rust-only: a part that needs the
-    /// ids reads them here instead of taking a `TimelineContext`, which the
-    /// branch's own timeline row provides only after the parts are assembled.
-    #[service(skip)]
-    pub fn session_id(&self) -> String {
-        self.session_id.clone()
+    /// This branch's identity as data: the Session it belongs to and its own
+    /// id, which is its line id. A branch part reads it while assembling,
+    /// before the line's [`crate::TimelineContext`] row serves the same value.
+    pub fn identity(&self) -> TimelineIdentity {
+        TimelineIdentity {
+            session_id: self.session_id.clone(),
+            branch_id: self.branch_id.clone(),
+        }
     }
-    /// This branch's id, which is its line id.
-    #[service(skip)]
-    pub fn branch_id(&self) -> String {
-        self.branch_id.clone()
-    }
-    #[service(skip)]
+    /// Where this branch is in its lifecycle. The waits are [`Self::activated`]
+    /// and [`Self::closing`].
     pub fn phase(&self) -> BranchPhase {
         self.phases.get()
-    }
-    #[service(skip)]
-    pub fn watch(&self) -> tokio::sync::watch::Receiver<BranchPhase> {
-        self.phases.watch()
     }
     /// Waits until the branch leaves `Loading`: true when it became Active,
     /// false when it closes without ever starting.
