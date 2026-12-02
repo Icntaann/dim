@@ -382,11 +382,11 @@ InputQueue 仍是拥有决定的分支 Capability；InputMethods 仍是 Session 
 | `rejected` | 参数格式以及该方法的边界检查（输入校验、位于批次中间的 history 游标、撤回服务的检查）；未写入任何内容 |
 | `future_sequence` | 固定前缀读取超出已发布 head |
 | `ambiguous` | 多条输入使用该 `submissionId`，写于分支只接受一次之前；`input` 不写入 |
-| `publication_unknown` | 已提交（一条 `input`，或 `withdraw` 写下的 `input/deleted`），发布失败；恢复后重新提交、`lookup` 或 `history` |
+| `publication_unknown` | 已提交（一条 `input`），发布失败；恢复后重新提交、`lookup` 或 `history`。（经 `sessions.call` 的撤回以 `routed` + `owner_code: PublicationUnknown` 报告） |
 | `node_unavailable` | 不由 `sessions` 返回：对离线资源节点的调用在该 Session 的工具内部失败 |
 | `failed` | Session 故障、存储、模型解析、项目授权或 Session 构建 |
 
-经 `sessions.call`（`service: "inputQueue"`、`method: "withdraw"`）的撤回走 `call` 的选择码：`no_line`、`no_session`、`session_reloading`、`reloading`；owner 的失败以 `routed` 过桥并带 `owner_code`（`InvalidInput`、`PublicationUnknown` 等）。上表的直接 `sessions` 错误码不描述这条路由路径。
+经 `sessions.call`（`service: "inputQueue"`、`method: "withdraw"`）的撤回走 `call` 的选择码：`no_line`、`no_session`、`session_closing`、`session_reloading`、`reloading`；owner 的失败以 `routed` 过桥并带 `owner_code`（`InvalidInput`、`PublicationUnknown` 等）。上表的直接 `sessions` 错误码不描述这条路由路径。
 
 **input 生命周期：** 按 [S2 §6.2](../appserver/sessions-service.md#62-input)，input 准入前的索引停止或调用 row 已停止回复 `reloading` 且未写入。准入后，类型化 Rust 和具名调用都跨索引重载等待任务自身结果。调用方自身的生命周期与写入无关：调用的 row 重载时不等待它，回复丢失是可接受的损失。下一代以同一 `submissionId` 重新提交，得到同一回执，第一次写入尚未发布时也是如此。
 

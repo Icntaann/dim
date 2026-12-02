@@ -459,9 +459,9 @@ S2 adds no semantics: no ownership check, since a caller withdraws by the `input
 retry and no event of its own. S1 owns the command, the decision, the result fact and the format decision
 ([A.4](../contracts/session-access.md#a4-withdrawal)); §14.1 records what it delivered.
 
-Errors: the routed call follows A.1's selection codes: `no_line` for a missing branch, `no_session` once the
-Session starts closing, `session_reloading` for an index being replaced, and `reloading` for an index unload during
-the call. An empty `inputId` or a `reason` over 2048 bytes is the owner's failure, `routed` with
+Errors: the routed call follows A.1's selection codes: `no_line` for a missing branch, `no_session` for an absent or already-closed Session, `session_closing` once
+acquisition succeeded and the Session starts closing at the routing check, `session_reloading` for an index being
+replaced, and `reloading` for an index unload during the call. An empty `inputId` or a `reason` over 2048 bytes is the owner's failure, `routed` with
 `owner_code: "InvalidInput"`; a null argument is the bridge's `bad-argument`. If publication of `input/deleted` is
 uncertain, the call is `routed` with `owner_code: "PublicationUnknown"`; reconcile with `history`. After the command
 was written, only an index unload during the call replies `reloading`, and the outcome is InputQueue's: an index unload does not end
@@ -645,15 +645,15 @@ job every five minutes adds about 288 a day. So the consumers delete them (D14):
 | --- | --- | --- | --- |
 | `rejected` | All | Request shape or a boundary rule; nothing written | false |
 | `agent_unknown` | `launch` | No loaded Agent has that id | false |
-| `session_closed` | All but `delete` (for `launch`, the starter) | The Session is closed, deleted or unknown; nothing written | false |
-| `branch_missing` | All but `delete` (for `launch`, the starter) | No such branch; nothing written | false |
+| `session_closed` | Direct methods except `delete` (for `launch`, the starter; not the routed `call`) | The Session is closed, deleted or unknown; nothing written | false |
+| `branch_missing` | Direct methods except `delete` (for `launch`, the starter; not the routed `call`) | No such branch; nothing written | false |
 | `reloading` | All | The Agents index, the model-selection host, the starter's Permission or S1's withdrawal service is not active, or the index unloaded during the call. For `input`, resubmit with the same `submissionId`; for `withdraw` the outcome is uncertain: `history` first. A `delete` fails `reloading` only before it starts (§6.8) | true |
 | `future_sequence` | `history` | `atLeast` or `through` beyond the published head | false |
 | `ambiguous` | `input`, `lookup` | More than one input has that `submissionId`, written before branches accepted each id once; nothing written | false |
-
-`withdraw` is reached through `sessions.call` to `inputQueue.withdraw`, not as a `sessions` method: it uses A.1's selection codes (`no_line`, `no_session`, `session_reloading`, `reloading`) and reports the owner's failure as `routed` with its `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The `reloading` row's withdrawal sentence applies to that routed operation.
-| `publication_unknown` | `input`, `withdraw` | Committed, publication not confirmed; resubmit, `lookup` or `history` after recovery | true |
+| `publication_unknown` | `input` | Committed, publication not confirmed; resubmit, `lookup` or `history` after recovery | true |
 | `failed` | All | Session fault, storage, model resolution, project authorization, Session build, [managed-worktree creation](../worktree-management.md#3-创建); for `delete`, the Session's command output or rows could not be removed (§6.8) | false |
+
+`withdraw` is reached through `sessions.call` to `inputQueue.withdraw`, not as a `sessions` method: it uses A.1's selection codes (`no_line`, `no_session`, `session_closing`, `session_reloading`, `reloading`) and reports the owner's failure as `routed` with its `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The `reloading` row's withdrawal sentence applies to that routed operation.
 
 ## 10. Timing and conflicts
 

@@ -449,7 +449,7 @@ previous wire shape, and the frozen v1 projection remains unchanged.
 | `node_unavailable` | Not returned by `sessions`: calls on an offline resource node fail inside the Session's tools |
 | `failed` | Session fault, storage, model resolution, project authorization or Session build |
 
-A withdrawal reached through `sessions.call` (`service: "inputQueue"`, `method: "withdraw"`) follows the `call` selection codes: `no_line`, `no_session`, `session_reloading`, `reloading`; its owner failures cross as `routed` with `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The direct `sessions` codes above do not describe that routed path.
+A withdrawal reached through `sessions.call` (`service: "inputQueue"`, `method: "withdraw"`) follows the `call` selection codes: `no_line`, `no_session`, `session_closing`, `session_reloading`, `reloading`; its owner failures cross as `routed` with `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The direct `sessions` codes above do not describe that routed path.
 
 **Input lifetime.** Under [S2 §6.2](../appserver/sessions-service.md#62-input),
 `reloading` caused by index stop, or by the calling row having stopped, before input
