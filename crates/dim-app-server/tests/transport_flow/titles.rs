@@ -26,7 +26,7 @@ impl MetadataConsumer {
     fn new(names: &dim_agent_runtime::Names<'_>, metadata: Metadata) -> rutis::Result<Self> {
         Ok(Self {
             metadata,
-            service: names.named("sessionMetadata")?,
+            service: names.named("store")?,
         })
     }
 }
@@ -54,34 +54,58 @@ impl Metadata {
     fn start(&self, method: &str, request: Value) -> Reply {
         self.0
             .get()
-            .expect("a Session injected sessionMetadata")
+            .expect("a Session injected store")
             .invoke(method, json!([request]).into())
     }
     /// The reply envelope.
     async fn call(&self, method: &str, request: Value) -> Value {
-        envelope(self.start(method, request).unwrap()).await
+        let reply = match self.start(method, request) {
+            Ok(reply) => reply,
+            Err(error) => return failed(error),
+        };
+        match reply {
+            rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
+                match reply.wait_async().await {
+                    Ok(value) => ok(value.json().unwrap()),
+                    Err(error) => failed(error),
+                }
+            }
+            value => ok(value.json().unwrap()),
+        }
     }
     /// Starts a call and awaits its envelope in a task of its own, as a
     /// client awaits a reply.
-    fn spawn(&self, method: &str, request: Value) -> tokio::task::JoinHandle<Value> {
-        tokio::spawn(envelope(self.start(method, request).unwrap()))
+    fn spawn(&self, method: &'static str, request: Value) -> tokio::task::JoinHandle<Value> {
+        let this = self.clone();
+        tokio::spawn(async move { this.call(method, request).await })
     }
     async fn read(&self, session: &str) -> Value {
-        self.call("read", json!({"sessionId": session})).await
+        self.call("title", json!({"sessionId": session})).await
     }
     async fn set(&self, session: &str, expected: u64, title: Value) -> Value {
         self.call("setTitle", set_request(session, expected, title))
             .await
     }
 }
-/// Awaits a started call's reply future: the envelope.
 async fn envelope(reply: rutis_bridge::session::Value) -> Value {
     match reply {
         rutis_bridge::session::Value::Reference(reply) if reply.is_future() => {
-            reply.wait_async().await.unwrap().json().unwrap()
+            match reply.wait_async().await {
+                Ok(value) => ok(value.json().unwrap()),
+                Err(error) => failed(error),
+            }
         }
-        reply => panic!("sessionMetadata replies asynchronously: {:?}", reply.json()),
+        value => ok(value.json().unwrap()),
     }
+}
+fn failed(error: rutis_bridge::session::Error) -> Value {
+    let message = match &error {
+        rutis_bridge::session::Error::Remote { message, .. } if message.contains(':') => message
+            .split_once(':')
+            .map_or_else(|| message.clone(), |(_, rest)| rest.trim().to_owned()),
+        _ => error.to_string(),
+    };
+    json!({"ok": false, "error": {"code": error.code().unwrap_or("storage"), "message": message}})
 }
 fn set_request(session: &str, expected: u64, title: Value) -> Value {
     json!({"sessionId": session, "expectedRevision": expected, "title": title})

@@ -76,7 +76,14 @@ struct Fork {
 struct SetTitle {
     session_id: String,
     expected_revision: u64,
+    #[serde(deserialize_with = "present")]
     title: Option<Title>,
+}
+fn present<'de, D>(value: D) -> std::result::Result<Option<Title>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(value)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -443,6 +450,8 @@ fn failure(error: AgentError) -> Error {
         AgentError::InvalidInput(_) => "invalid",
         AgentError::Closed(_) => "closed",
         AgentError::Cancelled(_) => "cancelled",
+        AgentError::Storage(message) if message == "the title revision changed" => "conflict",
+        AgentError::Storage(message) if message == "the Session is not stored" => "not_found",
         _ => "storage",
     };
     rutis_bridge::exports::failure("StoreError", code, error.to_string(), None)
