@@ -18,6 +18,10 @@ name = "script_foundation"
 path = "tests/script_foundation.rs"
 
 [[test]]
+name = "script_engine_flow"
+path = "tests/script_engine_flow.rs"
+
+[[test]]
 name = "workflow_flow"
 path = "tests/workflow_flow.rs"
 

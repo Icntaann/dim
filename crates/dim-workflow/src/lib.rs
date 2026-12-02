@@ -12,6 +12,7 @@ pub mod owner;
 pub mod run_archive;
 pub mod script;
 pub mod script_definition;
+pub mod script_engine;
 pub mod session;
 mod storage;
 pub mod store;

@@ -1,0 +1,1047 @@
+#![cfg(unix)]
+
+use dim_workflow::run_archive::{
+    ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, Failure, RunArchive,
+    RunLimits, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
+};
+use dim_workflow::script_definition::source_hash;
+use dim_workflow::script_engine::{
+    EngineError, ProgressEvent, RunControl, RunEngine, RunObserver, RunOutcome, StageError,
+    StageFuture, StageInput, StageLaunch, StageReference, StageRequest, StageRunner, StageSession,
+    stage_input_hash,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+
+const META: &str = "export const meta = {\"schema\":\"dim.workflow/script/v1\",\"name\":\"review-changes\",\"description\":\"Review\"};\n";
+
+fn script(body: &str) -> String {
+    format!("{META}{body}")
+}
+
+fn caller() -> CallerRef {
+    CallerRef {
+        session_id: "session-1".into(),
+        branch_id: "branch-1".into(),
+        call_id: "call-1".into(),
+    }
+}
+
+fn create_run(
+    archive: &RunArchive,
+    run_id: &str,
+    source: &str,
+    args: &str,
+    limits: Option<RunLimits>,
+) -> RunRecord {
+    let mut run = RunRecord::new(
+        run_id,
+        "review-changes",
+        RunSource::Submit,
+        StartedBy::Tool,
+        "/workspace",
+        caller(),
+        ScriptSnapshot::new(source_hash(source.as_bytes())),
+    );
+    if let Some(limits) = limits {
+        run.limits = limits;
+    }
+    archive.create_run(&run, source, args).unwrap();
+    run
+}
+
+#[derive(Clone)]
+enum Reply {
+    Text(String),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct FakeState {
+    launches: Mutex<Vec<String>>,
+    attached: Mutex<Vec<String>>,
+    sessions: Mutex<BTreeMap<String, String>>,
+    replies: Mutex<BTreeMap<String, Reply>>,
+    active: Mutex<usize>,
+    peak: Mutex<usize>,
+    cancelled: Mutex<usize>,
+    hold: Mutex<bool>,
+    notify: Notify,
+}
+
+#[derive(Clone, Default)]
+struct Fake {
+    state: Arc<FakeState>,
+}
+
+impl Fake {
+    fn reply(&self, submission: &str, reply: Reply) {
+        self.state
+            .replies
+            .lock()
+            .unwrap()
+            .insert(submission.to_string(), reply);
+    }
+
+    fn register(&self, submission: &str, session_id: &str) {
+        self.state
+            .sessions
+            .lock()
+            .unwrap()
+            .insert(submission.to_string(), session_id.to_string());
+    }
+
+    fn launches(&self) -> Vec<String> {
+        self.state.launches.lock().unwrap().clone()
+    }
+
+    fn attached(&self) -> Vec<String> {
+        self.state.attached.lock().unwrap().clone()
+    }
+
+    fn peak(&self) -> usize {
+        *self.state.peak.lock().unwrap()
+    }
+
+    fn cancelled(&self) -> usize {
+        *self.state.cancelled.lock().unwrap()
+    }
+
+    fn hold(&self) {
+        *self.state.hold.lock().unwrap() = true;
+    }
+
+    fn release(&self) {
+        *self.state.hold.lock().unwrap() = false;
+        self.state.notify.notify_waiters();
+    }
+
+    async fn wait_active(&self, count: usize) {
+        for _ in 0..600 {
+            if *self.state.active.lock().unwrap() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the stage runner never reached {count} started stages");
+    }
+
+    async fn wait_held(&self, cancel: &CancellationToken) {
+        loop {
+            let notified = self.state.notify.notified();
+            if !*self.state.hold.lock().unwrap() {
+                return;
+            }
+            tokio::select! {
+                _ = notified => {}
+                _ = cancel.cancelled() => return,
+            }
+        }
+    }
+}
+
+impl StageRunner for Fake {
+    fn launch<'a>(
+        &'a self,
+        request: StageRequest,
+        prior: Option<StageReference>,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, StageLaunch> {
+        Box::pin(async move {
+            let mut sessions = self.state.sessions.lock().unwrap();
+            if let Some(prior) = prior {
+                let found = prior
+                    .session_id
+                    .as_ref()
+                    .filter(|id| sessions.values().any(|known| known == *id))
+                    .cloned()
+                    .or_else(|| sessions.get(&prior.submission_id).cloned());
+                let Some(session_id) = found else {
+                    return StageLaunch::Absent;
+                };
+                self.state.attached.lock().unwrap().push(session_id.clone());
+                return StageLaunch::Session(StageSession {
+                    submission_id: request.submission_id,
+                    session_id,
+                });
+            }
+            let session_id = format!("session-{}", sessions.len());
+            sessions.insert(request.submission_id.clone(), session_id.clone());
+            drop(sessions);
+            self.state
+                .launches
+                .lock()
+                .unwrap()
+                .push(request.submission_id.clone());
+            StageLaunch::Session(StageSession {
+                submission_id: request.submission_id,
+                session_id,
+            })
+        })
+    }
+
+    fn settle<'a>(
+        &'a self,
+        session: StageSession,
+        cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<String, StageError>> {
+        Box::pin(async move {
+            {
+                let mut active = self.state.active.lock().unwrap();
+                *active += 1;
+                let mut peak = self.state.peak.lock().unwrap();
+                if *active > *peak {
+                    *peak = *active;
+                }
+            }
+            self.wait_held(&cancel).await;
+            *self.state.active.lock().unwrap() -= 1;
+            if cancel.is_cancelled() {
+                *self.state.cancelled.lock().unwrap() += 1;
+                return Err(StageError::Cancelled);
+            }
+            match self
+                .state
+                .replies
+                .lock()
+                .unwrap()
+                .get(&session.submission_id)
+                .cloned()
+            {
+                Some(Reply::Text(text)) => Ok(text),
+                Some(Reply::Failed(message)) => Err(StageError::failed(message)),
+                None => Ok("stage-output".to_string()),
+            }
+        })
+    }
+}
+
+#[derive(Default)]
+struct Recording {
+    progress: Mutex<Vec<ProgressEvent>>,
+    states: Mutex<Vec<(u32, ActivityState)>>,
+    outcomes: Mutex<Vec<String>>,
+}
+
+impl RunObserver for Recording {
+    fn terminal(&self, run: &mut RunRecord, outcome: &RunOutcome) {
+        self.outcomes.lock().unwrap().push(format!("{outcome:?}"));
+        run.cwd = "/amended".to_string();
+    }
+
+    fn activity(&self, activity: &ActivityRecord) {
+        self.states
+            .lock()
+            .unwrap()
+            .push((activity.call_index, activity.state));
+    }
+
+    fn progress(&self, _run_id: &str, event: &ProgressEvent) {
+        self.progress.lock().unwrap().push(event.clone());
+    }
+}
+
+#[tokio::test]
+async fn a_script_runs_stages_and_returns_its_result() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const first = await workflow.stage({ prompt: \"Review a\", label: \"review:a\", phase: \"Review\" });\n\
+         workflow.log(\"reviewed a\");\n\
+         workflow.phase(\"Verify\");\n\
+         const second = await workflow.stage({ prompt: \"Verify b\", agent: \"reviewer\", tools: [\"zeta\", \"alpha\"] });\n\
+         return { first, second };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.reply("run-1:0:0", Reply::Text("a".to_string()));
+    fake.reply("run-1:1:0", Reply::Text("b".to_string()));
+    let recording = Arc::new(Recording::default());
+    let engine =
+        RunEngine::new(temp.path(), Arc::new(fake.clone())).with_observer(recording.clone());
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"first": "a", "second": "b"})
+        }
+    );
+    assert_eq!(fake.attached(), Vec::<String>::new());
+    assert_eq!(fake.cancelled(), 0);
+
+    let activities = archive.list_activities("run-1").unwrap();
+    assert_eq!(activities.len(), 2);
+    assert_eq!(activities[0].state, ActivityState::Completed);
+    assert_eq!(activities[0].label.as_deref(), Some("review:a"));
+    assert_eq!(activities[0].phase.as_deref(), Some("Review"));
+    assert_eq!(activities[0].output.as_deref(), Some("a"));
+    assert_eq!(activities[1].phase.as_deref(), Some("Verify"));
+    assert_eq!(activities[1].agent.as_deref(), Some("reviewer"));
+    assert_eq!(
+        activities[1].input_hash,
+        stage_input_hash(&StageInput {
+            prompt: "Verify b".into(),
+            agent: Some("reviewer".into()),
+            tools: Some(vec!["zeta".into(), "alpha".into()]),
+            ..StageInput::default()
+        })
+    );
+
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Completed);
+    assert_eq!(stored.result_file.as_deref(), Some("result.json"));
+    assert!(stored.ended_at.is_some());
+    assert_eq!(stored.cwd, "/amended");
+    assert_eq!(
+        archive.read_result("run-1").unwrap().value,
+        json!({"first": "a", "second": "b"})
+    );
+
+    assert_eq!(
+        *recording.states.lock().unwrap(),
+        vec![
+            (0, ActivityState::Queued),
+            (0, ActivityState::Running),
+            (0, ActivityState::Completed),
+            (1, ActivityState::Queued),
+            (1, ActivityState::Running),
+            (1, ActivityState::Completed),
+        ]
+    );
+    assert_eq!(
+        recording.progress.lock().unwrap().clone(),
+        vec![
+            ProgressEvent::Log("reviewed a".into()),
+            ProgressEvent::Phase("Verify".into())
+        ]
+    );
+    assert_eq!(recording.outcomes.lock().unwrap().len(), 1);
+
+    assert!(matches!(
+        engine.execute(&run.run_id, &RunControl::new()).await,
+        Err(EngineError::RunNotActive {
+            state: RunState::Completed
+        })
+    ));
+}
+
+#[tokio::test]
+async fn a_failed_stage_reaches_the_script_as_a_coded_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "try {\n\
+           await workflow.stage({ prompt: \"boom\" });\n\
+           return { failed: false };\n\
+         } catch (error) {\n\
+           return { failed: true, code: error.code, message: error.message };\n\
+         }\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.reply("run-1:0:0", Reply::Failed("the model refused".to_string()));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({
+                "failed": true,
+                "code": "stage_failed",
+                "message": "the model refused"
+            })
+        }
+    );
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Failed);
+    assert_eq!(activity.error.unwrap().code, "stage_failed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cpu_bound_script_is_interrupted_by_pause() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "let spins = 0;\n\
+         while (true) { spins += 1; }\n\
+         return { spins };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let engine = Arc::new(RunEngine::new(temp.path(), Arc::new(Fake::default())));
+    let control = RunControl::new();
+    let task = {
+        let engine = engine.clone();
+        let control = control.clone();
+        let run_id = run.run_id.clone();
+        tokio::spawn(async move { engine.execute(&run_id, &control).await })
+    };
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    control.pause();
+    let outcome = tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the script runtime interrupts a spinning script")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(outcome, RunOutcome::Paused);
+    assert_eq!(archive.read_run("run-1").unwrap().state, RunState::Paused);
+}
+
+#[tokio::test]
+async fn the_run_deadline_is_enforced() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const first = await workflow.stage({ prompt: \"first\" });\n\
+         return { first };\n",
+    );
+    let limits = RunLimits {
+        max_run_ms: 300,
+        ..RunLimits::default()
+    };
+    let run = create_run(&archive, "run-1", &source, "{}", Some(limits));
+    let fake = Fake::default();
+    fake.hold();
+    let engine = RunEngine::new(temp.path(), Arc::new(fake));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Failed {
+            code: "script_timeout".into(),
+            message: "the run exceeded its time limit".into()
+        }
+    );
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Failed);
+    assert_eq!(stored.error.unwrap().code, "script_timeout");
+}
+
+#[tokio::test]
+async fn the_stage_deadline_cancels_the_stage() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "try {\n\
+           await workflow.stage({ prompt: \"first\" });\n\
+           return { code: null };\n\
+         } catch (error) {\n\
+           return { code: error.code };\n\
+         }\n",
+    );
+    let limits = RunLimits {
+        max_stage_ms: 50,
+        ..RunLimits::default()
+    };
+    let run = create_run(&archive, "run-1", &source, "{}", Some(limits));
+    let fake = Fake::default();
+    fake.hold();
+    let engine = Arc::new(RunEngine::new(temp.path(), Arc::new(fake.clone())));
+    let task = {
+        let engine = engine.clone();
+        let run_id = run.run_id.clone();
+        tokio::spawn(async move { engine.execute(&run_id, &RunControl::new()).await })
+    };
+
+    fake.wait_active(1).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the stage deadline settles the stage")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"code": "limit_exceeded"})
+        }
+    );
+    assert_eq!(fake.cancelled(), 1);
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Failed);
+    assert_eq!(activity.error.unwrap().code, "limit_exceeded");
+}
+
+#[tokio::test]
+async fn a_paused_run_resumes_by_replaying_recorded_stages() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const [first, second] = await Promise.all([\n\
+           workflow.stage({ prompt: \"first\" }),\n\
+           workflow.stage({ prompt: \"second\" })\n\
+         ]);\n\
+         const third = await workflow.stage({ prompt: \"third\" });\n\
+         return { first, second, third };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.reply("run-1:0:0", Reply::Text("one".to_string()));
+    fake.reply("run-1:1:0", Reply::Text("two".to_string()));
+    fake.reply("run-1:2:0", Reply::Text("three".to_string()));
+    fake.hold();
+    let engine = Arc::new(RunEngine::new(temp.path(), Arc::new(fake.clone())));
+    let control = RunControl::new();
+    let task = {
+        let engine = engine.clone();
+        let control = control.clone();
+        let run_id = run.run_id.clone();
+        tokio::spawn(async move { engine.execute(&run_id, &control).await })
+    };
+
+    fake.wait_active(2).await;
+    control.pause();
+    fake.release();
+    let outcome = task.await.unwrap().unwrap();
+
+    assert_eq!(outcome, RunOutcome::Paused);
+    assert_eq!(archive.read_run("run-1").unwrap().state, RunState::Paused);
+    assert_eq!(fake.launches().len(), 2);
+    assert_eq!(
+        archive
+            .read_activity("run-1", 0, 0)
+            .unwrap()
+            .output
+            .as_deref(),
+        Some("one")
+    );
+    assert_eq!(
+        archive
+            .read_activity("run-1", 1, 0)
+            .unwrap()
+            .output
+            .as_deref(),
+        Some("two")
+    );
+
+    control.resume();
+    let outcome = engine.execute(&run.run_id, &control).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"first": "one", "second": "two", "third": "three"})
+        }
+    );
+    assert_eq!(
+        fake.launches(),
+        vec![
+            "run-1:0:0".to_string(),
+            "run-1:1:0".to_string(),
+            "run-1:2:0".to_string()
+        ]
+    );
+    assert_eq!(
+        archive.read_run("run-1").unwrap().state,
+        RunState::Completed
+    );
+}
+
+#[tokio::test]
+async fn a_stopped_run_cancels_its_stages_and_settles() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const first = await workflow.stage({ prompt: \"hang\" });\n\
+         return { first };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.hold();
+    let engine = Arc::new(RunEngine::new(temp.path(), Arc::new(fake.clone())));
+    let control = RunControl::new();
+    let task = {
+        let engine = engine.clone();
+        let control = control.clone();
+        let run_id = run.run_id.clone();
+        tokio::spawn(async move { engine.execute(&run_id, &control).await })
+    };
+
+    fake.wait_active(1).await;
+    control.stop();
+    let outcome = task.await.unwrap().unwrap();
+
+    assert_eq!(outcome, RunOutcome::Stopped);
+    assert_eq!(fake.cancelled(), 1);
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Stopped);
+    assert!(stored.ended_at.is_some());
+    assert!(stored.result_file.is_none());
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Cancelled);
+    assert_eq!(activity.error.unwrap().code, "stage_cancelled");
+}
+
+#[tokio::test]
+async fn concurrent_stages_stay_within_the_concurrency_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const results = await Promise.all(\n\
+           Array.from({ length: 12 }, (_, index) => workflow.stage({ prompt: \"stage \" + index }))\n\
+         );\n\
+         return { count: results.length };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.hold();
+    let engine = Arc::new(RunEngine::new(temp.path(), Arc::new(fake.clone())));
+    let task = {
+        let engine = engine.clone();
+        let run_id = run.run_id.clone();
+        tokio::spawn(async move { engine.execute(&run_id, &RunControl::new()).await })
+    };
+
+    fake.wait_active(8).await;
+    assert_eq!(fake.launches().len(), 8);
+    fake.release();
+    let outcome = task.await.unwrap().unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"count": 12})
+        }
+    );
+    assert_eq!(fake.peak(), 8);
+    assert_eq!(fake.launches().len(), 12);
+    assert_eq!(archive.list_activities("run-1").unwrap().len(), 12);
+}
+
+#[tokio::test]
+async fn the_activity_limit_is_enforced() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "let ok = 0;\n\
+         let code = null;\n\
+         for (let index = 0; index < 6; index += 1) {\n\
+           try {\n\
+             await workflow.stage({ prompt: \"stage \" + index });\n\
+             ok += 1;\n\
+           } catch (error) {\n\
+             code = error.code;\n\
+           }\n\
+         }\n\
+         return { ok, code };\n",
+    );
+    let limits = RunLimits {
+        max_activities: 4,
+        ..RunLimits::default()
+    };
+    let run = create_run(&archive, "run-1", &source, "{}", Some(limits));
+    let engine = RunEngine::new(temp.path(), Arc::new(Fake::default()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"ok": 4, "code": "limit_exceeded"})
+        }
+    );
+    assert_eq!(archive.list_activities("run-1").unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_changed_input_stops_reuse_from_that_call() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const first = await workflow.stage({ prompt: \"first\" });\n\
+         const second = await workflow.stage({ prompt: \"second\" });\n\
+         return { first, second };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let stale = ActivityRecord {
+        format: ACTIVITY_FORMAT.to_string(),
+        run_id: "run-1".into(),
+        call_index: 0,
+        attempt: 0,
+        kind: ActivityKind::Stage,
+        label: None,
+        phase: None,
+        agent: None,
+        model: None,
+        tools: None,
+        skills: None,
+        input_hash: stage_input_hash(&StageInput {
+            prompt: "an older prompt".into(),
+            ..StageInput::default()
+        }),
+        state: ActivityState::Completed,
+        session_id: Some("session-old".into()),
+        submission_id: "run-1:0:0".into(),
+        input_event_id: None,
+        output: Some("stale".into()),
+        error: None,
+        created_at: now(),
+        updated_at: now(),
+    };
+    archive.write_activity(&stale).unwrap();
+    let mut cached = stale.clone();
+    cached.call_index = 1;
+    cached.submission_id = "run-1:1:0".into();
+    cached.input_hash = stage_input_hash(&StageInput {
+        prompt: "second".into(),
+        ..StageInput::default()
+    });
+    cached.output = Some("cached".into());
+    archive.write_activity(&cached).unwrap();
+    let fake = Fake::default();
+    fake.reply("run-1:0:0", Reply::Text("fresh-first".to_string()));
+    fake.reply("run-1:1:0", Reply::Text("fresh-second".to_string()));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"first": "fresh-first", "second": "fresh-second"})
+        }
+    );
+    assert_eq!(fake.launches().len(), 2);
+    let first = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(
+        first.input_hash,
+        stage_input_hash(&StageInput {
+            prompt: "first".into(),
+            ..StageInput::default()
+        })
+    );
+    assert_eq!(first.output.as_deref(), Some("fresh-first"));
+    assert_eq!(
+        archive
+            .read_activity("run-1", 1, 0)
+            .unwrap()
+            .output
+            .as_deref(),
+        Some("fresh-second")
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_failure_is_replayed_without_dispatch() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "try {\n\
+           await workflow.stage({ prompt: \"first\" });\n\
+           return { code: null };\n\
+         } catch (error) {\n\
+           return { code: error.code, message: error.message };\n\
+         }\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let failed = ActivityRecord {
+        format: ACTIVITY_FORMAT.to_string(),
+        run_id: "run-1".into(),
+        call_index: 0,
+        attempt: 0,
+        kind: ActivityKind::Stage,
+        label: None,
+        phase: None,
+        agent: None,
+        model: None,
+        tools: None,
+        skills: None,
+        input_hash: stage_input_hash(&StageInput {
+            prompt: "first".into(),
+            ..StageInput::default()
+        }),
+        state: ActivityState::Failed,
+        session_id: Some("session-old".into()),
+        submission_id: "run-1:0:0".into(),
+        input_event_id: None,
+        output: None,
+        error: Some(Failure {
+            code: "stage_failed".into(),
+            message: "the session failed".into(),
+        }),
+        created_at: now(),
+        updated_at: now(),
+    };
+    archive.write_activity(&failed).unwrap();
+    let fake = Fake::default();
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"code": "stage_failed", "message": "the session failed"})
+        }
+    );
+    assert_eq!(fake.launches(), Vec::<String>::new());
+    assert_eq!(
+        archive.read_activity("run-1", 0, 0).unwrap().state,
+        ActivityState::Failed
+    );
+}
+
+#[tokio::test]
+async fn a_queued_call_without_a_session_is_dispatched_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const first = await workflow.stage({ prompt: \"first\" });\n\
+         return { first };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let queued = ActivityRecord {
+        format: ACTIVITY_FORMAT.to_string(),
+        run_id: "run-1".into(),
+        call_index: 0,
+        attempt: 0,
+        kind: ActivityKind::Stage,
+        label: None,
+        phase: None,
+        agent: None,
+        model: None,
+        tools: None,
+        skills: None,
+        input_hash: stage_input_hash(&StageInput {
+            prompt: "first".into(),
+            ..StageInput::default()
+        }),
+        state: ActivityState::Queued,
+        session_id: None,
+        submission_id: "run-1:0:0".into(),
+        input_event_id: None,
+        output: None,
+        error: None,
+        created_at: now(),
+        updated_at: now(),
+    };
+    archive.write_activity(&queued).unwrap();
+    let fake = Fake::default();
+    fake.reply("run-1:0:0", Reply::Text("dispatched".to_string()));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"first": "dispatched"})
+        }
+    );
+    assert_eq!(fake.launches(), vec!["run-1:0:0".to_string()]);
+    assert_eq!(
+        archive.read_activity("run-1", 0, 0).unwrap().state,
+        ActivityState::Completed
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_session_is_attached_instead_of_launched_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const first = await workflow.stage({ prompt: \"first\" });\n\
+         return { first };\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let record = ActivityRecord {
+        format: ACTIVITY_FORMAT.to_string(),
+        run_id: "run-1".into(),
+        call_index: 0,
+        attempt: 0,
+        kind: ActivityKind::Stage,
+        label: None,
+        phase: None,
+        agent: None,
+        model: None,
+        tools: None,
+        skills: None,
+        input_hash: stage_input_hash(&StageInput {
+            prompt: "first".into(),
+            ..StageInput::default()
+        }),
+        state: ActivityState::Running,
+        session_id: Some("session-known".into()),
+        submission_id: "run-1:0:0".into(),
+        input_event_id: None,
+        output: None,
+        error: None,
+        created_at: now(),
+        updated_at: now(),
+    };
+    archive.write_activity(&record).unwrap();
+    let fake = Fake::default();
+    fake.register("run-1:0:0", "session-known");
+    fake.reply("run-1:0:0", Reply::Text("recorded".to_string()));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"first": "recorded"})
+        }
+    );
+    assert_eq!(fake.launches(), Vec::<String>::new());
+    assert_eq!(fake.attached(), vec!["session-known".to_string()]);
+    let settled = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(settled.state, ActivityState::Completed);
+    assert_eq!(settled.output.as_deref(), Some("recorded"));
+}
+
+#[tokio::test]
+async fn stage_output_is_bounded() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "try {\n\
+           await workflow.stage({ prompt: \"large\" });\n\
+           return { code: null };\n\
+         } catch (error) {\n\
+           return { code: error.code };\n\
+         }\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.reply("run-1:0:0", Reply::Text("x".repeat(33 * 1024)));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"code": "limit_exceeded"})
+        }
+    );
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Failed);
+    assert_eq!(activity.error.unwrap().code, "limit_exceeded");
+}
+
+async fn run_once(temp: &Path, run_id: &str, args: &str, body: &str) -> RunOutcome {
+    let archive = RunArchive::new(temp);
+    let source = script(body);
+    let run = create_run(&archive, run_id, &source, args, None);
+    let engine = RunEngine::new(temp, Arc::new(Fake::default()));
+    engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap()
+}
+
+#[track_caller]
+fn denied(outcome: &RunOutcome) {
+    match outcome {
+        RunOutcome::Failed { code, message } => {
+            assert_eq!(code, "script_failed");
+            assert!(!message.is_empty(), "a denied entry reports a message");
+        }
+        other => panic!("a denied entry must fail the script, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_script_result_must_be_json() {
+    let temp = tempfile::tempdir().unwrap();
+
+    assert_eq!(
+        run_once(temp.path(), "run-1", "{}", "return undefined;\n").await,
+        RunOutcome::Completed {
+            result: Value::Null
+        }
+    );
+    assert_eq!(
+        run_once(
+            temp.path(),
+            "run-2",
+            "{\"answer\": 7}",
+            "return { answer: args.answer };\n"
+        )
+        .await,
+        RunOutcome::Completed {
+            result: json!({"answer": 7})
+        }
+    );
+    for (run_id, body) in [
+        ("run-3", "return { fn: () => 1 };\n"),
+        ("run-4", "return Number.NaN;\n"),
+    ] {
+        assert_eq!(
+            run_once(temp.path(), run_id, "{}", body).await,
+            RunOutcome::Failed {
+                code: "script_result_invalid".into(),
+                message: "the script result is not JSON".into()
+            }
+        );
+    }
+    assert_eq!(
+        run_once(
+            temp.path(),
+            "run-5",
+            "{}",
+            "return \"x\".repeat(70 * 1024);\n"
+        )
+        .await,
+        RunOutcome::Failed {
+            code: "limit_exceeded".into(),
+            message: "the script result exceeds 64 KiB".into()
+        }
+    );
+    denied(&run_once(temp.path(), "run-6", "{}", "return new Date().getTime();\n").await);
+    denied(&run_once(temp.path(), "run-7", "{}", "return Math.random();\n").await);
+    denied(
+        &run_once(
+            temp.path(),
+            "run-8",
+            "{}",
+            "return setTimeout(() => {}, 0);\n",
+        )
+        .await,
+    );
+    let archive = RunArchive::new(temp.path());
+    assert_eq!(archive.read_run("run-6").unwrap().state, RunState::Failed);
+    assert_eq!(
+        archive.read_run("run-6").unwrap().error.unwrap().code,
+        "script_failed"
+    );
+}
