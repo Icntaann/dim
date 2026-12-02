@@ -213,11 +213,6 @@
     {
       "kind": "service-skip",
       "file": "crates/dim-agent-runtime/src/core/timeline.rs",
-      "item": "Timeline::failure"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-runtime/src/core/timeline.rs",
       "item": "Timeline::watch"
     },
     {
