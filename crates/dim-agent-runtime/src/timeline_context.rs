@@ -192,7 +192,7 @@ impl BranchRuntime {
         let stop = this.stop.clone();
         let driver = tokio::spawn(async move {
             dispatcher.run(timeline, ctx, stop).await;
-            if let Some(error) = progress.failure().map(AgentError::from) {
+            if let Some(error) = progress.failure() {
                 faults.report(error);
             }
         });
@@ -444,7 +444,7 @@ impl BranchRuntime {
     /// the Timeline: the Dispatcher and the Session generation are healthy,
     /// and the input carries well-formed blocks.
     fn check_input(&self, data: &InputMessageData) -> Result<()> {
-        if let Some(error) = self.progress.failure().map(AgentError::from) {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         if self.close.started() {
@@ -520,7 +520,7 @@ impl BranchRuntime {
         &self,
         inputs: Vec<InputMessageData>,
     ) -> Result<Vec<Arc<AgentEvent>>> {
-        if let Some(error) = self.progress.failure().map(AgentError::from) {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         if self.close.started() {
@@ -670,7 +670,7 @@ impl BranchRuntime {
                 .unwrap_or_else(|| AgentError::Closed(self.id.clone()))
         };
         loop {
-            if let Some(error) = self.progress.failure().map(AgentError::from) {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             if self.dispatcher.sequence() >= through {
@@ -682,7 +682,7 @@ impl BranchRuntime {
                 // The close is final, and so is what dispatch reached: read it
                 // once more after observing the close, so a drain that reached
                 // `through` just before the close finished answers success.
-                if let Some(error) = self.progress.failure().map(AgentError::from) {
+                if let Some(error) = self.progress.failure() {
                     return Err(error);
                 }
                 return match self.dispatcher.sequence() >= through {
@@ -721,7 +721,7 @@ impl BranchRuntime {
         let mut log = crate::Publication(self.timeline.clone()).watch();
         let mut phase = self.loop_watch().await?;
         loop {
-            if let Some(error) = self.progress.failure().map(AgentError::from) {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
@@ -797,7 +797,7 @@ impl BranchRuntime {
         scope: InterruptScope,
         written: Option<&AtomicU64>,
     ) -> Result<u64> {
-        if let Some(error) = self.progress.failure().map(AgentError::from) {
+        if let Some(error) = self.progress.failure() {
             return Err(error);
         }
         let interrupt = self.timeline.append_registered(
@@ -828,7 +828,7 @@ impl BranchRuntime {
         let mut phase = self.loop_watch().await?;
         let mut settled_through = None;
         loop {
-            if let Some(error) = self.progress.failure().map(AgentError::from) {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             let dispatched = self.dispatcher.sequence();
@@ -868,7 +868,7 @@ impl BranchRuntime {
                 Err(AgentError::Reloading(_)) => {}
                 Err(error) => return Err(error),
             }
-            if let Some(error) = self.progress.failure().map(AgentError::from) {
+            if let Some(error) = self.progress.failure() {
                 return Err(error);
             }
             tokio::time::sleep(LOOP_RETURN_POLL).await;

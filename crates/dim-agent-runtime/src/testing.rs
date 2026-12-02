@@ -850,7 +850,7 @@ impl SessionLines for crate::Session {
         self.line(line)
     }
     fn admit_write(&self) -> Result<()> {
-        if let Some(error) = self.failure().map(AgentError::from) {
+        if let Some(error) = self.failure() {
             return Err(error);
         }
         if self.is_closing() {

@@ -275,23 +275,21 @@ impl Approval {
                     self.attention.changed();
                     let terminal = committed.map_err(|error| HostError::failed(error.to_string()))?;
                     pending.disarm();
-                    let settled = async {
-                        self.timeline.published(terminal.sequence).await
-                    };
-                    tokio::pin!(settled);
-                    loop {
-                        if let Some(error) = self
-                            .timeline
-                            .failure()
-                            .map(AgentError::from)
-                            .or_else(|| self.dispatcher.dispatch().failure.map(AgentError::from))
-                        {
-                            return Err(HostError::failed(error.to_string()));
-                        }
-                        tokio::select! {
-                            _ = cancel.cancelled() =>
-                                return Err(HostError::Cancelled(CANCELLED.into())),
-                            _ = &mut settled => break,
+                    tokio::select! {
+                        _ = cancel.cancelled() =>
+                            return Err(HostError::Cancelled(CANCELLED.into())),
+                        settled = self.timeline.published(terminal.sequence) => {
+                            if let Err(fault) = settled {
+                                let error = self
+                                    .timeline
+                                    .failure()
+                                    .map(AgentError::from)
+                                    .or_else(|| {
+                                        self.dispatcher.dispatch().failure.map(AgentError::from)
+                                    })
+                                    .unwrap_or_else(|| AgentError::from(fault));
+                                return Err(HostError::failed(error.to_string()));
+                            }
                         }
                     }
                     if result.is_ok()

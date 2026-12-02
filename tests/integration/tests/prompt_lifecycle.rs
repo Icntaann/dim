@@ -1437,38 +1437,30 @@ impl DynPlugin for SlowOpening {
                             }
                         } else {
                             opening.admit(Box::pin(async move {
-                                let __result: std::result::Result<_, AgentError> = async move {
-                                    assert!(
-                                        timeline_events(
-                                            &timeline,
-                                            TimelineQueryScope::Branch,
-                                            ..=1001
-                                        )
+                                assert!(
+                                    timeline_events(&timeline, TimelineQueryScope::Branch, ..=1001)
                                         .await?
                                         .len()
-                                            >= 1001
-                                    );
-                                    for step in 0..7 {
-                                        let event = timeline.append(
-                                            EventKind::Extension(
-                                                ExtensionEvent::new(
-                                                    "test",
-                                                    "opening",
-                                                    serde_json::json!({"step":step}),
-                                                )
-                                                .unwrap(),
+                                        >= 1001
+                                );
+                                for step in 0..7 {
+                                    let event = timeline.append(
+                                        EventKind::Extension(
+                                            ExtensionEvent::new(
+                                                "test",
+                                                "opening",
+                                                serde_json::json!({"step":step}),
                                             )
-                                            .into(),
-                                        )?;
-                                        dispatcher
-                                            .reached(event.sequence)
-                                            .await
-                                            .map_err(AgentError::from)?;
-                                    }
-                                    Ok(())
+                                            .unwrap(),
+                                        )
+                                        .into(),
+                                    )?;
+                                    dispatcher
+                                        .reached(event.sequence)
+                                        .await
+                                        .map_err(AgentError::from)?;
                                 }
-                                .await;
-                                __result.map_err(Into::into)
+                                Ok(())
                             }))?;
                         }
                         Ok(())
@@ -1671,14 +1663,10 @@ impl DynPlugin for OpeningRefusal {
                             Ok(())
                         }))?;
                         opening.admit(Box::pin(async move {
-                            let __result: std::result::Result<_, AgentError> = async move {
-                                started.notified().await;
-                                Err(AgentError::InvalidInput(
-                                    "opening completion refused".into(),
-                                ))
-                            }
-                            .await;
-                            __result.map_err(Into::into)
+                            started.notified().await;
+                            Err(AgentError::InvalidInput(
+                                "opening completion refused".into(),
+                            ))
                         }))?;
                         Ok(())
                     })
@@ -1809,17 +1797,13 @@ impl DynPlugin for ChildOpeningRefusal {
                         }))?;
                         opening.admit_with(Box::new(move |kind| {
                             Box::pin(async move {
-                                let __result: std::result::Result<_, AgentError> = async move {
-                                    if kind != OpeningKind::Child {
-                                        return Ok(());
-                                    }
-                                    started.notified().await;
-                                    Err(AgentError::InvalidInput(
-                                        "opening completion refused".into(),
-                                    ))
+                                if kind != OpeningKind::Child {
+                                    return Ok(());
                                 }
-                                .await;
-                                __result.map_err(Into::into)
+                                started.notified().await;
+                                Err(AgentError::InvalidInput(
+                                    "opening completion refused".into(),
+                                ))
                             })
                         }))?;
                         Ok(())
