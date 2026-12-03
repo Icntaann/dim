@@ -68,6 +68,10 @@ pub struct ViewRow {
     /// Display-only message text or a bounded original thinking excerpt.
     pub display: Option<String>,
     pub text: String,
+    /// The revision of `text`: zero at creation, bumped by the projection
+    /// whenever a write is not a pure append, so a consumer feeding the
+    /// streaming renderers incrementally can tell a retraction from growth.
+    pub text_revision: u64,
     pub streaming: bool,
     /// A settled thought: how long it ran, in milliseconds.
     pub elapsed_ms: Option<u64>,
@@ -475,6 +479,11 @@ pub struct ViewSnapshot {
     pub session_id: String,
     /// Private attachment identity; reopening a panel keeps it.
     pub projection_id: u64,
+    /// Starts over when rows already shown stop being append-only: an
+    /// `/earlier` page prepending older history can extend the head of a row
+    /// a streaming planner already consumed, so the planner re-validates
+    /// instead of trusting the prefix (see `StreamPlanner::plan`).
+    pub stream_revision: u64,
     /// The shown line's history has loaded: its transcript can be laid out.
     pub history_complete: bool,
     /// The shown line's first window could not be read, with the reason; the
