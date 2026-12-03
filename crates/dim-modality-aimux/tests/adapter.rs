@@ -3617,3 +3617,119 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
         "the generic ratio admits no adaptive value: {generic}"
     );
 }
+
+#[tokio::test]
+async fn the_image_schema_follows_the_route_the_model_resolves_to() {
+    // #1927/#1928: the Seedream and MiniMax H3 image routes state only what
+    // their packages accept and honor; the relay's OpenAI image binding and
+    // the other vendor routes keep the generic image shapes.
+    let adapter = MediaAdapter::new();
+    let schema_of = |provider_id: &str, model_id: &str, operation: &str| {
+        adapter
+            .operations(
+                &ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: model_id.into(),
+                },
+                Some(ModelProtocol::OpenaiCompatible),
+            )
+            .into_iter()
+            .find(|candidate| candidate.category == "image" && candidate.operation == operation)
+            .unwrap_or_else(|| panic!("{provider_id}/{model_id} lists no image.{operation}"))
+            .params_schema
+    };
+    let keys = |schema: &Value| {
+        let mut keys: Vec<String> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    // Seedream: one image per call, a prompt for generation and reference
+    // editing alike, no mask, and no aspect ratio the package ignores.
+    for operation in ["generate", "edit"] {
+        let schema = schema_of("bytedance", "doubao-seedream-4-0-250828", operation);
+        assert_eq!(
+            keys(&schema),
+            [
+                "n",
+                "outputFormat",
+                "prompt",
+                "providerOptions",
+                "seed",
+                "size"
+            ],
+            "Seedream {operation} names only its parameters: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["n"],
+            json!({"type": "integer", "enum": [1]}),
+            "Seedream {operation} takes one image per call: {schema}"
+        );
+        assert_eq!(
+            schema["required"],
+            json!(["prompt"]),
+            "Seedream {operation} requires a prompt: {schema}"
+        );
+        assert!(
+            schema["properties"].get("mask").is_none()
+                && schema["properties"].get("aspectRatio").is_none(),
+            "Seedream {operation} names no mask or aspect ratio: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["outputFormat"]["enum"],
+            json!(["png", "jpeg", "webp"]),
+            "Seedream {operation} keeps the result-name fallback: {schema}"
+        );
+    }
+
+    // MiniMax H3: one image per call and no seed or mask the package drops;
+    // `auto` travels through provider options because the adapter's top-level
+    // ratio parser reads `X:Y` only.
+    let minimax = schema_of("minimax", "MiniMax-H3-Image", "generate");
+    assert_eq!(
+        keys(&minimax),
+        [
+            "aspectRatio",
+            "n",
+            "outputFormat",
+            "prompt",
+            "providerOptions",
+            "size"
+        ],
+        "MiniMax H3 image names only its parameters: {minimax}"
+    );
+    assert_eq!(
+        minimax["properties"]["aspectRatio"]["pattern"], "^[0-9]+:[0-9]+$",
+        "MiniMax H3's top-level ratio keeps the adapter's numeric spelling: {minimax}"
+    );
+    assert!(
+        minimax["properties"].get("seed").is_none() && minimax["properties"].get("mask").is_none(),
+        "MiniMax H3 names no seed or mask the package drops: {minimax}"
+    );
+
+    // The relay's OpenAI image binding keeps the generic shapes.
+    let relay_generate = schema_of("dimcode-api-oauth", "seedream-5.0", "generate");
+    assert_eq!(
+        relay_generate["properties"]["n"],
+        json!({"type": "integer", "minimum": 1, "maximum": 4}),
+        "the relay image schema keeps the generic n range: {relay_generate}"
+    );
+    assert!(
+        relay_generate["properties"].get("aspectRatio").is_some(),
+        "the relay image schema keeps the generic aspect ratio: {relay_generate}"
+    );
+    let relay_edit = schema_of("dimcode-api-oauth", "seedream-5.0", "edit");
+    assert!(
+        relay_edit["properties"].get("mask").is_some(),
+        "the relay edit schema keeps the mask: {relay_edit}"
+    );
+    assert_eq!(
+        relay_edit["properties"]["n"]["maximum"], 4,
+        "the relay edit schema keeps the generic n range: {relay_edit}"
+    );
+}

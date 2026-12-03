@@ -771,6 +771,55 @@ fn image_edit_schema() -> Value {
     })
 }
 
+/// `outputFormat` on the routes whose package chooses the encoding: the
+/// adapter names the result by its returned bytes, so the value only names a
+/// file whose bytes it cannot recognize. Both new image packages answer
+/// their own format, and neither binding carries a `format` key to forward.
+const OUTPUT_FORMAT_FALLBACK: &str = "Names the result file only when the returned bytes carry no recognizable image format; the provider chooses the encoding.";
+
+/// The submission-time schema of the bytedance Seedream image route. The
+/// package takes one image per call (`n = 1`), requires a prompt for both
+/// generation and reference-image editing, reads `size` and `seed`, rejects
+/// masks and only warns about `aspectRatio`; the schema names only what the
+/// route honors.
+fn seedream_image_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "minLength": 1},
+            "n": {"type": "integer", "enum": [1]},
+            "size": {"type": "string", "pattern": "^[0-9]+x[0-9]+$"},
+            "seed": {"type": "integer", "minimum": 0},
+            "outputFormat": {"enum": ["png", "jpeg", "webp"], "description": OUTPUT_FORMAT_FALLBACK},
+            "providerOptions": {"type": "object"}
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+    })
+}
+
+/// The submission-time schema of the MiniMax H3 image route. The package
+/// takes one image per call (`n = 1`), requires a prompt of at most 32,000
+/// characters, reads `size` and `aspectRatio` (`X:Y`; `auto` is available
+/// through `providerOptions.minimax.aspectRatio`), and drops a seed with a
+/// warning; the schema names no seed and no mask, because the package honors
+/// neither.
+fn minimax_image_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 32000},
+            "n": {"type": "integer", "enum": [1]},
+            "size": {"type": "string", "pattern": "^[0-9]+x[0-9]+$"},
+            "aspectRatio": {"type": "string", "pattern": "^[0-9]+:[0-9]+$"},
+            "outputFormat": {"enum": ["png", "jpeg", "webp"], "description": OUTPUT_FORMAT_FALLBACK},
+            "providerOptions": {"type": "object"}
+        },
+        "required": ["prompt"],
+        "additionalProperties": false
+    })
+}
+
 fn video_schema() -> Value {
     json!({
         "type": "object",
@@ -789,14 +838,24 @@ fn video_schema() -> Value {
 }
 
 /// The submission-time schema one resolved binding validates against. The
-/// two native video routes name their own parameters — tiered resolutions
-/// and an adaptive ratio neither the compatible family's pixel spellings
-/// nor its aspect ratio pattern can express — so the schema follows the
-/// package; everything else shares the generic shapes.
+/// native routes name their own parameters: the two video routes carry
+/// tiered resolutions and an adaptive ratio neither the compatible family's
+/// pixel spellings nor its aspect ratio pattern can express, and the
+/// Seedream and MiniMax H3 image routes carry only what their packages
+/// accept and honor. Everything else shares the generic shapes.
 fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &str) -> Value {
     match (kind, operation) {
-        (Operation::Image, "edit") => image_edit_schema(),
-        (Operation::Image, _) => image_generate_schema(),
+        (Operation::Image, "edit") => match binding.package {
+            Package::Preset("bytedance") => seedream_image_schema(),
+            _ => image_edit_schema(),
+        },
+        (Operation::Image, _) => match binding.package {
+            Package::Preset("bytedance") => seedream_image_schema(),
+            Package::Preset(
+                "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan",
+            ) => minimax_image_schema(),
+            _ => image_generate_schema(),
+        },
         (Operation::Video, _) => match binding.package {
             Package::Preset("bytedance") => seedance_video_schema(model_id),
             Package::Preset(

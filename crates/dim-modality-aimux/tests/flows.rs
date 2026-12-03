@@ -2136,6 +2136,12 @@ async fn media_handle(State(state): State<StubState>, request: Request) -> Respo
             StatusCode::OK,
             json!({"created": 1, "data": [{"url": format!("{}/image.png", state.base)}]}),
         ),
+        // The MiniMax H3 image endpoint answers one URL per call (#1928).
+        ("POST", "/v1/images/generations") => json_reply(
+            StatusCode::OK,
+            json!({"data": [{"url": format!("{}/image.png", state.base)}],
+                "base_resp": {"status_code": 0, "status_msg": ""}}),
+        ),
         ("GET", "/image.png") => {
             (StatusCode::OK, [("content-type", "image/png")], PNG).into_response()
         }
@@ -2777,6 +2783,204 @@ async fn the_bytedance_row_serves_a_seedream_image_and_downloads_it() {
             "the package downloads the URL the endpoint answered"
         );
     }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_validation_follows_the_seedream_image_schema() {
+    // #1927: the Seedream route states only what its package accepts; every
+    // unsupported value fails at submit and sends nothing upstream, while a
+    // plain generation and a prompted, mask-free reference edit still run.
+    let stub = media_stub(0).await;
+    let home = home("seedream-schema");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/images/generations")
+            .count()
+    };
+    let reference = base64::engine::general_purpose::STANDARD.encode([PNG, b"-reference"].concat());
+    let reference_file = json!([{"name": "reference.png", "media_type": "image/png",
+        "data_base64": reference}]);
+    for (operation, params, files, why) in [
+        (
+            "generate",
+            json!({"prompt": "a red cube", "n": 2}),
+            json!([]),
+            "Seedream takes one image per call",
+        ),
+        (
+            "generate",
+            json!({"prompt": "a red cube", "aspectRatio": "16:9"}),
+            json!([]),
+            "the Seedream route names no aspect ratio",
+        ),
+        (
+            "edit",
+            json!({"prompt": "a red cube", "mask": "reference.png"}),
+            reference_file.clone(),
+            "Seedream takes no mask",
+        ),
+        (
+            "edit",
+            json!({}),
+            reference_file.clone(),
+            "a Seedream edit requires a prompt",
+        ),
+    ] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "image", "operation": operation, "params": params,
+                    "files": files, "model": model("bytedance", "doubao-seedream-4-0-250828")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{why} — refused before anything is written: {refused}"
+        );
+    }
+    assert_eq!(creates(), 0, "every schema refusal sends nothing upstream");
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "generate",
+        json!({"prompt": "a red cube"}),
+        json!([]),
+        model("bytedance", "doubao-seedream-4-0-250828"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "edit",
+        json!({"prompt": "a red cube"}),
+        reference_file,
+        model("bytedance", "doubao-seedream-4-0-250828"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(
+        creates(),
+        2,
+        "one generation and one reference edit reach the endpoint"
+    );
+
+    let requests = stub.requests.lock().unwrap();
+    let bodies: Vec<Value> = requests
+        .iter()
+        .filter(|request| request.method == "POST" && request.path == "/images/generations")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert!(
+        bodies[0].get("image").is_none(),
+        "a generation sends no reference image: {}",
+        bodies[0]
+    );
+    assert_eq!(
+        bodies[1]["prompt"], "a red cube",
+        "the edit prompt travels: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[1].get("image").is_some() && bodies[1].get("mask").is_none(),
+        "the reference image travels and no mask does: {}",
+        bodies[1]
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_validation_follows_the_h3_image_schema() {
+    // #1928: the MiniMax H3 image route states only what its package accepts;
+    // n = 1, no seed, no mask and a prompt are enforced before anything is
+    // sent, and a plain generation still runs.
+    let stub = media_stub(0).await;
+    let home = home("h3-image-schema");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/v1/images/generations")
+            .count()
+    };
+    for (params, why) in [
+        (
+            json!({"prompt": "a red cube", "n": 2}),
+            "MiniMax H3 takes one image per call",
+        ),
+        (
+            json!({"prompt": "a red cube", "seed": 1}),
+            "the MiniMax H3 route names no seed",
+        ),
+        (
+            json!({"prompt": "a red cube", "mask": "reference.png"}),
+            "the MiniMax H3 route takes no mask",
+        ),
+        (json!({}), "a MiniMax H3 generation requires a prompt"),
+    ] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "image", "operation": "generate", "params": params,
+                    "files": [], "model": model("minimax", "MiniMax-H3-Image")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{why} — refused before anything is written: {refused}"
+        );
+    }
+    assert_eq!(creates(), 0, "every schema refusal sends nothing upstream");
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "generate",
+        json!({"prompt": "a red cube", "aspectRatio": "1:1"}),
+        json!([]),
+        model("minimax", "MiniMax-H3-Image"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(creates(), 1, "one generation reaches the endpoint");
+
+    let requests = stub.requests.lock().unwrap();
+    let create = requests
+        .iter()
+        .find(|request| request.method == "POST" && request.path == "/v1/images/generations")
+        .expect("the stub saw the MiniMax image generation");
+    let body: Value = serde_json::from_slice(&create.body).unwrap();
+    assert_eq!(body["model"], "MiniMax-H3-Image");
+    assert_eq!(body["prompt"], "a red cube");
+    assert_eq!(body["n"], 1, "the package sends one image: {body}");
+    assert_eq!(body["aspect_ratio"], "1:1", "the ratio travels: {body}");
+    assert!(body.get("seed").is_none(), "no seed travels: {body}");
 
     server.shutdown();
     server.join().await.unwrap();

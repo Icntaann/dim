@@ -500,6 +500,8 @@ wire 参数形状错误为 `invalid_params`，未知类别或操作为 `modality
 
 视频提交的适配器参数随模型解析到的路由而定（#1927、#1928）：兼容族的像素分辨率（`--param resolution 1280x720`）在 seedance 与 MiniMax 路由上是校验拒绝，因为它们的分辨率是端点自身的档位枚举——bytedance 路由为 `480p`/`720p`/`1080p`，`MiniMax-H3` 为 `768P`/`2K`，其余三档为 `480P`/`768P`；`aspectRatio` 增加 `adaptive` 取值，是包读取的带帧比例。`durationSeconds` 按所选 Seedance 模型自身的文档范围校验——Seedance 1.0 pro 与 1.0 pro fast 为 2–12 秒，2.0 系列为 4–15 秒，2.5 系列为 4–30 秒；Dim 账号中转的别名（`seedance-2.0`、`seedance-2.0-fast`、`seedance-2.5`）各按其命名家族的范围，因为中转没有自己的时长契约；这些家族之外的 id 在其自身文档加入之前不携带时长上下界。`lastFrame` 指名双帧生成的末帧：一个输入文件名（`dimcode video generate PROMPT FIRST.png LAST.png --param lastFrame LAST.png`）或按原样透传的 `http(s)` URL、data URI。原生路由的视频在指名末帧之外至多接受一个未指名输入，再有一个则在任何计费之前拒绝。
 
+图像提交的适配器参数同样随路由而定（#1927、#1928）：bytedance Seedream 路由每次只生成一张图，生成与参考图编辑都要求 prompt，接受 `size`、`seed` 与 provider options，不宣告 mask 与 aspectRatio，因为包拒绝 mask、对比例只警告；MiniMax H3 图像路由每次只生成一张图，prompt 至多 32,000 个字符，接受 `size`、`aspectRatio`（`X:Y`；`auto` 经 `providerOptions.minimax.aspectRatio`）与其自己的 provider options，不宣告 seed，因为包只警告并丢弃它。这些路由上的 `outputFormat` 不决定提供方的编码：它只在返回字节认不出图像格式时用于命名结果文件。中继的 OpenAI 图像 schema 与其他厂商的图像 schema 保持通用参数。
+
 调用不可用的类别时打印与列表相同的原因。前台等待期间第一次 Ctrl+C 停止等待并打印任务 id；任务继续（A8）。结果传输期间的 Ctrl+C 停止传输：移除在写的临时文件，目标名一个都不写，打印 `Stopped; the task keeps its results. Fetch them with: dimcode modality task wait <id> --out <dir>`，并以 130 退出。
 
 ### A.6 任务机制
