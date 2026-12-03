@@ -1369,10 +1369,10 @@ impl Attempt {
             dispatch.base.session_id = Some(session.session_id);
             return self.finish(dispatch, error);
         }
-        if self.pause.is_cancelled() || self.cancel.is_cancelled() {
-            // A control accepted while the launch was in flight decides the
-            // stage: the child is released and its identity recorded instead of
-            // being handed an input this attempt will not settle.
+        if self.cancel.is_cancelled() {
+            // Stop releases the child this attempt will not settle. Pause is
+            // different: the admitted stage is allowed to receive its input and
+            // drain, then the run settles paused with a reusable result.
             let error = self.abandon(&session).await;
             dispatch.base.session_id = Some(session.session_id);
             return self.finish(dispatch, error);

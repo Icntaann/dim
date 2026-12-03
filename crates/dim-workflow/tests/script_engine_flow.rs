@@ -966,7 +966,7 @@ async fn the_first_launch_records_its_cap_and_identity_before_the_input() {
 }
 
 #[tokio::test]
-async fn a_pause_accepted_before_the_first_launch_answers_withholds_the_input() {
+async fn a_pause_accepted_before_the_first_launch_answers_delivers_and_resumes() {
     let temp = tempfile::tempdir().unwrap();
     let archive = Arc::new(RunArchive::new(temp.path()));
     let source = script("return await workflow.stage({ prompt: \"first\" });\n");
@@ -1012,14 +1012,26 @@ async fn a_pause_accepted_before_the_first_launch_answers_withholds_the_input() 
         Some(cap),
         "the cap the launch answered is durable even when Pause won the race"
     );
-    assert!(
-        fake.deliveries().is_empty(),
-        "a paused run hands no input to the child its launch created"
+    let deliveries = fake.deliveries();
+    assert_eq!(
+        deliveries.len(),
+        1,
+        "the admitted stage receives its input and drains before the pause settles"
     );
-    assert_eq!(fake.released(), vec!["session-0".to_string()]);
+    assert_eq!(deliveries[0].session_id, "session-0");
     let activity = archive.read_activity("run-1", 0, 0).unwrap();
-    assert_eq!(activity.state, ActivityState::Cancelled);
+    assert_eq!(activity.state, ActivityState::Completed);
     assert_eq!(activity.session_id.as_deref(), Some("session-0"));
+
+    control.resume();
+    let outcome = engine.execute("run-1", &control).await.unwrap();
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!("stage-output")
+        },
+        "resume reuses the completed stage instead of throwing stage_cancelled"
+    );
 }
 
 #[tokio::test]
