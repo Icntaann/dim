@@ -30,6 +30,11 @@ jobs:
       digest: ${{ steps.image.outputs.digest }}
       sha: ${{ steps.release.outputs.sha }}
     steps:
+      - name: Provision GitHub CLI
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
+          bash "$RUNNER_TEMP/ci-linux-gh.sh"
       - name: Isolate Docker credentials and builder state
         shell: bash
         run: |
