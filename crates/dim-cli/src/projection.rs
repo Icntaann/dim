@@ -47,6 +47,8 @@ struct RowScan {
     shown_answer: usize,
     /// How much of the scan's thought the thought row already carries.
     shown_thought: usize,
+    /// The thought's bounded excerpt, as the folded row shows it.
+    excerpt: thinking::Excerpt,
 }
 
 /// Reasoning that is still arriving: the row shows what the Timeline holds
@@ -103,6 +105,24 @@ pub struct Projection {
     /// older page's counts; the numbers and ids then agree with what the
     /// same events project in one pass.
     text_rows: HashMap<String, (String, u64)>,
+    /// Text rows whose block may have started before the loaded history: no
+    /// boundary of the block was visible, so its first visible event need
+    /// not be the request's first text. The row scans its bytes for now, and
+    /// the read that declares the branch's history incomplete settles it.
+    candidates: HashSet<String>,
+    /// Text rows the loaded history proved fragments: the block began before
+    /// it, so the row shows its bytes literally and only a page that brings
+    /// the start can group a tag from it.
+    fragments: HashSet<String>,
+    /// Requests whose start or an interrupting durable event the loaded
+    /// history already showed: a text row opened after one of them is a
+    /// block start the projection can see. Queued inputs, background exec
+    /// and collaboration facts are not such boundaries — they appear in the
+    /// stream without ending a text block.
+    started: HashSet<String>,
+    /// The loaded history showed a turn start: the blocks that follow begin
+    /// inside it, whatever request carries them.
+    turn_started: bool,
     /// The block ends each model request carried so far. The count survives
     /// the rows it ended: it numbers the blocks, and it tells a prepend how
     /// the newer page's rows renumber.
@@ -283,14 +303,21 @@ impl Projection {
     /// Records that the loaded history of `branch` starts after the branch's
     /// own start: the cuts that count it show nothing until a later read
     /// reaches the start, and the counts folded until now stop counting it.
+    /// A text block whose own start the page never showed shows its bytes
+    /// literally: no tag can group from a start that is not there.
     pub fn missing_history(&mut self, branch: &str) {
-        if !self.incomplete.insert(branch.to_owned()) {
-            return;
-        }
-        for index in 0..self.lines.len() {
-            if self.counts(index, branch) {
-                self.lines[index].cut = None;
+        if self.incomplete.insert(branch.to_owned()) {
+            for index in 0..self.lines.len() {
+                if self.counts(index, branch) {
+                    self.lines[index].cut = None;
+                }
             }
+        }
+        let fragments: Vec<String> = self.candidates.iter().cloned().collect();
+        for row_id in fragments {
+            self.candidates.remove(&row_id);
+            self.fragments.insert(row_id.clone());
+            self.ungroup(&row_id);
         }
     }
 
@@ -311,11 +338,13 @@ impl Projection {
     }
 
     /// Records that the loaded history of `branch` reaches its own start, and
-    /// folds the counts of the cuts that were waiting for it.
+    /// folds the counts of the cuts that were waiting for it. Every block
+    /// start is visible from here on, so no row is a fragment any more.
     pub fn whole_history(&mut self, branch: &str) {
         if self.incomplete.remove(branch) {
             self.resolve_cuts();
         }
+        self.candidates.clear();
     }
 
     /// Fills the count of a cut that waited for the parent history an earlier
@@ -559,8 +588,11 @@ impl Projection {
                     row.display = label;
                 }
             }
-            EventContent::ModelStart(_) => {}
+            EventContent::ModelStart(data) => {
+                self.started.insert(data.request_id.clone());
+            }
             EventContent::Thinking(data) | EventContent::SettledThinking(data, _) => {
+                self.started.insert(data.request_id.clone());
                 *self
                     .thinking_characters
                     .entry(data.request_id.clone())
@@ -599,7 +631,7 @@ impl Projection {
                 let excerpt = thought.excerpt.text();
                 let text = thought.written.clone();
                 let row = self.row(index);
-                Self::write_text(row, text);
+                write_text(row, text);
                 row.display = Some(excerpt);
                 if first {
                     row.provisional_id = Some(std::mem::replace(
@@ -620,6 +652,7 @@ impl Projection {
                     self.close_thinking(&data.request_id, event.create_at);
                 }
                 let mut fresh = false;
+                let mut fragment = false;
                 let index = match self.assistant_rows.get(&data.request_id) {
                     Some(index) => *index,
                     None => {
@@ -640,6 +673,19 @@ impl Projection {
                         self.row(index).streaming = true;
                         if row_id != ordinal {
                             self.row(index).provisional_id = Some(ordinal);
+                        }
+                        // A block whose own beginning the page did not show
+                        // may continue one from before it: its bytes stay
+                        // literal until a read proves the start.
+                        if block == 0
+                            && !self.turn_started
+                            && !self.started.contains(&data.request_id)
+                        {
+                            if self.incomplete.contains(branch_id) {
+                                fragment = true;
+                            } else {
+                                self.candidates.insert(row_id.clone());
+                            }
                         }
                         self.assistant_rows.insert(data.request_id.clone(), index);
                         self.text_rows
@@ -667,6 +713,7 @@ impl Projection {
                                 scanner,
                                 shown_answer: 0,
                                 shown_thought: 0,
+                                excerpt: thinking::Excerpt::default(),
                             },
                         );
                     }
@@ -683,8 +730,13 @@ impl Projection {
                 } else {
                     self.row(index).text.push_str(&data.delta);
                 }
+                if fragment {
+                    self.fragments.insert(row_id.clone());
+                    self.ungroup(&row_id);
+                }
             }
             EventContent::ToolUse(data) => {
+                self.started.insert(data.request_id.clone());
                 self.showed.insert(data.request_id.clone());
                 self.showed_thinking.remove(&data.request_id);
                 if self.empty_thought(&data.request_id) {
@@ -707,6 +759,7 @@ impl Projection {
                     .insert((data.request_id.clone(), data.call.id.clone()), index);
             }
             EventContent::ToolUseStart(data) => {
+                self.started.insert(data.request_id.clone());
                 if self.empty_thought(&data.request_id) {
                     self.discard_thinking(&data.request_id);
                     if self.showed_thinking.remove(&data.request_id) {
@@ -715,11 +768,17 @@ impl Projection {
                 } else {
                     self.close_thinking(&data.request_id, event.create_at);
                 }
+                // The call the model started is a durable event of another
+                // kind: the text block it follows ended here, and the next
+                // text opens a block that scans its own beginning.
+                self.close_assistant(&data.request_id);
             }
             EventContent::ToolCompleted(data) => {
+                self.started.insert(data.request_id.clone());
                 self.complete_tool(&data.request_id, &data.call_id, &data.result, true);
             }
             EventContent::ToolResult(data) => {
+                self.started.insert(data.request_id.clone());
                 for result in &data.results {
                     self.complete_tool(
                         &data.request_id,
@@ -763,6 +822,7 @@ impl Projection {
                 );
             }
             EventContent::ModelEnd(data) => {
+                self.started.insert(data.request_id.clone());
                 let replaced = self.empty_thought(&data.request_id)
                     && match &data.outcome {
                         ModelOutputOutcome::Failed {
@@ -817,6 +877,9 @@ impl Projection {
                     }
                 }
             }
+            EventContent::TurnStart(_) => {
+                self.turn_started = true;
+            }
             EventContent::TurnEnd(data) => {
                 let open: Vec<String> = self.thinking_rows.keys().cloned().collect();
                 for request_id in open {
@@ -838,7 +901,6 @@ impl Projection {
             | EventContent::BranchEnded(_)
             | EventContent::PermissionChanged(_)
             | EventContent::InputWithdraw(_)
-            | EventContent::TurnStart(_)
             | EventContent::ModelUsage(_)
             | EventContent::ToolStart(_)
             | EventContent::Other => {}
@@ -1499,6 +1561,10 @@ impl Projection {
         // provisional, so the block keeps the identity its first event gave
         // it and display state keyed by either id crosses the merge.
         let mut provisionals: HashMap<String, String> = HashMap::new();
+        // The start this merge proves: the older fragment is where the block
+        // began, so the surviving row inherits its state, not the newer
+        // fragment's.
+        let mut starts: Vec<(String, bool, bool)> = Vec::new();
         for (request, row_id) in &open {
             let Some((continuation, _)) =
                 self.text_rows
@@ -1519,10 +1585,13 @@ impl Projection {
                 continue;
             }
             // Two fragments that each carry the durable id of a different
-            // first event are different blocks whatever the page boundary
-            // suggests; the durable identity wins over the pairing.
+            // first event are different blocks when the newer one's page
+            // showed its start; a newer row whose start the page never
+            // showed continues an older block whatever id it streamed under.
             if *continuation != assistant_row_id(request, 0)
                 && *row_id != assistant_row_id(request, shift)
+                && !self.candidates.contains(continuation)
+                && !self.fragments.contains(continuation)
             {
                 continue;
             }
@@ -1536,6 +1605,11 @@ impl Projection {
                 format!("scan-thought-{row_id}"),
                 format!("scan-thought-{continuation}"),
             );
+            starts.push((
+                row_id.clone(),
+                older.candidates.contains(row_id),
+                older.fragments.contains(row_id),
+            ));
         }
         for row in self.rows.iter_mut() {
             let row = Arc::make_mut(row);
@@ -1544,6 +1618,21 @@ impl Projection {
                     row.provisional_id = Some(provisional.clone());
                 }
                 row.row_id = new_id.clone();
+            }
+        }
+        for set in [&mut self.candidates, &mut self.fragments] {
+            *set = std::mem::take(set)
+                .into_iter()
+                .map(|row_id| renames.get(&row_id).cloned().unwrap_or(row_id))
+                .collect();
+        }
+        for (row_id, candidate, fragment) in starts {
+            self.candidates.remove(&row_id);
+            self.fragments.remove(&row_id);
+            if fragment {
+                self.fragments.insert(row_id);
+            } else if candidate {
+                self.candidates.insert(row_id);
             }
         }
         self.scan_rows = std::mem::take(&mut self.scan_rows)
@@ -1648,6 +1737,8 @@ impl Projection {
         // makes over the same events. The thought row a fragment already
         // drew is the merged scan's row — it carries the deterministic id,
         // so `apply_scan` finds and rewrites it instead of drawing another.
+        // A block the loaded history proved a fragment joins as the literal
+        // text it is; grouping waits for a page that brings its start.
         for (row_id, older_raw, streaming) in scan_merges {
             let newer_raw = match self.scan_rows.remove(&row_id) {
                 Some(state) => state.raw,
@@ -1659,6 +1750,17 @@ impl Projection {
                     .unwrap_or_default(),
             };
             let raw = format!("{older_raw}{newer_raw}");
+            if self.fragments.contains(&row_id) {
+                if let Some(index) = self.row_index(&row_id) {
+                    let row = self.row(index);
+                    row.streaming = streaming;
+                    write_text(row, raw);
+                }
+                if let Some(at) = self.row_index(&format!("scan-thought-{row_id}")) {
+                    self.remove_row(at);
+                }
+                continue;
+            }
             let mut scanner = Scanner::default();
             scanner.advance(raw.as_bytes());
             let literal = scanner.split(!streaming).state == ScanState::Literal;
@@ -1669,6 +1771,7 @@ impl Projection {
                     scanner,
                     shown_answer: 0,
                     shown_thought: 0,
+                    excerpt: thinking::Excerpt::default(),
                 },
             );
             self.apply_scan(&row_id, !streaming, true);
@@ -1745,6 +1848,10 @@ impl Projection {
             .retain(|row_id, _| present.contains(row_id.as_str()));
         self.scan_rows
             .retain(|row_id, _| present.contains(row_id.as_str()));
+        self.candidates
+            .retain(|row_id| present.contains(row_id.as_str()));
+        self.fragments
+            .retain(|row_id| present.contains(row_id.as_str()));
     }
 
     pub fn tasks(&self) -> &[TaskView] {
@@ -2193,6 +2300,7 @@ impl Projection {
             text_revision: 0,
             display: None,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -2221,16 +2329,6 @@ impl Projection {
         self.rows
             .push(Arc::new(Self::blank_row(row_id, kind, text)));
         self.rows.len() - 1
-    }
-
-    /// Writes a row's streaming text: appends keep the revision stable, any
-    /// other change bumps it, so a consumer feeding the text incrementally
-    /// can tell a retraction or replacement from growth (#2301).
-    fn write_text(row: &mut ViewRow, text: String) {
-        if !text.starts_with(&row.text) {
-            row.text_revision += 1;
-        }
-        row.text = text;
     }
 
     /// Insert a row before the row at `index`, shifting every index the
@@ -2290,11 +2388,24 @@ impl Projection {
                 let answer = scan_piece(&state.raw, split.answer, &mut state.shown_answer, rewrite);
                 let thought =
                     scan_piece(&state.raw, split.thought, &mut state.shown_thought, rewrite);
+                match &thought {
+                    ScanPiece::Skip => {}
+                    ScanPiece::Append(text) => state.excerpt.push(text),
+                    ScanPiece::Replace(text) => {
+                        state.excerpt = thinking::Excerpt::default();
+                        state.excerpt.push(text);
+                    }
+                }
                 (split, answer, thought, split.thought.1 - split.thought.0)
             })
         else {
             return;
         };
+        let excerpt = self
+            .scan_rows
+            .get(row_id)
+            .map(|state| state.excerpt.text())
+            .unwrap_or_default();
         let index = self.row_index(row_id).expect("the answer row remains");
         let settled = split.state != ScanState::Undecided && split.state != ScanState::Open;
         let thought_id = format!("scan-thought-{row_id}");
@@ -2313,10 +2424,27 @@ impl Projection {
             let row = self.row(at);
             write_piece(row, thought_piece);
             row.streaming = !settled;
+            // An open tag's thought may still turn out to be the row's
+            // literal answer, so the streaming display keeps it out of
+            // native history until the scan settles.
+            row.replaceable = !settled;
+            row.display = Some(excerpt);
         }
         let index = self.row_index(row_id).expect("the answer row remains");
         let row = self.row(index);
         write_piece(row, answer_piece);
+    }
+
+    /// Takes back a scan whose block start the loaded history never showed:
+    /// the answer row carries the bytes it scanned, the thought row goes,
+    /// and later bytes append as the literal text they are.
+    fn ungroup(&mut self, row_id: &str) {
+        let Some(state) = self.scan_rows.get_mut(row_id) else {
+            return;
+        };
+        state.scanner.flush();
+        self.apply_scan(row_id, false, true);
+        self.scan_rows.remove(row_id);
     }
 
     /// The scan a row ends with: the row settles, and a scan that never
@@ -2424,7 +2552,7 @@ impl Projection {
         let mut excerpt = thought.excerpt.clone();
         excerpt.push(&progress.thinking);
         let row = self.row(index);
-        Self::write_text(row, text);
+        write_text(row, text);
         row.display = Some(excerpt.text());
     }
 
@@ -2518,7 +2646,7 @@ impl Projection {
             thought.excerpt.finish();
             let row = self.row(thought.index);
             row.streaming = false;
-            Self::write_text(row, thought.written);
+            write_text(row, thought.written);
             row.display = Some(thought.excerpt.text());
             row.elapsed_ms = thought
                 .started_at
@@ -2673,11 +2801,21 @@ fn scan_piece(raw: &str, range: (usize, usize), shown: &mut usize, rewrite: bool
     ScanPiece::Append(raw[range.1 - pending..range.1].to_string())
 }
 
+/// Writes a row's streaming text: appends keep the revision stable, any
+/// other change bumps it, so a consumer feeding the text incrementally
+/// can tell a retraction or replacement from growth (#2301).
+fn write_text(row: &mut ViewRow, text: String) {
+    if !text.starts_with(&row.text) {
+        row.text_revision += 1;
+    }
+    row.text = text;
+}
+
 fn write_piece(row: &mut ViewRow, piece: ScanPiece) {
     match piece {
         ScanPiece::Skip => {}
         ScanPiece::Append(text) => row.text.push_str(&text),
-        ScanPiece::Replace(text) => row.text = text,
+        ScanPiece::Replace(text) => write_text(row, text),
     }
 }
 
@@ -4109,6 +4247,370 @@ mod tests {
             .expect("the tag groups");
         assert!(thought.text.starts_with("reasoning piece 0"));
         assert!(rows.iter().any(|row| row.text == "and the final answer"));
+    }
+
+    /// A page that begins inside a text block never shows that block's first
+    /// byte: the tag in it is the literal example it is, and the thought the
+    /// provisional scan drew goes away with the read's declaration.
+    #[test]
+    fn a_page_that_starts_inside_a_block_keeps_its_leading_tag_literal() {
+        for reply in [
+            "<thinking>example</thinking> after the block began",
+            "<thinking>never closed by the model",
+        ] {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[step_with_id(2, "text-1", "text", reply), output_end(3)],
+            );
+            projection.missing_history("main");
+            let rows = projection.snapshot().rows;
+            let rows: Vec<(RowKind, String)> = rows
+                .iter()
+                .map(|row| (row.kind, row.text.clone()))
+                .collect();
+            assert_eq!(
+                rows,
+                vec![(RowKind::AssistantMessage, reply.to_owned())],
+                "{reply:?}: the fragment is its literal bytes: {rows:?}"
+            );
+        }
+    }
+
+    /// A page cut inside a block merges with the earlier page that holds its
+    /// start: both fragments carry durable ids, but the newer one's start was
+    /// never visible, so the older fragment is where the block began. The
+    /// joined block groups the tag its first page shows, keeps the first
+    /// event's id, and the rewritten answer carries the revision signal the
+    /// streaming consumers rewind on.
+    #[test]
+    fn an_earlier_page_that_holds_the_start_groups_the_joined_block() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[step_with_id(5, "text-2", "text", " more"), output_end(6)],
+        );
+        newer.missing_history("main");
+        let literal = newer.snapshot().rows;
+        assert_eq!(
+            literal
+                .iter()
+                .map(|row| (row.kind, row.text.clone()))
+                .collect::<Vec<_>>(),
+            vec![(RowKind::AssistantMessage, " more".to_owned())],
+            "the fragment shows its bytes before the earlier page arrives: {literal:?}"
+        );
+
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[
+                model_start(1),
+                step_with_id(2, "text-1", "text", "<thinking>x</thinking>answer"),
+            ],
+        );
+        newer.prepend(older);
+        let rows = newer.snapshot().rows;
+        let rows: Vec<(RowKind, String, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    RowKind::Thinking,
+                    "x".to_owned(),
+                    "scan-thought-assistant-text-1".to_owned()
+                ),
+                (
+                    RowKind::AssistantMessage,
+                    "answer more".to_owned(),
+                    "assistant-text-1".to_owned()
+                ),
+            ],
+            "the joined block groups from its first page: {rows:?}"
+        );
+        let rows = newer.snapshot().rows;
+        assert_eq!(
+            rows[1].provisional_id.as_deref(),
+            Some("assistant-text-2"),
+            "the fragment's id crosses as provisional"
+        );
+        assert_eq!(
+            rows[1].text_revision, 1,
+            "the join rewrote the answer, and a rewrite is signaled"
+        );
+    }
+
+    /// A block the prepend does not join keeps the id its first event gave
+    /// it, and the thought row under it keeps its own: a display state keyed
+    /// by either (a chosen expansion, a running stream) stays with that
+    /// block, whatever the earlier page does to the block before it.
+    #[test]
+    fn a_prepend_keeps_the_expanded_thought_of_a_later_block() {
+        let mut newer = Projection::default();
+        apply(
+            &mut newer,
+            &[
+                step_with_id(5, "text-a", "text", "first answer"),
+                tool_use(6, "c1"),
+                step_with_id(
+                    7,
+                    "text-b",
+                    "text",
+                    "<thinking>thought-b</thinking>answer-b",
+                ),
+                output_end(8),
+            ],
+        );
+        let before: Vec<(RowKind, String, String)> = newer
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+            .collect();
+        assert!(
+            before.iter().any(|(kind, id, text)| {
+                *kind == RowKind::Thinking
+                    && id == "scan-thought-assistant-text-b"
+                    && text == "thought-b"
+            }),
+            "{before:?}"
+        );
+
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[
+                turn_start(1),
+                model_start(2),
+                step_with_id(3, "text-start", "text", "prose "),
+            ],
+        );
+        newer.prepend(older);
+        let after: Vec<(RowKind, String, String)> = newer
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+            .collect();
+        assert!(
+            after.iter().any(|(kind, id, text)| {
+                *kind == RowKind::Thinking
+                    && id == "scan-thought-assistant-text-b"
+                    && text == "thought-b"
+            }),
+            "the expanded block keeps its rows: {after:?}"
+        );
+        assert!(
+            after.iter().any(|(kind, id, text)| {
+                *kind == RowKind::AssistantMessage && id == "assistant-text-b" && text == "answer-b"
+            }),
+            "the block keeps its answer: {after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|(_, _, text)| text == "prose first answer"),
+            "the older fragment joins the block before it: {after:?}"
+        );
+    }
+
+    /// A block start is visible when the page shows the request's own start
+    /// or a durable event that interrupts its text — and not when the page
+    /// only shows facts that ride the stream without ending a block.
+    #[test]
+    fn only_a_boundary_of_the_block_establishes_its_start() {
+        let tag = "<thinking>x</thinking>answer";
+        let cases: Vec<(&str, serde_json::Value, bool)> = vec![
+            ("turn start", turn_start(1), true),
+            ("model start", model_start(1), true),
+            ("thought", thinking_step(1, "th-1", "r1", "a thought"), true),
+            ("queued input", queued_input(1, "steer"), false),
+            ("background exec", exec_started(1), false),
+            ("delegation", collaboration_request(1), false),
+        ];
+        for (what, boundary, established) in cases {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[
+                    boundary,
+                    step_with_id(2, "text-1", "text", tag),
+                    output_end(3),
+                ],
+            );
+            projection.missing_history("main");
+            let rows = projection.snapshot().rows;
+            let text = rows
+                .iter()
+                .find(|row| {
+                    matches!(
+                        row.kind,
+                        RowKind::AssistantMessage | RowKind::StreamingAssistant
+                    )
+                })
+                .expect("the reply draws a text row");
+            let thought = rows.iter().find(|row| row.kind == RowKind::Thinking);
+            if established {
+                assert_eq!(text.text, "answer", "{what}: the tag groups: {rows:?}");
+                assert!(thought.is_some(), "{what}: the tag groups: {rows:?}");
+            } else {
+                assert_eq!(
+                    text.text, tag,
+                    "{what}: the block's start is not visible: {rows:?}"
+                );
+                assert!(thought.is_none(), "{what}: nothing groups: {rows:?}");
+            }
+        }
+    }
+
+    /// The first half of a tool call is a durable event of another kind: the
+    /// text block before it ends there, and the text after opens a block that
+    /// scans its own beginning.
+    #[test]
+    fn a_tool_use_start_ends_the_text_block_before_it() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_start(1),
+                step_with_id(2, "text-1", "text", "answer1"),
+                tool_use_start(3, "c1"),
+                step_with_id(4, "text-2", "text", "<thinking>y</thinking>answer2"),
+                output_end(5),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let rows: Vec<(RowKind, String)> = rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (RowKind::AssistantMessage, "answer1".to_owned()),
+                (RowKind::Thinking, "y".to_owned()),
+                (RowKind::AssistantMessage, "answer2".to_owned()),
+            ],
+            "{rows:?}"
+        );
+    }
+
+    /// The folded row shows a bounded excerpt of the tag's content, not a
+    /// bare label, and a long body stays inside the bound.
+    #[test]
+    fn a_scan_thought_carries_a_bounded_excerpt_for_the_folded_row() {
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_start(1),
+                step_with_id(
+                    2,
+                    "text-1",
+                    "text",
+                    "<thinking>first line\nsecond line\n</thinking>answer",
+                ),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("the tag groups");
+        assert_eq!(thought.display.as_deref(), Some("second line"));
+
+        let long = "x".repeat(4000);
+        let mut projection = Projection::default();
+        apply(
+            &mut projection,
+            &[
+                model_start(1),
+                step_with_id(
+                    2,
+                    "text-1",
+                    "text",
+                    &format!("<thinking>{long}</thinking>answer"),
+                ),
+            ],
+        );
+        let rows = projection.snapshot().rows;
+        let thought = rows
+            .iter()
+            .find(|row| row.kind == RowKind::Thinking)
+            .expect("the tag groups");
+        let excerpt = thought
+            .display
+            .as_deref()
+            .expect("the folded row shows an excerpt");
+        assert!(
+            excerpt.ends_with('…'),
+            "a clipped body says so: {excerpt:?}"
+        );
+        assert!(
+            excerpt.len() <= 1024 + '…'.len_utf8(),
+            "{} bytes",
+            excerpt.len()
+        );
+    }
+
+    /// A turn opening the loaded page.
+    fn turn_start(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "turn",
+            "name": "start",
+            "data": {"turn_id": "t1"},
+        })
+    }
+
+    /// The first half of a tool call, before its arguments are complete.
+    fn tool_use_start(sequence: u64, call: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "step",
+            "name": "tool-use-start",
+            "data": {"turn_id": "t1", "request_id": "r1", "call_id": call, "name": "echo"},
+        })
+    }
+
+    /// A user message queued while the request streams.
+    fn queued_input(sequence: u64, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "input",
+            "name": "message",
+            "data": {"user": {"content": [{"type": "text", "text": text}]}, "mode": "queue"},
+        })
+    }
+
+    /// A foreground command the request moved to the background.
+    fn exec_started(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "exec",
+            "name": "started",
+            "data": {"turn_id": "t1", "request_id": "r1", "call_id": "c1",
+                "task_id": "task-1", "description": "sleep", "output_path": "out.log"},
+        })
+    }
+
+    /// A member delegation the request started.
+    fn collaboration_request(sequence: u64) -> serde_json::Value {
+        serde_json::json!({
+            "sequence": sequence,
+            "create_at": sequence * 1000,
+            "type": "collaboration",
+            "name": "request",
+            "data": {"turn_id": "t1", "request_id": "r1", "call_id": "c1",
+                "target": {"kind": "agent", "agent_id": "member"}, "prompt": "look"},
+        })
     }
 
     /// A raw-block input, as a line's notice or a message arrives.

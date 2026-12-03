@@ -284,6 +284,13 @@ impl Scanner {
         }
     }
 
+    /// The bytes are the literal text from here on: the projection drops a
+    /// start it could never see the beginning of, and no later byte changes
+    /// that decision.
+    pub(crate) fn flush(&mut self) {
+        self.phase = Phase::Literal;
+    }
+
     /// The split of everything consumed so far. `complete` marks the end of
     /// the row: an unresolved scan yields the bytes it held back as literal
     /// answer text.
