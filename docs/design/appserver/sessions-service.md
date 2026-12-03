@@ -62,8 +62,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   Loaded Sessions accumulated (§2, finding 6) until idle unload ([#126](https://github.com/arcships/dim/issues/126)):
   Agents now unloads a Session that no lease has held for the grace period, and the next call restores it (§8.6).
   Stored Sessions accumulate too, so a consumer deletes each run's Session when it drops the run's record, through
-  `sessions.delete`, which forwards to S5c's delete (§6.8, §8.7). Workflow keeps every run record, so it deletes no
-  stage Session; those Sessions stay in storage under the internal origin that hides them from the default list.
+  `sessions.delete`, which forwards to S5c's delete (§6.8, §8.7). Workflow keeps every run record, but
+  deletes each stage Session once its run is terminal; the record keeps the Session id as history.
 
 No new plugin, no Timeline event, no storage format change, no runtime or facade change, and no requirement on
 rutis.
@@ -627,7 +627,7 @@ D2).
 Idle unload bounds memory, but every launched Session also stays in storage and in every client's Session list. One
 job every five minutes adds about 288 a day. So the consumers delete them (D14):
 
-- **Who and when.** The consumer that launched a Session deletes it when it drops the last record that names it. Scheduler does so when a launched Session's delivery falls out of its delivery history (A8, the last 100 deliveries per job) and the Session's stop time has passed, or when the job is deleted. A job's target Session that Scheduler did not launch is never deleted; a Session Scheduler launched for a legacy `reuse` job goes with the job, and a Session the job only reused is never deleted. Workflow keeps run records permanently (its script-only design) and deletes each stage Session once its run reaches a terminal state; a record keeps the Session id as history, and the id is not guaranteed to resolve.
+- **Who and when.** The consumer that launched a Session deletes it when it drops the last record that names it. Scheduler does so when a launched Session's delivery falls out of its delivery history (A8, the last 100 deliveries per job) and the Session's stop time has passed, or when the job is deleted. A job's target Session that Scheduler did not launch is never deleted; a Session Scheduler launched for a legacy `reuse` job goes with the job, and a Session the job only reused is never deleted. Workflow keeps run records permanently (its script-only design) and deletes each stage Session once its run reaches a terminal state; a record keeps the Session id as history, and the id is not guaranteed to resolve. A terminal Workflow run records a cleanup marker once every recorded Session is confirmed deleted. Startup recovery skips a marked run and hands the unmarked terminal runs to owner-managed background cleanup, which starts after the management methods and the pending reports are available; a refused or unconfirmed delete leaves the marker false, so the next start retries it, and report delivery never waits for cleanup ([#2510](https://github.com/arcships/dim/issues/2510), [PR #2513](https://github.com/arcships/dim/pull/2513)).
 - **Finished runs only.** A delete closes the Session and so stops its turn. A consumer deletes a run's Session only once the run is terminal; Scheduler's launch target stops its Session at the job's saved maximum and deletes it only after that stop time. A run that outlives its job's deletion (Scheduler A14) has its Session deleted when it ends.
 - **Order.** The consumer deletes the Session first and drops the record after. A failed delete keeps the record, so
   the next pass retries; a delete of a Session that is already gone succeeds, so a crash between the two steps is
@@ -810,7 +810,7 @@ For the Scheduler and Workflow design reviews (zerob13); S2 does not edit those 
 - **Loaded Sessions.** Agents unloads a run Session that no lease has held for the grace period, and the next call
   restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is idempotent when the caller supplies
   `launchId`; without it, a lost reply can leave an empty Session (§6.1).
-- **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler deletes each Session it launched when it drops the last record that names it (a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time), Session first and record after, through `sessions.delete`; Workflow keeps run records permanently and deletes each stage Session after its run is terminal. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
+- **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler deletes each Session it launched when it drops the last record that names it (a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time), Session first and record after, through `sessions.delete`; Workflow keeps run records permanently and deletes each stage Session after its run is terminal, marking a terminal run once the deletes are confirmed so startup cleanup does not repeat them. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
 - **Waiting again.** "Not consumed yet, wait again" must not loop on `idle`: on an idle branch it returns at once.
   An input with neither result at the cutoff is held (§6.4, item 2).
 

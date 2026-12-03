@@ -101,6 +101,8 @@ queued | running | completed | failed | cancelled | lost
 或 `paused` 不会被写入。恢复的阶段如果已有记录的子 Session，会先释放它而不是重新准入，使没有
 阶段 Session 留在指向它的记录之外。分支关闭时已经运行中的阶段仍会结束，运行在它结束后停止。因为
 Sessions 服务正在重载而无法读取的检查会短暂重试，之后视为未知，由下一次检查或终态检查再试。
+这种有界检查取代 A17 的启动方生命周期；所有者决定记录在 [#2510](https://github.com/arcships/dim/issues/2510)
+和 [PR #2513](https://github.com/arcships/dim/pull/2513)。
 管理方法发起的运行没有启动方，不受任何 Session 关闭影响。
 
 暂停终止脚本运行时并停止派发新阶段。已经在运行的阶段继续到结束。继续时新建运行时，从头
@@ -110,9 +112,15 @@ Sessions 服务正在重载而无法读取的检查会短暂重试，之后视�
 
 **保留。** 运行记录及其阶段记录永久保留。阶段会话不保留：运行进入终态（`stopped`、`failed`
 或 `completed`）后，运行所有者通过 `sessions.delete` 删除阶段记录中出现过的每个会话，不依赖报告
-投递。已经不存在的会话也算成功，所以重复删除无害；被拒绝的删除只记日志并保留编号。运行的
-任务在终态写入之后执行，启动恢复对找到的终态运行也执行；非终态运行保留其阶段。阶段记录把
+投递。已经不存在的会话也算成功，所以重复删除无害；被拒绝的删除只记日志并保留编号。阶段记录把
 `session_id` 作为历史保留，该编号不保证仍能解析。
+
+运行的任务在终态写入之后清理。终态运行记录的阶段会话全部确认删除后，`run.json` 写入清理标记。
+启动恢复跳过已标记的运行，返回未标记的终态运行，所有者等管理方法和待发报告可用后，在自己的后台
+任务中清理：被拒绝或无法确认的删除不写标记，下一次启动重试；报告投递不等待清理。非终态运行保留
+其阶段。上文的启动方生命周期有界检查取代 A17 的启动方生命周期，这里的终态清理新增清理步骤；
+两项所有者决定记录在
+[#2510](https://github.com/arcships/dim/issues/2510) 和 [PR #2513](https://github.com/arcships/dim/pull/2513)。
 
 `runs/index.json` 是最近运行的有限缓存，不是运行列表。运行目录才是权威：带运行编号的状态读取
 直接打开运行目录，因此即使某次运行已移出缓存仍可读取，启动恢复也会扫描全部运行目录。
@@ -174,8 +182,8 @@ workflow.control
 | `workflow.list` | `{cwd}` | `{scripts, invalid, ignored}` |
 | `workflow.save` | `{source, name, script, overwrite?, cwd?}` | 保存后的脚本摘要 |
 | `workflow.enable` | `{cwd, name, enabled, expected_revision?}` | 启用状态 |
-| `workflow.start` | `{name, source?, args?, cwd, report_to?}` | `{run_id, name, state}` |
-| `workflow.submit` | `{script, args?, cwd, report_to?}` | `{run_id, name, state}` |
+| `workflow.start` | `{name, source?, args?, cwd, report_to?}` | `{run_id, state}` |
+| `workflow.submit` | `{script, args?, cwd, report_to?}` | `{run_id, state}` |
 | `workflow.status` | `{run_id?, session_id?, cursor?, limit?}` | `{run, activities}` 或 `{runs, total, truncated}` |
 | `workflow.control` | `{run_id, action}` | 运行摘要 |
 

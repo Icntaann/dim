@@ -862,9 +862,7 @@ async fn a_run_outside_the_recent_index_is_still_readable_and_recovered() {
     );
     assert_eq!(archive.read_script("run-old").unwrap(), SCRIPT);
 
-    recover_archive(&engine, &Reports::default(), &NoDeletes)
-        .await
-        .unwrap();
+    recover_archive(&engine, &Reports::default()).await.unwrap();
     assert!(
         archive
             .read_index()
@@ -913,15 +911,6 @@ impl HostDispatch for Deletes {
     }
 }
 
-/// The process `sessions` service of a recovery that removes nothing.
-struct NoDeletes;
-
-impl HostDispatch for NoDeletes {
-    fn invoke(&self, method: &str, _args: RpcValue) -> DispatchReply {
-        panic!("recovery called sessions.{method}")
-    }
-}
-
 fn stage_session(run_id: &str, call_index: u32, session_id: &str) -> ActivityRecord {
     let mut activity = activity(run_id, call_index, 0);
     activity.state = ActivityState::Completed;
@@ -929,10 +918,11 @@ fn stage_session(run_id: &str, call_index: u32, session_id: &str) -> ActivityRec
     activity
 }
 
-/// A terminal run's stage Sessions go at startup. A running or paused run keeps
+/// A terminal run's stage Sessions go at startup and the run is marked, so a
+/// restart does not issue the same delete twice. A running or paused run keeps
 /// its stages because they may still be running.
 #[tokio::test]
-async fn startup_recovery_deletes_the_stage_sessions_of_terminal_runs_once() {
+async fn startup_cleanup_deletes_a_terminal_runs_stage_sessions_once() {
     let home = tempfile::tempdir().unwrap();
     let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
     let archive = engine.archive();
@@ -965,19 +955,50 @@ async fn startup_recovery_deletes_the_stage_sessions_of_terminal_runs_once() {
         .unwrap();
 
     let sessions = Deletes::default();
-    recover_archive(&engine, &Reports::default(), &sessions)
-        .await
-        .unwrap();
+    let pending = recover_archive(&engine, &Reports::default()).await.unwrap();
+    assert_eq!(pending.runs(), ["run-completed".to_string()]);
+    pending.run(engine.archive(), &sessions).await;
 
     assert_eq!(
         sessions.calls(),
         vec!["stage-a".to_string(), "stage-b".to_string()],
         "each stage Session of the terminal run once, and none of the others"
     );
+    assert!(
+        archive
+            .read_run("run-completed")
+            .unwrap()
+            .stage_sessions_cleaned,
+        "the marker is stored after a confirmed cleanup"
+    );
+    assert!(
+        !archive
+            .read_run("run-running")
+            .unwrap()
+            .stage_sessions_cleaned
+    );
+    assert!(
+        !archive
+            .read_run("run-paused")
+            .unwrap()
+            .stage_sessions_cleaned
+    );
+
+    let pending = recover_archive(&engine, &Reports::default()).await.unwrap();
+    assert!(
+        pending.is_empty(),
+        "a marked run is skipped at the next start"
+    );
+    pending.run(engine.archive(), &sessions).await;
+    assert_eq!(
+        sessions.calls(),
+        vec!["stage-a".to_string(), "stage-b".to_string()],
+        "a restart does not issue the same delete again"
+    );
 }
 
 #[tokio::test]
-async fn a_refused_stage_session_delete_leaves_the_terminal_run_intact() {
+async fn a_refused_stage_session_delete_stays_pending_and_is_retried() {
     let home = tempfile::tempdir().unwrap();
     let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
     let archive = engine.archive();
@@ -987,16 +1008,38 @@ async fn a_refused_stage_session_delete_leaves_the_terminal_run_intact() {
     completed.ended_at = Some(LATER.into());
     completed.updated_at = LATER.into();
     completed.result_file = Some(RESULT_FILE.into());
+    completed.report_to = Some(ReportTarget {
+        session_id: "session-1".into(),
+        branch_id: "branch-1".into(),
+    });
+    completed.report = ReportRecord {
+        state: ReportState::Pending,
+        submission_id: Some("workflow:run-completed".into()),
+    };
     archive.create_run(&completed, SCRIPT, "{}").unwrap();
     archive
         .write_activity(&stage_session("run-completed", 0, "stage-a"))
         .unwrap();
 
-    recover_archive(&engine, &Reports::default(), &Deletes::refusing())
+    let reports = Reports::default();
+    let refusing = Deletes::refusing();
+    let pending = recover_archive(&engine, &reports).await.unwrap();
+    assert_eq!(pending.runs(), ["run-completed".to_string()]);
+    let armed = tokio::time::timeout(Duration::from_secs(5), reports.next())
         .await
-        .expect("a refused delete does not fail recovery");
+        .expect("the pending report is armed before cleanup runs");
+    assert_eq!(
+        armed.map(|(run_id, _)| run_id).as_deref(),
+        Some("run-completed")
+    );
 
+    pending.run(engine.archive(), &refusing).await;
+    assert_eq!(refusing.calls(), ["stage-a".to_string()]);
     let stored = archive.read_run("run-completed").unwrap();
+    assert!(
+        !stored.stage_sessions_cleaned,
+        "a refused delete keeps the run pending"
+    );
     assert_eq!(stored.state, RunState::Completed);
     assert_eq!(
         archive
@@ -1005,6 +1048,23 @@ async fn a_refused_stage_session_delete_leaves_the_terminal_run_intact() {
             .session_id,
         Some("stage-a".to_string()),
         "the activity keeps the id as history"
+    );
+
+    let sessions = Deletes::default();
+    let pending = recover_archive(&engine, &Reports::default()).await.unwrap();
+    assert_eq!(
+        pending.runs(),
+        ["run-completed".to_string()],
+        "an unmarked terminal run is retried at the next start"
+    );
+    pending.run(engine.archive(), &sessions).await;
+    assert_eq!(sessions.calls(), ["stage-a".to_string()]);
+    assert!(
+        archive
+            .read_run("run-completed")
+            .unwrap()
+            .stage_sessions_cleaned,
+        "a confirmed retry marks the run"
     );
 }
 
@@ -1040,9 +1100,7 @@ async fn startup_recovery_reconciles_a_stale_index() {
     archive.write_index(&RunIndex::empty()).unwrap();
 
     let reports = Reports::default();
-    recover_archive(&engine, &reports, &NoDeletes)
-        .await
-        .unwrap();
+    recover_archive(&engine, &reports).await.unwrap();
 
     assert_eq!(
         archive
@@ -1087,9 +1145,7 @@ async fn startup_completes_a_run_whose_result_committed_before_its_terminal_reco
         .unwrap();
 
     let reports = Reports::default();
-    recover_archive(&engine, &reports, &NoDeletes)
-        .await
-        .unwrap();
+    recover_archive(&engine, &reports).await.unwrap();
 
     let recovered = archive.read_run("run-result").unwrap();
     assert_eq!(recovered.state, RunState::Completed);

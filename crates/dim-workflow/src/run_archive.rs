@@ -300,6 +300,11 @@ pub struct RunRecord {
     pub ended_at: Option<String>,
     pub result_file: Option<String>,
     pub error: Option<Failure>,
+    /// Whether this terminal run's recorded stage Sessions are confirmed
+    /// deleted. Startup recovery skips a marked run and retries an unmarked
+    /// one, so a refused or unconfirmed delete stays pending.
+    #[serde(default)]
+    pub stage_sessions_cleaned: bool,
 }
 
 impl RunRecord {
@@ -332,6 +337,7 @@ impl RunRecord {
             ended_at: None,
             result_file: None,
             error: None,
+            stage_sessions_cleaned: false,
         }
     }
 
@@ -404,6 +410,12 @@ impl RunRecord {
         }
         if self.state == RunState::Completed && self.result_file.is_none() {
             return Err(invalid(path, "a completed run must have a result file"));
+        }
+        if self.stage_sessions_cleaned && !self.state.is_terminal() {
+            return Err(invalid(
+                path,
+                "only a terminal run may mark its stage Sessions cleaned",
+            ));
         }
         if let Some(error) = &self.error {
             error.validate(path)?;

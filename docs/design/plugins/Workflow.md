@@ -120,7 +120,9 @@ that raced it is not written. A resumed stage whose recorded child exists is rel
 being admitted again, so no stage Session outlives the record that names it. A stage already
 running when the branch closes still settles, and the run stops after it. A check that cannot be
 read because the Sessions service is reloading is retried briefly and then treated as unknown, and
-the next check or the terminal check tries again.
+the next check or the terminal check tries again. The bounded check replaces A17's starter lifetime;
+the maintainer decision is recorded in [#2510](https://github.com/arcships/dim/issues/2510) and
+[PR #2513](https://github.com/arcships/dim/pull/2513).
 A management-started run has no starting branch and is unaffected by a Session close.
 
 Pause terminates the script runtime and stops new dispatch. In-flight stages settle. Resume
@@ -131,11 +133,19 @@ The first version has no node-level retry or skip. A completed result cannot be 
 
 **Retention.** Run records and their activities are permanent. A stage Session is not: once the run
 is terminal (`stopped`, `failed` or `completed`), the owner deletes every Session its activities
-recorded through `sessions.delete`, independently of report delivery. A Session that is already gone
-is success, so a repeated delete is harmless; a refused delete is logged and leaves the id. The run's
-task does this after the terminal write, and startup recovery does it for the terminal runs it finds;
-a run that is not terminal keeps its stages. The activity keeps `session_id` as history, and that id
-is not guaranteed to resolve.
+recorded through `sessions.delete`, independently of report delivery. The activity keeps `session_id`
+as history, and that id is not guaranteed to resolve. A Session that is already gone is success, so a
+repeated delete is harmless; a refused delete is logged and leaves the id.
+
+The run's task cleans after the terminal write. `run.json` stores a cleanup marker once every
+recorded Session of a terminal run is confirmed deleted. Startup recovery skips a marked run and
+returns the unmarked terminal runs, and the owner cleans them in its own background work after the
+management methods and the pending reports are available: a refused or unconfirmed delete leaves the
+marker false and is retried at the next start, and report delivery never waits for cleanup. A run
+that is not terminal keeps its stages. The bounded starter-lifetime check above replaces A17's
+starter lifetime, and this terminal cleanup adds the cleanup step; both owner decisions are recorded
+in [#2510](https://github.com/arcships/dim/issues/2510) and
+[PR #2513](https://github.com/arcships/dim/pull/2513).
 
 `runs/index.json` is a bounded cache of the newest runs, not the run list. The run directories are
 the authority: a status read with a run id opens the run directory, so a run that has fallen out of
@@ -202,8 +212,8 @@ that supports the new surface checks for this method, not the removed `workflow.
 | `workflow.list` | `{cwd}` | `{scripts, invalid, ignored}` |
 | `workflow.save` | `{source, name, script, overwrite?, cwd?}` | saved script summary |
 | `workflow.enable` | `{cwd, name, enabled, expected_revision?}` | enablement state |
-| `workflow.start` | `{name, source?, args?, cwd, report_to?}` | `{run_id, name, state}` |
-| `workflow.submit` | `{script, args?, cwd, report_to?}` | `{run_id, name, state}` |
+| `workflow.start` | `{name, source?, args?, cwd, report_to?}` | `{run_id, state}` |
+| `workflow.submit` | `{script, args?, cwd, report_to?}` | `{run_id, state}` |
 | `workflow.status` | `{run_id?, session_id?, cursor?, limit?}` | `{run, activities}` or `{runs, total, truncated}` |
 | `workflow.control` | `{run_id, action}` | run summary |
 

@@ -301,31 +301,38 @@ pub(crate) async fn stop_line(
     }
 }
 
-/// Deletes the stage Sessions a terminal run recorded.
+/// Deletes the stage Sessions a terminal run recorded and stores the cleanup
+/// marker.
 ///
-/// The activity keeps the Session id as history. A Session a previous pass
-/// already removed is success, so a repeated call is safe; a refused delete is
-/// logged and leaves the id in the activity. A run that is not terminal deletes
-/// nothing: its stages may still be running.
+/// Returns `true` once every distinct recorded Session is confirmed gone and
+/// the marker is written. The activity keeps the Session id as history; a
+/// Session a previous pass already removed is success, so a repeated call is
+/// safe. A refused or unreadable delete leaves the run unmarked, so a later
+/// pass retries it. A run that is not terminal deletes nothing: its stages may
+/// still be running.
 pub(crate) async fn delete_stage_sessions(
     archive: &RunArchive,
     service: &dyn HostDispatch,
     run_id: &str,
-) {
+) -> bool {
     let Ok(run) = archive.read_run(run_id) else {
-        return;
+        return false;
     };
     if !run.state.is_terminal() {
-        return;
+        return false;
+    }
+    if run.stage_sessions_cleaned {
+        return true;
     }
     let activities = match archive.list_activities(run_id) {
         Ok(activities) => activities,
         Err(_) => {
             tracing::warn!(run = %run_id, "a terminal run's activities could not be read");
-            return;
+            return false;
         }
     };
     let mut seen = BTreeSet::new();
+    let mut cleaned = true;
     for activity in activities {
         let Some(session_id) = activity.session_id else {
             continue;
@@ -339,6 +346,7 @@ pub(crate) async fn delete_stage_sessions(
             Ok(Err(error)) => error.detail(),
             Err(message) => message,
         };
+        cleaned = false;
         tracing::warn!(
             run = %run_id,
             session = %session_id,
@@ -346,6 +354,22 @@ pub(crate) async fn delete_stage_sessions(
             "a terminal run's stage Session was not deleted"
         );
     }
+    if !cleaned {
+        return false;
+    }
+    let marked = archive.with_run_lock(run_id, || {
+        let mut run = archive.read_run(run_id)?;
+        if !run.stage_sessions_cleaned {
+            run.stage_sessions_cleaned = true;
+            archive.write_run(&run)?;
+        }
+        Ok::<(), crate::run_archive::ArchiveError>(())
+    });
+    if let Err(error) = marked {
+        tracing::warn!(run = %run_id, %error, "a cleaned run's marker was not stored");
+        return false;
+    }
+    true
 }
 
 fn refusal(error: ReplyError) -> WorkflowError {

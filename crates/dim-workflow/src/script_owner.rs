@@ -659,7 +659,7 @@ impl DynPlugin for WorkflowPlugin {
                     Ok(())
                 }
             })?;
-            recover_archive(&shared.engine, &shared.reports, shared.sessions.as_ref())
+            let cleanup = recover_archive(&shared.engine, &shared.reports)
                 .await
                 .map_err(|error| {
                     Error::from(rutis::host::ErrorKind::PluginFailed(
@@ -724,6 +724,15 @@ impl DynPlugin for WorkflowPlugin {
             let offer = shared.clone();
             let authoring = Authoring::new(&product, self.skills.clone());
             let authoring_ctx = ctx.clone();
+            let background = shared.clone();
+            shared.spawn_unheld(async move {
+                if cleanup.is_empty() || !background.activated().await {
+                    return;
+                }
+                cleanup
+                    .run(&background.archive, background.sessions.as_ref())
+                    .await;
+            });
             shared.spawn_unheld(async move {
                 if !offer.activated().await {
                     return;
@@ -799,17 +808,49 @@ fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
+/// The terminal runs whose stage Sessions startup recovery left for the
+/// owner's background cleanup.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PendingCleanup {
+    runs: Vec<String>,
+}
+
+impl PendingCleanup {
+    /// The runs to clean, in the order recovery found them.
+    pub fn runs(&self) -> &[String] {
+        &self.runs
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    /// Deletes each listed run's recorded stage Sessions. A refused or
+    /// unconfirmed delete leaves that run unmarked, so the next start retries
+    /// it.
+    pub async fn run(&self, archive: &RunArchive, sessions: &dyn HostDispatch) {
+        for run_id in &self.runs {
+            crate::script_stage::delete_stage_sessions(archive, sessions, run_id).await;
+        }
+    }
+}
+
 /// Reads the archive at startup: rebuilds the index from the run directories so
 /// a crash between a run write and its index update hides nothing, turns
-/// unfinished runs into a resumable state, removes the stage Sessions of
-/// terminal runs and arms the reports a previous process left pending. A run
-/// whose result committed before its terminal write is completed from that
-/// result, unless its starting branch is gone; no run is resumed automatically.
+/// unfinished runs into a resumable state, arms the reports a previous process
+/// left pending and returns the terminal runs whose stage Sessions still need
+/// deleting. A run whose result committed before its terminal write is
+/// completed from that result, unless its starting branch is gone; no run is
+/// resumed automatically.
+///
+/// Cleanup is returned instead of performed here so the owner can make its
+/// management methods and report delivery available first. A run already
+/// marked cleaned is skipped; an unmarked terminal run stays pending until its
+/// recorded Sessions are confirmed deleted.
 pub async fn recover_archive(
     engine: &RunEngine,
     reports: &Reports,
-    sessions: &dyn HostDispatch,
-) -> Result<(), ArchiveError> {
+) -> Result<PendingCleanup, ArchiveError> {
     let archive = engine.archive();
     let rebuilt = archive.rebuild_index()?;
     for orphan in &rebuilt.orphans {
@@ -819,6 +860,7 @@ pub async fn recover_archive(
         );
     }
     archive.write_index(&rebuilt.index)?;
+    let mut cleanup = PendingCleanup::default();
     for entry in &rebuilt.runs {
         let Ok(mut run) = archive.read_run(&entry.run_id) else {
             continue;
@@ -858,14 +900,14 @@ pub async fn recover_archive(
             archive.write_run(&run)?;
             archive.update_index(&run)?;
         }
-        if run.state.is_terminal() {
-            crate::script_stage::delete_stage_sessions(archive, sessions, &run.run_id).await;
+        if run.state.is_terminal() && !run.stage_sessions_cleaned {
+            cleanup.runs.push(run.run_id.clone());
         }
         if run.state.reports() && run.report.state == crate::run_archive::ReportState::Pending {
             reports.schedule(&run.run_id);
         }
     }
-    Ok(())
+    Ok(cleanup)
 }
 
 pub fn install(builder: &mut AgentBuilder, product: Option<PathBuf>) {

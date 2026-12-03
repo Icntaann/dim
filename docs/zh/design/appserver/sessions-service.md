@@ -20,7 +20,7 @@ Agents 提供进程服务 `sessions`，让任何语言的进程插件都能像 C
 - **存在。** `exists` 回答某个 Session id 是否仍存在：`false` 表示已被删除，已关闭但可恢复的 Session 为 `true`。它从不取得或恢复 Session，因此对空闲卸载没有影响，也不写入任何东西。
 - **空闲。** `idle` 就是线的 `timelineContext.idle`，经 `sessions.call` 调用：Loop 没有未结束的 turn，没有等待发布的事件，分发已追到尾部。待处理的审批或提问会让 turn 保持未结束，因此调用方用 `stop` 给等待设上限。
 - **撤回。** `withdraw` 是线的 `inputQueue.withdraw`，经 `sessions.call` 到达；语义归 S1。删除成功时，与 `input` 一样等 `input/deleted` 发布后才回复。
-- **生命周期。** Agents 像拥有其他 Session 一样拥有启动的 Session；`sessions` 既不关闭也不卸载它们。已装载的 Session 曾会累积（§2 第 6 条），空闲卸载（[#126](https://github.com/arcships/dim/issues/126)）之后，Agents 卸载在宽限期内没有被任何租约持有的 Session，下一次调用恢复它（§8.6）。存储中的 Session 同样会累积，因此使用方在删掉一次运行的记录时删除该次运行的 Session，经由转交给 S5c 删除的 `sessions.delete`（§6.8、§8.7）。Workflow 永久保留运行记录，但在运行到达终态后删除每个阶段 Session；记录里的阶段会话编号只是历史。
+- **生命周期。** Agents 像拥有其他 Session 一样拥有启动的 Session；`sessions` 既不关闭也不卸载它们。已装载的 Session 曾会累积（§2 第 6 条），空闲卸载（[#126](https://github.com/arcships/dim/issues/126)）之后，Agents 卸载在宽限期内没有被任何租约持有的 Session，下一次调用恢复它（§8.6）。存储中的 Session 同样会累积，因此使用方在删掉一次运行的记录时删除该次运行的 Session，经由转交给 S5c 删除的 `sessions.delete`（§6.8、§8.7）。Workflow 永久保留运行记录，但在运行到达终态后删除每个阶段 Session；记录里的阶段会话编号只是历史。阶段会话全部确认删除后，终态运行记录写入清理标记；启动恢复跳过已标记的运行，未标记的终态运行由所有者的后台任务重试，报告投递不等清理。
 
 不新增插件、Timeline 事件，不改存储格式、运行时或门面，不向 rutis 提需求。
 
@@ -403,7 +403,7 @@ S2 不需要为此改动。每次调用都持有租约，`sessions` 不在已装
 
 空闲卸载约束的是内存，但每个启动的 Session 还留在存储里，也出现在每个客户端的 Session 列表中。每五分钟一个任务，一天就多约 288 个。因此由使用方删除它们（D14）：
 
-- **谁删、何时删。** 启动 Session 的使用方在删掉最后一条指向它的记录时删除它。Scheduler 在一条启动 Session 的投递移出其投递历史(A8，每个任务保留最近 100 次投递)且该 Session 的停止时刻已过时删除，或任务被删除时删除。Scheduler 没有启动的目标 Session 永不删除；Scheduler 为旧 `reuse` 任务启动的那个 Session 随任务一起删除，任务只是复用的 Session 永不被删除。Workflow 永久保留运行记录（其 script-only 设计），并在运行到达终态后删除每个阶段 Session；记录把 Session 编号作为历史保留，该编号不保证仍能解析。
+- **谁删、何时删。** 启动 Session 的使用方在删掉最后一条指向它的记录时删除它。Scheduler 在一条启动 Session 的投递移出其投递历史(A8，每个任务保留最近 100 次投递)且该 Session 的停止时刻已过时删除，或任务被删除时删除。Scheduler 没有启动的目标 Session 永不删除；Scheduler 为旧 `reuse` 任务启动的那个 Session 随任务一起删除，任务只是复用的 Session 永不被删除。Workflow 永久保留运行记录（其 script-only 设计），并在运行到达终态后删除每个阶段 Session；记录把 Session 编号作为历史保留，该编号不保证仍能解析。终态运行在记录中的所有 Session 都确认删除后写入清理标记。启动恢复跳过已标记的运行，把未标记的终态运行交给所有者的后台清理；清理在管理方法和待发报告可用之后开始，被拒绝或无法确认的删除不写标记，下一次启动重试，报告投递不等待清理（[#2510](https://github.com/arcships/dim/issues/2510)、[PR #2513](https://github.com/arcships/dim/pull/2513)）。
 - **只删已结束的运行。** 删除会关闭 Session，从而停止它的 turn。使用方只在运行到达终态后才删除其 Session；Scheduler 的 launch 目标在任务保存的最长运行时间处停止其 Session，且只在该停止时刻之后删除它。任务被删除后仍在进行的运行(Scheduler A14)，在它结束时删除其 Session。
 - **顺序。** 使用方先删除 Session，再删掉记录。删除失败时记录保留，下一轮重试；删除一个已经不存在的 Session 也会成功，因此在两步之间崩溃不会造成损害。
 - **保留某次运行。** 想保留某次运行对话的用户可以 fork 它（S5c 的 `session.fork`）。没有记录指向 fork 出的 Session，它会一直保留到用户删除。
@@ -549,7 +549,7 @@ S1 的撤回合同（A.4）、输入约定（A.2）与 `interactive`（A.3）不
 - **历史。** `sessions.history` 用 `after` 与 `limit` 分页。
 - **重载。** `inject: ['sessions']` 不随 Agents 索引重载（D1），因此 Agents 重载时运行不必以 `interrupted` 结束；进行中的调用以 `reloading` 失败，已受理的 `launch` 与 `delete` 除外，它们回复自己的结果（§8.3）。
 - **已装载的 Session。** 运行用的 Session 在宽限期内没有被任何租约持有时，Agents 卸载它，下一次调用恢复它（§8.6，[#126](https://github.com/arcships/dim/issues/126)）。提供 `launchId` 时 `launch` 幂等；不提供时回复丢失可能留下空 Session（§6.1）。
-- **删除运行用的 Session。** 这是对两份设计的需求（§8.7）：Scheduler 在删掉最后一条指向某个自己启动的 Session 的记录时删除它（一条投递移出该任务最近 100 次，或任务被删除，且绝不早于 launch 目标的停止时刻），先删 Session 再删记录，经由 `sessions.delete`；Workflow 永久保留运行记录，并在运行到达终态后删除每个阶段 Session。用户通过 fork 保留某次运行，并用 CLI 的清理删除 `launch` 回复丢失时留下的 Session。
+- **删除运行用的 Session。** 这是对两份设计的需求（§8.7）：Scheduler 在删掉最后一条指向某个自己启动的 Session 的记录时删除它（一条投递移出该任务最近 100 次，或任务被删除，且绝不早于 launch 目标的停止时刻），先删 Session 再删记录，经由 `sessions.delete`；Workflow 永久保留运行记录，并在运行到达终态后删除每个阶段 Session，删除确认后在终态运行记录中写标记，启动清理不重复删除。用户通过 fork 保留某次运行，并用 CLI 的清理删除 `launch` 回复丢失时留下的 Session。
 - **再次等待。** “尚未消费，再等一次”不能在 `idle` 上循环：分支空闲时它立即返回。截止点时两种结果都没有的输入处于被持有状态（§6.4 第 2 项）。
 
 ## 16. 实现与验收
