@@ -1,5 +1,6 @@
 //! Structured MCP identity on the `v3+` product projection.
 
+use super::deletion::Store;
 use super::*;
 use dim_agent_runtime::Session;
 use serde_json::Map;
@@ -33,6 +34,52 @@ impl rutis::host::DynPlugin for CaptureTimeline {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             *self.slot.lock().unwrap() = Some(timeline);
+            Ok(rutis::host::Effect::Done)
+        })
+    }
+}
+
+type ProgressCells = Arc<
+    std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            Arc<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+        >,
+    >,
+>;
+
+struct CaptureProgress {
+    cells: ProgressCells,
+    cell: rutis::host::Key<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
+    identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
+}
+impl CaptureProgress {
+    fn new(names: &dim_agent_runtime::Names<'_>, cells: ProgressCells) -> rutis::Result<Self> {
+        Ok(Self {
+            cells,
+            cell: names.state_cell()?,
+            identity: names.key()?,
+        })
+    }
+}
+impl rutis::host::DynPlugin for CaptureProgress {
+    fn name(&self) -> &str {
+        "mcp-identity-progress"
+    }
+    fn injects(&self) -> Vec<rutis::host::TypeKey> {
+        vec![self.cell.erase(), self.identity.erase()]
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a rutis::Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            let cell = ctx.require_at(&self.cell)?;
+            let identity = ctx.require_at(&self.identity)?;
+            self.cells
+                .lock()
+                .unwrap()
+                .insert(identity.session_id(), cell);
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -84,16 +131,110 @@ impl ToolDriver for DeclaredTools {
     }
 }
 
+/// The declarations a restarted daemon reads from its current configuration:
+/// the first start still has the MCP entry, the second starts after it was
+/// removed.
+struct StoredTools {
+    mcp: bool,
+}
+impl ToolDriver for StoredTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        let mut tools = vec![
+            declaration("plain", None),
+            declaration("half", Some((MCP_SERVER, None))),
+        ];
+        if self.mcp {
+            tools.push(declaration(MCP_NAME, Some((MCP_SERVER, Some(MCP_TOOL)))));
+        }
+        tools
+    }
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async { Ok(ToolResult::text("ok")) })
+    }
+}
+
+fn stored_config(store: &Store) -> (ServerConfig, std::path::PathBuf) {
+    let mut config = store.config();
+    let socket_dir = std::path::PathBuf::from("/tmp").join(format!(
+        "msi2-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..12]
+    ));
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    config.unix_path = Some(socket_dir.join("s.sock"));
+    (config, socket_dir)
+}
+
+async fn launch_stored(
+    tools: Arc<dyn ToolDriver>,
+    config: ServerConfig,
+    timeline: Arc<std::sync::Mutex<Option<Arc<dim_agent_runtime::Timeline>>>>,
+) -> (RunningServer, dim_agent_runtime::Agent) {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(&mut builder, tools);
+    builder.require_feature(
+        Feature::new("mcp-identity-timeline").branch("mcp-identity-timeline", move |names| {
+            Ok(Box::new(CaptureTimeline::new(names, timeline.clone())?))
+        }),
+    );
+    let server = serve(builder, config).await.unwrap();
+    let agent = server.agent().unwrap();
+    (server, agent)
+}
+
+fn record_configured(
+    timeline: &dim_agent_runtime::Timeline,
+    tools: Option<Vec<ToolDefinition>>,
+    revision: &str,
+) {
+    timeline
+        .append(
+            dim_agent_types::EventKind::ContextConfigured(dim_agent_types::ContextConfiguredData {
+                timeline: "main".into(),
+                revision: revision.into(),
+                previous: None,
+                prompt: None,
+                settings: Box::new(dim_agent_types::ModelConfiguration {
+                    provider_id: "mock".into(),
+                    model_id: "mock".into(),
+                    capability_snapshot: None,
+                    tools,
+                    tool_sources: Vec::new(),
+                    config: None,
+                    metadata: None,
+                }),
+                system: None,
+                system_source: None,
+            })
+            .into(),
+        )
+        .unwrap();
+}
+
 struct Fixture {
     server: RunningServer,
     session: Session,
     client: Client,
     timeline: Arc<std::sync::Mutex<Option<Arc<dim_agent_runtime::Timeline>>>>,
+    progress: ProgressCells,
 }
 impl Fixture {
     async fn new(version: u32, permitted: bool) -> Self {
         let timeline = Arc::new(std::sync::Mutex::new(None));
         let capture = timeline.clone();
+        let progress = ProgressCells::default();
+        let progress_capture = progress.clone();
         let (server, _) = launch_with(
             Arc::new(DeclaredTools),
             ServerConfig::default(),
@@ -104,6 +245,15 @@ impl Fixture {
                             Ok(Box::new(CaptureTimeline::new(names, capture.clone())?))
                         }),
                 );
+                builder.require_feature(Feature::new("mcp-identity-progress").branch(
+                    "mcp-identity-progress",
+                    move |names| {
+                        Ok(Box::new(CaptureProgress::new(
+                            names,
+                            progress_capture.clone(),
+                        )?))
+                    },
+                ));
             },
         )
         .await;
@@ -135,7 +285,16 @@ impl Fixture {
             session,
             client,
             timeline,
+            progress,
         }
+    }
+    fn progress_cell(&self) -> Arc<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>> {
+        self.progress
+            .lock()
+            .unwrap()
+            .get(self.session.id())
+            .cloned()
+            .expect("the branch progress cell")
     }
     fn append_configured_without_tools(&self) {
         let timeline = self
@@ -437,6 +596,42 @@ async fn non_mcp_and_incomplete_metadata_carry_no_identity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_progress_tools_name_the_identity() {
+    let mut fixture = Fixture::new(3, true).await;
+    let cell = fixture.progress_cell();
+    let mut progress = dim_agent_runtime::ModelProgress {
+        tools: vec![dim_agent_runtime::ToolProgress {
+            call_id: "call".into(),
+            name: MCP_NAME.into(),
+            arguments: "{".into(),
+        }],
+        ..Default::default()
+    };
+    cell.set(progress.clone());
+    let notice = loop {
+        let notice = fixture.client.notice("session.model.progress").await;
+        if !notice["params"]["tools"].as_array().unwrap().is_empty() {
+            break notice;
+        }
+    };
+    assert_eq!(notice["params"]["tools"][0]["mcp"], expected(), "{notice}");
+
+    progress.tools[0].name = "plain".into();
+    cell.set(progress);
+    let notice = loop {
+        let notice = fixture.client.notice("session.model.progress").await;
+        if !notice["params"]["tools"].as_array().unwrap().is_empty() {
+            break notice;
+        }
+    };
+    assert!(
+        !serde_json::to_string(&notice).unwrap().contains("\"mcp\""),
+        "{notice}"
+    );
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn v2_projection_has_no_mcp_or_tools() {
     let mut fixture = Fixture::new(2, true).await;
     let events = fixture.turn(MCP_NAME).await;
@@ -503,4 +698,361 @@ async fn approval_and_attach_replay_name_the_identity() {
     );
     drop(reconnect);
     fixture.stop().await;
+}
+
+fn tool_uses(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| event["name"] == "tool-use")
+        .collect()
+}
+
+async fn call_on(client: &mut Client, session: &Session, branch: &str, tool: &str) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session.id(),"branchId":branch,"text":format!("tool:{tool} {{}}")}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session.id(),"branchId":branch}),
+            )
+            .await,
+    );
+}
+
+async fn display_page(client: &mut Client, params: Value) -> Value {
+    let reply = client.rpc("session.history.display", params).await;
+    assert_ok(&reply);
+    reply
+}
+
+async fn read_tool(
+    client: &mut Client,
+    session: &Session,
+    branch: &str,
+    use_event: &Value,
+) -> Value {
+    let read = client
+        .rpc(
+            "session.tool.get",
+            json!({
+                "sessionId":session.id(),
+                "branchId":branch,
+                "requestId":use_event["data"]["request_id"],
+                "callId":use_event["data"]["call"]["id"],
+            }),
+        )
+        .await;
+    assert_ok(&read);
+    read
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_without_the_mcp_entry_keeps_persisted_identity() {
+    let store = Store::new();
+    let timeline = Arc::new(std::sync::Mutex::new(None));
+    let (config, socket_dir) = stored_config(&store);
+    let (server, agent) = launch_stored(
+        Arc::new(StoredTools { mcp: true }),
+        config.clone(),
+        timeline.clone(),
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["branch","plain","half",MCP_NAME],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let timeline = timeline.lock().unwrap().clone().unwrap();
+    record_configured(
+        &timeline,
+        Some(vec![
+            declaration(MCP_NAME, Some((MCP_SERVER, Some(MCP_TOOL)))),
+            declaration("plain", None),
+            declaration("half", Some((MCP_SERVER, None))),
+        ]),
+        "restart-mcp",
+    );
+    call_on(&mut client, &session, "main", MCP_NAME).await;
+    let first_history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&first_history);
+    let first = tool_uses(first_history["result"]["events"].as_array().unwrap())[0].clone();
+    let first_sequence = first["sequence"].as_u64().unwrap();
+    assert_eq!(first["data"]["call"]["mcp"], expected(), "{first}");
+    for params in [
+        json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"limit":64}),
+        json!({"sessionId":id,"branchId":"main","before":first_sequence + 1,"limit":64}),
+    ] {
+        let page = display_page(&mut client, params).await;
+        assert_eq!(
+            tool_uses(page["result"]["items"].as_array().unwrap())[0]["data"]["call"]["mcp"],
+            expected(),
+            "{page}"
+        );
+    }
+    assert_eq!(
+        read_tool(&mut client, &session, "main", &first).await["result"]["call"]["call"]["mcp"],
+        expected()
+    );
+
+    record_configured(&timeline, None, "restart-rotated");
+    call_on(&mut client, &session, "main", MCP_NAME).await;
+    let rotated = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&rotated);
+    let uses = tool_uses(rotated["result"]["events"].as_array().unwrap());
+    let uses = uses
+        .iter()
+        .map(|use_event| (*use_event).clone())
+        .collect::<Vec<_>>();
+    assert_eq!(uses.len(), 2, "{rotated}");
+    assert_eq!(uses[0]["data"]["call"]["mcp"], expected(), "{rotated}");
+    assert!(uses[1]["data"]["call"].get("mcp").is_none(), "{rotated}");
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_stored(
+        Arc::new(StoredTools { mcp: false }),
+        config,
+        Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let session = agent.get_session(&id).unwrap();
+    let restored = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&restored);
+    let events = restored["result"]["events"].as_array().unwrap();
+    let restored_uses = tool_uses(events);
+    assert_eq!(restored_uses.len(), 2, "{restored}");
+    assert_eq!(
+        restored_uses[0]["data"]["call"]["mcp"],
+        expected(),
+        "{restored}"
+    );
+    assert!(
+        restored_uses[1]["data"]["call"].get("mcp").is_none(),
+        "{restored}"
+    );
+    let first = restored_uses[0].clone();
+    let second = restored_uses[1].clone();
+    assert_eq!(
+        read_tool(&mut client, &session, "main", &first).await["result"]["call"]["call"]["mcp"],
+        expected()
+    );
+    assert!(
+        read_tool(&mut client, &session, "main", &second).await["result"]["call"]["call"]
+            .get("mcp")
+            .is_none()
+    );
+    let page = display_page(
+        &mut client,
+        json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+    )
+    .await;
+    assert_eq!(
+        tool_uses(page["result"]["items"].as_array().unwrap())[0]["data"]["call"]["mcp"],
+        expected(),
+        "{page}"
+    );
+    let page = display_page(
+        &mut client,
+        json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"limit":64}),
+    )
+    .await;
+    assert!(
+        tool_uses(page["result"]["items"].as_array().unwrap())
+            .last()
+            .unwrap()["data"]["call"]
+            .get("mcp")
+            .is_none(),
+        "the latest turn is the rotated call: {page}"
+    );
+    let page = display_page(
+        &mut client,
+        json!({"sessionId":id,"branchId":"main","before":first_sequence + 1,"limit":64}),
+    )
+    .await;
+    assert_eq!(
+        tool_uses(page["result"]["items"].as_array().unwrap())[0]["data"]["call"]["mcp"],
+        expected(),
+        "{page}"
+    );
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&store.0).unwrap();
+    std::fs::remove_dir_all(&socket_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
+    let store = Store::new();
+    let timeline = Arc::new(std::sync::Mutex::new(None));
+    let (config, socket_dir) = stored_config(&store);
+    let (server, agent) = launch_stored(
+        Arc::new(StoredTools { mcp: true }),
+        config.clone(),
+        timeline.clone(),
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["branch","plain","half",MCP_NAME],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let timeline = timeline.lock().unwrap().clone().unwrap();
+    record_configured(
+        &timeline,
+        Some(vec![declaration(
+            MCP_NAME,
+            Some((MCP_SERVER, Some(MCP_TOOL))),
+        )]),
+        "descendant-mcp",
+    );
+    call_on(&mut client, &session, "main", MCP_NAME).await;
+    let head = session.sequence("main").unwrap();
+    let child = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":head,"prompt":"child work"}),
+        )
+        .await;
+    assert_ok(&child);
+    let child = child["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":child}))
+            .await,
+    );
+    call_on(&mut client, &session, &child, MCP_NAME).await;
+    let forked = client
+        .rpc("session.fork", json!({"sessionId":id,"at":head}))
+        .await;
+    assert_ok(&forked);
+    let forked = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":id,"branchId":child}),
+            )
+            .await,
+    );
+
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_stored(
+        Arc::new(StoredTools { mcp: false }),
+        config,
+        Arc::new(std::sync::Mutex::new(None)),
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let child_history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":child,"after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&child_history);
+    let child_events = child_history["result"]["events"].as_array().unwrap();
+    let child_use = tool_uses(child_events)[0].clone();
+    assert_eq!(
+        child_use["data"]["call"]["mcp"],
+        expected(),
+        "{child_history}"
+    );
+    let child_display = client
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":child,"after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&child_display);
+    assert_eq!(
+        tool_uses(child_display["result"]["items"].as_array().unwrap())[0]["data"]["call"]["mcp"],
+        expected(),
+        "{child_display}"
+    );
+    let session = agent.get_session(&id).unwrap();
+    assert_eq!(
+        read_tool(&mut client, &session, &child, &child_use).await["result"]["call"]["call"]["mcp"],
+        expected()
+    );
+    let mut fork_client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &fork_client
+            .rpc("session.attach", json!({"sessionId":forked}))
+            .await,
+    );
+    let fork_display = fork_client
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":forked,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&fork_display);
+    assert_eq!(
+        tool_uses(fork_display["result"]["items"].as_array().unwrap())[0]["data"]["call"]["mcp"],
+        expected(),
+        "{fork_display}"
+    );
+
+    drop(fork_client);
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&store.0).unwrap();
+    std::fs::remove_dir_all(&socket_dir).unwrap();
 }
