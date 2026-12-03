@@ -20,9 +20,20 @@ export type BranchSource =
   | /** A host operation: a client's own entry, or a plugin's id. */ { kind: "host"; operation_id: string }
   | /** A line a client opened through `session.branch_create`, whose opener is the user. It is a conversation line, so the core tells it from a plugin's without reading the operation's id. */ { kind: "user"; operation_id: string }
 
+/** The entry and server-side tool name a published MCP tool was minted from. */
+export type McpToolIdentity = {
+  serverId: string
+  toolName: string
+}
+
 export type ApprovalCallData = {
   name: string
   input: import('./plugin.js').BridgeJsonObject
+  /**
+   * The call's structured MCP identity in an outward projection; absent
+   * on persisted approval facts and every non-MCP call.
+   */
+  mcp?: McpToolIdentity | null
 }
 
 export type ApprovalRequestData = {
