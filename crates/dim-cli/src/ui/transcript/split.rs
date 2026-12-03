@@ -176,6 +176,190 @@ pub fn split_streaming_markdown(text: &str) -> StreamingSplit {
     state.split(text.len())
 }
 
+/// The open fence both texts still sit inside across the shared prefix: the
+/// restart may resume at the end of the last finished body line they share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenFenceResume {
+    /// Start of the fence's opener line: also the last closed block boundary.
+    pub window_start: usize,
+    /// End of the last body line finished within the shared prefix.
+    pub body_end: usize,
+    /// End of the opener line without its newline: the factory's input slice.
+    pub opener_end: usize,
+    /// The fence's marker run, for the scanner rewound into the fence.
+    pub marker: String,
+}
+
+/// Where a rewrite may resume layout: `resume_at` is the furthest offset the
+/// rows already written stand for in both texts — the last block boundary
+/// closed on both sides, or the last shared finished body line of a fence
+/// still open in both. `block_end` is that boundary itself, for callers the
+/// fence resume cannot serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SharedPrefix {
+    pub resume_at: usize,
+    pub block_end: usize,
+    pub fence: Option<OpenFenceResume>,
+}
+
+/// The last block boundary closed in both `committed` and `revised` inside
+/// their shared prefix. Only a boundary both texts close may cut the rows
+/// already written: a position one side reads as mid-block — a paragraph
+/// folding onto the next line, a loose table or list continuing across blank
+/// lines — would slice new rows out of lines scrollback already printed.
+pub(crate) fn shared_prefix_split(committed: &str, revised: &str) -> SharedPrefix {
+    // The longest common byte prefix, backed off to a UTF-8 boundary.
+    let bytes = committed.len().min(revised.len());
+    let mut common = 0usize;
+    while common < bytes && committed.as_bytes()[common] == revised.as_bytes()[common] {
+        common += 1;
+    }
+    while !committed.is_char_boundary(common) {
+        common -= 1;
+    }
+    let zero = SharedPrefix {
+        resume_at: 0,
+        block_end: 0,
+        fence: None,
+    };
+    if common == 0 {
+        return zero;
+    }
+
+    // Lines finished before `common` are byte-identical in both texts, so
+    // one scan over them is both texts' scan: its state and the boundary
+    // history it records are shared. The positions where `last_start` moves
+    // are exactly the starts of blocks everything before them closed.
+    let mut shared = ScanState::new();
+    let mut boundaries = vec![0usize];
+    let mut pos = 0usize;
+    while pos < common {
+        let rest = &committed[pos..];
+        let Some(at) = rest.find('\n') else { break };
+        if pos + at + 1 > common {
+            break;
+        }
+        let line = &rest[..at];
+        let start = pos;
+        pos += at + 1;
+        let before = shared.last_start;
+        shared.line(line, start);
+        if shared.last_start != before && shared.last_start <= common {
+            boundaries.push(shared.last_start);
+        }
+    }
+
+    // The first line of either text not finished inside the shared prefix
+    // starts or straddles `common`; whether it opens a new block is that
+    // side's own affair. A side whose text ends exactly at `common` closes
+    // its tail with the stream, and a side diverging in blank lines only
+    // loses nothing to a cut the blanks already closed — both count `common`
+    // as a boundary of their own only when the tail before it is fully
+    // closed: outside a fence, after a blank line, clear of a loose block.
+    fn divergent_line_at(text: &str, common: usize) -> Option<(usize, &str)> {
+        let mut ls = 0usize;
+        for line in text.split('\n') {
+            if ls >= common {
+                return Some((ls, line));
+            }
+            if ls + line.len() + 1 > common {
+                return (ls + line.len() >= common).then_some((ls, line));
+            }
+            ls += line.len() + 1;
+        }
+        None
+    }
+    let side_boundaries = |text: &str| -> Vec<usize> {
+        let mut found = Vec::new();
+        match divergent_line_at(text, common) {
+            Some((ls, line)) => {
+                let mut state = shared.clone();
+                state.line(line, ls);
+                if state.last_start == ls {
+                    found.push(ls);
+                }
+                if line.trim().is_empty()
+                    && shared.fence.is_none()
+                    && shared.previous_blank
+                    && shared.context == Context::None
+                {
+                    found.push(common);
+                }
+            }
+            None => {
+                if shared.fence.is_none()
+                    && shared.previous_blank
+                    && shared.context == Context::None
+                {
+                    found.push(common);
+                }
+            }
+        }
+        found
+    };
+    let committed_side = side_boundaries(committed);
+    let revised_side = side_boundaries(revised);
+
+    let mut block_end = 0usize;
+    for candidate in boundaries
+        .iter()
+        .chain(committed_side.iter())
+        .copied()
+        .filter(|at| *at <= common)
+    {
+        if (candidate == 0
+            || boundaries.contains(&candidate)
+            || committed_side.contains(&candidate))
+            && (candidate == 0
+                || boundaries.contains(&candidate)
+                || revised_side.contains(&candidate))
+            && candidate > block_end
+        {
+            block_end = candidate;
+        }
+    }
+
+    // Inside a fence both texts still share, finished body lines commit one
+    // at a time: the last finished line they share ends a resumable position
+    // even when no block boundary survives the divergence. Diagrams render
+    // only from their whole source, so they cannot resume line-wise.
+    let mut fence = None;
+    if block_end < common
+        && let Some(marker) = &shared.fence
+        && !is_diagram(shared.fence_info.as_deref())
+    {
+        let window_start = shared.last_start;
+        if window_start == block_end
+            && let Some(opener_nl) = committed[window_start..common].find('\n')
+        {
+            let opener_end = window_start + opener_nl;
+            let body_start = opener_end + 1;
+            if body_start < common
+                && let Some(at) = committed[body_start..common].rfind('\n')
+            {
+                let body_end = body_start + at + 1;
+                if body_end > body_start {
+                    fence = Some(OpenFenceResume {
+                        window_start,
+                        body_end,
+                        opener_end,
+                        marker: marker.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let resume_at = fence.as_ref().map_or(block_end, |fence| fence.body_end);
+    if resume_at == 0 {
+        return zero;
+    }
+    SharedPrefix {
+        resume_at,
+        block_end,
+        fence,
+    }
+}
+
 /// A streaming Markdown scanner that consumes one buffer line by line as the
 /// lines complete, keeping the fence context and the settlement watermark
 /// across appends.

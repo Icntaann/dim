@@ -15,7 +15,9 @@
 
 /// Lays out one batch of Markdown source at a width.
 pub type RenderFn<'a> = dyn Fn(&str, usize) -> Vec<String> + 'a;
-use super::split::{Scanner, closes_fence, is_diagram, split_streaming_markdown};
+use super::split::{
+    Scanner, closes_fence, is_diagram, shared_prefix_split, split_streaming_markdown,
+};
 use crate::ui::render::markdown::{FenceFactory, FenceMachine};
 use std::collections::HashMap;
 
@@ -421,6 +423,111 @@ impl StreamPlanner {
     pub fn reset(&mut self) {
         self.active.clear();
         self.parked.clear();
+    }
+
+    /// Restarts the stream `id` over a rewrite that reached into rows already
+    /// written, resuming at `resume_at`: the furthest offset the rows in
+    /// scrollback stand for in both the published text `committed` and the
+    /// revised text — the last block boundary both sides close, or the last
+    /// finished body line of a fence still open in both. Returns `resume_at`;
+    /// zero means no shared closed boundary survives and the caller falls
+    /// back to a wholesale restart.
+    ///
+    /// The seeded stream stands exactly where the rows already written left
+    /// it: the committed watermark covers the shared prefix, the scanner
+    /// resumes at its end, and inside a fence the machine is re-fed the
+    /// shared finished lines once so its highlight state is the one their
+    /// predecessors fixed — their rows are drained and dropped (scrollback
+    /// already holds them), never emitted a second time. Because the stream
+    /// counts as written, a settlement whose text arrives without further
+    /// growth still pairs with it and commits only the revised remainder
+    /// instead of replaying the whole text or printing nothing.
+    pub fn restart_from(
+        &mut self,
+        planner_revision: u64,
+        id: &str,
+        committed: &str,
+        revised: &str,
+        revision: u64,
+        width: usize,
+    ) -> usize {
+        self.reset();
+        self.started = true;
+        self.revision = planner_revision;
+        let split = shared_prefix_split(committed, revised);
+        let mut resume_at = split.resume_at;
+        let mut fence_marker = None;
+        let mut fence_machine = None;
+        let mut window_start = 0usize;
+        let mut fence_body_start = 0usize;
+        let mut open_rows = 0usize;
+        let mut marker = String::new();
+        if let Some(fence) = &split.fence
+            && fence.body_end == resume_at
+            && let Some(factory) = self.fence.as_deref()
+        {
+            let opener = &committed[fence.window_start..fence.opener_end];
+            if let Some(mut machine) = factory(opener, width) {
+                machine.feed_line(&committed[fence.window_start..fence.opener_end + 1]);
+                let mut at = fence.opener_end + 1;
+                while at < fence.body_end {
+                    let nl = committed[at..fence.body_end]
+                        .find('\n')
+                        .map(|at| at + 1)
+                        .unwrap_or(fence.body_end - at);
+                    machine.feed_line(&committed[at..at + nl]);
+                    at += nl;
+                }
+                // A finished blank line behind the shared body lines makes
+                // the drain release every row they produced: scrollback
+                // already holds them, so they are counted and dropped. The
+                // rewind then discards the blank line itself, leaving the
+                // machine at the exact state the last shared line fixed,
+                // its checkpoint consumed so a resize rewinds nothing more.
+                machine.feed_line("\n");
+                let (rows, _) = machine.drain_committed();
+                open_rows = rows.len();
+                machine.rewind();
+                window_start = fence.window_start;
+                fence_body_start = fence.opener_end + 1;
+                marker = fence.marker.clone();
+                fence_marker = Some(fence.marker.clone());
+                fence_machine = Some(machine);
+            } else {
+                // A fence the renderer does not draw line by line cannot
+                // resume inside its window: fall back to the boundary
+                // before it.
+                resume_at = split.block_end;
+            }
+        }
+        if resume_at == 0 {
+            return 0;
+        }
+        let hash = Hash::new().bytes(&revised.as_bytes()[..resume_at]);
+        self.active.push(ActiveStream {
+            id: id.to_owned(),
+            consumed: resume_at,
+            consumed_hash: hash,
+            committed_hash: hash,
+            committed_len: resume_at,
+            open_rows,
+            fence: fence_machine,
+            fence_width: width,
+            window_start,
+            marker,
+            line_ends: std::collections::VecDeque::new(),
+            fed_through: resume_at,
+            fence_body_start,
+            open_fence: fence_marker.clone(),
+            open_diagram: false,
+            window: String::new(),
+            tail_cache: None,
+            stable_len: resume_at,
+            scanner: Scanner::rewound(resume_at, fence_marker),
+            revision,
+            batch_sources: self.batch_sources,
+        });
+        resume_at
     }
 
     /// `settled` holds the settled assistant blocks that have not been

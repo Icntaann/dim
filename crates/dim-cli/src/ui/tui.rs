@@ -1271,8 +1271,12 @@ impl ThoughtStream {
     /// assembly of the history block rebuilds it whole. Rows of the stream
     /// already in scrollback stay — terminal history is append-only — so a
     /// text the restart re-commits may surface there twice; that is the
-    /// cheaper half of a choice no correct answer exists for, and the debug
-    /// build rejects the producer before this ever runs there.
+    /// cheaper half of a choice no correct answer exists for. A rewrite
+    /// reaching into committed rows restarts wholesale only when it leaves
+    /// no shared closed boundary to resume at — a divergence inside the
+    /// first block — everything past one goes through the planner's
+    /// `restart_from` instead, and the debug build rejects a producer whose
+    /// violations no resume answers at all.
     fn restart_input(&mut self) {
         self.input.clear();
         self.base = 0;
@@ -8475,14 +8479,51 @@ impl App {
                     stream.base = 0;
                 } else {
                     // A streaming retraction reaching into committed rows,
-                    // or a divergence inside them: no rescan can rebuild
-                    // the stream's state without slicing the middle of
-                    // lines already written, so the input restarts whole —
-                    // accepting the full-line duplication a rewrite this
-                    // contradictory already risks — over emitting displaced
-                    // fragments.
-                    stream.restart_input();
-                    stream.input = clean;
+                    // or a divergence inside them: the restart resumes at
+                    // the furthest offset the rows in scrollback stand for
+                    // in both texts — the last block boundary both sides
+                    // close, or the last finished line of a fence still
+                    // open in both — so the unchanged prefix is never
+                    // printed twice. The restart compares the retained
+                    // block's committed prefix with the frame's revised
+                    // input right here and keeps neither past this branch:
+                    // positions the planner already passed carry no scan
+                    // state a rescan could rebuild without it. Only a
+                    // divergence inside the first block leaves nothing
+                    // shared to resume at; there the input restarts whole.
+                    let committed = committed.unwrap_or("");
+                    let resume_at = stream.planner.restart_from(
+                        self.stream_seed,
+                        &row.row_id,
+                        committed,
+                        &clean,
+                        row.text_revision,
+                        width,
+                    );
+                    if resume_at > 0 {
+                        stream.input = clean.split_off(resume_at);
+                        stream.base = resume_at;
+                        stream.restart = false;
+                        stream.assembled = resume_at;
+                        let index = stream
+                            .block
+                            .and_then(|block| block.checked_sub(self.dropped));
+                        if let Some(index) = index
+                            && let Some(Block::Thinking {
+                                text, source_id, ..
+                            }) = self.history.get_mut(index)
+                        {
+                            text.truncate(resume_at);
+                            // The truncated prefix is the published text of
+                            // the row this frame carries: the block answers
+                            // to the row's id from here on, ahead of the
+                            // assembly that rewrites its tail.
+                            *source_id = row.row_id.clone();
+                        }
+                    } else {
+                        stream.restart_input();
+                        stream.input = clean;
+                    }
                 }
                 stream.sanitizer = sanitizer;
                 stream.raw_fed = row.text.len();
@@ -22975,13 +23016,14 @@ mod tests {
                 "the displaced fragment must never print as a row of its own: {line:?}"
             );
         }
-        // The restart replays the committed paragraph as whole lines: the
-        // duplication is exactly the one the contradictory rewrite already
-        // risks — full lines, nothing sliced mid-line.
+        // The restart resumes at the boundary both texts close — the end
+        // of the first paragraph — so the unchanged committed paragraph
+        // stays exactly the one copy scrollback already holds, and only
+        // what the rewrite changed is laid out again.
         assert_eq!(
             transcript.matches("weighing the options.").count(),
-            2,
-            "the restart re-emits the committed paragraph whole, exactly once more: {transcript}"
+            1,
+            "the unchanged committed paragraph must print exactly once: {transcript}"
         );
         assert_eq!(
             transcript.matches("still weighing? yes.").count(),
@@ -23002,6 +23044,228 @@ mod tests {
             transcript.matches("progress fills tail").count(),
             1,
             "the retracted progress stays as the one copy scrollback already holds: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// A rewrite that diverges inside the first block leaves no shared
+    /// closed boundary to resume at: the restart still replays the input
+    /// wholesale, so the changed first line and everything behind it
+    /// re-print as whole lines — the one duplication a divergence this
+    /// early cannot avoid — and never as mid-line fragments. Driven
+    /// through the real projection (`#2301`).
+    #[test]
+    fn a_rewrite_inside_the_first_block_restarts_wholesale_without_midline_fragments() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // The first paragraph commits while it streams; the rewrite
+        // diverges inside that first block itself, before any closed
+        // boundary both texts share.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("weighing the early options.\n\nsecond stays.\n\nunfinished"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &["weighing the final options.\n\nsecond stays.\n\nsettled tail."],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("final options") && !line.contains("weighing the final options.")),
+                "no fragment of the rewritten first line ever stands alone: {line:?}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("weighing the final options.").count(),
+            1,
+            "the rewritten first block re-prints whole, exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("weighing the early options.").count(),
+            1,
+            "the superseded first line stays as the one copy scrollback holds: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("second stays.").count(),
+            2,
+            "the wholesale restart re-prints the unchanged paragraph whole, exactly once more: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("settled tail.").count(),
+            1,
+            "the durable tail prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// Inside a fence still open on both sides, finished body lines commit
+    /// one at a time: a divergence reaching into the lines whose rows are
+    /// already in scrollback resumes at the last finished line they share,
+    /// so the shared fence rows print exactly once and only the changed
+    /// lines are laid out again. Driven through the real projection
+    /// (`#2301`).
+    #[test]
+    fn a_rewrite_inside_an_open_fence_resumes_after_the_shared_lines() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Three finished body lines feed while the fence streams: the drain
+        // releases the first two, so `fn beta()`'s rows are in scrollback and
+        // `fn gamma()` is the youngest line held back. The rewrite reaches
+        // into the released `fn beta()` line and closes the fence in the
+        // same frame.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("before the fence.\n\n```rust\nfn alpha() {}\nfn beta() {}\nfn gamma() {}\n"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &[
+                "before the fence.\n\n```rust\nfn alpha() {}\nfn beta_revised() {}\nfn gamma_revised() {}\n```\n\nafter the fence.",
+            ],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("revised") && !line.contains("fn")),
+                "no fragment of a rewritten code line ever stands alone: {line:?}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("before the fence.").count(),
+            1,
+            "the paragraph before the fence must print exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("fn alpha() {}").count(),
+            1,
+            "the shared fence line must print exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("fn beta_revised() {}").count(),
+            1,
+            "the rewritten continuation prints exactly once, whole: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("fn gamma_revised() {}").count(),
+            1,
+            "the regrown fence line prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("after the fence.").count(),
+            1,
+            "the closing tail prints exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("Thought for").count(),
+            1,
+            "one footer: {transcript}"
+        );
+    }
+
+    /// A settlement frame may itself carry the divergence: the durable
+    /// text arrives in the frame that settles the row, already rewritten
+    /// behind the committed watermark. The resume must hold there too —
+    /// an unseeded planner would either replay the whole final text from
+    /// byte zero or commit nothing of it. Driven through the real
+    /// projection (`#2301`).
+    #[test]
+    fn a_settlement_frame_diverging_directly_resumes_at_the_shared_prefix() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // Two paragraphs commit while they stream. The one durable delta
+        // arrives together with the settlement, diverging at the start of
+        // the second committed paragraph.
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("shared opening.\n\nprogress middle.\n\nunfinished"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &["shared opening.\n\nrevised continuation.\n\nsettled tail."],
+            None,
+            &mut characters,
+        );
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let transcript = drawn.transcript();
+        for line in transcript.lines() {
+            assert!(
+                !(line.contains("continuation") && !line.contains("revised continuation.")),
+                "no fragment of the rewritten continuation ever stands alone: {line:?}"
+            );
+        }
+        assert_eq!(
+            transcript.matches("shared opening.").count(),
+            1,
+            "the unchanged committed paragraph must print exactly once: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("revised continuation.").count(),
+            1,
+            "the rewritten continuation prints exactly once, whole: {transcript}"
+        );
+        assert_eq!(
+            transcript.matches("settled tail.").count(),
+            1,
+            "the settlement tail prints exactly once: {transcript}"
         );
         assert_eq!(
             transcript.matches("Thought for").count(),
