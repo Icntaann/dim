@@ -185,6 +185,8 @@ Sidebar                   Conversation
 
 Features outside the settings scope with no v3 backend are left out rather than stubbed: follow-up queue, attachments and file previews, file-history rewind, rename, workflows, subagent panes, directory picker and git branch menu. Settings and saved-session management follow §4.3.
 
+Rendered Markdown copies what a click lands on: inline code its text, inline and display math their LaTeX source, and a workspace path in a link the path instead of navigating. A click that ends a text selection copies nothing, and fenced code blocks keep the renderer's own copy button.
+
 ### 4.1 Lines and branch
 
 A line is a Timeline of the same Session ([Timeline branches](timeline-branches.md) §1). The Web workspace follows [Clients’ bounded-window contract](clients.md#opening-a-conversation-with-a-bounded-window). Main and selected lines load at most four initial wire pages; older content is read only when the reader asks for it. Reconnect replaces opened transcripts with fresh windows. Raw pages are released after projection.
