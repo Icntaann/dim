@@ -168,9 +168,9 @@ sequenceDiagram
 
 当 Modality 无法为任何 Provider 候选模型解析到适配器时，图像任务操作、其已声明的选项以及这些选项中的默认值都报告 `adapter`，详情为 “No image adapter in this build”。
 
-可用性要说清缺失的事实，而不是最接近的表象。适配器通过 `categories`（A.2）声明本构建实现了哪些类别，与具体模型无关。没有任何已解析适配器声明的类别报 `build`；音乐、音频、3D 资产与动作这四个类别本来就没有实现。适配器声明了该类别、但没有任何 Provider 模型服务时，报 `configuration`，详情为 “No configured model serves `<category>.<operation>`”；ChatGPT 计划预览是唯一已配置 Provider 时，图像生成会点名该计划自身缺失的能力（#1929）。候选模型存在、但其提供方绑定不服务该操作时，报 `adapter`，详情为 “No available adapter serves `<category>.<operation>`”。图像操作沿用上文的措辞与上一段的规则：构建中没有图像适配器时图像操作报 `adapter` 与 “No image adapter in this build”；而构建实现了图像类别、但没有任何 Provider 候选时，报 `configuration`。
+可用性要说清缺失的事实，而不是最接近的表象。适配器通过 `categories`（A.2）声明本构建实现了哪些类别，与具体模型无关。没有任何已解析适配器声明的类别报 `build`；音乐、音频、3D 资产与动作这四个类别本来就没有实现。适配器声明了该类别、但没有任何 Provider 模型服务时，报 `configuration`，详情为 “No configured model serves `<category>.<operation>`”；ChatGPT 计划预览是唯一已配置 Provider 时，图像生成会点名该计划自身缺失的能力（#1929）。候选模型存在、但其提供方绑定不服务该操作时，报 `adapter`，详情为 “No available adapter serves `<category>.<operation>`”。图像操作沿用上文的措辞与上一段的规则：构建中没有图像适配器时图像操作报 `adapter` 与 “No image adapter in this build”；而构建实现了图像类别、但没有任何图像候选时，报 `configuration`。
 
-Realtime 选项跟随 Provider 的传输声明，不经解析到的适配器的 `operations` 收窄。因此，不服务 realtime 的提供方专属副本可能让声明过的模型仍出现在选项中，但 `realtime.open` 以 `unavailable` 拒绝；已存在的提供方副本缺少某个操作时，不会重试家族名副本。完全没有候选模型时，已实现 realtime 类别报 `configuration`；一旦有候选模型，适配器不服务的操作仍保持 `adapter` 维度并点名该操作。
+Realtime 选项跟随 Provider 的传输声明，不经解析到的适配器的 `operations` 收窄。因此，不服务 realtime 的提供方专属副本可能让声明过的模型仍出现在选项中，但 `realtime.open` 以 `unavailable` 拒绝；已存在的提供方副本缺少某个操作时，不会重试家族名副本。完全没有已声明的 realtime 模型时，已实现 realtime 类别报 `configuration`；一旦存在任何 realtime 候选，适配器不服务的操作仍保持 `adapter` 维度并点名该操作。
 
 `dimcode modality set-default image.generate <provider>/<model>` 和 Web 页调用 `modality.configure`，由它按操作的选项校验模型（A.3）。该操作提供的 Provider 模型即使标为 `available: false` 也可以保存。OCR 宿主目标必须能在本机运行（A.2.1）。随后经所有者写入（Settings CAS）把默认值写入 Modality 自己的 `modality` 设置文档。`model: null` 清除该默认值。回复与 `modality.capabilities` 返回的是同一个快照，含新的 `revision`，客户端无需再读一次。
 

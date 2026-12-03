@@ -3220,3 +3220,145 @@ async fn a_candidate_the_family_does_not_serve_reports_the_adapter_reason() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// The relay declares media models but no realtime capability: the adapter
+/// answers realtime.voice for every model, yet nothing is configured for the
+/// category, so each realtime operation is a configuration fact (#2241 F1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_home_without_a_realtime_declaration_reports_configuration() {
+    let stub = media_stub(0).await;
+    let home = home("availability-relay-realtime");
+    let server = start_in_relay(home.clone(), &stub.root).await;
+    let mut client = Client::new(&server).await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.refresh",
+                json!({"providerId": "dimcode-api-oauth"}),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    for operation in ["voice", "transcribe", "avatar"] {
+        let entry = operation_entry(&capabilities, "realtime", operation);
+        assert_eq!(entry["available"], false, "{entry}");
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "configuration",
+                "detail": format!("No configured model serves realtime.{operation}")}]),
+            "no model declares the category: {entry}"
+        );
+        assert_eq!(entry["options"], json!([]), "{entry}");
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A model whose entry declares a realtime operation and its transport is a
+/// candidate: the operation is available, and the other realtime operations
+/// keep the adapter answer instead of becoming configuration (#2241 F1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declared_realtime_operation_is_a_candidate() {
+    let home = home("availability-realtime-declared");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000c8";
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Realtime fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": [{
+                        "modelId": "voice",
+                        "displayName": "voice",
+                        "status": "active",
+                        "capabilities": {"modalities":["audio"],"toolCalling":false,"streaming":true,
+                            "structuredOutput":false,"vision":false,"audio":true,"reasoning":false},
+                        "metadata": {"raw": {"modalityCapabilities": ["realtime.voice"],
+                            "realtime": {"protocol":"openai-realtime","path":"/realtime"}}}
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let voice = operation_entry(&capabilities, "realtime", "voice");
+    assert_eq!(voice["available"], true, "{voice}");
+    assert_eq!(voice["reasons"], json!([]), "{voice}");
+    assert_eq!(
+        voice["options"],
+        json!([{"providerId": created, "modelId": "voice", "available": true}]),
+        "{voice}"
+    );
+    for operation in ["transcribe", "avatar"] {
+        let entry = operation_entry(&capabilities, "realtime", operation);
+        assert_eq!(entry["available"], false, "{entry}");
+        assert_eq!(entry["reasons"][0]["dimension"], "adapter", "{entry}");
+        assert_eq!(
+            entry["reasons"][0]["detail"],
+            format!("No available adapter serves realtime.{operation}"),
+            "{entry}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A video-only home has no declared image model, even though the family
+/// binding would answer image operations for its model: the image category is
+/// a configuration fact, not an adapter one (#2241 F1 sweep).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_implemented_image_category_without_an_image_model_reports_configuration() {
+    let home = home("availability-image-model");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000c9";
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Video fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": [{
+                        "modelId": "clip",
+                        "displayName": "clip",
+                        "status": "active",
+                        "capabilities": {"modalities":["image"],"toolCalling":false,"streaming":true,
+                            "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+                        "metadata": {"raw": {"modalityCapabilities": ["video.generate"]}}
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let image = operation_entry(&capabilities, "image", "generate");
+    assert_eq!(image["available"], false, "{image}");
+    assert_eq!(
+        image["reasons"],
+        json!([{"dimension": "configuration",
+            "detail": "No configured model serves image.generate"}]),
+        "no model declares an image operation: {image}"
+    );
+    assert_eq!(image["options"], json!([]), "{image}");
+    let video = operation_entry(&capabilities, "video", "generate");
+    assert_eq!(
+        video["available"], true,
+        "the declared video model is served: {video}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

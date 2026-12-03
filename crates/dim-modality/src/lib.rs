@@ -943,6 +943,8 @@ impl Evaluation {
             } else if is_realtime(category) {
                 if !self.implements(category) {
                     (false, vec![reason("build", "Not in this build")])
+                } else if !self.category_candidates(category) {
+                    (false, vec![self.no_configured_model(category, row)])
                 } else if self.adapter_serves(category) {
                     match self.adapter_available() {
                         false => (false, vec![reason("runtime", "The adapter is unavailable")]),
@@ -955,7 +957,7 @@ impl Evaluation {
                         ),
                         true => (true, vec![]),
                     }
-                } else if self.category_candidates(category) {
+                } else {
                     (
                         false,
                         vec![reason(
@@ -963,8 +965,6 @@ impl Evaluation {
                             format!("No available adapter serves {}", row.id(category)),
                         )],
                     )
-                } else {
-                    (false, vec![self.no_configured_model(category, row)])
                 }
             } else if host_target(category, row.operation).is_some() {
                 if served {
@@ -995,6 +995,8 @@ impl Evaluation {
                             "The adapter serves no image model Provider lists",
                         )],
                     )
+                } else if !self.category_candidates(category) {
+                    (false, vec![self.no_configured_model(category, row)])
                 } else if self.adapter_serves(category) {
                     (
                         false,
