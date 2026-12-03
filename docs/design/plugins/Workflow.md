@@ -193,6 +193,25 @@ workflow.status
 workflow.control
 ```
 
+Management requests are JSON-RPC calls whose `params` are the fields below; replies are the
+listed data objects. `workflow.control` is the discovery signal for the script-only API: a client
+that supports the new surface checks for this method, not the removed `workflow.stop`.
+
+| Method | Request | Reply |
+| --- | --- | --- |
+| `workflow.list` | `{cwd}` | `{scripts, invalid, ignored}` |
+| `workflow.save` | `{source, name, script, overwrite?, cwd?}` | saved script summary |
+| `workflow.enable` | `{cwd, name, enabled, expected_revision?}` | enablement state |
+| `workflow.start` | `{name, source?, args?, cwd, report_to?}` | `{run_id, name, state}` |
+| `workflow.submit` | `{script, args?, cwd, report_to?}` | `{run_id, name, state}` |
+| `workflow.status` | `{run_id?, session_id?, cursor?, limit?}` | `{run, activities}` or `{runs, total, truncated}` |
+| `workflow.control` | `{run_id, action}` | run summary |
+
+`workflow.list` returns script entries, not step definitions. `workflow.status` with a `run_id`
+returns one run summary plus a bounded activity page; without a `run_id` it returns recent runs.
+`workflow.start` and `workflow.submit` use `args`, not `params`. `workflow.save` takes `name` and
+`script`, not a `document`. Stop is `workflow.control {action: "stop"}`.
+
 `submit` is a normal high-risk tool action. Permission presets that ask will ask; `FullAccess`
 allows it without an extra prompt.
 

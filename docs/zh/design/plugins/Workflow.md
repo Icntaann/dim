@@ -165,6 +165,25 @@ workflow.status
 workflow.control
 ```
 
+管理请求是 JSON-RPC 调用，`params` 是下表的字段；回复是下表的数据对象。
+`workflow.control` 是脚本化 API 的发现信号：新客户端检查这个方法，不再依赖已删除的
+`workflow.stop`。
+
+| 方法 | 请求 | 回复 |
+| --- | --- | --- |
+| `workflow.list` | `{cwd}` | `{scripts, invalid, ignored}` |
+| `workflow.save` | `{source, name, script, overwrite?, cwd?}` | 保存后的脚本摘要 |
+| `workflow.enable` | `{cwd, name, enabled, expected_revision?}` | 启用状态 |
+| `workflow.start` | `{name, source?, args?, cwd, report_to?}` | `{run_id, name, state}` |
+| `workflow.submit` | `{script, args?, cwd, report_to?}` | `{run_id, name, state}` |
+| `workflow.status` | `{run_id?, session_id?, cursor?, limit?}` | `{run, activities}` 或 `{runs, total, truncated}` |
+| `workflow.control` | `{run_id, action}` | 运行摘要 |
+
+`workflow.list` 返回脚本条目，不返回 steps 定义。`workflow.status` 带 `run_id` 时返回一个
+运行摘要和分页阶段；不带 `run_id` 时返回近期运行。`workflow.start` 和 `workflow.submit` 使用
+`args`，不是 `params`。`workflow.save` 使用 `name` 和 `script`，不是 `document`。停止是
+`workflow.control {action: "stop"}`。
+
 `submit` 是普通高风险工具动作。需要询问的权限预设会询问；完全访问模式直接允许。
 
 `list` 列出已保存脚本，并在不打开文件的前提下报告本版本保留的旧数据：旧
