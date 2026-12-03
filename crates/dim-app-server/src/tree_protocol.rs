@@ -881,7 +881,9 @@ mod tests {
                 system: None,
                 system_source: None,
             });
-        let view = serde_json::to_value(&event).unwrap();
+        let declared = ProductEvent::with_identities(event.event.clone(), 3, None, true)
+            .expect("a context/configured event projects");
+        let view = serde_json::to_value(&declared).unwrap();
         assert_eq!(
             view["data"]["tools"],
             serde_json::json!([{
@@ -893,6 +895,22 @@ mod tests {
         );
         assert!(view["data"]["tools"][0].get("inputSchema").is_none());
         assert!(view["data"]["tools"][0].get("description").is_none());
+
+        let undeclared = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            undeclared["data"],
+            serde_json::json!({
+                "timeline": "main", "revision": "revision", "previous": null,
+                "prompt": null, "provider_id": "provider", "model_id": "model"
+            }),
+            "an undeclared v3 reader keeps the pre-declaration configured shape: {undeclared}"
+        );
+        assert!(
+            !serde_json::to_string(&undeclared)
+                .unwrap()
+                .contains("\"mcp\""),
+            "{undeclared}"
+        );
 
         event.version = 2;
         let view = serde_json::to_value(&event).unwrap();
