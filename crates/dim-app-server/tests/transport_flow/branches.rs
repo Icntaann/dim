@@ -1155,6 +1155,46 @@ async fn open_line_with_title(
         .to_owned()
 }
 
+/// The event envelope and `branch/create` data that protocol v3 and v4 clients
+/// decoded before the line's title: the data type refuses unknown fields, so a
+/// title in `data` is what those clients reject.
+#[derive(Debug, serde::Deserialize)]
+struct LegacyEvent {
+    #[serde(default)]
+    id: String,
+    sequence: u64,
+    create_at: u64,
+    #[serde(default)]
+    parent_call_id: Option<String>,
+    r#type: String,
+    name: String,
+    data: Value,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyBranchCreate {
+    at: dim_agent_types::BranchCreateAt,
+    source: dim_agent_types::BranchSource,
+    branch: String,
+    prompt: String,
+}
+
+/// Decodes one event the way an existing v3 or v4 client does: the envelope
+/// ignores unknown members and the `branch/create` data refuses them.
+fn legacy_branch_create(event: &Value) -> LegacyBranchCreate {
+    let event: LegacyEvent = serde_json::from_value(event.clone()).unwrap();
+    assert_eq!(
+        (event.r#type.as_str(), event.name.as_str()),
+        ("branch", "create"),
+        "{event:?}"
+    );
+    assert!(event.sequence > 0 && event.create_at > 0);
+    assert!(!event.id.is_empty(), "{event:?}");
+    assert!(event.parent_call_id.is_none(), "{event:?}");
+    serde_json::from_value(event.data).unwrap()
+}
+
 /// #2000: `session.branch_create` takes an optional `title`, its reply and the
 /// directory carry it, the root carries none, and the line's first input and
 /// its `purpose` stay the prompt.
@@ -1334,6 +1374,130 @@ async fn a_v2_branch_create_reply_carries_no_title() {
 
     drop(v2);
     drop(v3);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2550: a titled line's live `branch/create` keeps the event `data` shape
+/// that existing v3 and v4 clients decode, and carries the title in the
+/// envelope they ignore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_v3_client_decodes_a_titled_creation_live() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut creator = Client::new_version(&server, false, 3).await;
+    let created = creator.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let mut reader = Client::new_version(&server, false, 3).await;
+    assert_ok(&reader.rpc("session.attach", json!({"sessionId":id})).await);
+
+    let child = open_line_with_title(
+        &mut creator,
+        &id,
+        "main",
+        "watch the tests\nreport once",
+        "ci watch",
+    )
+    .await;
+    let notice = loop {
+        let notice = reader.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "branch"
+            && event["name"] == "create"
+            && event["data"]["branch"] == child
+        {
+            break event.clone();
+        }
+    };
+    let creation = legacy_branch_create(&notice);
+    assert_eq!(creation.branch, child);
+    assert_eq!(creation.prompt, "watch the tests\nreport once");
+    assert!(matches!(
+        creation.at,
+        dim_agent_types::BranchCreateAt::Sequence { .. }
+    ));
+    assert!(matches!(
+        creation.source,
+        dim_agent_types::BranchSource::User { .. }
+    ));
+    assert!(
+        notice["data"].get("title").is_none(),
+        "the event data keeps the shape earlier clients decode: {notice}"
+    );
+    assert_eq!(
+        notice["title"], "ci watch",
+        "a v3 envelope carries the title: {notice}"
+    );
+
+    drop(reader);
+    drop(creator);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2550: the same titled `branch/create` keeps the decodable data shape after
+/// a reconnect reads it from history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_v3_client_decodes_a_titled_creation_in_history() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut creator = Client::new_version(&server, false, 3).await;
+    let created = creator.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let child = open_line_with_title(
+        &mut creator,
+        &id,
+        "main",
+        "watch the tests\nreport once",
+        "ci watch",
+    )
+    .await;
+    drop(creator);
+
+    let mut reader = Client::new_version(&server, false, 3).await;
+    assert_ok(&reader.rpc("session.attach", json!({"sessionId":id})).await);
+    let history = reader
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&history);
+    let events = history["result"]["events"].as_array().unwrap();
+    let creation = events
+        .iter()
+        .find(|event| {
+            event["type"] == "branch"
+                && event["name"] == "create"
+                && event["data"]["branch"] == child
+        })
+        .unwrap_or_else(|| panic!("the creation fact: {events:?}"));
+    let decoded = legacy_branch_create(creation);
+    assert_eq!(decoded.branch, child);
+    assert_eq!(decoded.prompt, "watch the tests\nreport once");
+    assert!(matches!(
+        decoded.at,
+        dim_agent_types::BranchCreateAt::Sequence { .. }
+    ));
+    assert!(matches!(
+        decoded.source,
+        dim_agent_types::BranchSource::User { .. }
+    ));
+    assert!(
+        creation["data"].get("title").is_none(),
+        "history keeps the legacy data shape: {creation}"
+    );
+    assert_eq!(creation["title"], "ci watch", "{creation}");
+
+    drop(reader);
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();

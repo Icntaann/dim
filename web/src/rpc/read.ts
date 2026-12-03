@@ -641,7 +641,7 @@ function branchCut(value: unknown, at: string): number | undefined {
   }
 }
 
-function content(type: string, name: string, data: Json, at: string): EventContent {
+function content(type: string, name: string, data: Json, at: string, envelopeTitle?: string): EventContent {
   switch (`${type}/${name}`) {
     case "input/message": {
       const blocks = rawBlocks(data.blocks, `${at}.blocks`)
@@ -667,15 +667,18 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       return { kind: "branch-start" }
     case "session/forked":
       return { kind: "session-forked" }
-    case "branch/create":
+    case "branch/create": {
+      const dataTitle = data.title === undefined || data.title === null ? undefined : str(data, "title", at)
+      const title = envelopeTitle ?? dataTitle
       return {
         kind: "branch-create",
         branchId: str(data, "branch", at),
         at: branchCut(data.at, `${at}.at`),
         prompt: str(data, "prompt", at),
-        ...(data.title === undefined || data.title === null ? {} : { title: str(data, "title", at) }),
+        ...(title === undefined ? {} : { title }),
         source: branchSource(data.source, `${at}.source`),
       }
+    }
     case "branch/create-failed": {
       const status = str(data, "status", at)
       if (status !== "failed" && status !== "cancelled") fail(`${at}.status`, "a creation outcome")
@@ -824,12 +827,15 @@ function readEvent(value: unknown, at: string): SessionEvent {
   const parent = source.parent_call_id === undefined || source.parent_call_id === null
     ? undefined
     : str(source, "parent_call_id", at)
+  const envelopeTitle = source.title === undefined || source.title === null
+    ? undefined
+    : str(source, "title", at)
   return {
     id: str(source, "id", at),
     sequence: num(source, "sequence", at),
     createAt: num(source, "create_at", at),
     ...(parent === undefined ? {} : { parentCallId: parent }),
-    content: content(type, name, obj(source.data, `${at}.data`), `${at}.data`),
+    content: content(type, name, obj(source.data, `${at}.data`), `${at}.data`, envelopeTitle),
   }
 }
 

@@ -344,6 +344,8 @@ export interface AgentEvent {
   type: string;
   name: string;
   data: JsonObject;
+  /** v3 and later on `branch/create`: the line's title, carried in the envelope because the event data keeps the shape earlier clients decode. */
+  title?: string;
   /** v4 only: the outer call of a child tool batch. */
   parent_call_id?: string;
   /** Extension events only: the producer's reading switches. */

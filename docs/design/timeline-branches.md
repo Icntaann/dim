@@ -684,6 +684,7 @@ carries no `defaultBranch` names the root, because a server without the field ca
 its record is the Session's one model and every client keeps using it.
 
 The directory read performs no history I/O. Its display fields are null or absent. Each row carries `title`, the line's name: the title its `branch/create` recorded, else the first line of its purpose (at most 120 characters); the root's row carries none.
+The event carries the same name without widening its data: `branch/create` records `title` in its stored data, a v2 connection's event projection drops it with the rest of that frozen encoding, and v3 and v4 carry it as the optional top-level `title` of the event envelope. Those clients decode the event `data` with a type that refuses unknown fields, so the title cannot join `data`; the envelope member is additive, and a client that does not know it ignores it. `session.branch_create`'s reply carries the optional `title` beside the line's identity and omits it on the frozen v2 reply.
 `session.branch.get {sessionId, branchId}` (v3, separately listed in
 `hello.features`) reads one line's directory record and display fields:
 `title` (the same name the directory row carries), `purpose` (the trimmed first prompt line, null for the root), creation `source`, and

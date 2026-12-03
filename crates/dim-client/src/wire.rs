@@ -167,6 +167,8 @@ impl<'de> Deserialize<'de> for Event {
             create_at: u64,
             #[serde(default)]
             parent_call_id: Option<String>,
+            #[serde(default)]
+            title: Option<String>,
             r#type: String,
             name: String,
             data: serde_json::Value,
@@ -181,9 +183,15 @@ impl<'de> Deserialize<'de> for Event {
             ("display", "compaction") => EventContent::CompactionSummary(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
-            ("branch", "create") => EventContent::BranchCreate(
-                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
-            ),
+            ("branch", "create") => {
+                let mut data: BranchCreateData =
+                    serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?;
+                // v3 and v4 carry the line's title in the event envelope, which
+                // a client that predates the field ignores; a server that
+                // predates the envelope names the line in the data.
+                data.title = wire.title.or(data.title);
+                EventContent::BranchCreate(data)
+            }
             ("branch", "start") => EventContent::BranchStart(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),

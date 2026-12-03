@@ -170,14 +170,33 @@ test("branch titles are decoded on directory rows and creation facts", () => {
     }),
     ProtocolError,
   )
-  const created = page(event("branch", "create", {
+  const created = page({
+    ...event("branch", "create", {
+      at: { kind: "sequence", sequence: 3 },
+      source: { kind: "host", operation_id: "host" },
+      branch: "b-7c",
+      prompt: "watch the tests\nreport once",
+    }),
+    title: "ci watch",
+  })
+  assert.equal(created.events[0].content.title, "ci watch")
+  assert.throws(
+    () => page({ ...event("branch", "create", {
+      at: { kind: "sequence", sequence: 3 },
+      source: { kind: "host", operation_id: "host" },
+      branch: "b-7c",
+      prompt: "work",
+    }), title: 7 }),
+    ProtocolError,
+  )
+  const older = page(event("branch", "create", {
     at: { kind: "sequence", sequence: 3 },
     source: { kind: "host", operation_id: "host" },
     branch: "b-7c",
-    prompt: "watch the tests\nreport once",
+    prompt: "work",
     title: "ci watch",
   }))
-  assert.equal(created.events[0].content.title, "ci watch")
+  assert.equal(older.events[0].content.title, "ci watch", "a server that predates the envelope field")
   assert.throws(
     () => page(event("branch", "create", {
       at: { kind: "sequence", sequence: 3 },
