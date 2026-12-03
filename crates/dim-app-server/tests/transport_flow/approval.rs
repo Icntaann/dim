@@ -198,6 +198,7 @@ async fn setup_store(
     store: Arc<dyn dim_agent_runtime::TimelineStore>,
 ) -> (RunningServer, Session, Client, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
+    let rules: Arc<dyn ReadCommandRules> = probe.clone();
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     builder
@@ -207,7 +208,7 @@ async fn setup_store(
         .session_value(Arc::new(
             dim_agent_capabilities::prompt::InitialPromptConfiguration::fixed(None),
         ))
-        .session_value(Arc::new(probe.clone()));
+        .session_value(rules.clone());
     defaults::install_with_prompt_capability(
         &mut builder,
         dim_agent_capabilities::model_provider::ModelProviderPlugin::new,

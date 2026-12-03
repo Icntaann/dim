@@ -120,12 +120,11 @@ async fn the_prompts_source_serves_the_three_texts() {
         );
     }
 
-    let owner = dim_app_server::settings::replace_user(
+    let owner = dim_app_server::settings::change_declared(
         &settings,
         "prompts",
         SettingsScope::User,
-        &updated.revision,
-        json!({"base": "OWNER", "summary": "S", "skills": "K"}),
+        |_| Ok(json!({"base": "OWNER", "summary": "S", "skills": "K"})),
         &cancel,
     )
     .await

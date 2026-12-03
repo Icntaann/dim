@@ -97,6 +97,10 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     catalog.register_shared_instance("promptHost", SESSION_GROUP);
     register::<host::ToolHost>(catalog, session);
     register::<dyn permission::ReadCommandRules>(catalog, Some(SESSION_GROUP));
+    register::<dyn execution_settings::ExecutionSettingsRead>(catalog, None);
+    register::<dyn prompt_sources::BasePromptSettings>(catalog, None);
+    register::<dyn skills::SkillsInstructionsSettings>(catalog, None);
+    register::<dyn summary_strategy::SummaryPromptSettings>(catalog, None);
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);

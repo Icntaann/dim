@@ -335,8 +335,20 @@ async fn command_rule_reads_carry_the_callers_cancellation_to_the_owner() {
     struct Rules(tokio::sync::mpsc::UnboundedSender<CancellationToken>);
     impl ReadCommandRules for Rules {
         fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-            self.0.send(cancel).unwrap();
-            Box::pin(std::future::pending())
+            if cancel.is_cancelled() {
+                return Box::pin(async {
+                    Err(dim_agent_capabilities::host::HostError::Cancelled(
+                        "command rules read cancelled".into(),
+                    ))
+                });
+            }
+            self.0.send(cancel.clone()).unwrap();
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(dim_agent_capabilities::host::HostError::Cancelled(
+                    "command rules read cancelled".into(),
+                ))
+            })
         }
     }
     let (started, mut reads) = tokio::sync::mpsc::unbounded_channel();

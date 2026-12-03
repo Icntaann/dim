@@ -15,7 +15,6 @@ use dim_app_server::{
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey};
-use rutis_bridge::session::{HostDispatch, Value as RpcValue, host_key};
 use rutis_loader::resolve::Build;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -902,19 +901,16 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
         .await
         .unwrap();
     let settings = root.get::<Settings>().unwrap();
-    let dispatch = root
-        .get_at::<dyn HostDispatch>(&host_key("settings"))
-        .unwrap();
     assert!(matches!(
         dim_app_server::settings::read_typed::<Document>(&settings, SettingsScope::User, &cancel)
             .await,
         Err(SettingsError::UnknownSource)
     ));
-    let read = json!({"source": "declared", "scope": "user"});
-    assert_eq!(
-        owner_call(&dispatch, "read_user", read.clone()).await["error"]["code"],
-        "unknown_source"
-    );
+    assert!(matches!(
+        dim_app_server::settings::read_user(&settings, "declared", SettingsScope::User, &cancel)
+            .await,
+        Err(SettingsError::UnknownSource)
+    ));
     let source = root.plugin(owner("test.owner", |settings, ctx| {
         dim_app_server::settings::register_typed::<Document>(settings, ctx)?;
         dim_app_server::settings::register_declared(settings, ctx, declaration("declared"))
@@ -943,9 +939,10 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        owner_call(&dispatch, "read_user", read.clone()).await["ok"],
-        true
+    assert!(
+        dim_app_server::settings::read_user(&settings, "declared", SettingsScope::User, &cancel)
+            .await
+            .is_ok()
     );
     #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
     struct BadPath;
@@ -997,10 +994,11 @@ async fn sources_appear_while_registered_and_names_are_exclusive() {
             .await,
         Err(SettingsError::UnknownSource)
     ));
-    assert_eq!(
-        owner_call(&dispatch, "read_user", read).await["error"]["code"],
-        "unknown_source"
-    );
+    assert!(matches!(
+        dim_app_server::settings::read_user(&settings, "declared", SettingsScope::User, &cancel)
+            .await,
+        Err(SettingsError::UnknownSource)
+    ));
     assert!(home.join("example.json").exists());
     dim_app_server::settings::register_typed::<Document>(&settings, &root).unwrap();
     assert_eq!(
@@ -1036,18 +1034,6 @@ fn declaration(source: &str) -> SourceDeclaration {
             "additionalProperties": false
         }),
         user_only: vec!["/searchService".into()],
-    }
-}
-/// One call of the owner service `settings`, as any language makes it.
-async fn owner_call(dispatch: &Arc<dyn HostDispatch>, method: &str, request: Json) -> Json {
-    match dispatch
-        .invoke(method, RpcValue::List(vec![request.into()]))
-        .unwrap()
-    {
-        RpcValue::Reference(reply) if reply.is_future() => {
-            reply.wait_async().await.unwrap().json().unwrap()
-        }
-        value => value.json().unwrap(),
     }
 }
 
@@ -1115,94 +1101,96 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
             .await
             .unwrap();
         let settings = root.get::<Settings>().unwrap();
-        let owner = root
-            .get_at::<dyn HostDispatch>(&host_key("settings"))
-            .unwrap();
         let mut changes = listen::<SettingsChanged>(&root, &settings_changes("example"));
-        let user = json!({"source": "example", "scope": "user"});
 
-        let binding = root.get::<Settings>().unwrap();
-        let first = owner_call(&owner, "read_user", user.clone()).await;
-        assert_eq!(
-            first["value"],
-            serde_json::to_value(
-                dim_app_server::settings::read_user(
-                    &binding,
-                    "example",
-                    SettingsScope::User,
-                    &cancel
-                )
+        let first =
+            dim_app_server::settings::read_user(&settings, "example", SettingsScope::User, &cancel)
                 .await
-                .unwrap()
-            )
-            .unwrap()
-        );
-        assert_eq!(first["ok"], true);
-        assert_eq!(first["value"]["document"], json!({"maxResults": 5}));
-        let first = first["value"]["revision"].as_str().unwrap().to_owned();
+                .unwrap();
+        assert_eq!(first.document, json!({"maxResults": 5}));
         let initial = if native {
             "native:user/example:1"
         } else {
             "missing"
         };
-        assert_eq!(first, initial);
-        let update = |revision: &str, document: Json| json!({"source": "example", "scope": "user", "expectedRevision": revision, "document": document});
-        let saved = owner_call(
-            &owner,
-            "replace_user",
-            update(&first, json!({"maxResults": 7})),
+        assert_eq!(first.revision, initial);
+
+        let saved = dim_app_server::settings::replace_user(
+            &settings,
+            "example",
+            SettingsScope::User,
+            &first.revision,
+            json!({"maxResults": 7}),
+            &cancel,
         )
-        .await;
-        assert_eq!(saved["value"]["document"], json!({"maxResults": 7}));
-        let second = saved["value"]["revision"].as_str().unwrap().to_owned();
-        assert_ne!(second, first);
-        for (document, code) in [
-            (json!({"maxResults": 8}), "conflict"),
-            (json!({"maxResults": 0}), "invalid_document"),
-            (json!({"searchService": {"kind": "web"}}), "user_only_field"),
-            (json!([]), "invalid_document"),
-        ] {
-            let revision = if code == "conflict" { &first } else { &second };
-            let native_error = dim_app_server::settings::replace_user(
-                &binding,
+        .await
+        .unwrap();
+        assert_eq!(saved.document, json!({"maxResults": 7}));
+        assert_ne!(saved.revision, first.revision);
+
+        let conflict = dim_app_server::settings::replace_user(
+            &settings,
+            "example",
+            SettingsScope::User,
+            &first.revision,
+            json!({"maxResults": 8}),
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(conflict, SettingsError::Conflict), "{conflict}");
+        for document in [json!({"maxResults": 0}), json!([])] {
+            let error = dim_app_server::settings::replace_user(
+                &settings,
                 "example",
                 SettingsScope::User,
-                revision,
-                document.clone(),
+                &saved.revision,
+                document,
                 &cancel,
             )
             .await
             .unwrap_err();
-            let rejected = owner_call(&owner, "replace_user", update(revision, document)).await;
-            assert_eq!(rejected["error"]["message"], native_error.to_string());
-            assert_eq!(rejected["ok"], false);
-            assert_eq!(rejected["error"]["code"], code, "{rejected}");
+            assert!(
+                matches!(
+                    error,
+                    SettingsError::Document(_) | SettingsError::Invalid(_)
+                ),
+                "{error}"
+            );
         }
-        assert_eq!(
-            owner_call(&owner, "read_user", user.clone()).await["value"]["revision"],
-            second.as_str()
-        );
+        let again =
+            dim_app_server::settings::read_user(&settings, "example", SettingsScope::User, &cancel)
+                .await
+                .unwrap();
+        assert_eq!(again.revision, saved.revision);
+
         let service = json!({"kind": "web", "apiKey": "web-search"});
         let third = dim_app_server::settings::replace_user(
             &settings,
             "example",
             SettingsScope::User,
-            &second,
+            &saved.revision,
             json!({"maxResults": 7, "searchService": service}),
             &cancel,
         )
         .await
         .unwrap()
         .revision;
-        let changed = owner_call(
-            &owner,
-            "update",
-            update(&third, json!({"searchService": {"kind": "other"}})),
+        let refused = dim_app_server::settings::change_declared(
+            &settings,
+            "example",
+            SettingsScope::User,
+            |_| Ok(json!({"searchService": {"kind": "other"}})),
+            &cancel,
         )
-        .await;
-        assert_eq!(changed["error"]["code"], "user_only_field");
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(refused, SettingsError::UserOnlyField(ref pointer) if pointer == "/searchService"),
+            "{refused}"
+        );
         let kept = dim_app_server::settings::replace_user(
-            &binding,
+            &settings,
             "example",
             SettingsScope::User,
             &third,
@@ -1213,32 +1201,23 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
         .unwrap();
         let stored = json!({"maxResults": 5, "searchService": service});
         assert_eq!(kept.document, stored);
-        assert_eq!(
-            owner_call(&owner, "read_user", user.clone()).await["value"],
-            serde_json::to_value(&kept).unwrap()
-        );
+        saw(&mut changes, change(SettingsScope::User, &kept.revision)).await;
+
         let fourth = kept.revision;
-        saw(&mut changes, change(SettingsScope::User, &fourth)).await;
         let stored = json!({"maxResults": 6, "searchService": service});
-        let kept = owner_call(&owner, "replace_user", update(&fourth, stored.clone())).await;
-        assert_eq!(kept["ok"], true);
-        assert_eq!(kept["value"]["document"], stored);
-        let fifth = kept["value"]["revision"].as_str().unwrap().to_owned();
+        let kept = dim_app_server::settings::replace_user(
+            &settings,
+            "example",
+            SettingsScope::User,
+            &fourth,
+            stored.clone(),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept.document, stored);
+        let fifth = kept.revision.clone();
         assert_ne!(fifth, fourth);
-        assert_eq!(
-            serde_json::to_value(
-                dim_app_server::settings::read_user(
-                    &binding,
-                    "example",
-                    SettingsScope::User,
-                    &cancel
-                )
-                .await
-                .unwrap()
-            )
-            .unwrap(),
-            kept["value"]
-        );
         saw(&mut changes, change(SettingsScope::User, &fifth)).await;
         let announced: Vec<_> = changes
             .borrow()
@@ -1247,7 +1226,7 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
             .collect();
         assert_eq!(
             announced,
-            [&second, &third, &fourth, &fifth].map(
+            [&saved.revision, &third, &fourth, &fifth].map(
                 |revision| json!({"source": "example", "scope": "user", "revision": revision})
             )
         );
@@ -1267,13 +1246,18 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
             assert_eq!(serde_json::from_slice::<Json>(&file).unwrap(), stored);
         }
 
-        let unauthorized = owner_call(
-            &owner,
-            "read",
-            json!({"source": "example", "scope": {"project": 99}}),
+        let unauthorized = dim_app_server::settings::read_user(
+            &settings,
+            "example",
+            SettingsScope::Project(99),
+            &cancel,
         )
-        .await;
-        assert_eq!(unauthorized["error"]["code"], "invalid_scope");
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(unauthorized, SettingsError::InvalidScope(_)),
+            "{unauthorized}"
+        );
         let mut authorized = listen::<ProjectAuthorized>(&root, &project_authorizations());
         let project_root =
             dim_app_server::settings::authorize_project(&settings, project.clone(), &cancel)
@@ -1289,32 +1273,33 @@ async fn declared_source_owner_and_client_writes_in_both_profiles() {
             listed
         );
         assert_eq!(
-            owner_call(&owner, "authorized_projects", json!({})).await,
+            serde_json::to_value(dim_app_server::settings::authorized_projects(&settings)).unwrap(),
             json!([listed])
         );
-        let in_project = owner_call(
-            &owner,
-            "read",
-            json!({"source": "example", "scope": {"project": project_root}}),
+        let in_project = dim_app_server::settings::read_user(
+            &settings,
+            "example",
+            SettingsScope::Project(project_root),
+            &cancel,
         )
-        .await;
+        .await
+        .unwrap();
         assert_eq!(
-            in_project["value"],
+            serde_json::to_value(in_project).unwrap(),
             json!({"revision": "missing", "document": {"maxResults": 5}})
         );
 
-        let mcp = owner_call(
-            &owner,
-            "read_user",
-            json!({"source": "mcp", "scope": "user"}),
-        )
-        .await;
-        assert_eq!(mcp["error"]["code"], "unknown_source");
+        let mcp =
+            dim_app_server::settings::read_user(&settings, "mcp", SettingsScope::User, &cancel)
+                .await
+                .unwrap_err();
+        assert!(matches!(mcp, SettingsError::UnknownSource), "{mcp}");
         root.shutdown().await.unwrap();
-        assert_eq!(
-            owner_call(&owner, "read_user", user).await["error"]["code"],
-            "closed"
-        );
+        let closed =
+            dim_app_server::settings::read_user(&settings, "example", SettingsScope::User, &cancel)
+                .await
+                .unwrap_err();
+        assert!(matches!(closed, SettingsError::Closed), "{closed}");
         fs::remove_dir_all(home).unwrap();
     }
 }
