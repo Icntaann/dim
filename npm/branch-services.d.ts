@@ -1223,8 +1223,8 @@ export type TimelineInfo = {
   source?: BranchSource | null
   /**
    * The line's short name; `None` for the root and for a line whose
-   * `branch/create` recorded none, which the directory names by the first
-   * line of its prompt.
+   * `branch/create` recorded none. A populated directory already names such
+   * a line by the first line of its prompt.
    */
   title?: string | null
 }
