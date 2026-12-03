@@ -56,4 +56,51 @@ The existing `TimelineStore` and `QuerySpec` contracts define the observable beh
 
 ## Local acceptance
 
+Run this block from the workspace root with Docker, OpenSSL and the [Rust build environment](../../architecture/build.md). It starts PostgreSQL 17.12 on a dynamically assigned loopback port, creates a private URL file and Dim home, and removes the container, its data volume and the temporary directory when the shell exits. The test harness reads `DIM_TEST_POSTGRES_URL_FILE`.
+
+```sh
+sh <<'SH'
+set -eu
+umask 077
+work=$(mktemp -d "${TMPDIR:-/tmp}/dim-postgres.XXXXXXXX")
+cleanup() {
+    if [ -s "$work/container.id" ]; then
+        docker rm -fv "$(cat "$work/container.id")" >/dev/null
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+openssl rand -hex 32 > "$work/password"
+docker run --detach --cidfile "$work/container.id" \
+    --publish 127.0.0.1::5432 \
+    --mount "type=bind,src=$work/password,dst=/run/secrets/pg-password,readonly" \
+    --env POSTGRES_PASSWORD_FILE=/run/secrets/pg-password \
+    --env POSTGRES_USER=dim_test --env POSTGRES_DB=dim_test \
+    --env 'POSTGRES_INITDB_ARGS=--encoding=UTF8 --auth-host=scram-sha-256 --auth-local=scram-sha-256' \
+    postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73 >/dev/null
+pg=$(cat "$work/container.id")
+for attempt in $(seq 1 60); do
+    docker exec "$pg" pg_isready -q -h 127.0.0.1 -U dim_test && break
+    sleep 1
+done
+docker exec "$pg" pg_isready -h 127.0.0.1 -U dim_test
+
+address=$(docker port "$pg" 5432/tcp)
+export DIM_TEST_POSTGRES_URL_FILE="$work/postgres.url"
+{
+    printf 'postgresql://dim_test:'
+    tr -d '\n' < "$work/password"
+    printf '@%s/dim_test?sslmode=disable\n' "$address"
+} > "$DIM_TEST_POSTGRES_URL_FILE"
+export DIMCODE_HOME="$work/dim-home"
+mkdir "$DIMCODE_HOME"
+unset RUSTC_WRAPPER
+export CARGO_INCREMENTAL=0
+cargo test --locked -p dim-app-server --lib --test app_server_flow --test transport_flow \
+    postgres -- --ignored --test-threads=1
+SH
+```
+
 Use a disposable Docker PostgreSQL database and an isolated Dim home. Exercise Session creation, append, scoped queries across a fork and its live tail, pagination, restart, grants, titles, a file reference and deletion through the same operations used by SQLite. Inspect the PG rows after the client disconnects. Reconnect after interruption and verify that replaying a committed batch neither duplicates it nor accepts different facts at the same position. For import, compare a fresh SQLite fixture with the restored PG Session, including the file bytes read through the original reference. Record the PostgreSQL version, commands, observations and any remaining gaps in the draft PR. CI continues to exercise SQLite and the memory store.
