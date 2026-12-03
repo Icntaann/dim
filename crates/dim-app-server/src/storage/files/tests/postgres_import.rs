@@ -1,5 +1,9 @@
 use super::*;
-use crate::storage::{PostgresTimelineStore, postgres::import::import_postgres};
+use crate::storage::{
+    PostgresTimelineStore,
+    backup::lock_database,
+    postgres::import::{import_locked, import_postgres},
+};
 use dim_agent_runtime::{StoredEvent, TimelineKey};
 use dim_agent_types::{
     AgentEvent, BranchCreateAt, BranchCreateData, BranchSource, EventKind, InputMessageData,
@@ -169,15 +173,18 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         .batch_execute("DELETE FROM worktree_directories WHERE root='occupied'")
         .await
         .unwrap();
-    let native = fixture.connection();
-    native
-        .execute(
-            "UPDATE timeline_branches SET sequence=9 WHERE branch_id='child'",
-            [],
+    // Reject COMMIT after the local marker has been written.
+    client
+        .batch_execute(
+            "CREATE FUNCTION reject_import_commit() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN RAISE EXCEPTION 'test commit failure'; END $$;
+             CREATE CONSTRAINT TRIGGER reject_import_commit AFTER INSERT ON sqlite_import
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_import_commit();",
         )
+        .await
         .unwrap();
     assert!(import_postgres(&database, &pg).await.is_err());
-    assert!(!marker.exists());
+    assert!(marker.is_file());
     let rolled_back: bool = client
         .query_one(
             "SELECT NOT EXISTS(SELECT 1 FROM agent_sessions)
@@ -189,16 +196,56 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         .unwrap()
         .get(0);
     assert!(rolled_back);
+    client
+        .batch_execute("DROP FUNCTION reject_import_commit() CASCADE")
+        .await
+        .unwrap();
+    // The retry proves there is no receipt, then fails before attempting another
+    // commit. Normal SQLite can reopen after that confirmed rollback.
+    let native = fixture.connection();
+    native
+        .execute(
+            "UPDATE timeline_branches SET sequence=9 WHERE branch_id='child'",
+            [],
+        )
+        .unwrap();
+    assert!(import_postgres(&database, &pg).await.is_err());
+    assert!(!marker.exists());
+    SqliteStorage::open(database.clone())
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
     native
         .execute(
             "UPDATE timeline_branches SET sequence=1 WHERE branch_id='child'",
             [],
         )
         .unwrap();
+    // Release the source lease immediately after the target commits, before the
+    // import command can finalize the local binding.
+    {
+        let path = database.canonicalize().unwrap();
+        let _lease = lock_database(&path).unwrap();
+        assert_eq!(import_locked(&path, &pg).await.unwrap(), 2);
+    }
+    let startup = SqliteStorage::open(database.clone()).err().unwrap();
+    assert!(
+        startup
+            .to_string()
+            .contains("pending PostgreSQL Session import")
+    );
     assert_eq!(import_postgres(&database, &pg).await.unwrap(), 2);
-    std::fs::remove_file(&marker).unwrap(); // interrupted after commit but before local claim
-    assert_eq!(import_postgres(&database, &pg).await.unwrap(), 2);
-    assert!(marker.is_file());
+    let imported = client
+        .query_one(
+            "SELECT (SELECT count(*) FROM sqlite_import), (SELECT count(*) FROM agent_sessions)",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(imported.get::<_, i64>(0), 1);
+    assert_eq!(imported.get::<_, i64>(1), 2);
+    assert_eq!(std::fs::read(&marker).unwrap().len(), 16);
     native
         .execute(
             "UPDATE session_metadata SET revision=8 WHERE session_id='origin'",

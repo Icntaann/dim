@@ -253,7 +253,7 @@ async fn copy_timeline(
     Ok(())
 }
 
-async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &[u8]) -> Result<i64> {
+async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &Path) -> Result<i64> {
     let mut client = pg.client().await?;
     let tx = client.transaction().await.map_err(db_error)?;
     tx.batch_execute("LOCK TABLE agent_sessions, agents, worktree_directories, session_files, session_launch_keys IN ACCESS EXCLUSIVE MODE").await.map_err(db_error)?;
@@ -264,15 +264,20 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &[u8]) ->
         )
         .await
         .map_err(db_error)?;
-    let digest = db.run_read(fingerprint).await?;
+    let source = path.as_os_str().as_encoded_bytes();
     if let Some(previous) = previous {
-        if previous.get::<_, &[u8]>(0) != path || previous.get::<_, &str>(1) != digest {
+        let digest = db.run_read(fingerprint).await?;
+        if previous.get::<_, &[u8]>(0) != source || previous.get::<_, &str>(1) != digest {
             return Err(error(
                 "PostgreSQL already imported a different SQLite snapshot",
             ));
         }
+        binding::begin_import(path, pg.store_id())?;
         return Ok(previous.get(2));
     }
+    // The target lock waited for any previous import transaction. A missing receipt
+    // proves that it did not commit, so a failed retry may leave SQLite available.
+    binding::clear_pending_import(path)?;
     let occupied: bool = tx
         .query_one(
             "SELECT EXISTS(SELECT 1 FROM agent_sessions) OR EXISTS(SELECT 1 FROM agents)
@@ -288,6 +293,7 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &[u8]) ->
             "PostgreSQL already contains Session data; import requires an empty store",
         ));
     }
+    let digest = db.run_read(fingerprint).await?;
     for table in TABLES {
         copy_table(db, &tx, table).await?;
     }
@@ -314,7 +320,8 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &[u8]) ->
     copy_table(db, &tx, &CATALOG).await?;
     super::catalog::import_models(&tx).await?;
     let count = sessions.len() as i64;
-    tx.execute("INSERT INTO sqlite_import(singleton,source_path,fingerprint,session_count) VALUES(TRUE,$1,$2,$3)", &[&path, &digest, &count]).await.map_err(db_error)?;
+    tx.execute("INSERT INTO sqlite_import(singleton,source_path,fingerprint,session_count) VALUES(TRUE,$1,$2,$3)", &[&source, &digest, &count]).await.map_err(db_error)?;
+    binding::begin_import(path, pg.store_id())?;
     tx.commit().await.map_err(db_error)?;
     Ok(count)
 }
@@ -322,16 +329,22 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &[u8]) ->
 pub(crate) async fn import_postgres(database: &Path, pg: &PostgresStorage) -> Result<i64> {
     let path = database.canonicalize().map_err(error)?;
     let _lease = lock_database(&path)?;
-    binding::check_import(&path, pg.store_id())?;
-    let (db, format) = SqliteStorage::open_read_only(path.clone())?;
+    let count = import_locked(&path, pg).await?;
+    binding::claim(&path, pg.store_id())?;
+    Ok(count)
+}
+
+/// Copies or confirms the target snapshot while the caller holds the source lease.
+/// The caller must finish the local binding before reporting a successful cutover.
+pub(in crate::storage) async fn import_locked(path: &Path, pg: &PostgresStorage) -> Result<i64> {
+    binding::check_import(path, pg.store_id())?;
+    let (db, format) = SqliteStorage::open_read_only(path.to_path_buf())?;
     if format != STORE_FORMAT {
         return Err(error(format!(
             "SQLite format v{format} must be upgraded to v{STORE_FORMAT} before import"
         )));
     }
-    let result = transfer(&db, pg, path.as_os_str().as_encoded_bytes()).await;
+    let result = transfer(&db, pg, path).await;
     db.close().await?;
-    let count = result?;
-    binding::claim(&path, pg.store_id())?;
-    Ok(count)
+    result
 }

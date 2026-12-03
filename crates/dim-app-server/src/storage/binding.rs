@@ -12,28 +12,55 @@ fn marker(database: &Path) -> PathBuf {
     path.into()
 }
 
-fn bound_store(database: &Path) -> Result<Option<Uuid>> {
+enum Binding {
+    Pending(Uuid),
+    Bound(Uuid),
+}
+
+fn read_binding(database: &Path) -> Result<Option<Binding>> {
     let bytes = match fs::read(marker(database)) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(storage(err)),
     };
-    Uuid::from_slice(&bytes)
+    let binding = match bytes.as_slice() {
+        [b'P', id @ ..] if id.len() == 16 => Uuid::from_slice(id).map(Binding::Pending),
+        id => Uuid::from_slice(id).map(Binding::Bound),
+    };
+    binding
         .map(Some)
         .map_err(|_| storage("Invalid local Session store binding"))
 }
 
+fn pending_import() -> dim_agent_runtime::AgentError {
+    storage(
+        "This local store has a pending PostgreSQL Session import. Run app-server --import-postgres with the original PostgreSQL target before starting the daemon.",
+    )
+}
+
+fn different_store() -> dim_agent_runtime::AgentError {
+    storage(
+        "This local store belongs to a PostgreSQL Session database. Its authoritative Session records are in the originally bound PostgreSQL database.",
+    )
+}
+
 pub(super) fn check_import(database: &Path, id: &str) -> Result<()> {
-    needs_binding(database, Some(id)).map(|_| ())
+    let expected = Uuid::parse_str(id).map_err(storage)?;
+    match read_binding(database)? {
+        None => Ok(()),
+        Some(Binding::Bound(stored)) if stored == expected => Ok(()),
+        Some(Binding::Pending(stored)) if stored == expected => Ok(()),
+        Some(Binding::Pending(_)) => Err(pending_import()),
+        Some(Binding::Bound(_)) => Err(different_store()),
+    }
 }
 
 pub(super) fn needs_binding(database: &Path, id: Option<&str>) -> Result<bool> {
     let expected = id.map(Uuid::parse_str).transpose().map_err(storage)?;
-    match (bound_store(database)?, expected) {
-        (Some(stored), Some(requested)) if stored == requested => Ok(false),
-        (Some(_), _) => Err(storage(
-            "This local store belongs to a PostgreSQL Session database. Its authoritative Session records are in the originally bound PostgreSQL database.",
-        )),
+    match (read_binding(database)?, expected) {
+        (Some(Binding::Pending(_)), _) => Err(pending_import()),
+        (Some(Binding::Bound(stored)), Some(requested)) if stored == requested => Ok(false),
+        (Some(Binding::Bound(_)), _) => Err(different_store()),
         (None, requested) => Ok(requested.is_some()),
     }
 }
@@ -56,23 +83,61 @@ pub(super) fn require_empty_sessions(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Binds the local file tree while its caller owns the native database lease.
-/// A repeated claim for the same PostgreSQL database is idempotent.
-pub(super) fn claim(database: &Path, id: &str) -> Result<()> {
-    if !needs_binding(database, Some(id))? {
-        return Ok(());
+/// The caller holds the native database lease for each binding transition.
+pub(super) fn begin_import(database: &Path, id: &str) -> Result<()> {
+    if read_binding(database)?.is_none() {
+        let id = Uuid::parse_str(id).map_err(storage)?;
+        let mut bytes = [b'P'; 17];
+        bytes[1..].copy_from_slice(id.as_bytes());
+        write_binding(database, &bytes, false)?;
     }
+    Ok(())
+}
+
+/// Clear a pending import only after the original target rules out a previous commit.
+pub(super) fn clear_pending_import(database: &Path) -> Result<()> {
+    if matches!(read_binding(database)?, Some(Binding::Pending(_))) {
+        fs::remove_file(marker(database)).map_err(storage)?;
+        sync_directory(database)?;
+    }
+    Ok(())
+}
+
+/// Binds the local file tree. A repeated claim for the same target is idempotent.
+pub(super) fn claim(database: &Path, id: &str) -> Result<()> {
     let id = Uuid::parse_str(id).map_err(storage)?;
-    let directory = database
-        .parent()
-        .ok_or_else(|| storage("Missing database directory"))?;
-    let mut file = tempfile::NamedTempFile::new_in(directory).map_err(storage)?;
-    file.write_all(id.as_bytes()).map_err(storage)?;
+    match read_binding(database)? {
+        Some(Binding::Bound(stored)) if stored == id => Ok(()),
+        Some(Binding::Pending(stored)) if stored == id => {
+            write_binding(database, id.as_bytes(), true)
+        }
+        Some(_) => Err(different_store()),
+        None => write_binding(database, id.as_bytes(), false),
+    }
+}
+
+fn write_binding(database: &Path, bytes: &[u8], replace_pending: bool) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(directory(database)?).map_err(storage)?;
+    file.write_all(bytes).map_err(storage)?;
     file.as_file().sync_all().map_err(storage)?;
-    file.persist_noclobber(marker(database))
-        .map_err(|err| storage(err.error))?;
+    if replace_pending {
+        file.persist(marker(database))
+    } else {
+        file.persist_noclobber(marker(database))
+    }
+    .map_err(|err| storage(err.error))?;
+    sync_directory(database)
+}
+
+fn directory(database: &Path) -> Result<&Path> {
+    database
+        .parent()
+        .ok_or_else(|| storage("Missing database directory"))
+}
+
+fn sync_directory(_database: &Path) -> Result<()> {
     #[cfg(unix)]
-    fs::File::open(directory)
+    fs::File::open(directory(_database)?)
         .and_then(|dir| dir.sync_all())
         .map_err(storage)?;
     Ok(())
@@ -121,6 +186,26 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().contains("--import-postgres"));
+        {
+            let _lease = crate::storage::backup::lock_database(&path).unwrap();
+            begin_import(&path, &id).unwrap();
+            check_import(&path, &id).unwrap();
+            assert!(check_import(&path, &Uuid::new_v4().to_string()).is_err());
+        }
+        for backend in [None, Some(id.as_str())] {
+            let error = SqliteStorage::open_reporting(path.clone(), None, None, backend)
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("pending PostgreSQL Session import")
+            );
+        }
+        {
+            let _lease = crate::storage::backup::lock_database(&path).unwrap();
+            clear_pending_import(&path).unwrap();
+        }
         SqliteStorage::open(path.clone())
             .unwrap()
             .close()

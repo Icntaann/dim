@@ -42,7 +42,9 @@ Run the import with the daemon stopped and the same PostgreSQL URL file as the d
 dimcode app-server --import-postgres --database /path/to/existing.sqlite
 ```
 
-After the command reports the imported Session count, restart the daemon with the same local database and URL file. Running the command again against the same committed source snapshot also completes the local binding if the process stopped after PostgreSQL committed.
+Before the target can commit, the local `.session-store` sidecar records a pending import for that PostgreSQL store identity. Daemon startup refuses a pending import before opening writable storage, with or without PostgreSQL configured. If the import is interrupted, run it again with the original target. A matching receipt completes the local binding. If the retry acquires the target import lock and finds no receipt, it clears the pending state before attempting the transfer again. A failure before the new transfer reaches commit then leaves SQLite available. The SQLite v57 format is unchanged.
+
+After the command reports the imported Session count, restart the daemon with the same local database and URL file.
 
 ## Rule check
 
