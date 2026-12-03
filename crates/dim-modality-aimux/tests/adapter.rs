@@ -3526,10 +3526,18 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
             .params_schema
     };
 
-    // The bytedance row and the relay's seedance ids share the Ark schema.
-    for (provider_id, model_id) in [
-        ("bytedance", "doubao-seedance-1-0-pro-250528"),
-        ("dimcode-api-oauth", "seedance-2.0"),
+    // The bytedance row and the relay's seedance ids share the Ark schema,
+    // but each model states its own duration range (Ark's video-generation
+    // documentation: 2-12 for 1.0 pro, 4-15 for the 2.0 series, 4-30 for the
+    // 2.5 series). The relay aliases name those families and carry no
+    // duration contract of their own.
+    for (provider_id, model_id, minimum, maximum) in [
+        ("bytedance", "doubao-seedance-1-0-pro-250528", 2, 12),
+        ("bytedance", "doubao-seedance-2-0-260128", 4, 15),
+        ("bytedance", "doubao-seedance-2-5-260628", 4, 30),
+        ("dimcode-api-oauth", "seedance-2.0", 4, 15),
+        ("dimcode-api-oauth", "seedance-2.0-fast", 4, 15),
+        ("dimcode-api-oauth", "seedance-2.5", 4, 30),
     ] {
         let schema = schema_of(provider_id, model_id);
         assert_eq!(
@@ -3542,10 +3550,23 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
             "{provider_id}/{model_id} admits the adaptive ratio"
         );
         assert_eq!(
-            schema["properties"]["durationSeconds"]["minimum"], 1,
+            schema["properties"]["durationSeconds"]["minimum"], minimum,
             "{provider_id}/{model_id} duration floor: {schema}"
         );
+        assert_eq!(
+            schema["properties"]["durationSeconds"]["maximum"], maximum,
+            "{provider_id}/{model_id} duration ceiling: {schema}"
+        );
     }
+
+    // An id outside the documented families keeps the parameter unconstrained
+    // instead of advertising a range no source states.
+    let opaque = schema_of("bytedance", "any-opaque-relay-shaped-id");
+    assert!(
+        opaque["properties"]["durationSeconds"]["minimum"].is_null()
+            && opaque["properties"]["durationSeconds"]["maximum"].is_null(),
+        "an undocumented seedance id states no duration range: {opaque}"
+    );
 
     // MiniMax-H3 alone reads the 2K tier; H3-Max's duration floor is five
     // seconds where the other three take four.

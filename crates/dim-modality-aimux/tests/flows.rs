@@ -2444,6 +2444,48 @@ async fn the_relay_serves_a_seedance_video_on_the_ark_route() {
         );
     }
 
+    // The relay alias names the Seedance 2.0 family, whose documented range is
+    // 4-15 seconds. The upper end reaches the create path; both values outside
+    // it fail locally before any create request.
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": 15}),
+        json!([]),
+        model("dimcode-api-oauth", "seedance-2.0"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    for seconds in [3, 16] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": {"prompt": "a paper boat on a pond", "durationSeconds": seconds},
+                    "files": [], "model": model("dimcode-api-oauth", "seedance-2.0")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "the relay alias refuses durationSeconds={seconds} outside the 2.0 family: {refused}"
+        );
+    }
+    assert_eq!(
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(
+                |request| request.method == "POST" && request.path == "/contents/generations/tasks"
+            )
+            .count(),
+        2,
+        "4 and 15 seconds reach the create path; 3 and 16 seconds send nothing"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -2502,6 +2544,68 @@ async fn the_bytedance_row_serves_a_seedance_video_on_the_ark_route() {
         assert_eq!(body["model"], "doubao-seedance-1-0-pro-250528");
         ark_shape_assertions(&body, &first, &last);
     }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bytedance_seedance_duration_is_gated_by_the_models_own_range() {
+    // Review 6168446740: the advertised range is the selected model's own.
+    // Seedance 1.0 pro documents 2-12 seconds, so both ends reach the create
+    // request and both values outside fail locally before anything is sent.
+    let stub = media_stub(0).await;
+    let home = home("bytedance-duration");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .count()
+    };
+    for seconds in [2, 12] {
+        let task_id = submit(
+            &mut client,
+            "video",
+            "generate",
+            json!({"prompt": "a paper boat on a pond", "durationSeconds": seconds}),
+            json!([]),
+            model("bytedance", "doubao-seedance-1-0-pro-250528"),
+        )
+        .await;
+        let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+        assert_no_credential(&task);
+    }
+    assert_eq!(creates(), 2, "2 and 12 seconds reach the create path");
+
+    for seconds in [1, 60] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": {"prompt": "a paper boat on a pond", "durationSeconds": seconds},
+                    "files": [], "model": model("bytedance", "doubao-seedance-1-0-pro-250528")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "durationSeconds={seconds} is outside Seedance 1.0 pro's range: {refused}"
+        );
+    }
+    assert_eq!(
+        creates(),
+        2,
+        "1 and 60 seconds fail locally and send no create request"
+    );
 
     server.shutdown();
     server.join().await.unwrap();

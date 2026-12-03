@@ -798,7 +798,7 @@ fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &st
         (Operation::Image, "edit") => image_edit_schema(),
         (Operation::Image, _) => image_generate_schema(),
         (Operation::Video, _) => match binding.package {
-            Package::Preset("bytedance") => seedance_video_schema(),
+            Package::Preset("bytedance") => seedance_video_schema(model_id),
             Package::Preset(
                 "minimax" | "minimax_cn" | "minimax_coding_plan" | "minimax_cn_coding_plan",
             ) => minimax_video_schema(model_id),
@@ -809,19 +809,30 @@ fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &st
     }
 }
 
-/// The submission-time schema of the bytedance video route. Seedance's own
-/// parameter bounds are the model's and not this build's to state, so the
-/// schema carries the documented enums and the generic numeric bounds, and
-/// the aimux package validates what the endpoint rejects before anything
-/// bills.
-fn seedance_video_schema() -> Value {
+/// The submission-time schema of one Seedance video model. The duration is
+/// the selected model's own: Ark documents 2-12 seconds for Seedance 1.0 pro
+/// and 1.0 pro fast, 4-15 for the 2.0 series and 4-30 for the 2.5 series. The
+/// Dim account relay's aliases (`seedance-2.0`, `seedance-2.0-fast`,
+/// `seedance-2.5`) name those families and publish no duration contract of
+/// their own, so each reads the range of the family it names.
+///
+/// An id outside the documented families keeps `durationSeconds` an integer
+/// with no bound: this build has no source for its contract, and a range here
+/// would be the family-wide guess this per-model schema replaces.
+fn seedance_video_schema(model_id: &str) -> Value {
+    let duration = match seedance_duration_seconds(model_id) {
+        Some((minimum, maximum)) => {
+            json!({"type": "integer", "minimum": minimum, "maximum": maximum})
+        }
+        None => json!({"type": "integer"}),
+    };
     json!({
         "type": "object",
         "properties": {
             "prompt": {"type": "string"},
             "aspectRatio": {"type": "string", "pattern": "^(?:[0-9]+:[0-9]+|adaptive)$"},
             "resolution": {"type": "string", "enum": ["480p", "720p", "1080p"]},
-            "durationSeconds": {"type": "integer", "minimum": 1, "maximum": 60},
+            "durationSeconds": duration,
             "fps": {"type": "integer", "minimum": 1, "maximum": 60},
             "seed": {"type": "integer", "minimum": 0},
             "generateAudio": {"type": "boolean"},
@@ -830,6 +841,32 @@ fn seedance_video_schema() -> Value {
         },
         "additionalProperties": false
     })
+}
+
+/// The documented output-duration range of one Seedance model id in seconds.
+/// Both Ark spellings (`doubao-`/`dreamina-` dated ids and the relay aliases)
+/// reach the same family table; the vendor namespace is dropped first.
+fn seedance_duration_seconds(model_id: &str) -> Option<(u64, u64)> {
+    let name = model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .to_ascii_lowercase();
+    let name = name
+        .strip_prefix("doubao-")
+        .or_else(|| name.strip_prefix("dreamina-"))
+        .unwrap_or(&name);
+    if name.starts_with("seedance-2-5") || name.starts_with("seedance-2.5") {
+        Some((4, 30))
+    } else if name.starts_with("seedance-2-0") || name.starts_with("seedance-2.0") {
+        Some((4, 15))
+    } else if name.starts_with("seedance-1-5") || name.starts_with("seedance-1.5") {
+        Some((4, 12))
+    } else if name.starts_with("seedance-1-0") || name.starts_with("seedance-1.0") {
+        Some((2, 12))
+    } else {
+        None
+    }
 }
 
 /// The submission-time schema of one MiniMax H3 video model, precise to the
