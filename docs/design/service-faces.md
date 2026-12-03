@@ -236,13 +236,17 @@ scheduleJobs.call(JobRequest)
 
 ### 4.4 `workflowRuns`：已经是数据面
 
-optional Workflow 包（`runtime/plugins/workflow`）已经提供 `workflowRuns`，`call: async`；`RunRequest`/`RunReply` 与 [Workflow](plugins/Workflow.md) 一致。本项不新增 provider，也不改 WorkflowSession 的注册；只核对形状：
+原生 Workflow owner（`crates/dim-workflow`，[Workflow](plugins/Workflow.md)）提供 `workflowRuns`，`call: async`；`RunRequest`/`RunReply` 与 Workflow 的工具动作一致。本项不新增 provider，也不改 `WorkflowSession` 的注册；只核对形状：
 
 ```text
 workflowRuns.call(RunRequest)
-  RunRequest = {action, name?, source?, params?, run_id?, caller: {sessionId, branchId, callId, cwd}}
+  RunRequest = {action, name?, source?, params?, script?, args?, run_id?, control?, cursor?, limit?,
+                caller: {sessionId, branchId, callId, cwd}}
   -> RunReply = {content, structured?}
   -> error {code, message}
+
+structured：start/submit 返回 {run_id, name, state}；status 返回 {run, activities}；
+control 返回运行摘要；list 返回 {scripts, invalid}。
 ```
 
 ### 4.5 `sessionFiles`

@@ -1305,7 +1305,7 @@ the service answers its own `settings_unknown_source`.
 A management area is one owner's management methods. The App Server serves each area through its
 owner and gives clients no generic path across them ([settings
 service](appserver/settings-service.md#11-what-this-does-not-do)): Skills are `skills.*`, Hooks are
-`hooks.*`, MCP is `mcp.*`, the Scheduler is `schedule.*`, Workflow definitions are `workflow.*`,
+`hooks.*`, MCP is `mcp.*`, the Scheduler is `schedule.*`, Workflow scripts are `workflow.*`,
 command rules are `permission.rules` and `permission.set_rules`, plugins are PluginManager's
 methods, and one Provider's models are `provider.*`. Their entry shapes differ and stay as they are; this section makes one structure out of
 the client side, so an area is added once instead of once per surface.
@@ -1793,57 +1793,41 @@ configuration](model-configuration.md#scrollback-interaction).
 
 ### The Workflow area
 
-Workflow (#816): the `/workflow` panel, `/workflow:save` its create editor in both modes, and `dimcode
-workflow list|enable NAME|disable NAME|edit NAME|set NAME PATH|add PATH|start NAME [PATH]|history
-NAME` over `workflow.list`, `workflow.save`, `workflow.start` and `workflow.status`
-([Workflow](plugins/Workflow.md#a3-management-methods)), plus the Settings client methods the
-enablement needs. Every definition is an entry, grouped under the source the owner reports:
-`user`, `project` and `plugin:<package id>`. A user definition is always enabled and its document
-is the entry's document; a project definition starts disabled and is a file in the repository; a
-package definition is installed and offers no write. An entry the owner cannot use is marked
-invalid and its detail carries the owner's issues.
+Workflow (#1588): the `/workflow` panel, `/workflow:save` its create editor in both modes, and
+`dimcode workflow list|enable NAME|disable NAME|edit NAME|set NAME PATH|add PATH|start NAME [PATH]|history
+NAME|control RUN_ID ACTION` over `workflow.list`, `workflow.save`, `workflow.enable`,
+`workflow.start`, `workflow.status` and `workflow.control`
+([Workflow](plugins/Workflow.md#7-interfaces)). A workflow is one JavaScript script:
+`<product>/workflow/scripts/<name>.js` for the user source and
+`<workspace>/.dimcode/workflows/<name>.js` for the project source. Every script is an entry,
+grouped under the source the owner reports, `user` or `project`; an entry the owner cannot parse
+is marked invalid and its detail carries the owner's problem.
 
-A project definition's enabled state is the `projectEnabled[cwd][name]` member of the user
-Settings document. The owner's own service refuses to change it (`userOnly`), so the toggle is a
-client write: `settings.read`, the member set on the document as read, then `settings.update` at
-the revision the read reported. The document is copied as read, so a definition, a limit or
-another workspace's map is never lost. `settings_conflict` is the conflict path: nothing was
-written, the definitions are read again, and the message says so.
+A user script is enabled by its file. A project script starts disabled and the workspace enables
+it through `workflow.enable {cwd, name, enabled}`, which writes
+`<product>/workflow/enabled.json`; its `revision` refuses a stale write with the owner's
+`conflict`, and the area reads the scripts again. The toggle is offered for project scripts only.
 
-Add writes either source from one document, `{source, document}`, with `source` `user` by
-default; a project save creates or replaces `.dimcode/workflows/<name>.yaml` and stays disabled,
-and the note says so. Edit is offered for user definitions only: the list's Settings read carries
-the document, the save carries the revision the panel read, and a `conflict` answer means the
-definition changed while the editor was open: nothing is written, the area is read again, and the
-draft keeps the user's text. The CAS unit is the whole user document, so a save also answers
-`conflict` when another definition or an enablement changed while the editor was open. A save may
-not rename the definition: the owner keys by the document's name, so a renamed edit would save a
-second definition and leave the old one, and the area has no remove; the write is refused before
-the call and the draft is kept. A project definition is edited wherever it lives, like a project
-hook document, and the entry's detail names its path.
+Add writes `{source, name, script}` with `source` `user` by default; a project save creates or
+replaces `.dimcode/workflows/<name>.js` and stays disabled, and the note says so. The owner
+refuses a script whose metadata name differs from the name it is saved under, so an edit cannot
+rename a script. `edit NAME` opens the user script in the editor as `.js` and saves it over
+`workflow.save` with `overwrite`; a project script is edited wherever it lives, and `set NAME
+PATH` writes it from a file without an editor. A user script leaves only by deleting its file,
+and a project script by deleting its file; the owner has no remove method.
 
-Run is offered for enabled, valid definitions of any source. A definition that declares parameters
-opens the editor on one JSON object, one key per parameter: its `default` where the definition
-gives one and an empty string where it does not. The document is read back as an object of strings
-whose keys the definition declares; anything else is refused with `Parameters are a JSON object of
-strings.` and nothing starts. An empty string is a supplied value, not an omission. A definition
-with no parameters starts at once. The start carries the entry's name and source and the
-workspace; from the panel it also carries `report_to {session_id, branch_id}` for the Session and
-the line the transcript shows, the line a submitted message goes to, which is how `/tasks` finds a
-management-started run when it is next opened. A panel with no Session yet, as after `/new`
-before the first message, starts a run that reports nowhere. The command line has no Session, so
-`dimcode workflow start` sends no `report_to` and its runs are outside `/tasks`. The note is
-`Started <name>: <run_id>.`. In the run document the panel opens, a parameter left at the value
-it was opened with is not sent, so the owner applies the definition's full default, while a
-document from a file or stdin is sent as given.
+Run is offered for valid scripts: a project script only once enabled. The panel opens one JSON
+object for the script's `args`, empty when the script reads none; `start NAME [PATH]` takes that
+object from `PATH`, from stdin for `-`, or sends `{}`. The start carries the entry's name and
+source, the workspace as `cwd` and the args. From the panel it also carries `report_to
+{session_id, branch_id}` for the Session and the line the transcript shows, which is how `/tasks`
+finds a management-started run; a panel with no Session yet starts a run that reports nowhere,
+and the command line sends no `report_to`. The note is `Started <name>: <run_id>.`.
 
-Inspect reads `workflow.status {}` and filters the retained runs to the entry's name and source.
-A project definition belongs to one workspace, so its runs are filtered to this workspace's `cwd`
-as well: another workspace's definition of the same name is a different definition. A user or
-package definition is the same everywhere, so its runs come from every workspace and each line
-names the run's `cwd`. The detail is the definition's lines, a `Recent runs` line and up to ten
-runs, newest first. The area has no remove: the owner has no delete method, so a user definition
-leaves only by editing the Settings document, and a project definition by deleting its file.
+Inspect reads `workflow.status {}`, keeps the retained runs of the entry's name and lists up to
+ten, newest first. The detail is the script's description, `when_to_use`, phases, its path and
+whether it still needs enabling. `control RUN_ID pause|resume|stop` sends `workflow.control` and
+prints the run's summary; `/tasks` controls runs the Session started or receives reports from.
 
 ```text
 ╭─ Workflow ────────────────────────────────────────────────────────────────────────────────────╮
@@ -1852,24 +1836,23 @@ leaves only by editing the Settings document, and a project definition by deleti
 │ › review-and-fix   enabled                                                                    │
 │   project                                                                                     │
 │   nightly-check    disabled  invalid                                                          │
-│   plugin:kit                                                                                  │
-│   release-notes    enabled  read-only                                                         │
 │                                                                                               │
-│   Analyze, fix in parallel, summarize                                                         │
-│   Saved in the user workflow source; always enabled.                                          │
-╰─ Ctrl+E edit · Ctrl+R reload · Ctrl+N add · Ctrl+T run · Tab inspect · Esc close ─────────────╯
+│   Review changed files                                                                        │
+│   Review, Verify                                                                              │
+│   /workspace/.dimcode/workflows/nightly-check.js                                              │
+│   Starts only after you enable it.                                                            │
+╰─ Ctrl+R reload · Ctrl+N add · Ctrl+T run · Tab inspect · Esc close ────────────────────────────╯
 ```
 
-`dimcode workflow list` prints one row per definition (name, source, state, description) and the
-issues of the invalid ones; `enable` and `disable` address the project definition of that name;
-`edit` and `set` address the user definition and refuse a project name with the file to edit;
-`add` is the create without an editor; `start NAME [PATH]` takes the parameters from PATH, or from
-stdin for `-`, or starts with none; `history NAME` prints the detail's lines. A bare name resolves
-the way `workflow.start` resolves it: an enabled definition first, then any definition, and within
-each pass project, then user, then package. Project definitions start disabled, so a bare name still
-names one. A command run in a workspace that Settings does not know prints the owner's
-`definition_source_failed` message and exits 1. A listing the owner cut at one payload prints the
-definitions it holds and says the later ones are omitted.
+`dimcode workflow list` prints one row per script (name, source, state, description) and the
+problem of the invalid ones; `enable` and `disable` address the project script of that name and
+refuse a user or unknown name; `edit` opens the user script and `set NAME PATH` writes it from a
+file or stdin; `add PATH` creates a script from a file or stdin; `start NAME [PATH]` starts it with
+the args object; `history NAME` prints its detail and recent runs; `control RUN_ID ACTION` pauses,
+resumes or stops one run. A bare name resolves an enabled user script first, then a user script,
+an enabled project script and finally a project script. A listing the owner cut at one payload
+prints the scripts it holds and says the later ones are omitted.
+
 ### The MCP area
 
 MCP adds no kind. Its entries are the effective catalog — the servers merged by id with project
@@ -2142,14 +2125,15 @@ whole rule as one quoted argument, so global options stay unambiguous.
 | `dimcode scheduled run ID` | Run one job now over `schedule.run_now` and report the delivery it records for the manual window, or why the manual window was skipped. |
 | `dimcode scheduled history ID` | Print one job's recent deliveries over `schedule.history`, newest first, each with its time and its state with the owner's detail. |
 | `/scheduled`, `/schedule` | Open the Scheduler panel ([management surfaces](#management-surfaces)): a job per entry with its schedule, next window, last delivery, target and disabled reason, and the toggle, edit, add, remove, run and inspect kinds; the Scheduler's verb for inspect is history. Jobs are the host's, not the Session's or workspace's; a new job states its target. |
-| `dimcode workflow list` | List the definitions over `workflow.list` ([Workflow](plugins/Workflow.md#a3-management-methods)): each definition's name, source, state and description, then the issues of the invalid ones. |
-| `dimcode workflow enable\|disable NAME` | Enable or disable the project definition of that name over `settings.read` and `settings.update`, then report the definitions again. |
-| `dimcode workflow edit NAME` | Open the user definition's document in `$VISUAL`, `$EDITOR` or the platform default, and save it over `workflow.save` with the revision the user document was read at; a project name names the file to edit instead. |
-| `dimcode workflow set NAME PATH` | Write the user definition from `PATH`, or from stdin for `-`, with the revision read immediately before the write; unchanged text writes nothing. |
-| `dimcode workflow add PATH` | Create or replace a definition from `PATH`, or from stdin for `-`, over `workflow.save`: the document names `source` (`user` by default) and `document`. |
-| `dimcode workflow start NAME [PATH]` | Start the definition over `workflow.start` with the parameters from `PATH`, or from stdin for `-`, or with none; report `Started NAME: RUN_ID`, without a `report_to`. |
-| `dimcode workflow history NAME` | Print the definition's lines and its recent runs over `workflow.status`, resolving the name as `workflow.start` does. |
-| `/workflow` | Open the Workflow panel of the Session's workspace ([management surfaces](#management-surfaces)): a definition per entry with its source, state, parameters and issues, and the toggle, edit, add, run and inspect kinds. |
+| `dimcode workflow list` | List the scripts over `workflow.list {cwd}` ([Workflow](plugins/Workflow.md#7-interfaces)): each script's name, source, enablement and description, then the problem of the invalid ones. |
+| `dimcode workflow enable\|disable NAME` | Enable or disable the workspace's project script of that name over `workflow.enable`, then report the scripts again; a user or unknown name is refused. |
+| `dimcode workflow edit NAME` | Open the user script in `$VISUAL`, `$EDITOR` or the platform default as `.js`, and save it over `workflow.save {source: user, overwrite}`; a script whose metadata name was changed is refused and the draft is kept. |
+| `dimcode workflow set NAME PATH` | Write the user script from `PATH`, or from stdin for `-`, over `workflow.save {source: user, overwrite}`. |
+| `dimcode workflow add PATH` | Create a script from `PATH`, or from stdin for `-`, over `workflow.save`: the document names `source` (`user` by default), `name` and `script`; a project script stays disabled. |
+| `dimcode workflow start NAME [PATH]` | Start the script over `workflow.start` with the args object from `PATH`, or from stdin for `-`, or `{}`; report `Started NAME: RUN_ID`, without a `report_to`. |
+| `dimcode workflow history NAME` | Print the script's detail and its recent runs over `workflow.status {}`, resolving the name as `workflow.start` does. |
+| `dimcode workflow control RUN_ID pause\|resume\|stop` | Control one run over `workflow.control` and print the run's summary. |
+| `/workflow` | Open the Workflow panel of the Session's workspace ([management surfaces](#management-surfaces)): a script per entry with its source, enablement and problem, and the toggle, add, run and inspect kinds. |
 | `/workflow:save` | Open the Workflow panel in its create editor. |
 | `dimcode mcp list` | List the effective catalog over `mcp.catalog` ([The MCP area](#the-mcp-area)): each entry's id, source, transport, enablement and authorization, then each source application's errors. |
 | `dimcode mcp add PATH` | Create an entry from the panel's create document, `-` for stdin, over `mcp.save` with the source revision `mcp.catalog` reported; an id the catalog already lists is refused. |

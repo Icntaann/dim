@@ -970,6 +970,22 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "普通",
         "Code Mode" => "代码模式",
         "Shell" => "Shell",
+        "Paused" => "已暂停",
+        "Pausing" => "正在暂停",
+        "Resuming" => "正在继续",
+        "Activities" => "活动",
+        "Only the first page of activities is shown" => "只显示第一页活动",
+        "Final result" => "最终结果",
+        "The preview is cut; the run archive holds the whole result" => {
+            "预览已截断；运行档案保存完整结果"
+        }
+        "No result yet" => "尚无结果",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 暂停 · r 继续 · x 停止工作流 · Esc 返回"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 暂停 · r 继续 · x 停止工作流 · Esc 关闭"
+        }
         _ => return None,
     })
 }
