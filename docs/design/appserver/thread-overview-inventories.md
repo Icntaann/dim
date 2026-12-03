@@ -1,6 +1,6 @@
 # Thread overview inventories
 
-Scope: Session and branch read surfaces, with process-owned source records and Collaboration history as their existing owners.
+Scope: Session-scoped Attachments and CollaborationSession reads over existing file and branch facts.
 Issue: [#2514](https://github.com/arcships/dim/issues/2514). Delivery status belongs in the issue.
 
 This is the owner design for the bounded reads used by Desktop, Web and TUI thread overviews. The
@@ -12,194 +12,188 @@ encoding. This document fixes the shared behavior without prescribing those bind
 ## Use and scope
 
 A newly attached client needs a compact, read-only account of what a Session consumed, produced and
-delegated. It must not scan all history, maintain a device-local ledger or read daemon files. The App
-Server serves bounded projections over facts already owned by SessionStore/Attachments and
-Collaboration:
+delegated without walking all history, maintaining a device-local ledger or reading daemon files.
+The proposal adds two public reads:
 
-- **Sources and outputs:** one Session-scoped read covers ordinary uploaded attachments, screenshots
-  and generated media when an existing readable reference is recorded. It returns metadata and a
-  stable reference for the existing attachment or image-read operation, never file bytes.
-- **Finished delegations:** a separate Collaboration-owned read covers terminal delegation records.
-  A client may combine this page with the existing running-member baseline, but the two owners remain
-  separate and no general overview store is introduced.
+- **Sources and outputs:** Attachments lists ordinary uploaded attachments, screenshots and
+  generated media with recorded, readable file references. It returns metadata and references for
+  the existing byte read.
+- **Finished delegations:** CollaborationSession lists terminal delegation records. A client can
+  fold them into the existing unfinished-request projection.
 
-The reads are available to any authorized client (Desktop, Web, TUI and future clients), not only to
-one UI. They are not replacements for `session.history`, attachment/image reads, member attach/history,
-`session.exec.*`, or live notices. Branch titles, external web/MCP usage, PR watches and source-control
-state are outside this first cut. `session.branch.get` remains the existing on-demand source for a
-branch's `purpose`.
+These reads serve any authorized client. `session.history`, `attachment.read`, child Session
+attach/history, `session.exec.*` and live notices keep their current contracts. Branch titles,
+external web/MCP usage, PR watches and source-control state are outside the first cut.
+`session.branch.get` remains the on-demand read for a branch's `purpose`.
 
-No new Capability, Timeline fact, business database, client persistence or model-context path is
-created. The implementation remains in each current owner: App Server only dispatches the public
-read, SessionStore/Attachments projects source facts, and Collaboration projects its own terminal
-facts.
+Rpc dispatches through the existing Session method table. The two owners build their own projections
+from existing facts. The design adds no Capability, overview store, UI-only Timeline fact, client
+persistence or model-context path.
 
 ## Own contract and dependencies
 
 ### Shared read contract
 
-Both inventories are read-only and use the existing Session/branch authorization boundary. A request
-names the Session and, where applicable, a branch. The server rejects an unknown or unauthorized
-identity before reading rows. It does not infer authorization from a file id, child Session id or
-cursor supplied by the caller.
+Every page uses existing [Session method admission](../contracts/session-boundary.md#a1-method-contributions).
+Rpc authorizes and acquires the named Session. The provider resolves the requested branch where
+applicable before reading its rows. A cursor and returned IDs convey no authority.
 
-The first page establishes a server-chosen, immutable `through` cutoff. The response carries that
-cutoff and an opaque continuation cursor when more rows exist. Every later page must present the
-cursor and the same cutoff; the server rejects a cursor with the wrong inventory, Session, branch or
-cutoff rather than silently restarting. A cursor is a position, not a durable identity and has no
-meaning across a new Session authorization context. The cursor and cutoff needed for a subsequent
-request are present in the machine-readable response/content used by the client; no client parses
-implementation details.
+A first page accepts an optional `through` at or below the owner's published head for the requested
+scope. It defaults to that head. A client may supply the corresponding published cutoff of its
+attached display window. The owner rejects an invalid cutoff, including one beyond the published
+head. Cutoffs apply to their declared scope. A branch position does not establish a Session-wide
+ordering across branches.
 
-Rows are returned in a deterministic newest-first order (with a stable tie-breaker owned by the
-producer). The cutoff excludes facts published after the first page, so reconnecting and replaying the
-same bounded read cannot interleave new rows. Empty pages are valid when the cutoff contains no rows;
-`done` (or the owner-equivalent terminal indication) is authoritative. Limits are bounded by the
-owner's contract and invalid values fail fast. Cancellation stops the read without creating a fact.
+The first page fixes and returns `through`. When paging can continue, the response also returns an
+opaque cursor. A continuation must supply both unchanged. The server rejects a cursor for another
+inventory, Session, branch/scope, cutoff or connection authorization context. A cursor from before
+reconnect is stale and is rejected if presented on the new connection. The client gets these values
+from the machine-readable reply.
 
-Each row retains the source Session/branch and a stable originating message, turn, request or tool
-identity when that fact exists. Missing provenance is omitted, not guessed. Rows are projections of
-facts already committed by their owner; a partially written operation cannot appear as a completed
-row. The owner may omit a row whose required correlation is not yet settled and expose it after a
-later page/cutoff.
+Eligibility and sort position, including the stable tie-breaker, are determined as of that cutoff.
+Only committed facts published through the cutoff can establish eligibility or satisfy required
+correlations. A row that becomes eligible after the cutoff can appear only in a fresh bounded window,
+even if it would sort ahead of the current cursor. Later pages and same-attachment retries traverse
+the same deterministic newest-first order. Each owner bounds both scanned candidates and returned
+rows. A sparse or empty page can still have a continuation. The owner's terminal indication is
+authoritative.
 
-### Sources and outputs (Attachments/SessionStore owner)
+Each row keeps its origin Session/branch and the originating message, turn, request or tool identity
+when recorded. Optional provenance may be absent. The owner supplies a stable row identity so clients
+can fold retry, history and live observations of the same occurrence into one row. Invalid input and
+interruption end the read with an error and create no fact. The implementation issues define concrete
+limits and error replies using the existing Session method contract.
 
-The unified source read includes only source kinds for which the owner has a recorded fact and a
-supported existing read path. The initial kinds are:
+### Sources and outputs (Attachments)
 
-- user-uploaded/session files, retaining the existing `fileId` and metadata;
-- screenshots or other generated media with the existing image/file reference and its originating
-  message or tool call;
-- generated media whose bytes are already represented by a readable Session file or image attachment.
+[Attachments](../plugins/Attachments.md) owns the proposed Session-scoped inventory operation on
+its existing `sessionMethods` face. It is a Session method provider with no durable state. It projects
+committed source records through the Session's [Timeline read](../contracts/session-access.md#92-fixed-prefix-read)
+and uses SessionStore's process [`sessionFiles` data face](session-files.md#9-interface) for
+Session-owned file data. SessionStore continues to own file IDs, immutable bytes, ownership, fork
+sharing and deletion. The inventory returns a consistent page of values in one call. Attachments
+validates the query and owns interruption and settlement under the Session method lifecycle.
 
-The row may include name, MIME type, size, timestamp, source message/turn or tool call, and a kind
-chosen by the owner. It never promises that a Markdown path in old message text is an attachment:
-historical hand-written paths remain ordinary message content. A newly submitted ordinary file may
-therefore retain its file id while preserving the existing text presentation. The read does not
-crawl or classify arbitrary message prose and does not include web/MCP result contents in this cut.
+The read covers user-uploaded files, screenshots and generated media whose recorded reference can be
+opened with the published [`attachment.read`](../plugins/Attachments.md#file-import-and-read).
+Rows retain the existing `fileId` and any recorded metadata such as name, MIME type, size and time.
+The byte read continues to check that the named Session owns the file. Media with no compatible
+reference stays in its existing history representation. Old hand-written paths remain message text.
+For newly submitted ordinary uploads, #2511 owns retaining the file ID while preserving text
+presentation. [CLI attachment input](../cli-attachment-input.md) describes the submission path.
 
-The returned reference is accepted by the already published `attachment.read` or
-`sessions.read_image_attachment`-style operation. The inventory does not replace those operations,
-return bytes, mint a second file identity or grant access beyond the Session authorization that owns
-the reference. A row whose media has no stable readable reference is not fabricated; the owner keeps
-its existing history representation.
+Within the source Session and branch where recorded, identity is the originating committed record
+plus a stable item identity within that record. A Session file fact serving as the origin uses its
+existing file ID. History and live projections use the same key for the same occurrence. Distinct
+occurrences can reference the same file, and several items can share one origin. #2511 owns the
+concrete key fields and how they are derived from the recorded facts.
 
-The read covers loaded/recorded owner facts, not a promise to scan every historical message. The
-owner's implementation may use the fixed history window and recorded attachment identity described
-by [CLI attachment input](../cli-attachment-input.md) and [Session files](session-files.md). Clients
-must label an unavailable historical item as outside the inventory rather than silently treating a
-path string as a file.
+### Finished delegation history (CollaborationSession)
 
-### Finished delegation history (Collaboration owner)
+[CollaborationSession](../collaboration-timeline.md#unfinished-delegation-read) owns the proposed
+paged history operation on its existing `sessionMethods` face. It uses the same [Timeline read](../contracts/session-access.md#92-fixed-prefix-read)
+for the selected branch. Its existing durable inputs are the request, delivery and result facts.
+Collaboration retains task execution and settlement. The read returns a consistent page without
+changing the lifetime of a request or child Session. CollaborationSession owns interruption and
+settlement of admitted page calls under the Session method lifecycle.
 
-The Collaboration read projects terminal delegation facts using the existing
-`session.collaboration.finished` semantics: a successful `collaboration/result` or an explicitly
-failed delivery is terminal; an in-flight request is not silently represented as finished. Each row
-retains the request identity and, when recorded, the parent branch, child Session, member/agent
-identity, task title, model/provider fact, start/end timestamps, terminal status and the originating
-request event id. Fields absent from the durable fact remain absent; the read does not invent a model,
-child Session or completion time for a failed delivery that never created one.
+The proposed read preserves the terminal semantics of the existing `session.collaboration.finished`.
+Every committed `collaboration/result` is terminal, including completed, failed and cancelled
+outcomes. An explicitly failed request delivery is also terminal. In-flight requests belong in the
+existing `session.collaboration.pending` read. The terminal row keeps its outcome plus any recorded
+child Session, member identity, task title, model/provider and start/end timestamps. A failed delivery
+can have no child Session. Unknown fields stay absent.
 
-Correlation is by the parent branch and the `collaboration/request` event identity. Two requests to
-the same member are two rows. A client can merge these rows with the existing `runningSubagents`
-baseline and live notices by request/event identity; it must not deduplicate solely by member id.
-Child conversation content continues through the existing authorized attach/history read. This
-inventory returns no transcript and does not change Collaboration's execution, cancellation or result
-semantics.
-
-The existing bounded recent-finished behavior remains compatible for old daemons. New clients discover
-method support through the existing method/feature discovery and use the paged read when available.
-When it is unavailable, they may show the already loaded window or the existing recent terminal
-projection, clearly bounded rather than claiming a complete history. They do not fall back to a full
-history scan or a client-side persistent index.
+The row key is the parent Session/branch and the `collaboration/request` event ID, exposed as
+`eventId` by `session.collaboration.pending`. Two requests to the same member are two rows. Clients
+fold pending, finished and live observations by that key. The inventory returns summary values and
+child identity when recorded. Child content still goes through existing Session attach/history
+admission. The returned ID grants no additional access and implies no parent-child admission check.
 
 ### Lifecycle, recovery and authorization
 
-An attachment, reconnect or Session switch gets a fresh local projection identity. In-flight page
-replies for a detached or replaced identity are discarded. A reconnect starts a new bounded read and
-must not reuse a cursor from another authorization context; within one valid attachment, retries reuse
-the last accepted cutoff/cursor and do not append duplicate rows. The owner may invalidate a cursor
-when its retention/contract requires it; the client reports the read error and starts a new bounded
-window only after a fresh request.
+An attach, reconnect or Session switch starts a fresh local projection. The client discards in-flight
+replies for a detached or replaced projection. Within the same valid attachment, retries reuse the
+last accepted cutoff and cursor and fold by row identity. A reconnect starts from a first page.
+If a continuation is rejected or expires under the owner's rules, the client surfaces the error and
+starts a new bounded window only on a fresh request.
 
-Reads observe committed owner facts and may run while a Session is active. Detaching a client does not
-close a Session or cancel Collaboration. Session deletion/fork and file ownership continue to follow
-their existing owner contracts; this design adds no cleanup path.
+Each provider settles an admitted read under the existing interruption and unload rules. An
+interruption or applicable timeout stops the page read. Detach and disconnect drop the client
+projection and do not cancel Session or Collaboration work. Session deletion, fork and file ownership
+follow their existing owner contracts.
 
 ## Client use and compatibility
 
-The initial page is requested after attach alongside other owner-backed inventories, without delaying
-message input or model/tool operation. Desktop's sources/outputs panel, Web workspace and TUI task or
-member panels use the same projection and paging rules. They may render live running items from the
-existing notices/baseline, then replace or settle them when a terminal row arrives. A terminal row is
-not a second live event and should be keyed by its owner identity plus request/event identity.
+Clients request the initial page after attach alongside existing owner reads, without delaying input
+or execution. They stop at the owner's terminal indication and fold accepted pages with loaded
+history and live notices by row identity. A terminal summary settles the matching pending request in
+the client projection.
 
-A client must preserve the opaque cutoff and cursor exactly, stop at the owner's terminal indication,
-and avoid assuming that a page fills a visual viewport. It must handle sparse pages, duplicate delivery
-of an already accepted page, reconnect, branch-specific authorization failure, and rows that have no
-optional provenance. It must not use a file reference from one Session to read another Session's file.
-
-The existing history, attachment, image, Collaboration, branch-directory and live-notice contracts
-remain unchanged except where #2511 or #2512 explicitly extends their owner's public read. Old
-servers continue to serve their existing bounded methods. No protocol version is silently reused for
-an incompatible persistence format; no persistent schema is added by this owner design.
+Discover proposed read support through [`session.methods`](../contracts/session-boundary.md#a1-method-contributions)
+where available. Without the source read, show only supported references in the already loaded
+[history window](session-history-window.md). Without the paged delegation read, use
+`session.collaboration.finished` when supported for the most recent 50 terminal rows. Otherwise use
+terminal facts in the loaded window. Keep `session.collaboration.pending` as the unfinished baseline
+where supported. Present those fallbacks as bounded. They require no full-history scan or persistent
+client index.
 
 ## Verification
 
-The implementation issues own flow tests for observable behavior, while this document governs the
-cross-client checks:
+The implementation issues own flow tests for observable behavior:
 
-1. A first page fixes a cutoff; later pages use that cutoff and an opaque cursor, remain deterministic
-   across reconnect, and do not duplicate or skip rows across sparse pages.
-2. Session/branch authorization is enforced for every page and for every returned file/image
-   reference; a guessed file id or child Session id cannot cross the boundary.
-3. The source read returns ordinary attachments and readable generated media through existing read
-   references, preserves metadata/provenance, and does not classify old hand-written paths or return
-   bytes.
-4. Finished delegation rows distinguish success from failed delivery, correlate by parent branch and
-   request event id, preserve one row per request, and leave unknown child/model fields absent.
-5. Running and finished rows reconcile without duplicate requests; child transcript reads and live
-   notices retain their existing authorization and lifecycle behavior.
-6. Method discovery and the old-daemon fallback remain bounded and visibly incomplete rather than
-   scanning all history.
+1. A first page accepts an older published cutoff or defaults to the published head. Invalid
+   cutoffs, including one above the head, are rejected. Same-attachment retries and continuations
+   preserve eligibility and sort position and neither duplicate nor skip rows across sparse pages.
+   Make a previously uncorrelatable row settle after the cutoff with a sort position ahead of the
+   old cursor. It stays absent when the first page is replayed and when paging continues. A fresh
+   window includes it once. Reconnect rejects a submitted old cursor and the client discards stale
+   replies.
+2. Every page goes through existing Session admission and branch resolution. Foreign file IDs fail
+   the ownership check in `attachment.read`. The inventories return neither bytes nor transcripts.
+   Child content continues through existing Session attach/history admission.
+3. The source read returns ordinary uploads and readable generated media through existing file IDs,
+   preserves known provenance and ignores old hand-written paths. Fold an occurrence seen in the
+   overview and live/history into one row, while retaining multiple items from the same origin.
+4. Finished delegation rows distinguish completed, failed and cancelled results from failed
+   delivery and preserve one row per parent branch and request event. Leave unknown child/model
+   fields absent. A pending row settles in place when the matching terminal fact is seen.
+5. On older daemons each fallback stays visibly bounded, with no added history scan.
 
-Use isolated `--home`/`DIMCODE_HOME` for local checks. The owner implementations should reuse their
-existing App Server/integration flow tests and add only tests for the new public read behavior; the
-overall design needs no new persistence fixture or generated architecture graph.
+Use isolated `--home`/`DIMCODE_HOME` for local checks. Reuse existing App Server/integration flows.
 
 ## Ablation review
 
-The unified source read is retained because uploads, screenshots and generated media share the same
-Session authorization and existing byte-read references; splitting it would force clients to merge
-identical paging and reconnect state. Finished delegation remains a separate read because Collaboration
-owns its terminal facts and its correlation/settlement rules differ from file ownership. Fixed
-cutoff plus opaque cursor is required for repeatable bounded pages; a client-local ledger, full-history
-fallback, new store, transcript duplication, branch-title inference and external-tool crawling were
-removed because none supplies an owner fact needed by this overview and each would weaken authorization
-or recovery behavior.
+A single Attachments read covers the shared Session authorization and byte references of uploads
+and generated media. A separate CollaborationSession read follows the ownership and correlation
+rules of delegation facts. The cutoff fixes eligible rows and sort order, and the cursor resumes
+that order without exposed storage details. Existing discovery, byte reads, delegation reads and
+notices cover the rest of the flow without another store, wrapper or worker.
 
 ## Rule check
 
-Rules: [design rules §4](../../architecture/rust-agent/principles.md), §1, §5 and [ADR 002](../../adr/002-plugin-scope.md) D1–D5.
+See [design rules §1, §4, §5 and §7](../../architecture/rust-agent/principles.md) and
+[ADR 002 D1–D5](../../adr/002-plugin-scope.md).
 
 | Rule | Application |
 | --- | --- |
-| §4 rule 1, commands for another owner's state | No command or state mutation is added. Reads use each owner's existing typed/public read boundary. |
-| §4 rule 2, handover | No handover is introduced; live-to-terminal reconciliation consumes already published owner facts. |
-| §4 rule 3, before callbacks | Not applicable; no Timeline before callback is added. |
+| §1, parts and Capability | Attachments and CollaborationSession contribute Session methods. The added reads do not fold or write Timeline state and add no Capability. Rpc routes calls to the owner. |
+| §4 rule 1, commands for another owner's state | The projections are read-only and issue no state-changing commands. |
+| §4 rule 2, handover | Live-to-terminal reconciliation consumes already published facts and needs no handover event. |
+| §4 rule 3, before callbacks | The read path needs no Timeline before callback. |
 | §4 rule 4, core mechanism | Timeline, Dispatcher, lifecycle and Session facades remain generic. |
-| §4 rule 5, atomic batch | Owners expose only committed facts; any implementation-side correlation follows the owner's existing batch/order contract. |
-| §4 rule 6, model context | Inventory rows are UI reads and never enter model context. |
-| §4 rule 7, public interaction | App Server dispatches only public owner reads; it does not inspect Attachment, SessionStore or Collaboration internals. |
-| §4 rule 8, mechanism requirements | None. Existing bounded reads, discovery, authorization and cancellation are sufficient. |
-| §4 rule 9, facts in Timeline | No UI-only inventory fact is added. Existing owner facts are projected; UI updates continue through existing notices. |
-| Scope and ownership | Sources remain with SessionStore/Attachments; terminal delegation remains with Collaboration; no wiring module or overview state owner is created. |
-| ADR 002 D1–D5 and ADR 008 | Scope follows state owners, no new wiring or business loader rows, contracts are language-neutral, and no accepted ADR/index status is changed. |
+| §4 rule 5, atomic batch | Eligibility uses published committed facts and the existing batch boundary at the cutoff. |
+| §4 rule 6, model context | Inventory values are UI reads and never enter model context. |
+| §4 rule 7, public interaction | Providers use public owner operations. Rpc only routes the contributed methods. |
+| §4 rule 8, mechanism requirements | Existing history and file reads, method registration and interruption provide the mechanism. |
+| §4 rule 9, facts in Timeline | Existing facts drive projections and live notices. The reads add no UI-only fact. |
+| §5, responsibility | Each provider owns its query and cancellation. SessionStore owns file storage and ownership, and Collaboration owns delegation settlement. |
+| §7.2, owner calls and values | Each call reaches the owning operation. File data uses the SessionStore face, and the inventory returns values and IDs without transferring handles. Callers cannot assemble a consistent bounded inventory from bytes or notices. Cutoffs and cursors carry paging intent while the provider keeps correlation and ordering internal. |
+| §7.2, lifecycle and interface | Providers own cross-scope read settlement under the Session method lifecycle. These additive queries serve new read intents on existing owner faces. There is no replaced face to retire. |
+| ADR 002 D1–D3 | Session owners contribute their own reads, with no wiring part or core dependency on optional owners. Attachments uses the enclosing process file service. |
+| ADR 002 D4–D5 and ADR 008 | No loader or business settings are added. Requests, replies and errors are language-neutral data. Implementation issues own the bindings and deliverables. Accepted ADRs are unchanged. |
 
 ## Requirements raised to mechanism owners
 
-None. #2511 and #2512 are the owner implementation slices and should update their own contracts with
-concrete method names, fields, cursor encoding and flow tests. Any future need for a generic runtime
-capability must be raised by that owner with the problem, rejected existing mechanisms, neutral
-capability, ordering/cancellation impact and owner issue; this design does not pre-empt such a request.
+None. #2511 and #2512 own the proposed read contracts, concrete method names, fields, cursor encoding
+and flow tests.
