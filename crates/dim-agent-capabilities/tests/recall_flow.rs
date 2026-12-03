@@ -9,6 +9,7 @@
 //! in the order the Loop writes them, and answered by the same projection the
 //! tool runs ([`Narrative`]). Each recorded history must be one context
 //! assembly projects, and every entry it places must be told (§14 flow 4).
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::EchoModel,
     context_block, defaults,
@@ -93,10 +94,13 @@ fn said(message: &Message) -> String {
 
 async fn open(agent: &Agent) -> Session {
     agent
-        .create_session(SessionConfig {
-            tools: None,
-            ..SessionConfig::default()
-        })
+        .create_session(
+            SessionConfig {
+                tools: None,
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
         .await
         .unwrap()
 }
@@ -813,7 +817,7 @@ async fn a_child_branch_opens_inherited_ids_and_tells_its_fork_and_the_cut_paren
 
         let (page, error) = recall(&session, &child, json!({ "open": "not-a-line" })).await;
         assert!(error);
-        assert_eq!(page, "No turn or line has id not-a-line.");
+        assert_eq!(page, "No turn or line has id not-a-line. Read without open or before for the latest turns.");
 
         // The opening input on the child is its identity block.
         let (page, error) = recall(&session, &child, json!({})).await;
@@ -936,7 +940,7 @@ async fn the_read_only_preset_runs_recall_without_an_approval_request() {
                 },
                 tools: None,
                 ..SessionConfig::default()
-            })
+            }, Default::default())
             .await
             .unwrap();
         session
@@ -1839,6 +1843,124 @@ fn a_line_starts_at_the_first_text_that_says_something() {
     assert!(call.contains("→ ok: applied"), "{call}");
 }
 
+#[test]
+// §3.4: a call's declared effects are part of its full view and of what
+// `about` searches, and stay off its line.
+fn opening_a_call_shows_the_effects_it_declared() {
+    let mut recorded = Recorded::new();
+    recorded.at(9, 0);
+    let input = recorded.push(input_message("fix it"));
+    recorded.push(turn_start("t1"));
+    recorded.push(consumed(&input));
+    recorded.push(model_start("t1", "r1"));
+    let call = recorded.push(call_start("t1", "r1", "c1", "touch"));
+    recorded.push(call_input("t1", "r1", "c1", "touch", json!({"note": "n"})));
+    recorded.push(model_end("t1", "r1", output_tool_use()));
+    let mut result = ToolResult::text("touched");
+    result.effects = Some(vec![
+        ToolEffect::FileWritten {
+            path: "/work/a.txt".into(),
+        },
+        ToolEffect::CommandRun {
+            command: "cargo test".into(),
+            exit_code: Some(0),
+            signal: None,
+        },
+        ToolEffect::CommandRun {
+            command: "sleep 9".into(),
+            exit_code: None,
+            signal: Some("SIGTERM".into()),
+        },
+    ]);
+    recorded.push(EventKind::ToolResult(ToolResultData {
+        turn_id: "t1".into(),
+        request_id: "r1".into(),
+        call_event_id: Some("dispatch".into()),
+        results: vec![ToolCallResult {
+            call_id: "c1".into(),
+            result,
+        }],
+    }));
+    recorded.push(turn_ends("t1", completed_turn()));
+
+    let (full, error) = recorded.answer("t2", json!({"open": call}));
+    assert!(!error, "{full}");
+    assert!(
+        full.contains(
+            "ok: touched\nwrote /work/a.txt\nran cargo test (exit 0)\nran sleep 9 (signal SIGTERM)\n"
+        ),
+        "{full}"
+    );
+    let (found, error) = recorded.answer("t2", json!({"about": "wrote /work/a.txt"}));
+    assert!(!error, "{found}");
+    assert_eq!(
+        line_of(&found, &call),
+        format!("09:00 {call} you called touch note=n → ok: touched"),
+        "the line leaves the effects out"
+    );
+}
+
+#[test]
+// §3.4, §3.6: a block's body is what lies between its own opening and
+// closing tags; a tag inside the body stays, an empty body leaves the
+// blocks alone, and a block with no tag is told by its text.
+fn a_blocks_line_keeps_its_body_as_one_line_and_drops_only_its_own_closing_tag() {
+    let mut recorded = Recorded::new();
+    recorded.at(10, 0);
+    let mut turns = Vec::new();
+    for (number, text) in [
+        "<note><note>Ready</note></note>",
+        "<note>Close it with </note></note>",
+        "<note><b></b></note>",
+        "<note></note>",
+        "plain first line\nsecond line",
+        "<note>\n  1 client attached:\n\n  tui\tpid=4123  \r\n</note>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn = format!("t{number}");
+        let input = recorded.push(EventKind::InputMessage(InputMessageData {
+            blocks: vec![context_block::raw(text.to_owned(), None)],
+            mode: Some(InputMode::Queue),
+            ..InputMessageData::default()
+        }));
+        let started = recorded.push(turn_start(&turn));
+        recorded.push(consumed(&input));
+        recorded.push(turn_ends(&turn, completed_turn()));
+        turns.push((started, input, text));
+    }
+    let (index, error) = recorded.answer("t9", json!({}));
+    assert!(!error, "{index}");
+    for ((started, input, text), told) in turns.iter().zip([
+        "note: <note>Ready</note>",
+        "note: Close it with </note>",
+        "note: <b></b>",
+        "note",
+        "block: plain first line second line",
+        "note: 1 client attached: tui pid=4123",
+    ]) {
+        assert_eq!(
+            line_of(&index, started),
+            format!("10:00 {started} turn: {told} — completed"),
+            "{text}"
+        );
+        let (page, error) = recorded.answer("t9", json!({ "open": started }));
+        assert!(!error, "{page}");
+        assert_eq!(
+            line_of(&page, input),
+            format!("10:00 {input} {told}"),
+            "{text}"
+        );
+        let (full, error) = recorded.answer("t9", json!({ "open": input }));
+        assert!(!error, "{full}");
+        assert!(
+            full.contains(text),
+            "opening it shows the block as written: {full}"
+        );
+    }
+}
+
 /// A turn with one consumed input and one reply.
 fn simple_turn(recorded: &mut Recorded, turn: &str, text: &str, reply: &str) {
     let input = recorded.push(input_message(text));
@@ -2340,17 +2462,27 @@ fn a_turn_a_continuation_opened_is_indexed_by_that_block_not_by_the_append_ahead
     assert!(!error, "{page}");
     let line = line_of(&page, &turn);
     assert!(
-        line.contains("turn: dim-goal kind=continuation count=1 limit=20 after=12 branch=main"),
-        "{line}"
+        line.contains(
+            "turn: dim-goal kind=continuation count=1 limit=20 after=12 branch=main: \
+             Continue working toward the active goal for branch main."
+        ),
+        "a turn its blocks open is titled as its line reads (§3.6): {line}"
     );
     assert!(!line.contains("dim-state"), "{line}");
 
-    // The state block is still a line of the turn.
+    // The state block is still a line of the turn; its body and closing tag
+    // share one line, and the line keeps only the body (§3.4).
     let (page, error) = recorded.answer("t1", json!({ "open": turn }));
     assert!(!error, "{page}");
     assert!(
-        line_of(&page, &state).contains("dim-state source=dim/skills/list (current)"),
+        line_of(&page, &state).ends_with("dim-state source=dim/skills/list (current): - a: user a"),
         "{page}"
+    );
+    let (full, error) = recorded.answer("t1", json!({ "open": state }));
+    assert!(!error, "{full}");
+    assert!(
+        full.contains("- a: user a</dim-state>"),
+        "opening the block shows its text as written: {full}"
     );
     assert!(
         line_of(&page, &continuation)
@@ -2884,8 +3016,14 @@ fn the_arguments_and_the_paginations_say_how_to_fix_the_call() {
             json!({ "nope": 1 }),
             "recall: nope must be a known argument.",
         ),
-        (json!({ "open": "nope" }), "No turn or line has id nope."),
-        (json!({ "before": "nope" }), "No turn or line has id nope."),
+        (
+            json!({ "open": "nope" }),
+            "No turn or line has id nope. Read without open or before for the latest turns.",
+        ),
+        (
+            json!({ "before": "nope" }),
+            "No turn or line has id nope. Read without open or before for the latest turns.",
+        ),
     ] {
         let (page, error) = recorded.answer("t2", arguments.clone());
         assert!(error, "{arguments} is not an error: {page}");

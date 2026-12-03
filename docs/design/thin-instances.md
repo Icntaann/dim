@@ -13,9 +13,8 @@ and has landed. It replaces the "one row per instance" draft of this design, and
 read [#645](https://github.com/arcships/dim/pull/645) added goes with it.
 Decision: [ADR 015](../adr/015-scopes-are-plugins.md) (Proposed).
 
-The design landed on 0.19.3; the current runtime baseline is 0.23.0
-([ADR 025](../adr/025-rutis-0-23.md)). The source line numbers below are the 0.19.3 ones and stay as the
-design's record.
+The source line numbers below refer to rutis 0.19.3, the release used for this design.
+The [workspace manifest](../../Cargo.toml) pins the current runtime.
 
 ## 1. Scope and non-goals
 
@@ -152,8 +151,9 @@ tree shows where their content sits.
   id, known as soon as `ctx.plugin` returns, so nothing has to find the instance: `locate` goes.
   When `StartupProgress` gives up, or on cancellation, creation shuts the scope's view down. The task
   that disposed of a creation still running, `rows`, `scope_entries` and `scope_rows` go too.
-- **Requested extensions.** `Agent::create_session_with_extension(config, name, value)` keeps its
-  contract: the plugins registered for `name` (`AgentBuilder::session_extension_part`) are built from
+- **Requested extensions.** An extension requested through
+  `Agent::create_session(config, CreateSessionOptions::default().extension(group, value))` keeps its
+  contract: the plugins registered for `group` (`AgentBuilder::session_extension_part`) are built from
   `value` with the Session's `Names` and must be Active before the Session publishes. The Session
   scope builds and mounts them as its children and hands them to creation as required (step 2). A
   value of the wrong type fails creation; a plugin that stays Pending holds it until
@@ -187,8 +187,7 @@ tree shows where their content sits.
 
 - **Fiber tree:** a Session is a child of its Agent's anchor row (`AgentScope`, or `AgentAnchor` in
   the minimal host), a branch of its Session scope, and the mounters of their scope. Skills contents
-  and MCP connections sit under their parts. The `session` and `main` subgraphs of the generated
-  graphs regenerate. The `SessionLoader` service and its edges go; no other service or edge changes.
+  and MCP connections sit under their parts. The `SessionLoader` service and its edges go; no other service or edge changes.
 - **The anchor must not reload.** Today a Session is a sibling of the anchor in the Agent group;
   now it is the anchor's child. A reload of the anchor would dispose every Session of that Agent
   without `Agent::close`'s settlement. It does not reload today: `AgentScope` depends only on the
@@ -264,7 +263,7 @@ instances from its position in the tree, and a host marks its own scopes with `m
   `branch_diagnostics` lists the branch's. `Agent::check_assembly()` reports an unawaited child, as
   today.
 - A withdrawn Session namespace answers `service_reloading`.
-- `xtask graph`: only the `session` and `main` subgraphs change. `xtask measure` before and after.
+- Compare Session creation cost with `xtask measure` before and after the change.
 
 ## 8. Documentation to update with the implementation
 
@@ -300,7 +299,6 @@ instances from its position in the tree, and a host marks its own scopes with `m
   children, which is why it must not reload.
 - The Chinese mirrors: [How Dim uses rutis](../zh/design/rutis-usage.md) `:359` and
   [Plugin contract](../zh/design/plugin-contract.md) `:52`.
-- The generated graphs, through `xtask graph`.
 - #645 landed on 0.19.2 as a follow-up that reads current row handles through the published
   `Loader::instance_rows` ([rutis#941](https://github.com/arcships/rutis/issues/941)), with no
   behavior change. This design still removes the instance rows that read relies on, so that code

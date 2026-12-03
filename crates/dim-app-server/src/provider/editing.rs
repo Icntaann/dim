@@ -364,9 +364,17 @@ impl ProviderService {
                 };
                 validate_static_record(&id, &mut record)
                     .map_err(|error| ProviderError::InvalidConfig(error.to_string()))?;
-                Ok(ProbeResult {
-                    models: owner.discover(&id, &record, &cancel).await?,
-                })
+                let mut models = owner.discover(&id, &record, &cancel).await?;
+                let routes = drivers::routes(
+                    &record.driver_kind,
+                    &models,
+                    &record.endpoint_types,
+                    &record.endpoint_overrides,
+                )?;
+                for model in &mut models {
+                    model.resolve_service_tier(routes.get(&model.model_id).copied());
+                }
+                Ok(ProbeResult { models })
             })
         })
         .await
@@ -389,8 +397,13 @@ impl ProviderService {
         }
         let mut models = input.models;
         // A created Provider's models are the user's own descriptors, so the
-        // limits they state are declarations, not inherited defaults.
+        // limits they state are declarations, not inherited defaults. The
+        // normalization mark belongs to the server's own override writes
+        // (#2189): no client descriptor is an override, so the input cannot
+        // carry it into the record.
         for model in &mut models {
+            model.normalized_override = false;
+            model.restore_service_tier();
             if model.capabilities.context_window.is_some() {
                 declare(model, "contextWindow");
             }
@@ -690,6 +703,12 @@ impl ProviderService {
                 if let Some(models) = models {
                     admitted.models = models;
                     admitted.remote_models = true;
+                    admitted.model_config_overrides = normalize_static_overrides(
+                        &owner.bundled,
+                        &provider_id,
+                        &record,
+                        &admitted,
+                    );
                 }
                 admitted.version = admitted
                     .version

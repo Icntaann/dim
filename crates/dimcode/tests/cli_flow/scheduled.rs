@@ -84,8 +84,8 @@ fn automatic_inputs_stay_out_of_the_user_queue_after_resume_and_live_delivery() 
                 "data":{"user":{"content":[{"type":"text","text":text},
                     {"type":"text","text":"<dim-hooks kind=\"prompt-submit\">extra context</dim-hooks>"}]},"mode":"queue"}}}));
             wire.notice("session.event", json!({"sessionId":"session","branchId":"main",
-                "event":{"id":"wakeup","sequence":11,"create_at":1,"type":"input","name":"message",
-                "data":{"blocks":[{"type":"raw","text":"<dim-scheduler kind=\"wakeup\">wake</dim-scheduler>"}],
+                "event":{"id":"scheduled-live","sequence":11,"create_at":1,"type":"input","name":"message",
+                "data":{"blocks":[{"type":"raw","text":"<dim-scheduler kind=\"scheduled-run\" job=\"job-1\" run=\"run-1\">Reminder</dim-scheduler>"}],
                     "user":{"content":[{"type":"text","text":"AUTOMATIC LIVE"}]},"mode":"queue"}}}));
             let recall = wire.read("session.input.withdraw");
             assert_eq!(recall["params"]["inputId"], "<dim-scheduler>typed by user</dim-scheduler>");
@@ -125,6 +125,7 @@ fn automatic_inputs_stay_out_of_the_user_queue_after_resume_and_live_delivery() 
         terminal.until("No queued messages.");
         terminal.write(b"\x1b");
         terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b\x1b");
         terminal.write(b"\x1b");
         stop_received.recv_timeout(PATIENCE).unwrap();
         let shown = strip_ansi(&terminal.transcript);
@@ -135,6 +136,51 @@ fn automatic_inputs_stay_out_of_the_user_queue_after_resume_and_live_delivery() 
         terminal.wait();
         daemon.join().unwrap();
     }
+}
+
+#[test]
+fn resuming_a_session_keeps_the_retired_wakeup_call_result_and_reminder() {
+    let home = Home::new();
+    fs::write(
+        home.0.join("config.json"),
+        json!({"tuiToolDetails":"expanded"}).to_string(),
+    )
+    .unwrap();
+    let daemon = home.daemon(|wire| {
+        wire.hello(&[]);
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(&history, json!({"events":[
+            {"id":"call","sequence":1,"create_at":1,"type":"step","name":"tool-use","data":{
+                "turn_id":"t1","request_id":"r1","call":{"id":"w1","name":"wakeup",
+                "input":{"at":"2020-01-01T12:00:00Z","prompt":"check the old build"}}}},
+            {"id":"result","sequence":2,"create_at":2,"type":"step","name":"tool-result","data":{
+                "turn_id":"t1","request_id":"r1","results":[{"call_id":"w1","result":{"content":"saved reminder id"}}]}},
+            {"id":"reminder","sequence":3,"create_at":3,"type":"input","name":"message","data":{
+                "mode":"queue","blocks":[{"type":"raw","text":"<dim-scheduler kind=\"wakeup\">w1</dim-scheduler>"}],
+                "user":{"content":[{"type":"text","text":"check the old build"}]}}},
+            {"id":"applied","sequence":4,"create_at":4,"type":"input","name":"applied","data":{"input_id":"reminder"}},
+            {"id":"consumed","sequence":5,"create_at":5,"type":"input","name":"consumed","data":{"input_id":"reminder"}}
+        ],"through":8,"nextAfter":8,"done":true}));
+        wire.no_context();
+        let providers = wire.read("account.providers");
+        wire.reply(&providers, json!([]));
+        wire.hold();
+    });
+    let mut command = home.command();
+    command.arg("--fullscreen");
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("saved reminder id");
+    terminal.until_anywhere("check the old build");
+    assert!(
+        strip_ansi(&terminal.transcript)
+            .to_ascii_lowercase()
+            .contains("wakeup")
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
 }
 
 fn hello(wire: &mut Wire) {
@@ -1262,18 +1308,16 @@ fn tui_scheduled_panel_lists_and_manages_jobs() {
     terminal.until("Recent runs of nightly");
     terminal.until("2026-11-01T09:00:12.000Z  delivered");
     terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.until_gone("Recent runs of nightly");
     terminal.raw(b"\x18");
     // The hint's parts are painted separately: assert one contiguous run.
     terminal.until("nightly? Enter confirm");
     terminal.raw(b"\r");
     terminal.until("Removed nightly.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/schedule\r");
     terminal.until("every 60 minutes");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1384,14 +1428,13 @@ fn tui_scheduled_panel_edits_and_creates_jobs() {
         terminal.raw(b"\t");
         terminal.until("Recent runs of nightly");
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("Recent runs of nightly");
         terminal.raw(b"\x18");
         // The hint's parts are painted separately: assert one contiguous run.
         terminal.until("nightly? Enter confirm");
         terminal.raw(b"\r");
         terminal.until("Removed nightly.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1466,8 +1509,7 @@ fn tui_scheduled_panel_keeps_the_users_text_when_the_revision_is_stale() {
         terminal.until("Your text is kept in");
         terminal.raw(b"\x05");
         terminal.until("Saved nightly.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1534,9 +1576,8 @@ fn tui_scheduled_panel_reports_a_conflict_on_remove() {
     terminal.raw(b"\x18");
     terminal.until("nightly? Enter confirm");
     terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.until_gone("nightly? Enter confirm");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1620,11 +1661,10 @@ fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
         terminal.until("a job whose name is rather long? Enter confirm");
         // Esc cancels the confirmation.
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("a job whose name is rather long? Enter confirm");
         // A sixty-cell name wraps the confirmation across rows; the keys and
         // their actions are drawn whole, never cut.
         terminal.raw(b"\x1b[B");
-        thread::sleep(Duration::from_millis(200));
         terminal.until("Disabled: session_closed at 2026-11-01T08:00:00.000Z.");
         terminal.raw(b"\x18");
         // The confirmation names the selected job, then its keys.
@@ -1635,9 +1675,8 @@ fn tui_scheduled_panel_shows_every_key_and_confirmation_at_80_columns() {
         terminal.until(" cancel");
         // A second Esc closes the panel.
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("sixty cells wide to wrap it well?");
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1705,8 +1744,7 @@ fn tui_scheduled_panel_keeps_the_users_text_when_a_create_is_refused() {
         terminal.until("kept in");
         terminal.raw(b"\x0e");
         terminal.until("Added example.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1827,8 +1865,7 @@ fn tui_scheduled_panel_keeps_a_refused_edit_for_its_own_job() {
         runs[2].contains("\"prompt\":\"Broken\""),
         "the third edit reopened the refused text: {log}"
     );
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1907,9 +1944,8 @@ fn scheduled_draws_a_job_name_on_one_line() {
         "the owner's escape sequence never reaches the screen"
     );
     terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.until_gone("evil x y? Enter confirm");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1998,8 +2034,7 @@ fn tui_scheduled_panel_reports_an_unreadable_create_reply_as_applied() {
         !runs[1].contains("attempt"),
         "the written text is no longer linked: {log}"
     );
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2041,8 +2076,7 @@ fn tui_scheduled_panel_says_when_the_daemon_cannot_manage_it() {
     shown.send(()).unwrap();
     terminal.write(b"/scheduled\r");
     terminal.until("This daemon cannot manage scheduled jobs.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2129,7 +2163,7 @@ fn a_held_scheduled_input_is_left_by_send_now_and_by_escape_then_enter() {
         terminal.until("typed");
         if escape_first {
             terminal.write(b"\x1b");
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            terminal.until("Stopping");
             terminal.write(b"\r");
         } else {
             terminal.write(b"\x1b[13;5u");

@@ -5,6 +5,7 @@
     reason = "shared integration test fixture keeps unused helper hooks"
 )]
 
+pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use dim_agent_capabilities::{
     defaults,
     environment_clients::{SessionClientsHost, SessionPresences},
@@ -12,20 +13,31 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus,
     },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
     prompt_sources,
     skill_settings::{SkillSettings, SkillSettingsHost},
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
-    timeline_tree::TreeCommands,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+pub const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Waits for `fact` and fails the flow with `what` when it never holds.
+pub async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(FLOW_GUARD, fact)
+        .await
+        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+}
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -95,21 +107,21 @@ pub fn skill_file(name: &str, description: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 }
 
-pub fn platform(home: &Path) -> HostPlatform {
-    let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+pub fn platform(home: &Path) -> HostFacts {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/zsh".into(),
         edition: ShellEdition::Zsh,
         source: ShellSource::Login,
         output_encoding: OutputEncoding::Utf8,
     }))
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.home = home.to_owned();
-    platform.os = Os::Linux;
-    platform.arch = "x64".into();
-    platform.timezone = Some("Asia/Shanghai".into());
-    platform.env.clear();
-    platform
+    .unwrap();
+    facts.home = home.to_owned();
+    facts.os = Os::Linux;
+    facts.arch = "x64".into();
+    facts.timezone = Some("Asia/Shanghai".into());
+    facts.env.clear();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts
 }
 
 pub enum Step {
@@ -236,6 +248,89 @@ impl rutis::Plugin for AssemblyHoldPlugin {
     }
 }
 
+/// Holds the next branch's assembly open until released, while its other
+/// capabilities load concurrently: a window between the branch instance and
+/// its opening event.
+#[derive(Default)]
+pub struct BranchHold {
+    armed: std::sync::atomic::AtomicBool,
+    pub entered: Notify,
+    pub release: Notify,
+}
+impl BranchHold {
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+struct BranchHoldPlugin(Arc<BranchHold>);
+impl rutis::Plugin for BranchHoldPlugin {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "BranchHold"
+    }
+    async fn apply(&self, _: &rutis::Ctx, (): ()) -> rutis::Result {
+        if self.0.armed.swap(false, Ordering::SeqCst) {
+            self.0.entered.notify_one();
+            self.0.release.notified().await;
+        }
+        Ok(())
+    }
+}
+
+/// Holds the next `branch/start` dispatch open until released: a window in
+/// which the opening event is committed and being dispatched, while the
+/// opening has not collected its receipts. A listener registered during that
+/// dispatch is not in the dispatch's listener set, so it does not see the
+/// event.
+#[derive(Default)]
+pub struct OpeningDispatchHold {
+    armed: std::sync::atomic::AtomicBool,
+    pub entered: Notify,
+    pub release: Notify,
+}
+impl OpeningDispatchHold {
+    pub fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+}
+struct OpeningDispatchHoldPlugin {
+    hold: Arc<OpeningDispatchHold>,
+    dispatcher: Key<Dispatcher>,
+}
+impl OpeningDispatchHoldPlugin {
+    fn new(names: &Names<'_>, hold: Arc<OpeningDispatchHold>) -> rutis::Result<Self> {
+        Ok(Self {
+            hold,
+            dispatcher: names.key()?,
+        })
+    }
+}
+impl DynPlugin for OpeningDispatchHoldPlugin {
+    fn name(&self) -> &str {
+        "OpeningDispatchHold"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.dispatcher.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let hold = self.hold.clone();
+            dispatcher.subscribe(ctx, "OpeningDispatchHold", &["branch/start"], move |_| {
+                let hold = hold.clone();
+                Box::pin(async move {
+                    if hold.armed.swap(false, Ordering::SeqCst) {
+                        hold.entered.notify_one();
+                        hold.release.notified().await;
+                    }
+                    Ok(())
+                })
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 /// Records what each Session's `SessionLifecycle` reports, and can hold one
 /// Session's unload to keep a close in progress.
 #[derive(Default)]
@@ -243,7 +338,7 @@ pub struct LifecycleProbe {
     pub events: Mutex<Vec<(String, &'static str)>>,
     pub recorded: Notify,
     lifecycles: Mutex<std::collections::HashMap<String, Arc<SessionLifecycle>>>,
-    trees: Mutex<std::collections::HashMap<String, Arc<TreeCommands>>>,
+    trees: Mutex<std::collections::HashMap<String, Arc<TimelineTree>>>,
     hold_close: std::sync::atomic::AtomicBool,
     pub close_held: Notify,
     pub release_close: Notify,
@@ -259,7 +354,7 @@ impl LifecycleProbe {
     }
     /// The branch tree commands a part of `session` injects, which reach each
     /// published branch's own operations.
-    pub fn tree(&self, session: &str) -> Arc<TreeCommands> {
+    pub fn tree(&self, session: &str) -> Arc<TimelineTree> {
         self.trees.lock().unwrap()[session].clone()
     }
     pub fn count(&self, event: &str) -> usize {
@@ -291,8 +386,8 @@ impl LifecycleProbe {
 struct LifecycleProbePlugin {
     probe: Arc<LifecycleProbe>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
-    tree: Key<TreeCommands>,
+    identity: Key<SessionScope>,
+    tree: Key<TimelineTree>,
 }
 impl LifecycleProbePlugin {
     fn new(names: &Names<'_>, probe: Arc<LifecycleProbe>) -> rutis::Result<Self> {
@@ -321,7 +416,7 @@ impl DynPlugin for LifecycleProbePlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let probe = self.probe.clone();
-            let id = identity.session_id.clone();
+            let id = identity.session_id();
             probe
                 .lifecycles
                 .lock()
@@ -351,6 +446,126 @@ impl DynPlugin for LifecycleProbePlugin {
     }
 }
 
+/// A required Session part that records faults the way a native part does when
+/// it cannot continue, and returns from `apply` as a success (#1955).
+pub struct StartupFault {
+    faults: Vec<FaultKind>,
+    after_publication: bool,
+    session: Mutex<Option<String>>,
+    lifecycle: Mutex<Option<Arc<SessionLifecycle>>>,
+    pub reported: Arc<Notify>,
+}
+impl StartupFault {
+    /// Records a component fault during `apply`, before the Session publishes.
+    pub fn while_assembling() -> Self {
+        Self::recorded(vec![FaultKind::Component])
+    }
+    /// Records a component fault and then a storage fault during `apply`.
+    pub fn storage_after_component() -> Self {
+        Self::recorded(vec![FaultKind::Component, FaultKind::Storage])
+    }
+    /// Records nothing itself: the test reports through [`Self::lifecycle`].
+    pub fn reported_by_hand() -> Self {
+        Self::recorded(vec![])
+    }
+    /// Records its component fault from its own task once the Session publishes.
+    pub fn after_publication() -> Self {
+        Self {
+            after_publication: true,
+            ..Self::while_assembling()
+        }
+    }
+    fn recorded(faults: Vec<FaultKind>) -> Self {
+        Self {
+            faults,
+            after_publication: false,
+            session: Mutex::default(),
+            lifecycle: Mutex::default(),
+            reported: Arc::default(),
+        }
+    }
+    /// The Session the part applied in, read through its Session identity.
+    pub fn session(&self) -> String {
+        self.session
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fault part applied")
+    }
+    /// The lifecycle the part injects in that Session.
+    pub fn lifecycle(&self) -> Arc<SessionLifecycle> {
+        self.lifecycle
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the fault part applied")
+    }
+}
+#[derive(Clone, Copy)]
+enum FaultKind {
+    Component,
+    Storage,
+}
+impl FaultKind {
+    fn fault(self) -> SessionFault {
+        match self {
+            Self::Component => SessionFault::Fault {
+                component: "StartupFault".into(),
+                message: "the part reported a fault".into(),
+            },
+            Self::Storage => SessionFault::Storage("the probe store failed".into()),
+        }
+    }
+}
+struct StartupFaultPlugin {
+    fault: Arc<StartupFault>,
+    lifecycle: Key<SessionLifecycle>,
+    identity: Key<SessionScope>,
+}
+impl StartupFaultPlugin {
+    fn new(names: &Names<'_>, fault: Arc<StartupFault>) -> rutis::Result<Self> {
+        Ok(Self {
+            fault,
+            lifecycle: names.key()?,
+            identity: names.key()?,
+        })
+    }
+}
+impl DynPlugin for StartupFaultPlugin {
+    fn name(&self) -> &str {
+        "StartupFault"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.lifecycle.erase(), self.identity.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let id = ctx.require_at(&self.identity)?.session_id();
+            *self.fault.session.lock().unwrap() = Some(id);
+            *self.fault.lifecycle.lock().unwrap() = Some(lifecycle.clone());
+            if self.fault.after_publication {
+                let reported = self.fault.reported.clone();
+                let faults = self.fault.faults.clone();
+                tokio::spawn(async move {
+                    if lifecycle.activated().await {
+                        for fault in faults {
+                            lifecycle.report_fault(fault.fault());
+                        }
+                        reported.notify_one();
+                    }
+                });
+            } else {
+                for fault in &self.fault.faults {
+                    lifecycle.report_fault(fault.fault());
+                }
+                self.fault.reported.notify_one();
+            }
+            Ok(Effect::Done)
+        })
+    }
+}
+
 pub struct Env {
     pub root: rutis::Ctx,
     pub agent: MinimalHost,
@@ -367,12 +582,15 @@ impl Env {
     }
     pub async fn session(&self, cwd: &Path, system_prompt: &str) -> Result<Session> {
         self.agent
-            .create_session(SessionConfig {
-                cwd: cwd.to_string_lossy().into_owned(),
-                system_prompt: system_prompt.into(),
-                tools: Some(vec!["skill".into(), "gate".into()]),
-                ..SessionConfig::default()
-            })
+            .create_session(
+                SessionConfig {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    system_prompt: system_prompt.into(),
+                    tools: Some(vec!["skill".into(), "gate".into()]),
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
             .await
     }
 }
@@ -383,7 +601,15 @@ pub struct Options {
     pub today: Arc<Mutex<String>>,
     pub timezone: &'static str,
     pub hold: Option<Arc<AssemblyHold>>,
+    /// Holds the next branch's assembly open until released.
+    pub branch_hold: Option<Arc<BranchHold>>,
+    /// Holds the next `branch/start` dispatch open until released.
+    pub opening_dispatch_hold: Option<Arc<OpeningDispatchHold>>,
+    /// The inactivity budget of every Session and branch opening.
+    pub startup_timeout: Option<std::time::Duration>,
     pub probe: Option<Arc<LifecycleProbe>>,
+    /// A required Session part that reports a fault and returns success.
+    pub startup_fault: Option<Arc<StartupFault>>,
     /// Skills' factory configuration: the text replacing the built-in
     /// instructions.
     pub instructions: Option<Arc<str>>,
@@ -420,7 +646,11 @@ impl Default for Options {
             today: Arc::new(Mutex::new("2026-09-30".into())),
             timezone: "Asia/Shanghai",
             hold: None,
+            branch_hold: None,
+            opening_dispatch_hold: None,
+            startup_timeout: None,
             probe: None,
+            startup_fault: None,
             instructions: None,
             require_without_install: false,
             clients: None,
@@ -470,15 +700,19 @@ impl DynPlugin for EnvironmentPartsPlugin {
 }
 
 pub async fn env(dirs: &Dirs, options: Options) -> Env {
-    let mut host = platform(&dirs.home);
-    host.timezone = Some(options.timezone.into());
+    let mut facts = platform(&dirs.home);
+    facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        host = host.with_execution_settings((*execution).clone());
+        facts.execution = Some((*execution).clone());
     }
+    let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
     let model = Arc::new(ScriptedModel::default());
     let gate = Arc::new(Gate::default());
     let mut builder = AgentBuilder::new(AgentConfig::default());
+    if let Some(timeout) = options.startup_timeout {
+        builder.startup_timeout(timeout);
+    }
     if let Some(store) = options.store {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     }
@@ -548,6 +782,12 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
                 names, clients, execution,
             )?))
         });
+        if clients {
+            builder.require_part(dim_agent_capabilities::environment_clients::BRANCH_PART);
+        }
+        if execution {
+            builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
+        }
     }
     if options.require_without_install {
         for part in ["Skills", "SkillsBranch"] {
@@ -570,10 +810,35 @@ pub async fn env(dirs: &Dirs, options: Options) -> Env {
             }),
         );
     }
+    if let Some(hold) = options.branch_hold {
+        builder.require_feature(Feature::new("BranchHold").branch("BranchHold", move |_| {
+            Ok(Box::new(BranchHoldPlugin(hold.clone())))
+        }));
+        builder.require_part("BranchHold");
+    }
+    if let Some(hold) = options.opening_dispatch_hold {
+        builder.require_feature(Feature::new("OpeningDispatchHold").branch(
+            "OpeningDispatchHold",
+            move |names| {
+                Ok(Box::new(OpeningDispatchHoldPlugin::new(
+                    names,
+                    hold.clone(),
+                )?))
+            },
+        ));
+        builder.require_part("OpeningDispatchHold");
+    }
     if let Some(probe) = options.probe {
         builder.require_feature(
             Feature::new("LifecycleProbe").session("LifecycleProbe", move |names| {
                 Ok(Box::new(LifecycleProbePlugin::new(names, probe.clone())?))
+            }),
+        );
+    }
+    if let Some(fault) = options.startup_fault {
+        builder.require_feature(
+            Feature::new("StartupFault").session("StartupFault", move |names| {
+                Ok(Box::new(StartupFaultPlugin::new(names, fault.clone())?))
             }),
         );
     }

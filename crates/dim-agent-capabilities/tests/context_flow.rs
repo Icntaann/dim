@@ -22,6 +22,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy, Default)]
 struct Context {
     foreign_cursor: bool,
@@ -33,9 +37,12 @@ struct Context {
     /// `"short"`. It can overshoot the planned size, which stays planned
     /// (ContextCompaction §5.2).
     summary: Option<&'static str>,
-    /// Window facts override the default 4096 / 64 when nonzero.
+    /// Window facts override the default 4096 / 64 when nonzero. `compaction`
+    /// overrides the compaction budget directly, the shaping window a
+    /// startup configuration gives the model (#2235).
     window: f64,
     output: f64,
+    compaction: f64,
 }
 impl ResolveContextModel for Context {
     fn resolve(
@@ -60,6 +67,13 @@ impl ContextModel for Context {
     }
     fn threshold_tokens(&self) -> f64 {
         self.threshold.unwrap_or(10_000.)
+    }
+    fn compaction_budget(&self) -> f64 {
+        if self.compaction == 0. {
+            (self.context_window() - self.output_tokens()).max(0.)
+        } else {
+            self.compaction
+        }
     }
     fn count_tokens(&self, request: &ModelRequest) -> f64 {
         serde_json::to_vec(&request.messages).unwrap().len() as f64
@@ -105,7 +119,7 @@ impl CompactionStrategy for Context {
     fn name(&self) -> &str {
         "test"
     }
-    fn replacement_size(&self, model: &dyn ContextModel) -> f64 {
+    fn replacement_size(&self, model: &dyn ContextModel, _: f64) -> f64 {
         self.replacement.unwrap_or_else(|| {
             model.count_tokens(&ModelRequest::new(
                 "",
@@ -380,11 +394,11 @@ impl ModelDriver for SilentFirstCall {
 /// carrying the steer. The history stays a valid branch boundary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_before_any_model_output_ends_the_request_and_continues_the_turn() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let model = Arc::new(SilentFirstCall::default());
         let agent = MinimalHost::start(&builder(model.clone())).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         session
@@ -475,13 +489,13 @@ async fn a_steer_before_any_model_output_ends_the_request_and_continues_the_turn
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_budget_recovery_uses_one_fixed_source_and_retries_only_once() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let calls = Arc::new(AtomicUsize::new(0));
         let agent = MinimalHost::start(&builder(Arc::new(BudgetFailure(calls.clone()))))
             .await
             .unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         // The turn's input is larger than the summary wrapper plus the
@@ -549,7 +563,7 @@ async fn provider_budget_recovery_uses_one_fixed_source_and_retries_only_once() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreign_compaction_cursor_fails_recovery_without_another_model_call() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let calls = Arc::new(AtomicUsize::new(0));
         let agent = MinimalHost::start(&builder_with_context(
             Arc::new(BudgetFailure(calls.clone())),
@@ -557,7 +571,7 @@ async fn foreign_compaction_cursor_fails_recovery_without_another_model_call() {
             Context { foreign_cursor: true, ..Context::default() },
         )).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         session
@@ -622,7 +636,7 @@ async fn foreign_compaction_cursor_fails_recovery_without_another_model_call() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compressor_cursor_cannot_split_an_assistant_tool_use_from_its_result() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let agent = MinimalHost::start(&builder_with_context(
             Arc::new(ToolThenBudgetFailure(AtomicUsize::new(0))),
             HistoryRenderer::default(),
@@ -635,7 +649,7 @@ async fn compressor_cursor_cannot_split_an_assistant_tool_use_from_its_result() 
         .await
         .unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         session
@@ -739,7 +753,7 @@ async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session.input(context_input(), "main").await.unwrap();
@@ -814,7 +828,7 @@ async fn compaction_restores_counts_and_uses_the_committed_context_baseline() {
     );
     let forged_agent = MinimalHost::start(&forged_builder).await.unwrap();
     let forged_session = forged_agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     forged_session.input(context_input(), "main").await.unwrap();
@@ -892,7 +906,7 @@ fn declared(
 }
 
 #[path = "context_flow/checkpoint_projection.rs"]
-mod checkpoint_projection;
+pub(crate) mod checkpoint_projection;
 #[path = "context_flow/compacted_bindings.rs"]
 mod compacted_bindings;
 #[path = "context_flow/compaction_events.rs"]
@@ -948,7 +962,7 @@ impl DynPlugin for ExpandFinal {
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn before_modified_request_is_budget_checked_before_native_model_invocation() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut builder = builder(Arc::new(BudgetFailure(calls.clone())));
         builder.require_feature(Feature::new("ExpandFinal").branch("ExpandFinal", |names| {
@@ -956,7 +970,7 @@ async fn before_modified_request_is_budget_checked_before_native_model_invocatio
         }));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         session
@@ -1044,24 +1058,24 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
     }));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await
@@ -1087,7 +1101,7 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measurements() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let store = Arc::new(context_reads::CountContextReads::default());
         let mut profile = builder(Arc::new(UsageModel));
         profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
@@ -1099,7 +1113,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         }).into()).unwrap();
         dim_agent_runtime::core::close_timeline(&timeline).await.unwrap();
         let agent = MinimalHost::start(&profile).await.unwrap();
-        let session = agent.restore_session("usage-baseline".into()).await.unwrap();
+        let session = agent.restore_session("usage-baseline".into(), Default::default()).await.unwrap();
         session
             .submit("first".into(), InputMode::Queue, "main")
             .await
@@ -1171,7 +1185,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
                 })
                 .unwrap();
             let history = HistoryRenderer::default()
-                .context_in(&session, "main", through)
+                .context(session.line_of("main").unwrap().timeline(), through)
                 .await
                 .unwrap();
             let expected = project_context_history(&history)
@@ -1198,7 +1212,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
             .await
             .unwrap();
         let history = HistoryRenderer::default()
-            .context_in(&session, "main", usage.through)
+            .context(session.line_of("main").unwrap().timeline(), usage.through)
             .await
             .unwrap();
         let rendered = project_context_history(&history).unwrap();
@@ -1231,7 +1245,7 @@ async fn provider_usage_baseline_counts_new_history_and_ignores_unusable_measure
         );
         changed.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         let agent = MinimalHost::start(&changed).await.unwrap();
-        let session = agent.restore_session(id).await.unwrap();
+        let session = agent.restore_session(id, Default::default()).await.unwrap();
         let usage = session
             .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
             .unwrap()
@@ -1365,8 +1379,11 @@ async fn restore_preserves_each_parent_tools_own_confirmed_child_effects() {
     );
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&profile).await.unwrap();
-    let session = agent.restore_session("effects".into()).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.idle("main"))
+    let session = agent
+        .restore_session("effects".into(), Default::default())
+        .await
+        .unwrap();
+    tokio::time::timeout(FLOW_GUARD, session.idle("main"))
         .await
         .unwrap()
         .unwrap();
@@ -1614,8 +1631,11 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
         );
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
-        let session = agent.restore_session("restore".into()).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(3), session.idle("main"))
+        let session = agent
+            .restore_session("restore".into(), Default::default())
+            .await
+            .unwrap();
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap_or_else(|_| panic!("recovery stuck at {boundary}"))
             .unwrap();
@@ -1722,23 +1742,20 @@ async fn restoring_each_preparation_handoff_settles_without_replaying_work() {
                 .turn_id,
             None
         );
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            session.stop("main", "after recovery".into()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        tokio::time::timeout(FLOW_GUARD, session.stop("main", "after recovery".into()))
+            .await
+            .unwrap()
+            .unwrap();
         session
             .submit("next input".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), session.idle("main"))
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap()
             .unwrap();
         assert!(chain_events(&session, "main", ..).await.unwrap().iter().any(|event| matches!(&event.kind, EventKind::Text(data) if data.delta.contains("next input"))));
-        tokio::time::timeout(Duration::from_secs(3), agent.close())
+        tokio::time::timeout(FLOW_GUARD, agent.close())
             .await
             .unwrap()
             .unwrap();
@@ -1781,10 +1798,10 @@ async fn restoring_idle_unpaused_queue_input_applies_it_without_a_new_submission
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .restore_session("queued-restore".into())
+        .restore_session("queued-restore".into(), Default::default())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.idle("main"))
+    tokio::time::timeout(FLOW_GUARD, session.idle("main"))
         .await
         .unwrap()
         .unwrap();
@@ -1878,10 +1895,10 @@ async fn restoring_pending_inputs_runs_each_queued_input_in_its_own_turn() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .restore_session("applied-restore".into())
+        .restore_session("applied-restore".into(), Default::default())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), session.idle("main"))
+    tokio::time::timeout(FLOW_GUARD, session.idle("main"))
         .await
         .unwrap()
         .unwrap();
@@ -1999,7 +2016,7 @@ async fn a_restored_queue_writes_one_owed_deletion_for_a_handover_input() {
     };
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .restore_session("handover-restore".into())
+        .restore_session("handover-restore".into(), Default::default())
         .await
         .unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -2010,7 +2027,7 @@ async fn a_restored_queue_writes_one_owed_deletion_for_a_handover_input() {
 
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .restore_session("handover-restore".into())
+        .restore_session("handover-restore".into(), Default::default())
         .await
         .unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -2059,8 +2076,8 @@ impl CompactionStrategy for GatedContext {
     fn name(&self) -> &str {
         "test"
     }
-    fn replacement_size(&self, model: &dyn ContextModel) -> f64 {
-        self.0.replacement_size(model)
+    fn replacement_size(&self, model: &dyn ContextModel, budget: f64) -> f64 {
+        self.0.replacement_size(model, budget)
     }
     fn compact(
         &self,
@@ -2103,7 +2120,7 @@ async fn a_compaction_completed_after_a_stop_is_committed_not_discarded() {
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     for text in ["x".repeat(500), "y".repeat(500)] {
@@ -2120,13 +2137,13 @@ async fn a_compaction_completed_after_a_stop_is_committed_not_discarded() {
         .submit("z".repeat(800), InputMode::Queue, "main")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
         .await
         .expect("the next request compacts");
     let stopping = session.clone();
     let stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
     let mut dispatch = session.dispatch_watch("main").unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let interrupt = chain_events(&session, "main", ..)
                 .await
@@ -2146,7 +2163,7 @@ async fn a_compaction_completed_after_a_stop_is_committed_not_discarded() {
     .await
     .unwrap();
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(3), stop)
+    tokio::time::timeout(FLOW_GUARD, stop)
         .await
         .unwrap()
         .unwrap()
@@ -2188,14 +2205,17 @@ async fn a_single_long_turn_compacts_inside_itself_instead_of_skipping() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["echo".into()]),
-            permission_policy: dim_agent_runtime::PermissionPolicy {
-                preset: dim_agent_runtime::PermissionPreset::FullAccess,
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["echo".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     let command = format!("tool:echo {{\"text\":\"{}\"}}", "y".repeat(600));
@@ -2248,7 +2268,7 @@ async fn a_changed_prefix_message_fails_the_preparation() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -2295,7 +2315,7 @@ async fn a_short_request_fails_the_preparation() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -2331,7 +2351,7 @@ async fn a_message_appended_after_the_prefix_reaches_the_model() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -2381,7 +2401,7 @@ async fn a_completed_compaction_keeps_its_replacement_in_the_prefix_check() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -2436,7 +2456,7 @@ async fn a_completed_compaction_keeps_its_replacement_in_the_prefix_check() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session

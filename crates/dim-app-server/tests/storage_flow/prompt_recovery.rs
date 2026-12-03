@@ -1,5 +1,6 @@
 use super::*;
 use dim_agent_capabilities::{defaults, prompt::Prompt, prompt_state::PromptSnapshot};
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{ConfigureOutcome, PromptSourceTarget};
 use serde_json::Value;
 
@@ -20,7 +21,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         let store = SqliteTimelineStore::new(db.clone());
         let agent = MinimalHost::start(&builder(&store)).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let id = session.id().to_owned();
@@ -49,20 +50,19 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .collect::<Vec<_>>();
         store.take_node_loads();
         assert_eq!(
-            prompt
-                .clone()
-                .configure_loaded(
-                    Some(ModelSelection {
-                        provider_id: "test".into(),
-                        model_id: "echo".into(),
-                        capability_snapshot: None,
-                        config: None,
-                        metadata: None,
-                    }),
-                    entries.clone()
-                )
-                .await
-                .unwrap(),
+            dim_agent_capabilities::prompt::configure_loaded(
+                prompt.clone(),
+                Some(ModelSelection {
+                    provider_id: "test".into(),
+                    model_id: "echo".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                entries.clone()
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Adopted
         );
         assert_eq!(
@@ -77,9 +77,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
             .map(|(_, (target, _))| (target.clone(), None))
             .collect();
         assert_eq!(
-            prompt
-                .clone()
-                .configure_loaded(None, revoked)
+            dim_agent_capabilities::prompt::configure_loaded(prompt.clone(), None, revoked)
                 .await
                 .unwrap(),
             ConfigureOutcome::Adopted
@@ -113,7 +111,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         store.record_query_statistics();
         let session = settled(
             "effective prompts restore without reading inactive elements",
-            agent.restore_session(id.clone()),
+            agent.restore_session(id.clone(), Default::default()),
         )
         .await
         .unwrap();
@@ -144,10 +142,13 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         drop(connection);
         let result = settled(
             "a failed result does not acknowledge the adoption",
-            session
-                .service::<Prompt>("main")
-                .unwrap()
-                .configure_loaded(None, vec![(target, Some(updated.clone()))]),
+            dim_agent_capabilities::prompt::configure_loaded(
+                session
+                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .unwrap(),
+                None,
+                vec![(target, Some(updated.clone()))],
+            ),
         )
         .await;
         assert!(
@@ -175,7 +176,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         let agent = MinimalHost::start(&builder(&store)).await.unwrap();
         let session = settled(
             "the saved prefix consumes the unfinished adoption",
-            agent.restore_session(id.clone()),
+            agent.restore_session(id.clone(), Default::default()),
         )
         .await
         .unwrap();
@@ -201,7 +202,7 @@ async fn prompt_resume_reads_effective_elements_and_recovers_a_committed_adoptio
         let agent = MinimalHost::start(&builder(&store)).await.unwrap();
         let failure = settled(
             "unknown prompt schema fails without replay",
-            agent.restore_session(id),
+            agent.restore_session(id, Default::default()),
         )
         .await
         .err()

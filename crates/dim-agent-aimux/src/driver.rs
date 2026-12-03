@@ -14,11 +14,14 @@ use aimux_providers::{
 };
 use dim_agent_capabilities::host::*;
 use dim_agent_types::ModelRequest;
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use std::{
     collections::HashMap,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -58,7 +61,6 @@ fn is_redirect(status: reqwest::StatusCode) -> bool {
 struct DimFetch {
     transport: ReqwestFetch,
     timeout: Option<Duration>,
-    max_request_body_bytes: usize,
     /// The connection base URL's query, applied to every request URL. The
     /// models build an endpoint URL by appending the path to the base URL, so
     /// the query travels here instead of on the base URL itself.
@@ -77,16 +79,6 @@ impl std::fmt::Debug for DimFetch {
 #[async_trait::async_trait]
 impl Fetch for DimFetch {
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
-        let body_bytes = request.body.len();
-        if body_bytes > self.max_request_body_bytes {
-            return Err(FetchError::Other(
-                format!(
-                    "HTTP request body is {body_bytes} bytes; the limit is {} bytes. Shorten the prompt or use a smaller image",
-                    self.max_request_body_bytes
-                )
-                .into(),
-            ));
-        }
         let mut request = with_connection_query(request, &self.query);
         // The transport's request timeout covers the response body, as the
         // connection's timeout did before the upgrade; a wrapper future here
@@ -212,8 +204,51 @@ fn name_redirect_target(mut error: AiMuxError) -> AiMuxError {
     error
 }
 
-/// A transport carrying one connection's proxy, timeout, body limit and query.
-///
+struct BodyLimitedFetch {
+    inner: FetchFunction,
+    max_request_body_bytes: usize,
+    body_limit_hit: AtomicBool,
+}
+
+impl BodyLimitedFetch {
+    fn new(
+        inner: FetchFunction,
+        network: &ModelNetwork,
+        model_limit: Option<std::num::NonZeroU32>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            max_request_body_bytes: MAX_REQUEST_BODY_BYTES
+                .min(
+                    network
+                        .max_request_body_bytes
+                        .map_or(usize::MAX, |n| n.get()),
+                )
+                .min(model_limit.map_or(usize::MAX, |n| n.get() as usize)),
+            body_limit_hit: AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Fetch for BodyLimitedFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        let body_bytes = request.body.len();
+        if body_bytes > self.max_request_body_bytes {
+            self.body_limit_hit.store(true, Ordering::Relaxed);
+            return Err(FetchError::Other(
+                format!(
+                    "HTTP request body is {body_bytes} bytes; the limit is {} bytes. Shorten the prompt or use a smaller image",
+                    self.max_request_body_bytes
+                )
+                .into(),
+            ));
+        }
+        self.inner.fetch(request).await
+    }
+}
+
+/// A transport carrying one connection's proxy, timeout and query.
 /// Without a proxy it shares the driver's connection pool.
 fn fetch(
     shared: &ReqwestFetch,
@@ -230,11 +265,6 @@ fn fetch(
     Arc::new(DimFetch {
         transport,
         timeout: network.timeout_ms.map(Duration::from_millis),
-        max_request_body_bytes: network
-            .max_request_body_bytes
-            .map_or(MAX_REQUEST_BODY_BYTES, |limit| {
-                limit.get().min(MAX_REQUEST_BODY_BYTES)
-            }),
         query,
     })
 }
@@ -247,6 +277,66 @@ fn anthropic_base_url(base_url: &str) -> String {
         base_url.to_owned()
     } else {
         format!("{base_url}/v1")
+    }
+}
+
+/// What the transport saw when it produced the response headers.
+struct ResponseReport {
+    status: http::StatusCode,
+    /// The clock reading at which the exchange produced the headers. A
+    /// deadline is judged against this reading, not against the next poll.
+    received: tokio::time::Instant,
+}
+
+/// The transport of one model call, watched by its driver.
+///
+/// The driver cannot see how far a provider has got inside `do_stream`: some
+/// providers (OpenAI Chat, Anthropic, Gemini, xAI Responses) read one stream
+/// event after the headers before they return, the OpenAI Responses provider
+/// reads until its SDK's startup scan finds output, and the compatible and
+/// Bedrock providers return at the headers, so a deadline around the whole
+/// call cannot tell a late set of headers from a late stream start. The driver
+/// only sees the events the stream produces, so this decorator reports the
+/// status and the instant the transport produced it.
+///
+/// It also bounds a non-2xx body: the provider reads that body before it
+/// returns the failure, and a stalled body would otherwise outlive the
+/// request. The read is a short diagnostic, so it gets the allowance once in
+/// total rather than per chunk: an idle bound would let a trickle extend it.
+/// When the allowance expires the body ends, and the provider reports the HTTP
+/// status it already received with the bytes that arrived.
+struct ResponseWatch {
+    inner: FetchFunction,
+    status: Mutex<Option<tokio::sync::oneshot::Sender<ResponseReport>>>,
+}
+
+#[async_trait::async_trait]
+impl Fetch for ResponseWatch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        let response = self.inner.fetch(request).await?;
+        let received = tokio::time::Instant::now();
+        if let Some(status) = self.status.lock().unwrap().take() {
+            let _ = status.send(ResponseReport {
+                status: response.status(),
+                received,
+            });
+        }
+        if response.status().is_success() {
+            return Ok(response);
+        }
+        let FetchResponse {
+            status,
+            headers,
+            url,
+            body,
+        } = response;
+        let deadline = Box::pin(tokio::time::sleep(stream::STREAM_IDLE_TIMEOUT));
+        Ok(FetchResponse {
+            status,
+            headers,
+            url,
+            body: body.take_until(deadline).boxed(),
+        })
     }
 }
 
@@ -270,7 +360,10 @@ impl MediaTransport {
     /// the connection's proxy, timeout and body limit.
     pub fn resolve(&self, network: &ModelNetwork, base_url: &str) -> (String, FetchFunction) {
         let (base, query) = split_query(base_url);
-        (base, fetch(&self.transport, network, query))
+        (
+            base,
+            BodyLimitedFetch::new(fetch(&self.transport, network, query), network, None),
+        )
     }
     /// The client a media download streams through: the connection's proxy
     /// and the redirect rule its credential allows.
@@ -514,6 +607,22 @@ fn build_model(
     }
 }
 
+/// Why the wait after the response headers expired: the headers are in, but
+/// the stream has not started. Providers that peek at the stream read one
+/// event before they return it; the OpenAI Responses SDK reads response
+/// metadata first, so its wait ends at the stream's start, not at an event
+/// the driver can see.
+fn headers_arrived_reason(protocol: ModelProtocol) -> String {
+    let ended = match protocol {
+        ModelProtocol::OpenaiResponses => "the stream did not start",
+        _ => "no stream event followed",
+    };
+    format!(
+        "the response headers arrived, but {ended} within {} seconds",
+        stream::STREAM_IDLE_TIMEOUT.as_secs()
+    )
+}
+
 pub(crate) struct AimuxDriver {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     /// The identity this driver's model requests carry, owned by the Aimux
@@ -538,12 +647,7 @@ impl AimuxDriver {
         Ok(Arc::new(Self {
             files,
             identity,
-            fetch: Arc::new(DimFetch {
-                transport: transport.clone(),
-                timeout: None,
-                max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
-                query: Vec::new(),
-            }),
+            fetch: fetch(&transport, &ModelNetwork::default(), Vec::new()),
             transport,
             generation,
             tasks: TaskTracker::new(),
@@ -623,15 +727,23 @@ impl ModelDriver for AimuxDriver {
                 ModelConnection::Bedrock(connection) => split_query(&connection.base_url),
                 ModelConnection::Local => unreachable!("the connection was checked above"),
             };
-            let fetch = if network.proxy.is_none()
-                && network.timeout_ms.is_none()
-                && network.max_request_body_bytes.is_none()
-                && query.is_empty()
-            {
-                self.fetch.clone()
-            } else {
-                fetch(&self.transport, network, query)
-            };
+            let model_limit = request
+                .capability_snapshot
+                .as_ref()
+                .and_then(|s| s.capabilities.input_limits)
+                .and_then(|limits| limits.max_request_bytes);
+            let inner =
+                if network.proxy.is_none() && network.timeout_ms.is_none() && query.is_empty() {
+                    self.fetch.clone()
+                } else {
+                    fetch(&self.transport, network, query)
+                };
+            let transport = BodyLimitedFetch::new(inner, network, model_limit);
+            let (report, mut response) = tokio::sync::oneshot::channel();
+            let fetch: FetchFunction = Arc::new(ResponseWatch {
+                inner: transport.clone(),
+                status: Mutex::new(Some(report)),
+            });
             if preset == Some(OPENAI_CODEX_PRESET) && protocol != ModelProtocol::OpenaiResponses {
                 return Err(HostError::classified(
                     HostErrorKind::InvalidRequest,
@@ -720,34 +832,141 @@ impl ModelDriver for AimuxDriver {
                 capture.input(&options, model.provider(), &request.model_id);
                 capture.pending()
             });
-            let result = tokio::select! {
-                biased;
-                _ = self.generation.cancelled() => {
-                    abort.abort();
-                    if let Some(pending) = pending.as_mut() { pending.cancelled(); }
-                    return Err(HostError::classified(HostErrorKind::OwnerClosed, "Aimux owner is closed"));
-                }
-                _ = cancel.cancelled() => {
-                    abort.abort();
-                    if let Some(pending) = pending.as_mut() { pending.cancelled(); }
-                    return Err(HostError::Cancelled("Model invocation cancelled".into()));
-                }
-                result = async {
+            // Three waits carry the idle allowance: sending the request until
+            // the response headers, the headers until the stream starts (a
+            // provider may read the stream before it returns it, and the
+            // Responses SDK reads response metadata first), and one part
+            // until the next. `ResponseWatch` reports the headers with the
+            // instant it produced them, so the second wait runs from receipt.
+            let result = {
+                let mut awaiting_headers = true;
+                let mut headers_arrived = false;
+                let mut bounded = true;
+                let mut deadline_at = tokio::time::Instant::now() + stream::STREAM_IDLE_TIMEOUT;
+                let mut deadline = Box::pin(tokio::time::sleep_until(deadline_at));
+                let exchange = async {
                     match &recording {
                         Some(capture) => capture.scope(model.do_stream(&options)).await,
                         None => model.do_stream(&options).await,
                     }
-                } => match result
-                    .map_err(|error| stream::error(name_redirect_target(error), &cancel))
-                {
-                    Ok(result) => result,
-                    Err(error) => {
-                        if let Some(pending) = pending.as_mut() {
-                            pending.failed(&error.to_string());
+                };
+                tokio::pin!(exchange);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.generation.cancelled() => {
+                            abort.abort();
+                            if let Some(pending) = pending.as_mut() { pending.cancelled(); }
+                            return Err(HostError::classified(HostErrorKind::OwnerClosed, "Aimux owner is closed"));
                         }
-                        return Err(error);
+                        _ = cancel.cancelled() => {
+                            abort.abort();
+                            if let Some(pending) = pending.as_mut() { pending.cancelled(); }
+                            return Err(HostError::Cancelled("Model invocation cancelled".into()));
+                        }
+                        _ = &mut deadline, if bounded => {
+                            // A report the transport wrote before the deadline
+                            // is on time even when this poll is late.
+                            if awaiting_headers
+                                && let Ok(report) = response.try_recv()
+                                && report.received <= deadline_at
+                            {
+                                awaiting_headers = false;
+                                headers_arrived = true;
+                                if report.status.is_success() {
+                                    deadline_at = report.received + stream::STREAM_IDLE_TIMEOUT;
+                                    deadline.as_mut().reset(deadline_at);
+                                    continue;
+                                }
+                                // A non-2xx reply fails with the status it
+                                // carries; the exchange reports it.
+                                bounded = false;
+                                continue;
+                            }
+                            abort.abort();
+                            let error = stream::idle_failure(if headers_arrived {
+                                headers_arrived_reason(protocol)
+                            } else {
+                                format!(
+                                    "no response headers arrived within {} seconds of sending the request",
+                                    stream::STREAM_IDLE_TIMEOUT.as_secs()
+                                )
+                            });
+                            if let Some(pending) = pending.as_mut() {
+                                pending.failed(&error.to_string());
+                            }
+                            return Err(error);
+                        }
+                        report = &mut response, if awaiting_headers => {
+                            awaiting_headers = false;
+                            if let Ok(report) = report {
+                                // A report written after the allowance is late
+                                // here as well: its timer may not have fired.
+                                if report.received > deadline_at {
+                                    abort.abort();
+                                    let error = stream::idle_failure(format!(
+                                        "no response headers arrived within {} seconds of sending the request",
+                                        stream::STREAM_IDLE_TIMEOUT.as_secs()
+                                    ));
+                                    if let Some(pending) = pending.as_mut() {
+                                        pending.failed(&error.to_string());
+                                    }
+                                    return Err(error);
+                                }
+                                headers_arrived = true;
+                                if report.status.is_success() {
+                                    deadline_at = report.received + stream::STREAM_IDLE_TIMEOUT;
+                                    deadline.as_mut().reset(deadline_at);
+                                } else {
+                                    // A non-2xx reply fails with the status it
+                                    // carries; its body is bounded by the
+                                    // transport, and an idle failure here would
+                                    // discard that status.
+                                    bounded = false;
+                                }
+                            }
+                        }
+                        result = &mut exchange => {
+                            // The exchange can publish the headers and complete
+                            // in this poll, after the report arm found the
+                            // channel empty: while the headers are still
+                            // awaited, judge a queued report by its instant
+                            // here too.
+                            if awaiting_headers
+                                && let Ok(report) = response.try_recv()
+                                && report.received > deadline_at
+                            {
+                                abort.abort();
+                                let error = stream::idle_failure(format!(
+                                    "no response headers arrived within {} seconds of sending the request",
+                                    stream::STREAM_IDLE_TIMEOUT.as_secs()
+                                ));
+                                if let Some(pending) = pending.as_mut() {
+                                    pending.failed(&error.to_string());
+                                }
+                                return Err(error);
+                            }
+                            match result.map_err(|error| {
+                                let error = name_redirect_target(error);
+                                let mut error = stream::error(error, &cancel);
+                                if transport.body_limit_hit.load(Ordering::Relaxed)
+                                    && let HostError::Failed { kind, .. } = &mut error
+                                {
+                                    *kind = HostErrorKind::RequestTooLarge;
+                                }
+                                error
+                            }) {
+                                Ok(result) => break result,
+                                Err(error) => {
+                                    if let Some(pending) = pending.as_mut() {
+                                        pending.failed(&error.to_string());
+                                    }
+                                    return Err(error);
+                                }
+                            }
+                        }
                     }
-                },
+                }
             };
             let result = match recording {
                 Some(capture) => {
@@ -821,3 +1040,6 @@ impl Stream for OwnedStream {
         result
     }
 }
+
+#[cfg(test)]
+mod tests;

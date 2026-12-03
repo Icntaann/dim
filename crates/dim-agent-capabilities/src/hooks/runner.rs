@@ -14,16 +14,19 @@ use crate::{
         handlers,
     },
     host::{HostError, HostFuture},
-    host_platform::{HostPlatform, Os},
+    host_platform::{
+        HostInfo, HostPlatform, HostPlatformError, Os, OutputLimits, SpawnWithStdinReply,
+        SpawnWithStdinRequest, SpawnWithStdinStatus,
+    },
     input_queue::{CheckSubmission, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
     permission::{AdmissionDecision, AdviseTool, Permission, ToolAdviceReply, ToolAdviceRequest},
     tool_registry::ToolRegistry,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, CollaborationRole, Dispatcher, Names, QueryComparison,
     QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
-    QueryValue, SessionConfig, SessionIdentity, Timeline, TimelineIdentity, TimelineQuery,
-    TimelineQueryScope,
+    QueryValue, SessionConfig, SessionScope, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, ApprovalDecision, ApprovalRequestData, BranchSource, ContentBlock, EventKind,
@@ -35,7 +38,6 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    ffi::OsString,
     future::Future,
     num::NonZeroU64,
     path::Path,
@@ -43,10 +45,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    sync::mpsc,
-};
+use tokio::sync::mpsc;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 /// A hook's stdout is bounded; more than this is a failure (A.3).
@@ -107,8 +106,9 @@ type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 pub struct HooksRuntime {
     sources: Arc<HookSourcesHost>,
     platform: Arc<HostPlatform>,
+    host: HostInfo,
     config: Arc<SessionConfig>,
-    identity: Arc<SessionIdentity>,
+    session_id: String,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -139,7 +139,7 @@ impl HooksRuntime {
         };
         json!({
             "hook_event_name": event.name(),
-            "session_id": self.identity.session_id,
+            "session_id": self.session_id,
             "cwd": self.config.cwd,
             "permission_mode": preset,
             "branch_id": branch,
@@ -383,92 +383,76 @@ impl HooksRuntime {
         cancel: &CancellationToken,
         gate: Option<&CancellationToken>,
     ) -> HookResult {
-        let command = handler.command(self.platform.os == Os::Windows);
+        let command = handler.command(self.host.os == Os::Windows);
         let started = Instant::now();
-        let mut spec = match self
+        if gate.is_some_and(|gate| gate.is_cancelled()) {
+            return unloaded_run(handler).result;
+        }
+        let env = match self.environment(handler) {
+            Ok(env) => env,
+            Err(reason) => {
+                let result = failed(reason, &[]);
+                self.report(handler, &result, started.elapsed());
+                return result;
+            }
+        };
+        let request = SpawnWithStdinRequest {
+            command: command.into(),
+            program: None,
+            args: Vec::new(),
+            cwd: self.config.cwd.clone(),
+            env,
+            remove_env_prefixes: Vec::new(),
+            stdin: Some(STANDARD.encode(stdin)),
+            timeout_ms: handler.timeout.as_millis() as u64,
+            limits: OutputLimits {
+                stdout: STDOUT_LIMIT,
+                stderr: STDERR_LIMIT,
+            },
+        };
+        let reply = match self
             .platform
-            .build_process_spec(command, Path::new(&self.config.cwd))
+            .spawn_with_stdin(request, cancelled_by(cancel, gate))
             .await
         {
-            Ok((spec, _)) => spec,
+            Ok(reply) => reply,
+            Err(HostPlatformError::Cancelled) if gate.is_some_and(|gate| gate.is_cancelled()) => {
+                return unloaded_run(handler).result;
+            }
+            Err(HostPlatformError::Cancelled) => return failed("cancelled", &[]),
             Err(error) => {
-                let result = failed(format!("{}: {}", error.code, error.reason), &[]);
+                let result = failed(error.to_string(), &[]);
                 self.report(handler, &result, started.elapsed());
                 return result;
             }
         };
-        spec.env = hook_env(spec.env, &self.environment(handler));
-        if gate.is_some_and(|gate| gate.is_cancelled()) {
-            return HookResult::Failed {
-                reason: UNLOADED.into(),
-                stderr: String::new(),
-            };
-        }
-        let mut tree = match self.platform.spawn_with_stdin(spec, stdin) {
-            Ok(tree) => tree,
-            Err(error) => {
-                let result = failed(format!("spawn failed: {error}"), &[]);
-                self.report(handler, &result, started.elapsed());
-                return result;
-            }
-        };
-        let mut stdout = tree.stdout();
-        let mut stderr = tree.stderr();
-        enum End {
-            Done(
-                (Vec<u8>, bool),
-                (Vec<u8>, bool),
-                std::io::Result<std::process::ExitStatus>,
-            ),
-            Cancelled,
-            TimedOut,
-        }
-        let end = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => End::Cancelled,
-            _ = tokio::time::sleep(handler.timeout) => End::TimedOut,
-            (out, err, status) = async {
-                tokio::join!(
-                    read_capped(&mut stdout, STDOUT_LIMIT),
-                    read_capped(&mut stderr, STDERR_LIMIT),
-                    tree.wait(),
-                )
-            } => End::Done(out, err, status),
-        };
-        let result = match end {
-            End::Cancelled => {
-                let _ = tree.terminate().await;
-                failed("cancelled", &[])
-            }
-            End::TimedOut => {
-                let _ = tree.terminate().await;
-                failed(
-                    format!("timed out after {}s", handler.timeout.as_secs()),
-                    &[],
-                )
-            }
-            End::Done((bytes, overflow), (stderr, _), status) => {
-                let status = match status {
-                    Ok(status) => status,
-                    // A run whose end cannot be read still reports (§7).
-                    Err(error) => {
-                        let result = failed(format!("wait failed: {error}"), &stderr);
-                        self.report(handler, &result, started.elapsed());
-                        return result;
-                    }
-                };
-                if overflow {
+        let stdout = STANDARD.decode(&reply.stdout).unwrap_or_default();
+        let stderr = STANDARD.decode(&reply.stderr).unwrap_or_default();
+        let result = match reply.status {
+            SpawnWithStdinStatus::Exited => {
+                if reply.stdout_truncated {
                     failed("stdout exceeded 64 KiB", &stderr)
-                } else if status.code() == Some(2) {
+                } else if reply.exit_code == Some(2) {
                     exit_two(handler.event, &stderr)
-                } else if status.success() {
+                } else if reply.exit_code == Some(0) {
                     HookResult::Success {
-                        stdout: String::from_utf8_lossy_owned(bytes),
+                        stdout: String::from_utf8_lossy_owned(stdout),
                     }
                 } else {
-                    failed(format!("exited with {status}"), &stderr)
+                    failed(format!("exited with {}", exit_text(&reply)), &stderr)
                 }
             }
+            SpawnWithStdinStatus::Signaled => {
+                failed(format!("exited with {}", exit_text(&reply)), &stderr)
+            }
+            SpawnWithStdinStatus::Cancelled if gate.is_some_and(|gate| gate.is_cancelled()) => {
+                unloaded_run(handler).result
+            }
+            SpawnWithStdinStatus::Cancelled => failed("cancelled", &[]),
+            SpawnWithStdinStatus::TimedOut => failed(
+                format!("timed out after {}s", handler.timeout.as_secs()),
+                &[],
+            ),
         };
         self.report(handler, &result, started.elapsed());
         // The run's result is taken here, in the same poll that hands it to
@@ -498,59 +482,72 @@ impl HooksRuntime {
         );
     }
 
-    fn environment(&self, handler: &HookHandler) -> Vec<(&'static str, OsString)> {
-        let mut vars = vec![
-            ("DIM_PROJECT_DIR", OsString::from(self.config.cwd.clone())),
-            ("DIM_HOOK_EVENT", OsString::from(handler.event.name())),
-            (
-                "DIM_SESSION_ID",
-                OsString::from(self.identity.session_id.clone()),
+    fn environment(
+        &self,
+        handler: &HookHandler,
+    ) -> Result<std::collections::BTreeMap<String, Option<String>>, String> {
+        let mut env: std::collections::BTreeMap<_, _> = MANAGED_ENV
+            .into_iter()
+            .map(|key| (key.to_owned(), None))
+            .collect();
+        let home = match self.sources.0.home() {
+            Some(home) => Some(
+                home.to_str()
+                    .ok_or_else(|| "DIMCODE_HOME is not UTF-8".to_owned())?
+                    .to_owned(),
             ),
-        ];
-        if let Some(home) = self.sources.0.home() {
-            vars.push(("DIMCODE_HOME", home.into_os_string()));
+            None => None,
+        };
+        let plugin_root = match handler.plugin_root.as_ref() {
+            Some(root) => Some(
+                root.to_str()
+                    .ok_or_else(|| "DIM_PLUGIN_ROOT is not UTF-8".to_owned())?
+                    .to_owned(),
+            ),
+            None => None,
+        };
+        for (key, value) in [
+            ("DIM_PROJECT_DIR", Some(self.config.cwd.clone())),
+            ("DIM_HOOK_EVENT", Some(handler.event.name().to_owned())),
+            ("DIM_SESSION_ID", Some(self.session_id.clone())),
+            ("DIMCODE_HOME", home),
+            ("DIM_PLUGIN_ROOT", plugin_root),
+        ] {
+            env.insert(key.to_owned(), value);
         }
-        if let Some(root) = &handler.plugin_root {
-            vars.push(("DIM_PLUGIN_ROOT", root.clone().into_os_string()));
-        }
-        vars
+        Ok(env)
     }
 }
 
-fn hook_env(
-    env: Vec<(OsString, OsString)>,
-    vars: &[(&'static str, OsString)],
-) -> Vec<(OsString, OsString)> {
-    let mut env: Vec<(OsString, OsString)> = env
-        .into_iter()
-        .filter(|(key, _)| !MANAGED_ENV.iter().any(|name| key == name))
-        .collect();
-    env.extend(
-        vars.iter()
-            .map(|(key, value)| (OsString::from(*key), value.clone())),
-    );
-    env
+/// Cancels the call when the point's cancel or the unload gate fires.
+fn cancelled_by(
+    cancel: &CancellationToken,
+    gate: Option<&CancellationToken>,
+) -> crate::host::CancelledFn {
+    let cancel = cancel.clone();
+    let gate = gate.cloned();
+    std::sync::Arc::new(move || {
+        let cancel = cancel.clone();
+        let gate = gate.clone();
+        Box::pin(async move {
+            match gate {
+                Some(gate) => tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {}
+                    _ = gate.cancelled() => {}
+                },
+                None => cancel.cancelled().await,
+            }
+            Ok(())
+        })
+    })
 }
 
-/// Reads at most `limit` bytes and drains the rest, so the writer never
-/// blocks; the bool says more was written.
-async fn read_capped<R: AsyncRead + Unpin>(reader: &mut R, limit: usize) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut overflow = false;
-    loop {
-        match reader.read(&mut buffer).await {
-            Ok(0) | Err(_) => return (kept, overflow),
-            Ok(read) => {
-                let room = limit.saturating_sub(kept.len());
-                if read <= room {
-                    kept.extend_from_slice(&buffer[..read]);
-                } else {
-                    kept.extend_from_slice(&buffer[..room]);
-                    overflow = true;
-                }
-            }
-        }
+fn exit_text(reply: &SpawnWithStdinReply) -> String {
+    match (reply.exit_code, &reply.signal) {
+        (Some(code), _) => format!("exit status: {code}"),
+        (_, Some(signal)) => format!("signal: {signal}"),
+        _ => "unknown".to_owned(),
     }
 }
 
@@ -994,8 +991,8 @@ impl CheckSubmission for PromptSubmitCheck {
 pub struct HooksSessionPlugin {
     sources: Key<HookSourcesHost>,
     platform: Key<HostPlatform>,
-    config: Key<SessionConfig>,
-    identity: Key<SessionIdentity>,
+    config: Key<SessionScope>,
+    lifecycle: Key<SessionScope>,
     checks: Key<SubmitChecks>,
     runtime: Key<HooksRuntime>,
 }
@@ -1005,7 +1002,7 @@ impl HooksSessionPlugin {
             sources: names.key()?,
             platform: names.key()?,
             config: names.key()?,
-            identity: names.key()?,
+            lifecycle: names.key()?,
             checks: names.key()?,
             runtime: names.key()?,
         })
@@ -1020,7 +1017,7 @@ impl DynPlugin for HooksSessionPlugin {
             self.sources.erase(),
             self.platform.erase(),
             self.config.erase(),
-            self.identity.erase(),
+            self.lifecycle.erase(),
             self.checks.erase(),
         ]
     }
@@ -1028,14 +1025,26 @@ impl DynPlugin for HooksSessionPlugin {
         Box::pin(async move {
             let sources = ctx.require_at(&self.sources)?;
             let platform = ctx.require_at(&self.platform)?;
-            let config = ctx.require_at(&self.config)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let host = platform
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
             let checks = ctx.require_at(&self.checks)?;
             let runtime = Arc::new(HooksRuntime {
                 sources,
                 platform,
+                host,
                 config,
-                identity,
+                session_id: lifecycle.session_id(),
                 cancel: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
             });
@@ -2242,7 +2251,6 @@ pub struct HooksBranchPlugin {
     dispatcher: Key<Dispatcher>,
     approval: Key<Approval>,
     permission: Key<Permission>,
-    identity: Key<TimelineIdentity>,
     lifecycle: Key<BranchLifecycle>,
     registry: Key<ToolRegistry>,
 }
@@ -2254,7 +2262,6 @@ impl HooksBranchPlugin {
             dispatcher: names.key()?,
             approval: names.key()?,
             permission: names.key()?,
-            identity: names.key()?,
             lifecycle: names.key()?,
             registry: names.key()?,
         })
@@ -2271,7 +2278,6 @@ impl DynPlugin for HooksBranchPlugin {
             self.dispatcher.erase(),
             self.approval.erase(),
             self.permission.erase(),
-            self.identity.erase(),
             self.lifecycle.erase(),
             self.registry.erase(),
         ]
@@ -2283,7 +2289,7 @@ impl DynPlugin for HooksBranchPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let approval = ctx.require_at(&self.approval)?;
             let permission = ctx.require_at(&self.permission)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let registry = ctx.require_at(&self.registry)?;
             let (sender, receiver) = mpsc::unbounded_channel();
@@ -2295,7 +2301,7 @@ impl DynPlugin for HooksBranchPlugin {
                 registry,
                 dispatcher: dispatcher.clone(),
                 lifecycle: lifecycle.clone(),
-                branch_id: identity.branch_id.clone(),
+                branch_id: lifecycle.branch_id().clone(),
                 view: Mutex::new(View::default()),
                 jobs: sender,
                 pending: Pending::default(),
@@ -2425,7 +2431,8 @@ mod tests {
                 Arc::new(DocumentSources {
                     document: exit_two_document(event.name()),
                 }),
-            );
+            )
+            .await;
             let snapshot = runtime.snapshot().await.expect("the sources");
             let matching = handlers(&snapshot, event, None, None);
             assert_eq!(matching.len(), 1, "{} matched no handler", event.name());
@@ -2468,7 +2475,8 @@ mod tests {
             Arc::new(DocumentSources {
                 document: prompt_document(&marker),
             }),
-        );
+        )
+        .await;
         let snapshot = runtime.snapshot().await.expect("the sources");
         let matching = handlers(&snapshot, HookEvent::UserPromptSubmit, None, None);
         assert_eq!(matching.len(), 1, "the prompt handler did not match");
@@ -2827,31 +2835,32 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn test_runtime(dir: &Path, sources: Arc<dyn ReadHookSources>) -> Arc<HooksRuntime> {
+    async fn test_runtime(dir: &Path, sources: Arc<dyn ReadHookSources>) -> Arc<HooksRuntime> {
         use crate::host_platform::{
-            ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            ExecShellRuntime, HostFacts, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            testing,
         };
         std::fs::create_dir_all(dir.join("home")).unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
-            executable_path: "/bin/sh".into(),
-            edition: ShellEdition::Sh,
-            source: ShellSource::Fallback,
-            output_encoding: OutputEncoding::Utf8,
-        }))
-        .unwrap();
-        platform.home = dir.join("home");
+        let platform = testing::platform_with(
+            HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+                executable_path: "/bin/sh".into(),
+                edition: ShellEdition::Sh,
+                source: ShellSource::Fallback,
+                output_encoding: OutputEncoding::Utf8,
+            }))
+            .unwrap()
+            .with_home(dir.join("home")),
+        );
+        let host = platform.info().await.unwrap();
         Arc::new(HooksRuntime {
             sources: Arc::new(HookSourcesHost(sources)),
             platform: Arc::new(platform),
+            host,
             config: Arc::new(SessionConfig {
                 cwd: dir.to_string_lossy().into_owned(),
                 ..SessionConfig::default()
             }),
-            identity: Arc::new(SessionIdentity {
-                unloading: CancellationToken::new(),
-                session_id: "session".into(),
-                restored: false,
-            }),
+            session_id: "session".into(),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
         })
@@ -2871,7 +2880,8 @@ mod tests {
             Arc::new(DocumentSources {
                 document: permission_document(&marker),
             }),
-        );
+        )
+        .await;
         let cancel = runtime.cancel.child_token();
         cancel.cancel();
         assert!(
@@ -2908,7 +2918,8 @@ mod tests {
                 entered: Mutex::new(Some(entered)),
                 gate: gate.clone(),
             }),
-        );
+        )
+        .await;
         let cancel = runtime.cancel.child_token();
         let task = {
             let runtime = runtime.clone();

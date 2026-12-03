@@ -1,5 +1,101 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Selesai",
+        "Account sharing changed." => "Status berbagi akun berubah.",
+        "Dim account remote access" => "Akses jarak jauh akun Dim",
+        "Add device" => "Tambah perangkat",
+        "Authorized devices" => "Perangkat yang diizinkan",
+        "Allow connections" => "Izinkan koneksi",
+        "Revoke all local pairings" => "Cabut semua pemasangan lokal",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Putuskan terminal LAN dan Tailscale dan wajibkan pemasangan ulang?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "Akses jarak jauh akun tidak tersedia dalam versi ini."
+        }
+        "Authorize and enable" => "Izinkan dan aktifkan",
+        "Enable a connection method first." => "Aktifkan metode koneksi terlebih dahulu.",
+        "No authorized devices" => "Belum ada perangkat yang diizinkan",
+        "Revoke access" => "Cabut akses",
+        "Device authorization" => "Izin perangkat",
+        "Revoke access?" => "Cabut akses?",
+        "Show QR code" => "Tampilkan kode QR",
+        "Account invitation" => "Undangan akun",
+        "Generate a new code" => "Buat kode baru",
+        "Device authorized" => "Perangkat diizinkan",
+        "Enlarge the terminal to show the QR code." => {
+            "Perbesar terminal untuk menampilkan kode QR."
+        }
+        "Space toggle · Enter open · Esc back" => "Spasi alihkan · Enter buka · Esc kembali",
+        "↑↓ move · Enter select · Esc back" => "↑↓ pindah · Enter pilih · Esc kembali",
+        "Sharing helper stopped." => "Proses berbagi berhenti.",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Paket Dim Anda telah kedaluwarsa. Model yang dihosting Dim tidak tersedia."
+        }
+        "Renew your Dim plan: {url}" => "Perpanjang paket Dim Anda: {url}",
+        "Computers" => "Komputer",
+        "Reconnect {name}" => "Sambungkan kembali ke {name}",
+        "Resume this view" => "Lanjutkan tampilan ini",
+        "Current" => "Saat ini",
+        "Ctrl+X forget pairing" => "Ctrl+X lupakan pemasangan",
+        "Forget the saved pairing for {name}?" => "Lupakan pemasangan yang tersimpan untuk {name}?",
+        "Remembered" => "Tersimpan",
+        "Pairing required" => "Perlu pemasangan",
+        "New pairing code" => "Kode pemasangan baru",
+        "Pairing code" => "Kode pemasangan",
+        "Revoke all pairings" => "Cabut semua pemasangan",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Putuskan semua terminal bersama dan wajibkan pemasangan ulang?"
+        }
+        "Valid for five minutes and one computer." => "Berlaku lima menit untuk satu komputer.",
+        "Pairing code expired." => "Kode pemasangan kedaluwarsa.",
+        "Enter the pairing code shown on the other computer" => {
+            "Masukkan kode pemasangan yang ditampilkan di komputer lain"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "Kode tidak valid atau kedaluwarsa. Buat kode baru di komputer lain."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Pemasangan telah direset. Buat kode baru di komputer lain."
+        }
+        "Add by address…" => "Tambahkan lewat alamat…",
+        "Connection method" => "Metode koneksi",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Node atau tag yang diizinkan",
+        "Backend (system or node hostname)" => "Backend (system atau nama host node)",
+        "Pairing" => "Pemasangan",
+        "Terminal" => "Terminal",
+        "Ready" => "Siap",
+        "Starting…" => "Memulai…",
+        "Tailscale is not running" => "Tailscale tidak berjalan",
+        "Sign in to Tailscale" => "Masuk ke Tailscale",
+        "Tailscale node key expired" => "Kunci node Tailscale kedaluwarsa",
+        "Choose an allowed node or tag" => "Pilih node atau tag yang diizinkan",
+        "LAN or Tailscale" => "LAN atau Tailscale",
+        "Connecting…" => "Menyambungkan…",
+        "New session…" => "Sesi baru…",
+        "Choose a directory" => "Pilih direktori",
+        "Drives" => "Drive",
+        "Parent" => "Direktori induk",
+        "Start a session here" => "Mulai sesi di sini",
+        "Enter a path…" => "Masukkan jalur…",
+        "Computer address" => "Alamat komputer",
+        "Directory path" => "Jalur direktori",
+        "Remember on this computer" => "Ingat di komputer ini",
+        "Enter confirm · Esc back" => "Enter konfirmasi · Esc kembali",
+        "choose a computer and session" => "pilih komputer dan sesi",
+        "Finding computers…" => "Mencari komputer…",
+        "No computers" => "Tidak ada komputer",
+        "This computer" => "Komputer ini",
+        "Remote access" => "Akses jarak jauh",
+        "Allow connections to this computer" => "Izinkan koneksi ke komputer ini",
+        "Computer name" => "Nama komputer",
+        "Addresses" => "Alamat",
+        "y confirm · Esc cancel" => "y konfirmasi · Esc batal",
+        "Enter save · Esc cancel" => "Enter simpan · Esc batal",
+        "Loading…" => "Memuat…",
+        "Beginning of conversation" => "Awal percakapan",
+        "Tab / Enter complete" => "Tab / Enter lengkapi",
         "Queue" => "Antrean",
         "Export session" => "Ekspor sesi",
         "Enter steer · x delete held · Esc close" => {
@@ -233,6 +329,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Tautan dibuka",
         "Link: {url}" => "Tautan: {url}",
         "Not available" => "Tak tersedia",
+        "Compaction window" => "Jendela pemadatan",
+        "Enter edit · r reset" => "Enter ubah · r reset",
+        "↑↓ move · Esc close" => "↑↓ pindah · Esc tutup",
+        "Compaction window: {error}" => "Jendela pemadatan: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter simpan preferensi tersimpan · Esc batal"
+        }
+        "set at startup" => "ditetapkan saat mulai",
+        "raised to the floor" => "dinaikkan ke batas bawah",
+        "over capacity" => "melebihi kapasitas",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · tersimpan {literal} ({reason})"
+        }
+        "Compaction settings are not available" => "Pengaturan pemadatan tak tersedia",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Jendela pemadatan {configured} dinaikkan ke batas minimum pembentukan {tokens} untuk model saat ini"
+        }
         "files changed  {count}" => "file diubah  {count}",
         "active session" => "sesi aktif",
         "new-session draft" => "draf sesi baru",
@@ -289,8 +402,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "File",
         "Searching…" => "Mencari…",
-        "type filter · enter select · esc clear/close" => {
-            "ketik filter · enter pilih · esc hapus/tutup"
+        "type filter · enter select · esc back · closes at /" => {
+            "ketik filter · enter pilih · esc kembali · tutup di /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ pilih · enter/tab sisip · esc tutup"
@@ -318,7 +431,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Only in fullscreen (/tui)" => "Hanya di layar penuh (/tui)",
         "new session" => "sesi baru",
         "resumed {id} · {count} messages" => "lanjut {id} · {count} pesan",
-        " · earlier history: /timeline" => " · riwayat lama: /timeline",
+        "Earlier messages · {key}" => "Pesan sebelumnya · {key}",
+        "Clears terminal output from before Dim started" => {
+            "Menghapus keluaran terminal sebelum Dim dimulai"
+        }
         "Error: {message}" => "Error: {message}",
         "working…  {elapsed}" => "bekerja…  {elapsed}",
         "thinking…  {elapsed}" => "berpikir…  {elapsed}",
@@ -426,7 +542,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thinking details" => "Detail pemikiran",
         "expanded" => "terbuka",
         "collapsed" => "terlipat",
-        "Mouse (fullscreen)" => "Mouse (layar penuh)",
+        "Mouse" => "Mouse",
         "Permissions" => "Izin",
         "Tool approvals" => "Persetujuan tool",
         "Execution" => "Eksekusi",
@@ -451,6 +567,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesi",
+        "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Lampiran masih disiapkan; tunggu atau batalkan sebelum berganti komputer."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Masih ada dua draf; hapus salah satunya sebelum membuka palet perintah."
+        }
         "Sessions · This workspace" => "Sesi · Workspace ini",
         "Sessions · This repository" => "Sesi · Repositori ini",
         "Sessions · All workspaces" => "Sesi · Semua workspace",
@@ -949,6 +1072,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "{field}: {error}" => "{field}: {error}",
         "Prompts: {error}" => "Prompt: {error}",
+        "Tools" => "Alat",
+        "Tool mode" => "Mode alat",
+        "Normal" => "Normal",
+        "Code Mode" => "Mode kode",
+        "Shell" => "Shell",
         _ => return None,
     })
 }

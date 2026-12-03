@@ -196,8 +196,10 @@ identity, truncation, completion fading and fullscreen clicks follow the
 There is no leading task count, horizontal concatenation or hidden-task summary:
 
 ```text
- ◐ Build the workspace                            1m12s
- ◐ Inspect member code · Reviewer                   34s
+ | Background tasks
+ | ◐ Build the workspace                          1m12s
+ | ◐ Inspect member code · Reviewer                 34s
+
  ╭─ · working…  3s ──────────────── provider / model ─╮
  │ › Ask anything... · Ctrl+J newline                  │
  ╰─────────────────────────────────────────────────────╯
@@ -283,6 +285,8 @@ daemon root (LocalId dim-daemon)                 dimcode client root
 The daemon does not start the leaf process: the user's shell does, and the
 process keeps the terminal it was started on. This leaves the daemon nothing
 to do with terminals, processes or their exit codes.
+
+For a shared App Server, the terminal first binds its local leaf, then asks the authenticated target's `terminalTransport.prepareLeaf` for a one-use address on the target. The terminal passes that address and its original peer id to `ui.open`. The target daemon dials the address with its one-use token. The transport relays the resulting stream back to the waiting leaf. Both ends keep their normal rutis handshake and close semantics. Dropping the link releases its pending listeners and open streams. [Native terminal target topology](../research/native-terminal-targets.md#posix-连接怎样跨机器)
 
 **Session.** On its first Session attachment, before `ui.open`, the running
 `Tui` binds a private address and mounts `LeafNode` at the client root,
@@ -395,8 +399,14 @@ whether a usable model is configured or not. `/connect`, `/login`, `/models`,
 settings and `/web` remain available without a Session. Home reads the
 [startup model preview](../model-configuration.md#model-preview-before-creation)
 for its model label. A five-second deadline covers parameter preparation,
-including saved model preferences, and the preview request. Failure or timeout
-shows `Cannot preview startup model: …` and leaves Home available.
+including saved model preferences, and the preview request. On clean exhaustion
+of default candidates, Home requests the account diagnostic without waiting to
+accept commands or input. Confirmed expiry for the current login generation
+shows a localized explanation and subscription link above the composer. Other
+failures, unconfirmed expiry and timeout show `Cannot preview startup model: …`.
+A successful preview shows the model without requesting the diagnostic. A
+sign-out, replacement login, observed account-generation change, or an explicit
+usage reply that no longer confirms expiry clears the Home notice.
 Only submitting the first message or shell command creates one, using the launch
 options unless the user selected a model at Home. Shell commands follow the
 [CLI shell contract](../cli-commands.md).
@@ -412,8 +422,19 @@ background setup process is introduced.
 
 ```text
 start -> Tui Home + model preview -> first message -> create / attach -> ui.open / ui.attach -> submit
+         | clean exhaustion -> background account diagnostic -> confirmed: plan notice + renew link
          ` configure or exit: no Session
 resume -> attach -> ui.open / ui.attach
+```
+
+The signed-in Dim OAuth panel opened by `/login` shows the same explanation
+above the plan details when its existing `account.usage` reply confirms expiry.
+It makes no additional request and keeps **View plan** as the account's
+subscription-page action.
+
+```text
+/login -> DimAgent OAuth -> account.usage -> plan details + View plan
+                                          `-> confirmed expired: show warning above plan details
 ```
 
 #### Later: UI events toward the agent (not implemented)
@@ -612,7 +633,7 @@ No loader row is added, so there is nothing to enable, disable or persist ([D4](
 
 The client tree runs trusted in-process code only; a plugin boundary is not a sandbox ([rule 11](../../../AGENTS.md)). `DaemonLink` keeps every existing check: private native home (0700, owner), private log file, `O_NOFOLLOW`, socket permission race, server link identity. A leaf's address is private to the user: a socket in the native home (0700, owned by the user, as for `daemon.sock`), accepted once and removed (on Windows a loopback address that requires a one-time token first). The daemon dials only addresses a local `ui.open` caller names; each side drops a far end whose handshake id is not the one it expects, and on loopback TCP the one-time token, sent before the handshake, is what authenticates the leaf. The daemon greets from a context where its session catalog is isolated, so the leaf can run no daemon plugin, and the leaf offers no catalog. The attach token for `ui.attach` travels only in `ui.open`'s reply, on the local connection; the daemon stores its SHA-256 digest, and nothing UI-specific is in any environment. Tokens are never logged or written to the Timeline.
 
-**What the leaf's session carries.** A rutis session exports every process-group name that crosses languages to its far end, and announces listener names in both directions ([rutis 0.19 upgrade M8](../rutis-0.19-upgrade.md#m8-the-ui-leaf-is-a-plugin-whose-life-is-a-session)). The [generated catalog](../../architecture/rust-agent/generated/catalog.md) lists those names, and the installed foreign process rows add the names they provide. Today they are `auxiliaryModel`, `managementMethods`, `partRegistry`, `pluginFiles`, `sessionMetadata`, `sessionPermissions`, `settings` and `workflowFiles`; `sessions`, whose methods `launch`, `input`, `lookup`, `history`, `withdraw`, `stop`, `idle` and `delete` act on Sessions; and the enabled native Scheduler's `scheduleJobs` and `wakeups` and, when Workflow is installed and enabled, its `workflowRuns`. Code in the leaf could therefore act on any Session, register management methods, and register Session parts whose copies run in the leaf; it could emit any event name a daemon listener has, and that listener would receive it. The leaf's code does none of this: its `Tui` uses protocol v4 only and emits no event. This is accepted because the leaf is reached only through a private address that a local `ui.open` caller names, and that caller already holds a local protocol v4 connection on `daemon.sock` reaching the same Sessions and management methods; the trust boundary stays the local user ([ADR 003](../../adr/003-approval-scope.md), [rule 11](../../../AGENTS.md)). These services are not isolated from the leaf: they are Dim's shared cross-language services, which the repository's own TypeScript plugins inject, and a session exports to every far end alike, the Node runtime's included.
+**What the leaf's session carries.** A rutis session exports every process-group name that crosses languages to its far end, and announces listener names in both directions ([rutis 0.19 upgrade M8](../rutis-0.19-upgrade.md#m8-the-ui-leaf-is-a-plugin-whose-life-is-a-session)). This includes shared services provided by installed foreign process rows. Code in the leaf could therefore act on any Session, register management methods, and register Session parts whose copies run in the leaf; it could emit any event name a daemon listener has, and that listener would receive it. The leaf's code does none of this: its `Tui` uses protocol v4 only and emits no event. This is accepted because the leaf is reached only through a private address that a local `ui.open` caller names, and that caller already holds a local protocol v4 connection on `daemon.sock` reaching the same Sessions and management methods; the trust boundary stays the local user ([ADR 003](../../adr/003-approval-scope.md), [rule 11](../../../AGENTS.md)). These services are not isolated from the leaf: they are Dim's shared cross-language services, which the repository's own TypeScript plugins inject, and a session exports to every far end alike, the Node runtime's included.
 
 Business traffic stays on protocol v4; the leaf's session is not the business channel. The sign-in link printed by `WebHold` or reported by the TUI is shown only when no browser took it, as today. Nothing here changes approval, permission or the product-home boundary.
 
@@ -624,7 +645,7 @@ Business traffic stays on protocol v4; the leaf's session is not the business ch
 | §4 rule 2 (critical effects through the Timeline) | Not applicable: no client plugin produces or consumes Timeline events; input goes through `session.submit`. Future `ui/*` events enter a Session only as adopted inputs (§3.6). |
 | §4 rule 3 (handlers register tasks and return) | `Tui::apply` starts its threads and returns. `LeafNode` accepts in a task of its own, so it is mounted and accepting before `ui.open`. No handler waits on the business connection. |
 | §4 rule 4 (state ownership, Timeline writes) | The registry is `UiHost`'s; a leaf's state is derived from its session and its attachment, not reported. Client state is view state owned by the TUI. |
-| §4 rule 5 (crate restrictions, `xtask check`) | `dim-cli` adds `rutis-bridge` for the leaf node; run `cargo run -p xtask -- check` and `graph`. The App Server graph records `UiHost`. |
+| §4 rule 5 (crate restrictions, `xtask check`) | `dim-cli` adds `rutis-bridge` for the leaf node. Run `cargo run -p xtask -- check`. |
 | §4 rule 6 (tests follow requirements) | The fake-daemon CLI flow tests keep the direct-TUI fallback for older daemons; `ui_leaf.rs` covers normal `dimcode` startup as a leaf, `/new` keeping one registration, `/web` without leaving, exit code, replacement generations, a killed leaf leaving the registry, `ui.close` and daemon shutdown restoring the terminal and ending the process. |
 | §4 rule 7 (reuse mechanisms) | A rutis session (`Session::handshake`, the mounted `Greeted`, its fiber's end) instead of a UI control protocol; `Tui`, `DaemonLink`, `SessionHost` unchanged in substance. |
 | §4 rule 8 (settle before removing services) | The leaf disposes its `Tui` (terminal restored) before its session closes; the daemon closing a leaf closes the session, whose end disposes the leaf's tree in the same order. |

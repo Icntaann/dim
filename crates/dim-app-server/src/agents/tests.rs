@@ -4,18 +4,15 @@
 //! stored Agent's instance creation inside its creation timeout, as a slow
 //! Agent would. The hold exists only in this crate's unit tests, like the
 //! title-write hold of the storage flow tests.
-use super::{
-    AgentIndex,
-    sessions::{InputWrite, LaunchRequest, RawBlock},
-};
+use super::{AgentDirectory, AgentIndex, Inner, SessionRestored, sessions::LaunchRequest};
 use crate::ServerConfig;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
-use dim_agent_types::InputMode;
 use rutis::Ctx;
 use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, host_key};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -82,6 +79,23 @@ fn config(directory: &Path) -> ServerConfig {
     ServerConfig {
         database_path: Some(directory.join("dimcode.sqlite")),
         ..Default::default()
+    }
+}
+/// A configuration whose process carries the Settings service, so loading a
+/// Session authorizes and owns the project of its cwd as the product does.
+fn product_config(directory: &Path) -> ServerConfig {
+    let models = dim_agent_aimux::AimuxModels::from_config(
+        serde_json::from_value::<dim_agent_aimux::config::ModelConfigFile>(json!({
+            "defaultModel":{"providerId":"local","modelId":"alpha"},
+            "providers":[{"id":"local","kind":"openai-compatible","baseUrl":"http://127.0.0.1:9/v1",
+                "models":[{"id":"alpha","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":64}}]}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    ServerConfig {
+        model_catalog: Some(Arc::new(models)),
+        ..config(directory)
     }
 }
 
@@ -170,13 +184,36 @@ async fn call(root: &Ctx, method: &str, request: Value) -> Value {
         reply => panic!("sessions replies asynchronously: {:?}", reply.json()),
     }
 }
+/// The routed call that asks the line for the input `SUBMISSION` names.
 fn lookup(session: &str) -> Value {
-    json!({"sessionId": session, "branchId": "main", "submissionId": SUBMISSION})
+    json!({
+        "sessionId": session,
+        "lineId": "main",
+        "service": "timelineContext",
+        "method": "lookup",
+        "args": [SUBMISSION],
+    })
+}
+
+/// The routed call that writes the stored input.
+fn stored_input(session: &str) -> Value {
+    json!({
+        "sessionId": session,
+        "lineId": "main",
+        "service": "timelineContext",
+        "method": "input",
+        "args": [{
+            "submission_id": SUBMISSION,
+            "mode": "append",
+            "blocks": [{"type": "raw", "text": "stored input"}],
+        }],
+    })
 }
 
 async fn launch(index: &Arc<AgentIndex>, agent: Option<String>, cwd: &Path) -> String {
     index
         .launch(LaunchRequest {
+            launch_id: None,
             agent,
             cwd: cwd.to_str().unwrap().into(),
             model: None,
@@ -213,22 +250,12 @@ async fn stored() -> Stored {
     let server = crate::serve(builder(), config(&directory)).await.unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     let session = launch(&index, None, &directory).await;
-    index
-        .input(InputWrite {
-            session_id: session.clone(),
-            branch_id: "main".into(),
-            mode: InputMode::Append,
-            submission_id: SUBMISSION.into(),
-            raw_blocks: vec![RawBlock {
-                text: "stored input".into(),
-                key: None,
-            }],
-            content: vec![],
-        })
-        .await
-        .unwrap();
-    let accepted = call(&server.root, "lookup", lookup(&session)).await;
-    assert_eq!(accepted["value"]["status"], "accepted", "{accepted}");
+    call(&server.root, "call", stored_input(&session)).await;
+    let accepted = call(&server.root, "call", lookup(&session)).await;
+    assert_eq!(
+        accepted["value"]["data"]["submission_id"], SUBMISSION,
+        "the line answers the input it holds: {accepted}"
+    );
     let default_agent = index.default_agent_id().to_owned();
     server.shutdown();
     server.join().await.unwrap();
@@ -252,13 +279,13 @@ async fn sessions_never_fails_a_stored_session_while_its_owner_installs() {
         root = held.arrived() => root,
         result = &mut starting => panic!("startup ended unheld: {:?}", result.err()),
     };
-    let reply = call(&root, "lookup", lookup(&stored.session)).await;
-    assert_eq!(reply["error"]["code"], "reloading", "{reply}");
+    let reply = call(&root, "call", lookup(&stored.session)).await;
+    assert_eq!(reply["error"]["code"], "session_reloading", "{reply}");
     assert_eq!(reply["error"]["retryable"], true, "{reply}");
     drop(held);
     let server = starting.await.unwrap();
     assert_eq!(
-        call(&server.root, "lookup", lookup(&stored.session)).await,
+        call(&server.root, "call", lookup(&stored.session)).await,
         stored.accepted
     );
     server.shutdown();
@@ -298,8 +325,8 @@ async fn a_stored_agent_creation_timeout_settles_during_progressing_startup() {
     let index = server.root.get::<AgentIndex>().unwrap();
     let reason = index.unavailable_agent(&stored.default_agent).unwrap();
     assert!(reason.contains("timed out"), "{reason}");
-    let reply = call(&server.root, "lookup", lookup(&stored.session)).await;
-    assert_eq!(reply["error"]["code"], "failed", "{reply}");
+    let reply = call(&server.root, "call", lookup(&stored.session)).await;
+    assert_eq!(reply["error"]["code"], "session_unavailable", "{reply}");
     drop(held);
     server.shutdown();
     server.join().await.unwrap();
@@ -307,7 +334,7 @@ async fn a_stored_agent_creation_timeout_settles_during_progressing_startup() {
         .await
         .unwrap();
     assert_eq!(
-        call(&server.root, "lookup", lookup(&stored.session)).await,
+        call(&server.root, "call", lookup(&stored.session)).await,
         stored.accepted
     );
     server.shutdown();
@@ -372,7 +399,7 @@ async fn a_failed_owner_read_fails_startup_and_cleans_up() {
         .await
         .unwrap();
     assert_eq!(
-        call(&server.root, "lookup", lookup(&stored.session)).await,
+        call(&server.root, "call", lookup(&stored.session)).await,
         stored.accepted
     );
     server.shutdown();
@@ -383,7 +410,9 @@ async fn a_failed_owner_read_fails_startup_and_cleans_up() {
 /// `restart("Agents")` keeps the per-Agent creation timeout and no overall
 /// deadline: a stored Agent whose creation times out is recorded
 /// unavailable, initialization continues, loaded Sessions stay loaded and
-/// the unavailable owner's Sessions keep their real error.
+/// the unavailable owner's Sessions keep their real error. A read on a
+/// Session that stays loaded is served by the directory while the next
+/// generation initializes ([#2227](https://github.com/arcships/dim/pull/2227)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
     let stored = stored().await;
@@ -392,7 +421,7 @@ async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
         .unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
     assert_eq!(
-        call(&server.root, "lookup", lookup(&stored.session)).await,
+        call(&server.root, "call", lookup(&stored.session)).await,
         stored.accepted
     );
     let (_, loaded) = index.session(&stored.session).unwrap();
@@ -402,8 +431,32 @@ async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
     let mut held = HeldCreation::new(&peer);
     let (restarted, ()) = tokio::join!(server.restart("Agents"), async {
         let root = held.arrived().await;
-        let reply = call(&root, "lookup", lookup(&stored.session)).await;
-        assert_eq!(reply["error"]["code"], "reloading", "{reply}");
+        let reply = call(&root, "call", lookup(&stored.session)).await;
+        assert_eq!(reply, stored.accepted, "a loaded Session answers its read");
+        // A write is not served meanwhile: `timeline.append` answers the
+        // reload result and appends nothing.
+        let before = dim_agent_runtime::testing::SessionLines::sequence(&loaded, "main").unwrap();
+        let append = call(
+            &root,
+            "call",
+            json!({
+                "sessionId": stored.session,
+                "lineId": "main",
+                "service": "timeline",
+                "method": "append",
+                "args": [{"type": "input", "name": "message", "data": {
+                    "mode": "append",
+                    "blocks": [{"type": "raw", "text": "during the reload"}],
+                }}],
+            }),
+        )
+        .await;
+        assert_eq!(append["error"]["code"], "session_reloading", "{append}");
+        assert_eq!(
+            dim_agent_runtime::testing::SessionLines::sequence(&loaded, "main").unwrap(),
+            before,
+            "nothing was appended"
+        );
     });
     restarted.unwrap();
     let index = server.root.get::<AgentIndex>().unwrap();
@@ -412,16 +465,82 @@ async fn agents_restart_records_a_creation_timeout_and_keeps_loaded_sessions() {
     assert!(index.host(Some(&peer)).is_none());
     assert!(index.session(&stored.session).is_some() && !loaded.is_unloading());
     assert_eq!(
-        call(&server.root, "lookup", lookup(&stored.session)).await,
+        call(&server.root, "call", lookup(&stored.session)).await,
         stored.accepted
     );
-    let reply = call(&server.root, "lookup", lookup(&peer_session)).await;
-    assert_eq!(reply["error"]["code"], "failed", "{reply}");
+    let reply = call(&server.root, "call", lookup(&peer_session)).await;
+    assert_eq!(reply["error"]["code"], "session_unavailable", "{reply}");
     assert_eq!(reply["error"]["retryable"], false, "{reply}");
     drop(held);
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(stored.directory).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_creation_waits_for_its_scope_dependency_before_publication() {
+    struct ScopeDependency;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut builder = builder();
+    builder
+        .catalog_mut()
+        .register::<ScopeDependency>("scopeDependency");
+    let server = crate::serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.path().to_owned()),
+            target_home: Some(home.path().join("native")),
+            session_execution: false,
+            startup_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let loader = &server.processes.loader;
+    let mut layers = loader.layers();
+    layers.push(rutis_loader::Layer::new(
+        "scope-dependency",
+        vec![rutis_loader::Patch {
+            id: Some("AgentScope".into()),
+            overrides: serde_json::Map::from_iter([("inject".into(), json!(["scopeDependency"]))]),
+            ..Default::default()
+        }],
+    ));
+    loader.reconcile(layers, None).await.unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let expired = uuid::Uuid::new_v4();
+    let error = index
+        .create(expired, None, None)
+        .await
+        .err()
+        .expect("missing dependency must time out");
+    assert!(
+        error.to_string().contains("initialization timed out"),
+        "{error}"
+    );
+    let next = uuid::Uuid::new_v4();
+    let (created, ()) = tokio::join!(index.create(next, None, None), async {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !loader
+                .entries()
+                .iter()
+                .any(|entry| entry.id == "AgentScope" && entry.view.is_some())
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the second Agent scope is waiting for its dependency");
+        assert!(index.host(Some(&next.to_string())).is_none());
+        server.root.provide(ScopeDependency).unwrap();
+    });
+    assert_eq!(created.unwrap().agent_id, next.to_string());
+    assert!(index.host(Some(&expired.to_string())).is_none());
+    assert!(index.host(Some(&next.to_string())).is_some());
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 /// A dependency-driven Agents reload initializes owners as a restart does.
@@ -444,8 +563,8 @@ async fn a_dependency_reload_records_a_creation_timeout_and_continues() {
     let mut held = HeldCreation::new(&peer);
     let (restarted, ()) = tokio::join!(server.processes.loader.restart("Settings"), async {
         let root = held.arrived().await;
-        let reply = call(&root, "lookup", lookup("unknown")).await;
-        assert_eq!(reply["error"]["code"], "reloading", "{reply}");
+        let reply = call(&root, "call", lookup("unknown")).await;
+        assert_eq!(reply["error"]["code"], "session_reloading", "{reply}");
     });
     restarted.unwrap();
     server
@@ -461,4 +580,320 @@ async fn a_dependency_reload_records_a_creation_timeout_and_continues() {
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A settlement ends only its own Session's ownership, and an Agent's close
+/// ends every ownership it registered: another Session of the same cwd keeps
+/// the project in use, and only the last settlement frees its root.
+#[test]
+fn settlements_end_only_the_ownership_they_name() {
+    let directory = Arc::new(AgentDirectory {
+        attention_changes: tokio::sync::broadcast::channel(1).0,
+        inner: Mutex::new(Inner::default()),
+        settings: Mutex::new(std::sync::Weak::new()),
+        finished: std::sync::atomic::AtomicBool::new(false),
+        default_agent_id: std::sync::OnceLock::new(),
+        server_instance_id: "test".to_owned(),
+    });
+    let first = directory.own("first", "agent-a", "/project");
+    let _second = directory.own("second", "agent-a", "/project");
+    let _member = directory.own("member", "agent-b", "/project");
+    drop(first);
+    assert!(
+        directory
+            .inner
+            .lock()
+            .unwrap()
+            .owners
+            .contains_key("second"),
+        "another Session of the same cwd still owns the project"
+    );
+    directory.settle_agent("agent-a");
+    assert!(
+        !directory
+            .inner
+            .lock()
+            .unwrap()
+            .owners
+            .contains_key("second"),
+        "the Agent's close ends every ownership it registered"
+    );
+    assert!(
+        directory
+            .inner
+            .lock()
+            .unwrap()
+            .owners
+            .contains_key("member"),
+        "another Agent's Session keeps its ownership"
+    );
+}
+
+/// A guard settles only the ownership of the load that registered it. The
+/// runtime's fault supervisor closes a Session without the slot's close flag,
+/// so the same ID can load again before the guard the first load handed to its
+/// close is dropped; that guard must leave the later load's ownership.
+#[test]
+fn a_guard_dropped_after_a_later_load_keeps_that_loads_ownership() {
+    let directory = Arc::new(AgentDirectory {
+        attention_changes: tokio::sync::broadcast::channel(1).0,
+        inner: Mutex::new(Inner::default()),
+        settings: Mutex::new(std::sync::Weak::new()),
+        finished: std::sync::atomic::AtomicBool::new(false),
+        default_agent_id: std::sync::OnceLock::new(),
+        server_instance_id: "test".to_owned(),
+    });
+    let first = directory.own("session", "agent-a", "/project");
+    let _second = directory.own("session", "agent-a", "/project");
+    drop(first);
+    let (owned, in_use) = {
+        let inner = directory.inner.lock().unwrap();
+        (inner.owners.contains_key("session"), inner.owns("/project"))
+    };
+    assert!(
+        owned,
+        "the later load's ownership outlives the guard of the load before it"
+    );
+    assert!(
+        in_use,
+        "the later load's ownership keeps the project's root held"
+    );
+}
+
+/// Refuses the announcement of every restored Session, as a listener that
+/// cannot accept the load would.
+struct RefusesSessionRestored;
+impl rutis::host::DynPlugin for RefusesSessionRestored {
+    fn name(&self) -> &str {
+        "test.refused-announcement"
+    }
+    fn apply<'a>(
+        &'a self,
+        ctx: &'a Ctx,
+    ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+        Box::pin(async move {
+            ctx.on::<SessionRestored>(|_, _| async {
+                Err::<Option<()>, _>(rutis::Error::from(rutis::host::ErrorKind::PluginFailed(
+                    "the stored announcement is refused".into(),
+                )))
+            })?;
+            Ok(rutis::host::Effect::Done)
+        })
+    }
+}
+
+/// A restore that loaded the Session keeps the project ownership it registered
+/// when announcing that load fails: the Session is live and still uses the
+/// project, so its ownership ends with its close, not with the failed
+/// announcement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loaded_session_keeps_its_project_when_its_announcement_fails() {
+    use crate::settings::SettingsService;
+    use dim_agent_capabilities::file_storage::{FileStorage, testing};
+
+    let stored = stored().await;
+    let mut refusing = builder();
+    refusing.plugin(|_| Ok(Box::new(RefusesSessionRestored)));
+    let server = crate::serve(refusing, product_config(&stored.directory))
+        .await
+        .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let files = server.service::<FileStorage>().unwrap();
+    let settings = server.service::<SettingsService>().unwrap();
+
+    let refused = index
+        .acquire(&stored.session)
+        .await
+        .err()
+        .expect("the announcement refuses the acquisition");
+    assert!(
+        refused.to_string().contains("session-restored"),
+        "the announcement failed: {refused}"
+    );
+    assert!(
+        index.session(&stored.session).is_some(),
+        "the runtime loaded the Session before the announcement"
+    );
+    let root = settings
+        .project_root(&stored.directory.canonicalize().unwrap())
+        .expect("the restore authorized the project");
+    assert!(
+        index
+            .directory
+            .inner
+            .lock()
+            .unwrap()
+            .owners
+            .contains_key(&stored.session),
+        "the Session that loaded owns its project"
+    );
+    assert!(
+        testing::root_held(&files, root),
+        "the project's root stays held for the Session that loaded"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(stored.directory).unwrap();
+}
+
+/// A Session the runtime closes on its own, as the fault supervisor does, ends
+/// its project ownership and releases the project's root, without the App
+/// Server closing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runtime_close_ends_the_project_ownership_it_did_not_start() {
+    use crate::settings::SettingsService;
+    use dim_agent_capabilities::file_storage::{FileStorage, testing};
+
+    let stored = stored().await;
+    let server = crate::serve(builder(), product_config(&stored.directory))
+        .await
+        .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let files = server.service::<FileStorage>().unwrap();
+    let settings = server.service::<SettingsService>().unwrap();
+    let project = stored.directory.canonicalize().unwrap();
+    let usage = index.acquire(&stored.session).await.unwrap();
+    let root = settings
+        .project_root(&project)
+        .expect("the restore authorized the project");
+    assert!(
+        testing::root_held(&files, root),
+        "the loaded Session holds the project's directory"
+    );
+    let released = testing::root_releases(&files, root);
+    drop(usage);
+    let (_, session) = index
+        .session(&stored.session)
+        .expect("the Session is loaded");
+    // The guard the load registered is watched by its close, which this test
+    // cannot await directly. Registering the same Session again under the same
+    // agent and cwd gives this test the same guard, and joining its close with
+    // the Session's close settles the ownership before the assertions run.
+    let ownership = index.directory.own(
+        &stored.session,
+        index.default_agent_id(),
+        &session.config().cwd,
+    );
+    let watcher = ownership.when_closed(session.closed());
+    let (closed, ()) = tokio::join!(session.close(), watcher);
+    closed.unwrap();
+    assert!(
+        !index
+            .directory
+            .inner
+            .lock()
+            .unwrap()
+            .owners
+            .contains_key(&stored.session),
+        "the Session the runtime closed ends its ownership"
+    );
+    assert_eq!(
+        testing::root_releases(&files, root),
+        released + 1,
+        "the last owner's close released the project's directory"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(stored.directory).unwrap();
+}
+
+/// A load's ownership ends only with the load that registered it. One close has
+/// two settlements: the idle pass settles the Session it unloaded under its
+/// admission gate, and the guard the load registered waits in a detached task
+/// for the same close. Here that watcher reaches its awaited close only after
+/// the pass unloaded the Session and a second load of the same ID registered a
+/// new ownership, so a settlement that names only the Session would end the
+/// load that replaced it and release the root it holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_close_watcher_keeps_the_ownership_of_the_load_after_it() {
+    use crate::settings::SettingsService;
+    use dim_agent_capabilities::file_storage::{FileStorage, testing};
+
+    let stored = stored().await;
+    let server = crate::serve(
+        builder(),
+        ServerConfig {
+            idle_unload_after: Duration::from_secs(3600),
+            ..product_config(&stored.directory)
+        },
+    )
+    .await
+    .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let files = server.service::<FileStorage>().unwrap();
+    let settings = server.service::<SettingsService>().unwrap();
+    let project = stored.directory.canonicalize().unwrap();
+
+    let first = index.acquire(&stored.session).await.unwrap();
+    let root = settings
+        .project_root(&project)
+        .expect("the restore authorized the project");
+    assert!(
+        testing::root_held(&files, root),
+        "the first load holds the project's directory"
+    );
+    let (_, session) = index
+        .session(&stored.session)
+        .expect("the Session is loaded");
+    // The guard the first load registered is watched by its close, which this
+    // test cannot await directly. Registering the same Session again under the
+    // same agent and cwd gives this test the same guard, and the test keeps its
+    // watcher unawaited across the unload and the next load.
+    let watcher = index
+        .directory
+        .own(
+            &stored.session,
+            index.default_agent_id(),
+            &session.config().cwd,
+        )
+        .when_closed(session.closed());
+    drop(first);
+    let mut marks = HashMap::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            index.unload_idle(&mut marks).await;
+            if index.session(&stored.session).is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the idle pass unloads the Session");
+
+    let second = index.acquire(&stored.session).await.unwrap();
+    assert!(
+        index
+            .directory
+            .inner
+            .lock()
+            .unwrap()
+            .owners
+            .contains_key(&stored.session),
+        "the second load registers its own ownership"
+    );
+    assert!(
+        testing::root_held(&files, root),
+        "the second load holds the project's directory"
+    );
+
+    watcher.await;
+    assert!(
+        testing::root_held(&files, root),
+        "the first load's delayed close does not release the root the restored Session holds"
+    );
+    assert!(
+        index
+            .directory
+            .inner
+            .lock()
+            .unwrap()
+            .owners
+            .contains_key(&stored.session),
+        "the first load's delayed close leaves the ownership of the load that replaced it"
+    );
+    drop(second);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(stored.directory).unwrap();
 }

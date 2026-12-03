@@ -1,9 +1,10 @@
 //! Rust parts that depend on names only (plugin contract P2): no layer type,
 //! no scope, no group in the part. Where the row is placed decides.
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, Feature, Modules, Names, SessionConfig, SessionIdentity, Timeline,
-    TimelineIdentity, names, register_part,
+    AgentBuilder, AgentConfig, BranchLifecycle, Feature, Modules, Names, SessionConfig,
+    SessionScope, Timeline, names, register_part,
 };
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Plugin};
@@ -17,7 +18,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// Records the Session it runs in.
 struct SessionPart {
     log: Log,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl SessionPart {
     fn new(names: &Names<'_>, log: Log) -> rutis::Result<Self> {
@@ -40,7 +41,7 @@ impl DynPlugin for SessionPart {
             self.log
                 .lock()
                 .unwrap()
-                .push(format!("session {}", identity.session_id));
+                .push(format!("session {}", identity.session_id()));
             Ok(Effect::Done)
         })
     }
@@ -49,8 +50,8 @@ impl DynPlugin for SessionPart {
 /// Records the branch it runs in, reading a Session and a branch name.
 struct BranchPart {
     log: Log,
-    session: Key<SessionIdentity>,
-    branch: Key<TimelineIdentity>,
+    session: Key<SessionScope>,
+    branch: Key<BranchLifecycle>,
     timeline: Key<Timeline>,
 }
 impl BranchPart {
@@ -79,11 +80,11 @@ impl DynPlugin for BranchPart {
             let session = ctx.require_at(&self.session)?;
             let branch = ctx.require_at(&self.branch)?;
             let timeline = ctx.require_at(&self.timeline)?;
-            assert_eq!(session.session_id, branch.session_id);
+            assert_eq!(session.session_id(), branch.session_id());
             self.log.lock().unwrap().push(format!(
                 "branch {}/{} at {}",
-                branch.session_id,
-                branch.branch_id,
+                branch.session_id(),
+                branch.branch_id(),
                 timeline.sequence()
             ));
             Ok(Effect::Done)
@@ -96,7 +97,7 @@ impl DynPlugin for BranchPart {
 struct Greeting(String);
 struct GreetingPart {
     greeting: Key<Greeting>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl GreetingPart {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -118,7 +119,7 @@ impl DynPlugin for GreetingPart {
             let identity = ctx.require_at(&self.identity)?;
             ctx.provide_at(
                 self.greeting.clone(),
-                Arc::new(Greeting(format!("hello {}", identity.session_id))),
+                Arc::new(Greeting(format!("hello {}", identity.session_id()))),
             )?;
             Ok(Effect::Done)
         })
@@ -127,7 +128,7 @@ impl DynPlugin for GreetingPart {
 struct GreetedPart {
     log: Log,
     greeting: Key<Greeting>,
-    branch: Key<TimelineIdentity>,
+    branch: Key<BranchLifecycle>,
 }
 impl GreetedPart {
     fn new(names: &Names<'_>, log: Log) -> rutis::Result<Self> {
@@ -152,7 +153,7 @@ impl DynPlugin for GreetedPart {
             self.log
                 .lock()
                 .unwrap()
-                .push(format!("{} in {}", greeting.0, branch.session_id));
+                .push(format!("{} in {}", greeting.0, branch.session_id()));
             Ok(Effect::Done)
         })
     }
@@ -172,7 +173,7 @@ impl rutis_bridge::session::HostDispatch for Greeter {
 }
 struct GreeterPart {
     instance: InstanceId,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl GreeterPart {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
@@ -194,7 +195,7 @@ impl DynPlugin for GreeterPart {
             let identity = ctx.require_at(&self.identity)?;
             ctx.provide_at::<dyn HostDispatch>(
                 rutis_bridge::session::host_key_in("greeter", self.instance),
-                Arc::new(Greeter(format!("greeter of {}", identity.session_id))),
+                Arc::new(Greeter(format!("greeter of {}", identity.session_id()))),
             )?;
             Ok(Effect::Done)
         })
@@ -203,7 +204,7 @@ impl DynPlugin for GreeterPart {
 struct GreeterReader {
     log: Log,
     greeter: Key<dyn HostDispatch>,
-    branch: Key<TimelineIdentity>,
+    branch: Key<BranchLifecycle>,
 }
 impl GreeterReader {
     fn new(names: &Names<'_>, log: Log) -> rutis::Result<Self> {
@@ -228,7 +229,7 @@ impl DynPlugin for GreeterReader {
             self.log.lock().unwrap().push(format!(
                 "{} for {}",
                 greeter.provider().unwrap(),
-                branch.session_id
+                branch.session_id()
             ));
             Ok(Effect::Done)
         })
@@ -302,7 +303,7 @@ async fn a_part_without_layer_types_mounts_in_every_group() {
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -386,7 +387,7 @@ async fn a_part_provides_by_name_and_each_instance_sees_its_own_copy() {
     let mut ids = Vec::new();
     for _ in 0..2 {
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         ids.push(session.id().to_owned());
@@ -420,7 +421,7 @@ async fn a_rust_part_reads_a_crossing_name_at_its_catalog_key() {
     let mut ids = Vec::new();
     for _ in 0..2 {
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         ids.push(session.id().to_owned());
@@ -451,7 +452,7 @@ async fn a_misplaced_part_fails_where_it_is_mounted_naming_the_group() {
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
     let error = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .err()
         .expect("a Session part reading branch names fails");
@@ -461,7 +462,7 @@ async fn a_misplaced_part_fails_where_it_is_mounted_naming_the_group() {
     );
     assert!(
         error.to_string().contains(
-            "timelineIdentity is a branch service: place the part inside the branch group"
+            "branchLifecycle is a branch service: place the part inside the branch group"
         ),
         "{error}"
     );
@@ -484,7 +485,7 @@ async fn a_misplaced_part_fails_where_it_is_mounted_naming_the_group() {
 /// Waits in `apply` for work that never comes, until its generation is
 /// cancelled: rutis waits for `apply` to return and never aborts it.
 struct Stuck {
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 
 struct Progressing {
@@ -534,7 +535,7 @@ async fn a_session_and_its_main_branch_keep_opening_while_rows_become_active() {
         feature = feature.session(name.clone(), move |names| {
             Ok(Box::new(Progressing {
                 name: name.clone(),
-                dependencies: vec![names.key::<SessionIdentity>()?.erase()],
+                dependencies: vec![names.key::<SessionScope>()?.erase()],
                 step,
                 completed: completed.clone(),
             }))
@@ -546,7 +547,7 @@ async fn a_session_and_its_main_branch_keep_opening_while_rows_become_active() {
         feature = feature.branch(name.clone(), move |names| {
             Ok(Box::new(Progressing {
                 name: name.clone(),
-                dependencies: vec![names.key::<TimelineIdentity>()?.erase()],
+                dependencies: vec![names.key::<BranchLifecycle>()?.erase()],
                 step,
                 completed: completed.clone(),
             }))
@@ -556,7 +557,7 @@ async fn a_session_and_its_main_branch_keep_opening_while_rows_become_active() {
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = tokio::time::timeout(
         Duration::from_secs(20),
-        agent.create_session(SessionConfig::default()),
+        agent.create_session(SessionConfig::default(), Default::default()),
     )
     .await
     .expect("a progressing opening finishes")
@@ -602,7 +603,7 @@ async fn a_row_blocking_in_apply_fails_creation_after_no_progress() {
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(
         Duration::from_secs(20),
-        agent.create_session(SessionConfig::default()),
+        agent.create_session(SessionConfig::default(), Default::default()),
     )
     .await
     .expect("creation returns after no progress")
@@ -637,7 +638,7 @@ async fn activity_outside_an_opening_cannot_keep_a_stuck_session_alive() {
         }
     };
     let error = tokio::select! {
-        result = agent.create_session(SessionConfig::default()) => result.err().expect("the stuck opening fails"),
+        result = agent.create_session(SessionConfig::default(), Default::default()) => result.err().expect("the stuck opening fails"),
         () = unrelated => panic!("unrelated Active rows kept the opening alive"),
     };
     assert!(error.to_string().contains("test.stuck"), "{error}");
@@ -658,7 +659,7 @@ async fn restarting_an_optional_row_cannot_keep_a_stuck_opening_alive() {
     }));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let root = agent.root().clone();
-    let mut opening = Box::pin(agent.create_session(SessionConfig::default()));
+    let mut opening = Box::pin(agent.create_session(SessionConfig::default(), Default::default()));
     let churn = async {
         let view = loop {
             if let Some(view) = root
@@ -702,9 +703,9 @@ async fn optional_rows_extend_a_session_or_branch_opening_until_required_rows_ar
             let part = name.clone();
             let make = move |names: &Names<'_>| -> rutis::Result<Box<dyn DynPlugin>> {
                 let identity = if branch {
-                    names.key::<TimelineIdentity>()?.erase()
+                    names.key::<BranchLifecycle>()?.erase()
                 } else {
-                    names.key::<SessionIdentity>()?.erase()
+                    names.key::<SessionScope>()?.erase()
                 };
                 Ok(Box::new(Progressing {
                     name: part.clone(),
@@ -727,7 +728,8 @@ async fn optional_rows_extend_a_session_or_branch_opening_until_required_rows_ar
         }
         let agent = MinimalHost::start(&builder).await.unwrap();
         let root = agent.root().clone();
-        let mut opening = Box::pin(agent.create_session(SessionConfig::default()));
+        let mut opening =
+            Box::pin(agent.create_session(SessionConfig::default(), Default::default()));
         tokio::select! {
             result = &mut opening => panic!("gated opening finished before publication: {:?}", result.err()),
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}

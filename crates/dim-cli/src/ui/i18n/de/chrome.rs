@@ -1,5 +1,103 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Fertig",
+        "Account sharing changed." => "Die Kontofreigabe hat sich geändert.",
+        "Dim account remote access" => "Fernzugriff über das Dim-Konto",
+        "Add device" => "Gerät hinzufügen",
+        "Authorized devices" => "Autorisierte Geräte",
+        "Allow connections" => "Verbindungen zulassen",
+        "Revoke all local pairings" => "Alle lokalen Kopplungen widerrufen",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN- und Tailscale-Terminals trennen und erneut koppeln?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "Kontofreigabe ist in dieser Version nicht verfügbar."
+        }
+        "Authorize and enable" => "Autorisieren und aktivieren",
+        "Enable a connection method first." => "Zuerst eine Verbindungsmethode aktivieren.",
+        "No authorized devices" => "Keine autorisierten Geräte",
+        "Revoke access" => "Zugriff widerrufen",
+        "Device authorization" => "Geräteautorisierung",
+        "Revoke access?" => "Zugriff widerrufen?",
+        "Show QR code" => "QR-Code anzeigen",
+        "Account invitation" => "Kontoeinladung",
+        "Generate a new code" => "Neuen Code erzeugen",
+        "Device authorized" => "Gerät autorisiert",
+        "Enlarge the terminal to show the QR code." => "Terminal für den QR-Code vergrößern.",
+        "Space toggle · Enter open · Esc back" => {
+            "Leertaste umschalten · Enter öffnen · Esc zurück"
+        }
+        "↑↓ move · Enter select · Esc back" => "↑↓ wählen · Enter bestätigen · Esc zurück",
+        "Sharing helper stopped." => "Freigabeprozess beendet.",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dein Dim-Abo ist abgelaufen. Von Dim gehostete Modelle sind nicht verfügbar."
+        }
+        "Renew your Dim plan: {url}" => "Verlängere dein Dim-Abo: {url}",
+        "Computers" => "Computer",
+        "Reconnect {name}" => "Erneut mit {name} verbinden",
+        "Resume this view" => "Ansicht wiederherstellen",
+        "Current" => "Aktuell",
+        "Ctrl+X forget pairing" => "Ctrl+X Kopplung vergessen",
+        "Forget the saved pairing for {name}?" => "Die gespeicherte Kopplung mit {name} vergessen?",
+        "Remembered" => "Gespeichert",
+        "Pairing required" => "Kopplung erforderlich",
+        "New pairing code" => "Neuer Kopplungscode",
+        "Pairing code" => "Kopplungscode",
+        "Revoke all pairings" => "Alle Kopplungen widerrufen",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Alle freigegebenen Terminals trennen und erneut koppeln?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Fünf Minuten lang für einen Computer gültig."
+        }
+        "Pairing code expired." => "Kopplungscode abgelaufen.",
+        "Enter the pairing code shown on the other computer" => {
+            "Gib den Kopplungscode vom anderen Computer ein"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "Kopplungscode ungültig oder abgelaufen. Erzeuge am anderen Computer einen neuen Code."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Kopplung zurückgesetzt. Erzeuge am anderen Computer einen neuen Code."
+        }
+        "Add by address…" => "Per Adresse hinzufügen…",
+        "Connection method" => "Verbindungsart",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Zugelassener Knoten oder Tag",
+        "Backend (system or node hostname)" => "Backend (system oder Hostname des Knotens)",
+        "Pairing" => "Kopplung",
+        "Terminal" => "Terminal",
+        "Ready" => "Bereit",
+        "Starting…" => "Wird gestartet…",
+        "Tailscale is not running" => "Tailscale läuft nicht",
+        "Sign in to Tailscale" => "Bei Tailscale anmelden",
+        "Tailscale node key expired" => "Der Tailscale-Knotenschlüssel ist abgelaufen",
+        "Choose an allowed node or tag" => "Zugelassenen Knoten oder Tag wählen",
+        "LAN or Tailscale" => "LAN oder Tailscale",
+        "Connecting…" => "Verbindung wird hergestellt…",
+        "New session…" => "Neue Sitzung…",
+        "Choose a directory" => "Verzeichnis wählen",
+        "Drives" => "Laufwerke",
+        "Parent" => "Übergeordnet",
+        "Start a session here" => "Hier eine Sitzung starten",
+        "Enter a path…" => "Pfad eingeben…",
+        "Computer address" => "Computeradresse",
+        "Directory path" => "Verzeichnispfad",
+        "Remember on this computer" => "Auf diesem Computer speichern",
+        "Enter confirm · Esc back" => "Enter bestätigen · Esc zurück",
+        "choose a computer and session" => "Computer und Sitzung auswählen",
+        "Finding computers…" => "Computer werden gesucht…",
+        "No computers" => "Keine Computer",
+        "This computer" => "Dieser Computer",
+        "Remote access" => "Fernzugriff",
+        "Allow connections to this computer" => "Verbindungen zu diesem Computer erlauben",
+        "Computer name" => "Computername",
+        "Addresses" => "Adressen",
+        "y confirm · Esc cancel" => "y bestätigen · Esc abbrechen",
+        "Enter save · Esc cancel" => "Enter speichern · Esc abbrechen",
+        "Loading…" => "Wird geladen…",
+        "Beginning of conversation" => "Anfang der Unterhaltung erreicht",
+        "Tab / Enter complete" => "Tab / Enter vervollständigen",
         "Queue" => "Warteschlange",
         "Export session" => "Sitzung exportieren",
         "Enter steer · x delete held · Esc close" => {
@@ -243,6 +341,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Link geöffnet",
         "Link: {url}" => "Link: {url}",
         "Not available" => "Nicht verfügbar",
+        "Compaction window" => "Kompaktierungsfenster",
+        "Enter edit · r reset" => "Enter bearbeiten · r zurücksetzen",
+        "↑↓ move · Esc close" => "↑↓ bewegen · Esc schließen",
+        "Compaction window: {error}" => "Kompaktierungsfenster: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter gespeicherte Vorgabe speichern · Esc abbrechen"
+        }
+        "set at startup" => "beim Start gesetzt",
+        "raised to the floor" => "auf die Untergrenze angehoben",
+        "over capacity" => "über der Kapazität",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · gespeichert {literal} ({reason})"
+        }
+        "Compaction settings are not available" => {
+            "Kompaktierungseinstellungen sind nicht verfügbar"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Kompaktierungsfenster {configured} für das aktuelle Modell auf die Untergrenze {tokens} angehoben"
+        }
         "files changed  {count}" => "Dateien geändert  {count}",
         "active session" => "aktive Session",
         "new-session draft" => "Entwurf für neue Session",
@@ -299,8 +416,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "Dateien",
         "Searching…" => "Suche…",
-        "type filter · enter select · esc clear/close" => {
-            "Filter eingeben · enter wählen · esc leeren/schließen"
+        "type filter · enter select · esc back · closes at /" => {
+            "Filter eingeben · enter wählen · esc zurück · schließt bei /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ wählen · enter/tab einfügen · esc schließen"
@@ -328,7 +445,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Only in fullscreen (/tui)" => "Nur im Vollbild (/tui)",
         "new session" => "neue Session",
         "resumed {id} · {count} messages" => "{id} fortgesetzt · {count} Nachrichten",
-        " · earlier history: /timeline" => " · früherer Verlauf: /timeline",
+        "Earlier messages · {key}" => "Frühere Nachrichten · {key}",
+        "Clears terminal output from before Dim started" => {
+            "Löscht die Terminalausgabe vor dem Start von Dim"
+        }
         "Error: {message}" => "Fehler: {message}",
         "working…  {elapsed}" => "arbeitet…  {elapsed}",
         "thinking…  {elapsed}" => "denkt…  {elapsed}",
@@ -440,7 +560,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thinking details" => "Denkdetails",
         "expanded" => "ausgeklappt",
         "collapsed" => "eingeklappt",
-        "Mouse (fullscreen)" => "Maus (Vollbild)",
+        "Mouse" => "Maus",
         "Permissions" => "Berechtigungen",
         "Tool approvals" => "Tool-Freigaben",
         "Execution" => "Ausführung",
@@ -465,6 +585,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sessions",
+        "Recent sessions unavailable: {error}" => "Letzte Sessions nicht verfügbar: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Ein Anhang wird noch vorbereitet; warte oder brich ab, bevor du den Computer wechselst."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Es sind noch zwei Entwürfe vorhanden; lösche einen, bevor du die Befehlspalette öffnest."
+        }
         "Sessions · This workspace" => "Sessions · Dieser Arbeitsbereich",
         "Sessions · This repository" => "Sessions · Dieses Repository",
         "Sessions · All workspaces" => "Sessions · Alle Arbeitsbereiche",
@@ -971,6 +1098,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "{field}: {error}" => "{field}: {error}",
         "Prompts: {error}" => "Prompts: {error}",
+        "Tools" => "Werkzeuge",
+        "Tool mode" => "Werkzeugmodus",
+        "Normal" => "Normal",
+        "Code Mode" => "Code-Modus",
+        "Shell" => "Shell",
         _ => return None,
     })
 }

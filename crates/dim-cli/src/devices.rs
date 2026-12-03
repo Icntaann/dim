@@ -1,0 +1,570 @@
+use crate::{
+    Result,
+    args::Options,
+    client,
+    model::{
+        session::{Command as SessionCommand, SessionPort, Update},
+        view::ViewSnapshot,
+    },
+    session_host::SessionHost,
+    sharing,
+};
+use dim_client::Client;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::Duration};
+
+/// How many non-active stored Sessions the picker adds under the active ones.
+const RECENT_LIMIT: usize = 20;
+/// The catalog's own maximum page size.
+const CATALOG_LIMIT: usize = 200;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, Command},
+    runtime::Handle,
+};
+
+#[derive(Deserialize)]
+pub(crate) struct Picker {
+    pub devices: Vec<Device>,
+    pub methods: Vec<String>,
+}
+
+pub(crate) fn link_label(kind: &str) -> &str {
+    match kind {
+        "lan" => "LAN",
+        "tailscale" => "Tailscale",
+        "rcp" => crate::ui::i18n::t("Dim account remote access"),
+        other => other,
+    }
+}
+
+pub(crate) fn display_ip(endpoint: &str) -> Option<&str> {
+    if endpoint.chars().any(char::is_control) {
+        return None;
+    }
+    let host = if let Some(bracketed) = endpoint.strip_prefix('[') {
+        bracketed.split_once(']')?.0
+    } else if endpoint.matches(':').count() == 1 {
+        endpoint.split_once(':')?.0
+    } else {
+        endpoint
+    };
+    let ip = host.split_once('%').map_or(host, |(ip, _)| ip);
+    ip.parse::<std::net::IpAddr>().ok().map(|_| host)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DeviceRoute {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub endpoint: String,
+}
+
+impl DeviceRoute {
+    pub fn address(&self) -> String {
+        format!("{}://{}", self.kind, self.endpoint)
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Device {
+    pub label: String,
+    pub routes: Vec<DeviceRoute>,
+    pub verified: bool,
+    #[serde(default, rename = "localPairing")]
+    pub local_pairing: bool,
+    pub identity: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Devices {
+    pub options: Options,
+    pub runtime: Handle,
+    local_workspace: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct Pairing(String);
+impl std::fmt::Display for Pairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Pairing {}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TunnelReply {
+    Ready(Remote),
+    Pair { pairing: String },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Remote {
+    name: String,
+    address: String,
+    identity: String,
+    endpoint: PathBuf,
+    working_directory: String,
+}
+
+pub(crate) struct Target {
+    pub name: String,
+    pub id: String,
+    pub address: Option<String>,
+    options: Options,
+    pub(crate) config: dim_client::ConnectionConfig,
+    pub(crate) instance: String,
+    pub(crate) runtime: Handle,
+    _lifetime: Option<ChildStdin>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Session {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub updated_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RecentSession {
+    pub session_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub preview: Option<String>,
+    pub cwd: String,
+    pub updated_at: u64,
+}
+
+#[derive(Deserialize)]
+struct CatalogPage {
+    sessions: Vec<RecentSession>,
+}
+
+/// One row of the computer picker, after the active and recent lists were
+/// merged: the Session, its last activity when known, and whether it is open.
+pub(crate) struct OverviewSession {
+    pub session_id: String,
+    pub title: Option<String>,
+    pub preview: Option<String>,
+    pub cwd: String,
+    pub updated_at: Option<u64>,
+    pub active: bool,
+}
+
+pub(crate) struct Overview {
+    pub sessions: Vec<OverviewSession>,
+    /// The Recent read failed; the active rows above are still usable.
+    pub recent_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Directories {
+    pub path: Option<String>,
+    pub parent: Option<String>,
+    pub directories: Vec<Directory>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Directory {
+    pub name: String,
+    pub path: String,
+}
+
+impl Devices {
+    pub fn new(options: Options) -> Self {
+        Self {
+            local_workspace: options.local_workspace(),
+            options,
+            runtime: Handle::current(),
+        }
+    }
+
+    pub async fn list(&self, discover: bool) -> Result<Picker> {
+        let output = Command::from(sharing::command(&self.options.home)?)
+            .args([if discover { "discover" } else { "known" }, "--picker"])
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+
+    pub async fn forget(&self, identity: &str) -> Result<()> {
+        let output = Command::from(sharing::command(&self.options.home)?)
+            .args(["forget", &format!("id://{identity}")])
+            .output()
+            .await?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(())
+    }
+
+    pub async fn connect(
+        &self,
+        address: Option<String>,
+        code: String,
+        remember: bool,
+        identity: Option<String>,
+    ) -> Result<Arc<Target>> {
+        let mut options = self.options.clone();
+        let mut lifetime = None;
+        let (name, id, route, workspace, endpoint) = if let Some(address) = address {
+            #[derive(Serialize)]
+            struct Pair {
+                identity: Option<String>,
+                code: String,
+                remember: bool,
+            }
+            let mut child = Command::from(sharing::command(&options.home)?)
+                .args(["tunnel", &address])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut input = child.stdin.take().expect("piped input");
+            let mut bytes = serde_json::to_vec(&Pair {
+                code,
+                remember,
+                identity,
+            })?;
+            bytes.push(b'\n');
+            input.write_all(&bytes).await?;
+            let out = child.stdout.take().expect("piped output");
+            let mut stderr = child.stderr.take().expect("piped errors");
+            let ended = tokio::spawn(async move {
+                let mut message = String::new();
+                let _ = stderr.read_to_string(&mut message).await;
+                let _ = child.wait().await;
+                message
+            });
+            let mut line = String::new();
+            if tokio::time::timeout(
+                Duration::from_secs(30),
+                BufReader::new(out).read_line(&mut line),
+            )
+            .await??
+                == 0
+            {
+                drop(input);
+                return Err(ended.await?.trim().to_owned().into());
+            }
+            let remote = match serde_json::from_str(&line)? {
+                TunnelReply::Ready(remote) => remote,
+                TunnelReply::Pair { pairing } => return Err(Box::new(Pairing(pairing))),
+            };
+            lifetime = Some(input);
+            (
+                remote.name,
+                remote.identity,
+                Some(remote.address),
+                remote.working_directory,
+                Some(remote.endpoint),
+            )
+        } else {
+            (
+                "This computer".into(),
+                "local".into(),
+                None,
+                self.local_workspace.clone(),
+                None,
+            )
+        };
+        options.select_workspace(workspace, endpoint);
+        let locale = crate::ui::i18n::interface_locale(&options.home);
+        let link = client::connect_inner(&options, true, locale)
+            .await?
+            .ok_or("Computer is unavailable")?;
+        Ok(Arc::new(Target {
+            name: crate::sanitize::safe_line(&name),
+            id,
+            address: route,
+            options,
+            instance: link.client.instance_id().into(),
+            config: link.client.connection_config().clone(),
+            runtime: self.runtime.clone(),
+            _lifetime: lifetime,
+        }))
+    }
+
+    pub fn initial(&self, client: &Client) -> Arc<Target> {
+        let remote = self.options.endpoint.is_some();
+        let read = |key| std::env::var(key).ok();
+        Arc::new(Target {
+            name: if remote {
+                read("DIMCODE_TERMINAL_NAME")
+                    .map(|name| crate::sanitize::safe_line(&name))
+                    .unwrap_or_else(|| "Remote computer".into())
+            } else {
+                "This computer".into()
+            },
+            id: if remote {
+                read("DIMCODE_TERMINAL_ID").unwrap_or_else(|| client.instance_id().into())
+            } else {
+                "local".into()
+            },
+            address: remote.then(|| read("DIMCODE_TERMINAL_ADDRESS")).flatten(),
+            options: self.options.clone(),
+            instance: client.instance_id().into(),
+            config: client.connection_config().clone(),
+            runtime: self.runtime.clone(),
+            _lifetime: None,
+        })
+    }
+}
+
+impl Target {
+    pub(crate) fn keyboard_dir(&self) -> &std::path::Path {
+        self.options.launch_dir()
+    }
+
+    pub async fn overview(&self) -> Result<Overview> {
+        let mut client = Client::connect(&self.config).await?;
+        let active: Vec<Session> = client
+            .typed(
+                "session.active",
+                serde_json::Value::Object(Default::default()),
+            )
+            .await?;
+        let limit = (RECENT_LIMIT + active.len()).min(CATALOG_LIMIT);
+        let (recent, recent_error) = match client
+            .typed::<CatalogPage>(
+                "session.catalog",
+                serde_json::json!({"limit": limit, "withPreview": true}),
+            )
+            .await
+        {
+            Ok(page) => (page.sessions, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        Ok(merge_overview(active, recent, recent_error))
+    }
+
+    pub async fn directories(&self, path: Option<String>) -> Result<Directories> {
+        Directories::read(&mut Client::connect(&self.config).await?, path).await
+    }
+
+    pub async fn open(self: Arc<Self>, cwd: String, session: Option<String>) -> Result<Prepared> {
+        let mut options = self.options.clone();
+        options.select_workspace(cwd.clone(), options.endpoint.clone());
+        options.resume = session.clone();
+        let client = Client::connect(&self.config).await?;
+        let locale = crate::ui::i18n::interface_locale(&options.home);
+        let host = SessionHost::start(options, client, locale.code(), None);
+        let mut view = Prepared {
+            target: self,
+            cwd,
+            session,
+            host,
+            updates: Vec::new(),
+        };
+        if view.session.is_some() {
+            view.wait_for_history(None).await?;
+        }
+        Ok(view)
+    }
+}
+
+fn merge_overview(
+    active: Vec<Session>,
+    recent: Vec<RecentSession>,
+    recent_error: Option<String>,
+) -> Overview {
+    let mut catalog: HashMap<String, RecentSession> = recent
+        .into_iter()
+        .map(|row| (row.session_id.clone(), row))
+        .collect();
+    let mut sessions = Vec::with_capacity(active.len() + catalog.len());
+    for session in active {
+        let fallback = catalog.remove(&session.session_id);
+        sessions.push(OverviewSession {
+            session_id: session.session_id,
+            title: session
+                .title
+                .or_else(|| fallback.as_ref().and_then(|row| row.title.clone())),
+            preview: fallback.and_then(|row| row.preview),
+            cwd: session.cwd,
+            updated_at: session.updated_at,
+            active: true,
+        });
+    }
+    let mut recent: Vec<RecentSession> = catalog.into_values().collect();
+    recent.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.session_id.cmp(&b.session_id))
+    });
+    sessions.extend(
+        recent
+            .into_iter()
+            .take(RECENT_LIMIT)
+            .map(|row| OverviewSession {
+                session_id: row.session_id,
+                title: row.title,
+                preview: row.preview,
+                cwd: row.cwd,
+                updated_at: Some(row.updated_at),
+                active: false,
+            }),
+    );
+    sessions.sort_by(|left, right| match (left.updated_at, right.updated_at) {
+        (Some(left_time), Some(right_time)) => right_time
+            .cmp(&left_time)
+            .then_with(|| left.session_id.cmp(&right.session_id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        // The active reply already orders these by workspace and Session id;
+        // a stable sort keeps that order after the timed rows.
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    Overview {
+        sessions,
+        recent_error,
+    }
+}
+
+pub(crate) struct Prepared {
+    pub target: Arc<Target>,
+    pub cwd: String,
+    pub session: Option<String>,
+    pub host: SessionHost,
+    pub updates: Vec<Update>,
+}
+
+impl Prepared {
+    pub fn snapshot(&self) -> Option<&ViewSnapshot> {
+        self.updates.iter().rev().find_map(|update| match update {
+            Update::Snapshot(snapshot) => Some(snapshot.as_ref()),
+            _ => None,
+        })
+    }
+
+    pub async fn focus(mut self, line: String) -> Result<Self> {
+        let available = self
+            .snapshot()
+            .is_some_and(|s| s.lines.iter().any(|l| l.id == line));
+        if !available {
+            return Err(format!("The draft's line is unavailable: {line}").into());
+        }
+        self.host.send(SessionCommand::FocusLine(line.clone()));
+        self.wait_for_history(Some(&line)).await?;
+        Ok(self)
+    }
+
+    async fn wait_for_history(&mut self, line: Option<&str>) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let batch = self.host.drain();
+                for update in &batch {
+                    match update {
+                        Update::Failed(error)
+                        | Update::StartupFailed { message: error, .. }
+                        | Update::Shutdown { reason: error } => return Err(error.clone().into()),
+                        _ => {}
+                    }
+                }
+                self.updates.extend(batch);
+                if let Some(s) = self.snapshot()
+                    && self.session.as_deref() == Some(s.session_id.as_str())
+                    && line.is_none_or(|line| line == s.focus)
+                {
+                    if let Some(error) = &s.window_error {
+                        return Err(error.clone().into());
+                    }
+                    if s.history_complete {
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| "Timed out opening session history")?
+    }
+}
+
+impl Directories {
+    pub async fn read(client: &mut Client, path: Option<String>) -> Result<Self> {
+        #[derive(Serialize)]
+        struct Request {
+            path: Option<String>,
+        }
+        client
+            .typed(
+                "workspace.files.directories",
+                serde_json::to_value(Request { path })?,
+            )
+            .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open(session_id: &str, cwd: &str, updated_at: Option<u64>) -> Session {
+        Session {
+            session_id: session_id.into(),
+            title: None,
+            cwd: cwd.into(),
+            updated_at,
+        }
+    }
+
+    fn recent(session_id: &str, cwd: &str, updated_at: u64) -> RecentSession {
+        RecentSession {
+            session_id: session_id.into(),
+            title: None,
+            preview: None,
+            cwd: cwd.into(),
+            updated_at,
+        }
+    }
+
+    #[test]
+    fn untimed_active_rows_keep_the_active_reply_order() {
+        let overview = merge_overview(
+            vec![open("z", "/a", None), open("a", "/b", None)],
+            Vec::new(),
+            None,
+        );
+        assert_eq!(
+            overview
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        assert!(overview.sessions.iter().all(|session| session.active));
+    }
+
+    #[test]
+    fn timed_rows_precede_untimed_active_rows_in_active_order() {
+        let overview = merge_overview(
+            vec![
+                open("b", "/a", None),
+                open("a", "/b", Some(20)),
+                open("c", "/c", None),
+            ],
+            vec![recent("d", "/d", 30)],
+            None,
+        );
+        assert_eq!(
+            overview
+                .sessions
+                .iter()
+                .map(|session| session.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["d", "a", "b", "c"]
+        );
+    }
+}

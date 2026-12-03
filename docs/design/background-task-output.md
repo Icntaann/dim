@@ -14,7 +14,7 @@ The `/tasks` panel on `rust-tui` lists background commands and stops one through
 `session.exec.stop`. It cannot display a command's output while the command runs.
 The UI is not on `main`; its current implementation is tracked in #264.
 
-The output already exists. Before transferring a command, `ExecProcess` creates
+The output already exists. Before transferring a command, the owner's command capture creates
 its output file; the pipe pumps keep updating that file and its bounded preview.
 `exec/started` carries the task identity and output path, and `exec/ended` carries
 the final result. The command's owner is
@@ -71,7 +71,7 @@ WorkspaceTools registers the leaf; Rpc's built-in list and namespace checks are
 unchanged.
 
 Each call resolves the named branch through WorkspaceTools' existing
-`TreeCommands`, then asks that branch's BackgroundExec for the active task's
+`TimelineTree`, then asks that branch's BackgroundExec for the active task's
 capture. No Session part retains branch business state.
 
 **Task identity.** Every request resolves `taskId` inside the branch it names:

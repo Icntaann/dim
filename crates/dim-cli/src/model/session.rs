@@ -7,6 +7,8 @@
 //! read-only views. Optional methods missing from a daemon produce an
 //! unavailable diagnostic.
 
+pub(crate) mod submission;
+
 use crate::model::shell::ShellResult;
 use crate::model::view::{MemberConversationState, TaskOutputState, TaskTarget, ViewSnapshot};
 use crate::wire::Configuration;
@@ -22,12 +24,29 @@ pub const ACCOUNT_NAMESPACE: &str = "account";
 /// One piece of a draft sent with [`Command::SubmitDraft`], in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DraftPart {
+    File {
+        path: std::path::PathBuf,
+        label: String,
+        target_image: bool,
+    },
     Text(String),
     /// Pasted text; a long one is stored as a session attachment.
     Paste(String),
     /// An image or other content block inserted from a file or the
     /// clipboard.
     Block(dim_agent_types::ContentBlock),
+}
+
+impl DraftPart {
+    pub(crate) fn needs_preparation(&self) -> bool {
+        match self {
+            Self::Paste(_) | Self::File { .. } => true,
+            Self::Block(dim_agent_types::ContentBlock::Image { source }) => {
+                source.source_type == dim_agent_types::ImageSourceType::Base64
+            }
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +70,18 @@ pub struct ExecutionSnapshot {
 pub struct SuggestionSetting {
     pub revision: String,
     pub document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettings,
+}
+
+/// The `compaction` source as `settings.read` and `settings.update` answer
+/// it (#2235 PR 1b): the revision the next write expects, the document
+/// whose exact `<provider>/<model>` keys the settings row edits, and the
+/// context window the current model shapes with when the read could
+/// compute one — the row's floor and capacity labels shape against it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactionSetting {
+    pub revision: String,
+    pub document: dim_agent_types::compaction_settings::CompactionSettings,
+    pub capacity: Option<u64>,
 }
 
 /// One field of the `prompts` source.
@@ -197,12 +228,23 @@ pub enum Command {
         line: String,
         session: Origin,
     },
+    DeliverDraft {
+        draft: std::sync::Arc<crate::model::session::submission::PreparedDraft>,
+        reconcile: bool,
+    },
     /// A draft with pastes to store or content blocks to send.
     SubmitDraft {
+        preparation: Option<tokio_util::sync::CancellationToken>,
         parts: Vec<DraftPart>,
         mode: SubmitMode,
         line: String,
         session: Origin,
+    },
+    /// Reads the Session's tool mode for the `/settings` row.
+    ReadToolMode,
+    /// Writes the Session's tool mode.
+    SetToolMode {
+        mode: String,
     },
     /// Interrupt the run on the line the key was pressed on, unless the
     /// Session has changed since (design §14).
@@ -328,7 +370,9 @@ pub enum Command {
     /// Switch to a stored session.
     Resume(String),
     /// Find the launch workspace's repository worktrees, once per picker open.
-    FindRepository,
+    FindRepository {
+        picker: uuid::Uuid,
+    },
     /// List stored sessions (newest first), in `scope`.
     ListSessions {
         id: String,
@@ -371,6 +415,19 @@ pub enum Command {
         enabled: bool,
         max_chars: u32,
     },
+    /// Read the `compaction` source.
+    ReadCompactionSetting,
+    /// Write the `compaction` document with `entry` as the exact
+    /// `provider/model` key's value (`None` removes the key), at the
+    /// revision the panel displayed. `window` is the exact key's model
+    /// target the raise check shapes for.
+    SaveCompactionSetting {
+        expected_revision: String,
+        document: dim_agent_types::compaction_settings::CompactionSettings,
+        provider_id: String,
+        model_id: String,
+        entry: Option<dim_agent_types::compaction_settings::CompactionWindowSpec>,
+    },
     /// Read the `prompts` source.
     ReadPromptSettings,
     /// Replace one prompt field, merging the rest of the document. `revision`
@@ -405,6 +462,7 @@ pub enum Command {
     Earlier {
         line: String,
         session: Origin,
+        report_start: bool,
     },
     Export(crate::export::Format),
     /// `/compact`: ask the line the command was typed on to compact its
@@ -729,9 +787,10 @@ pub enum EntryState {
     ReadOnly,
 }
 
-/// An action kind the client offers. Every kind has one key in every panel.
+/// An action kind the client offers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind {
+    UseSkill,
     Toggle,
     Edit,
     Reload,
@@ -1040,6 +1099,8 @@ pub struct Account {
 #[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
+    pub plan_expired: Option<bool>,
+    pub subscription_url: Option<String>,
     pub plan: Option<UsagePlan>,
     pub credits: Option<UsageCredits>,
     #[serde(default)]
@@ -1327,6 +1388,17 @@ impl DeleteOutcome {
 }
 
 pub enum Update {
+    DraftDelivery {
+        id: String,
+        result: crate::model::session::submission::Delivery,
+    },
+    RemoteDraftPrepared {
+        session: String,
+        line: String,
+        mode: SubmitMode,
+        parts: Vec<DraftPart>,
+        error: Option<String>,
+    },
     Reportable {
         error: crate::report::Captured,
         show_error: bool,
@@ -1342,6 +1414,13 @@ pub enum Update {
     /// draft it held back, or keeps it when `error` says the stop failed.
     Stopped {
         error: Option<String>,
+    },
+    /// The Session's tool mode, chosen and in force.
+    ToolMode {
+        mode: String,
+        effective: String,
+        available: Vec<String>,
+        saved: bool,
     },
     /// `session.branch_set_default` refused the chosen line: the lines panel
     /// shows the reason on the line the choice was made on (design §14).
@@ -1419,7 +1498,10 @@ pub enum Update {
     /// The workspaces the picker's local scope may list: the launch
     /// workspace and the same relative directory in every worktree of its git
     /// repository, found once per picker open. The set may hold one entry.
-    RepositoryWorkspaces(Vec<String>),
+    RepositoryWorkspaces {
+        picker: uuid::Uuid,
+        workspaces: Vec<String>,
+    },
     /// The default a `/models` selection wrote: the folder whose workspace
     /// scope it wrote, or `None` when it wrote the global one, and the row's
     /// own label. The interface names the scope; it owns the display form.
@@ -1429,6 +1511,7 @@ pub enum Update {
     },
     /// A command failed without ending the session.
     Notice(String),
+    DimSubscriptionExpired(Option<String>),
     /// A submission could not be sent because no Session could be started
     /// for it; the message says why. The interface restores the invocation's
     /// first message, or reports it when a newer draft holds the composer.
@@ -1459,6 +1542,20 @@ pub enum Update {
     SuggestionMethods(bool),
     /// The `prompt-suggestion` switch, as last read or written.
     SuggestionSetting(Result<SuggestionSetting, String>),
+    /// The `compaction` source as it last read: a failed read retires the
+    /// cached document because the row must not edit against what the
+    /// source no longer confirms, while a refused write says nothing about
+    /// readability (#2235 PR 1b).
+    CompactionRead(Result<CompactionSetting, String>),
+    /// The `compaction` source as a write answered. `raised` is the
+    /// written window's shaping-floor raise — the configured tokens and
+    /// what they became — so the interface can report it once (#2235 PR
+    /// 1b). A refusal keeps the row editable on the value it last read:
+    /// the write was declined, not the source unreadable.
+    CompactionWrite {
+        result: Result<CompactionSetting, String>,
+        raised: Option<(u64, u64)>,
+    },
     /// The `prompts` source, as last read or written. `field` names the write
     /// that produced it; a read carries none.
     PromptSettings {

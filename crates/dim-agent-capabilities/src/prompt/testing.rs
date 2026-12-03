@@ -5,12 +5,13 @@
 use std::sync::Mutex;
 use tokio::sync::{mpsc, watch};
 
-/// Where a held read stops: after it captured its cutoff, or after it passed
-/// its phase check and before it advances.
+/// Where a hold stops its line: a read after it captured its cutoff or after
+/// it passed its phase check, or a remount before it restores its projection.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Captured,
     Checked,
+    Rebuild,
 }
 
 /// One line's held read: where it stops, where it arrived, whether it is
@@ -69,20 +70,89 @@ impl Drop for HeldRead {
     }
 }
 
+/// One line's held remount: the arrival reporter and the release. The mount
+/// stops before it restores its projection, so what the test commits in the
+/// window is exactly what the restore replays.
+pub struct HeldRebuild {
+    session: String,
+    branch: String,
+    arrived: mpsc::UnboundedReceiver<()>,
+    release: watch::Sender<bool>,
+}
+impl HeldRebuild {
+    /// Resolves when the remount has reached its restore and stopped.
+    pub async fn arrived(&mut self) {
+        let _ = self.arrived.recv().await;
+    }
+    /// Lets the stopped remount continue.
+    pub fn release(&self) {
+        self.release.send_replace(true);
+    }
+}
+impl Drop for HeldRebuild {
+    fn drop(&mut self) {
+        self.release.send_replace(true);
+        let session = std::mem::take(&mut self.session);
+        let branch = std::mem::take(&mut self.branch);
+        HOLDS
+            .lock()
+            .unwrap()
+            .retain(|(held_session, held_branch, ..)| {
+                *held_session != session || *held_branch != branch
+            });
+    }
+}
+
+/// Holds the next remount of `branch_id` in `session_id` before its restore.
+pub fn hold_rebuild(session_id: &str, branch_id: &str) -> HeldRebuild {
+    let (arrived, waiting, publishing, release) = hold(session_id, branch_id, Stage::Rebuild);
+    drop(waiting);
+    drop(publishing);
+    HeldRebuild {
+        session: session_id.to_owned(),
+        branch: branch_id.to_owned(),
+        arrived,
+        release,
+    }
+}
+
 /// Holds the next live configuration read of `branch_id` in `session_id`.
 /// The tests of one process run in parallel, so the key is the line.
 pub fn hold_read(session_id: &str, branch_id: &str) -> HeldRead {
-    hold(session_id, branch_id, Stage::Captured)
+    let (arrived, waiting, publishing, release) = hold(session_id, branch_id, Stage::Captured);
+    HeldRead {
+        session: session_id.to_owned(),
+        branch: branch_id.to_owned(),
+        arrived,
+        waiting,
+        publishing,
+        release,
+    }
 }
 
 /// Holds the next live configuration read of `branch_id` in `session_id`
 /// after it has passed its phase check and before it advances: the line can
 /// start closing in that window.
 pub fn hold_read_after_check(session_id: &str, branch_id: &str) -> HeldRead {
-    hold(session_id, branch_id, Stage::Checked)
+    let (arrived, waiting, publishing, release) = hold(session_id, branch_id, Stage::Checked);
+    HeldRead {
+        session: session_id.to_owned(),
+        branch: branch_id.to_owned(),
+        arrived,
+        waiting,
+        publishing,
+        release,
+    }
 }
 
-fn hold(session_id: &str, branch_id: &str, stage: Stage) -> HeldRead {
+type Receivers = (
+    mpsc::UnboundedReceiver<()>,
+    mpsc::UnboundedReceiver<()>,
+    mpsc::UnboundedReceiver<()>,
+    watch::Sender<bool>,
+);
+
+fn hold(session_id: &str, branch_id: &str, stage: Stage) -> Receivers {
     let (arrived, arrivals) = mpsc::unbounded_channel();
     let (waiting, waits) = mpsc::unbounded_channel();
     let (publishing, publishes) = mpsc::unbounded_channel();
@@ -98,14 +168,7 @@ fn hold(session_id: &str, branch_id: &str, stage: Stage) -> HeldRead {
         publishing,
         released,
     ));
-    HeldRead {
-        session: session_id.to_owned(),
-        branch: branch_id.to_owned(),
-        arrived: arrivals,
-        waiting: waits,
-        publishing: publishes,
-        release,
-    }
+    (arrivals, waits, publishes, release)
 }
 
 /// One line's held read as the hook sees it: the arrival, Dispatcher wait and
@@ -159,6 +222,12 @@ pub(super) async fn read_captured(session_id: &str, branch_id: &str) {
 /// Stops the read after it has passed its phase check and before it advances.
 pub(super) async fn read_checked(session_id: &str, branch_id: &str) {
     stop(session_id, branch_id, Stage::Checked).await;
+}
+
+/// Stops a remount before it restores its projection, until the test
+/// releases it.
+pub(super) async fn rebuild_stopped(session_id: &str, branch_id: &str) {
+    stop(session_id, branch_id, Stage::Rebuild).await;
 }
 
 /// Reports that the read cannot answer at its cutoff before the Dispatcher

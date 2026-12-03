@@ -50,9 +50,9 @@ Status: Draft. 依据：[总体设计](overview.md) §8 阶段与附录 B/F、[�
 | C2 | `SessionConfig.interactive` 与 `session.create` 参数（只做这一个字段；存储保持 v13，旧记录缺省为交互） | S | Rpc | — | SessionTitle、S2、Questions（已由 #262 实现） |
 | C6 | Session 广播通知记录，Rpc 原样转发 | S | Rpc | — | S5b |
 | ~~C7~~ | ~~固定前缀读~~：不需要新接口，现有门面组合即可（#50，session-access §9.2） | — | — | — | — |
-| C3 | 部件把工具注册到 ToolRegistry（#382），注册在部件卸载时撤回；ToolRegistry 不硬依赖可选插件：分支初始化首次读取 ToolRegistry 时纳入当时已注册的工具，并沿既有 BranchLifecycle 在 Session 接受输入前完成采用；之后注册或撤回的工具由 ToolRegistry 跟随，从下一个请求起提供或撤下，不需要重载（#241）；Session 的挂载列表 `SessionConfig.tools` 可选，没有时声明全部宿主工具与部件注册的全部工具（#364），有时只声明其中列出的，列出但没有部件注册的工具直接省略（#34） | S | 装配 | — | Web、Goal、Scheduler、Workflow |
+| C3 | 部件把工具注册到 ToolRegistry（#382），注册在部件卸载时撤回；ToolRegistry 不硬依赖可选插件：分支初始化首次读取 ToolRegistry 时纳入当时已注册的工具，并沿既有 Prompt / BranchOpening 路径在 Session 接受输入前完成采用（BranchOpening 是分支私有键，仅进程内 Rust 部件可用）；之后注册或撤回的工具由 ToolRegistry 跟随，从下一个请求起提供或撤下，不需要重载（#241）；Session 的挂载列表 `SessionConfig.tools` 可选，没有时声明全部宿主工具与部件注册的全部工具（#364），有时只声明其中列出的，列出但没有部件注册的工具直接省略（#34） | S | 装配 | — | Web、Goal、Scheduler、Workflow |
 | C4 | #4 Session 级：TypeScript 部件向 `toolRegistry` 注册工具、提供 `sessionMethods`，订阅 Session 广播，随 Session 装配和卸载；Session 装配不等可选插件的部件（#34，装配实现由 #132 跟踪，完整 C4 验收以其落地为前提） | L，先 spike | 装配 | C3、#132（验收） | 所有 TypeScript 插件 |
-| C5 | #4 分支级：TypeScript 部件按名使用 `Dispatcher`、`Branch::input`、`TreeCommands` | M | 装配 | C4 | Goal |
+| C5 | #4 分支级：TypeScript 部件按名使用 `Dispatcher`、`Branch::input`、`TimelineTree` | M | 装配 | C4 | Goal |
 | S1 | InputQueue 撤回：`input/withdraw`、`input/deleted`、`session.input.withdraw`（新事件需做格式决定） | M | 事件类型 | C1 | `Ctrl+S`/`/queue`、Goal、S2 |
 | S2 | Agents `sessions` 服务：`launch`、`input`、`idle`、`withdraw` | L | `agents.rs` | C2、S1 | Scheduler、Workflow |
 | S3 | ~~Session 活动句柄~~：不需要，App Server 不自动卸载空闲 Session（#57） | S | `agents.rs` | — | — |
@@ -155,7 +155,6 @@ P3 的 RemoteGateway、Modality、PluginManager 等 P1/P2 落地后，开工前�
 
 ### 3.6 并发规则
 
-- `docs/architecture/rust-agent/generated/` 下的生成文件不手工解冲突：rebase 后重跑 `xtask graph`。
 - 不给还没落地的接口打桩，等接口合入再开工。
 - 同时进行的工作数不超过维护者能确认的设计 PR 和实现 PR 数量。
 
@@ -225,7 +224,7 @@ P6/P7 的[公开 TS 进程装配与管理方法绑定](process-typescript.md)合
 
 P6/P7 的[功能依赖绑定](process-typescript.md#51-p6p7-access-through-declared-feature-dependencies)已由维护者在 [#237 评审](https://github.com/arcships/dim/pull/237#pullrequestreview-5584479437)确认：仅可选工具行注入进程业务服务，不让 Session 核心依赖该服务；进程 owner 保持稳定依赖边界，新增高频重载依赖须重新决定可用性代价。真实 Node 流程验证 owner 重载时原生工作继续、新 Session 取得新 owner，以及旧工具绑定返回明确的不可重试错误。恢复使用服务端重启后还原，或 #126 尚待实现的空闲卸载后还原；后者也是该恢复路径的交付前置。#35 的访问选择已确定，不增加热接入、可选查找 API、事件协议或 rutis 升级前置；Workflow 可选包与业务验收已实现（#306），Scheduler Ready #283 已合入，包可开始实施；交付边界见各自所有者文档。
 
-P6/P7 的[原生接入合同](p6-p7-bindings.md) #256、实时权限读取 #259 与受限文件访问 #265 已合入。sessions.input 已实现准入后自持任务，分支对每个 submissionId 只接受一次，并以真实 Node 崩溃、重载及 Session 恢复流程验证；Workflow 可选包已提供用户、项目与安装包三类定义来源、阶段引擎和后台报告；SDK 与真实 Node 验收对应关系见包 README 和 Workflow 附录 D。合同复用 rutis 的生成导出与 caller row，不增加 rutis 前置。Scheduler Ready #283 已合入，包可开始实施；Workflow 可选包与业务验收已实现（#306），显式产品安装及反复创建 Session 发布前的 #126 仍单独处理。
+P6/P7 的[原生接入合同](p6-p7-bindings.md) #256、实时权限读取 #259 与受限文件访问 #265 已合入。timelineContext.input 已实现准入后自持任务，分支对每个 submissionId 只接受一次，并以真实 Node 崩溃、重载及 Session 恢复流程验证；Workflow 可选包已提供用户、项目与安装包三类定义来源、阶段引擎和后台报告；SDK 与真实 Node 验收对应关系见包 README 和 Workflow 附录 D。合同复用 rutis 的生成导出与 caller row，不增加 rutis 前置。Scheduler Ready #283 已合入，包可开始实施；Workflow 可选包与业务验收已实现（#306），显式产品安装及反复创建 Session 发布前的 #126 仍单独处理。
 
 P6/P7 的每秒历史跟踪及现有停止边界已确认：按分支停止可能遇到后续轮次，已采用输入不能撤回，运行记录终结后仍可能被复用会话的后续轮次消费。这些是接受的首版限制，后续统一设计，不增加 core、条件停止协议或锁；不再作为待确认项；两项设计状态见各自所有者文档。
 

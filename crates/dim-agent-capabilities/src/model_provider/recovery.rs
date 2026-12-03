@@ -31,6 +31,10 @@ pub trait RetryObserver {
     /// failure `retry.kind` with `retry.reason`; `None` clears the retry when
     /// the attempt starts or the wait is cancelled.
     fn waiting(&mut self, _retry: Option<RetryWaiting<'_>>) {}
+    /// The policy starts another attempt: what the failed one showed may be
+    /// cleared and the request becomes replaceable again. No other outcome
+    /// calls it.
+    fn retrying(&mut self) {}
 }
 
 /// One retry about to sleep, as the progress display shows it.
@@ -56,17 +60,23 @@ pub type Consume<S, T> = for<'a> fn(
     &'a mut bool,
 ) -> futures_util::future::BoxFuture<'a, Result<T, HostError>>;
 
+/// Session history may be reduced after a rejected request. Standalone callers supply every image explicitly.
+pub enum RecoveryContext<'a> {
+    Conversation(Option<&'a FailureChain>),
+    Standalone,
+}
+
 /// Runs one request over its resolved connection under the product's failure
 /// policy: a retried kind backs off, a rejected credential is recovered
 /// once, and a terminal rejection is settled with its credential owner. A
 /// request that continues a `chain` starts from the attempts and the wait it
 /// spent, so the chain keeps one budget. `consume` reads one attempt's stream
-/// into `state` and clears `replay_safe` once output that cannot be replayed
-/// was handed on.
+/// into `state` and clears `replay_safe` once the attempt committed an event
+/// to the Timeline.
 pub async fn invoke<S: Send + RetryObserver, T>(
     host: &ModelHost,
     request: &Arc<ModelRequest>,
-    chain: Option<&FailureChain>,
+    context: RecoveryContext<'_>,
     resolved: ResolvedModelConnection,
     cancel: &CancellationToken,
     state: &mut S,
@@ -78,11 +88,12 @@ pub async fn invoke<S: Send + RetryObserver, T>(
         mut recovery,
     } = resolved;
     let mut recovery_state = RecoveryState::default();
-    if let Some(chain) = chain {
+    if let RecoveryContext::Conversation(Some(chain)) = context {
         recovery_state.attempts = chain.attempts;
         recovery_state.waited = Duration::from_millis(chain.waited_ms);
     }
     let mut retry_forbidden = false;
+    let mut request = request.clone();
     let result = if recovery_state.attempts >= MAX_ATTEMPTS || recovery_state.waited >= WAIT_BUDGET
     {
         Err(HostError::failed(SPENT_FAILURE_CHAIN))
@@ -101,7 +112,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 Err(error) => Err(error),
             };
             attempt.cancel();
-            let Err(error @ HostError::Failed { model, .. }) = &result else {
+            let Err(error @ HostError::Failed { model, kind, .. }) = &result else {
                 break result;
             };
             let forbidden = policy
@@ -113,6 +124,20 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 .map_or(CredentialRejection::Unrelated, |recovery| {
                     recovery.rejection(error, recovery_state.phase)
                 });
+            if matches!(context, RecoveryContext::Conversation(_))
+                && rejection == CredentialRejection::Unrelated
+                && !forbidden
+                && replay_safe
+                && recovery_state.attempts < MAX_ATTEMPTS
+                && may_exceed_image_limits(kind, model.as_deref())
+            {
+                let reduced = super::images::without_history_pixels(&request, cancel).await?;
+                if !Arc::ptr_eq(&reduced, &request) {
+                    request = reduced;
+                    state.retrying();
+                    continue;
+                }
+            }
             let failure = model
                 .as_deref()
                 .map(|facts| (facts.kind, facts.reason.clone()));
@@ -137,7 +162,14 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                     }
                     break result;
                 }
-                FailureAction::Retry(delay) | FailureAction::RecoverCredentials(delay) => delay,
+                FailureAction::Retry(delay) => {
+                    // A retry replaces what the failed attempt showed; only
+                    // here may its output be cleared and the request become
+                    // replaceable, before the backoff wait starts.
+                    state.retrying();
+                    delay
+                }
+                FailureAction::RecoverCredentials(delay) => delay,
             };
             if !delay.is_zero() {
                 let (kind, reason) = failure.unwrap_or((ModelFailureKind::Unknown, None));
@@ -175,6 +207,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                 connection = recovered.connection;
                 recovery = Some(recovered.recovery);
                 recovery_state.phase = CredentialRecoveryPhase::Recovered;
+                state.retrying();
             }
         }
     };
@@ -203,6 +236,31 @@ pub async fn invoke<S: Send + RetryObserver, T>(
         }
         error
     })
+}
+
+fn may_exceed_image_limits(kind: &HostErrorKind, model: Option<&ModelFailureFacts>) -> bool {
+    if *kind == HostErrorKind::RequestTooLarge {
+        return true;
+    }
+    let (HostErrorKind::Http { status, code }, Some(model)) = (kind, model) else {
+        return false;
+    };
+    if !model.http_rejection || model.kind != ModelFailureKind::InvalidRequest {
+        return false;
+    }
+    let codes = [code.as_deref(), model.provider_code.as_deref()];
+    *status == Some(413)
+        || codes.into_iter().flatten().any(|code| {
+            matches!(
+                code,
+                "too_many_images" | "request_too_large" | "request_too_large_error"
+            )
+        })
+        || (*status == Some(400)
+            && codes
+                .into_iter()
+                .flatten()
+                .all(|code| matches!(code, "invalid_request_error" | "invalid_argument")))
 }
 
 /// Invocation-local I/O control, not replayable business state or a service.

@@ -89,14 +89,18 @@ never reads the id's spelling, which names an absolute path for a project.
 A Skill installation records a source the user chose, the Skills taken from it and the files it
 owns under the user root ([design](../../../design/plugins/Skills.md)). It is a member of the same
 Skills document (`installations`), read and written through the same port; its files live under
-`<user root>/<installation id>/<source-relative path>`.
+`<user root>/<installation id>/<source-relative path>`. Each record carries an opaque
+`instanceId`. Creation and explicit overwrite allocate it, and updates retain it. The storage
+adapter persists missing identities on legacy records before publishing its snapshot.
 
 | Operation | Behavior |
 | --- | --- |
 | `preview(root, id, cwd)` | Scans an acquired source tree, digests each Skill directory, and reports the user-root Skills a selection would conflict with and the plugin Skills, and the `cwd` project's Skills, it would hide. Writes nothing. |
-| `install(id, source, root, operation_dir, selection, replace)` | Digests the selected Skills and refuses a changed one (`StalePreview`), then replaces only what `replace` names: `Create` refuses a recorded id, `Recorded` replaces it, `Expected(record)` replaces exactly that record and refuses a changed one. A directory no record owns is reported as `UnmanagedDirectory` and never replaced. It copies the selection into `<operation_dir>/place`, swaps it into place, commits the record, then rescans the user root and advances the version. |
-| `uninstall(id)` | Deletes `<user root>/<id>` after a directory and link check, then the record, then rescans. A failed deletion keeps the record, the only proof of what the installation owns. |
+| `install(id, source, root, operation_dir, selection, replace)` | Digests the selected Skills and refuses a changed one (`StalePreview`), then replaces only what `replace` names: `Create` refuses a recorded id, `Recorded` replaces it, `Expected(record)` and `Conditional(record)` update exactly the captured record. A conditional instance mismatch returns `StaleInstallation` under the placement lock. A directory no record owns is reported as `UnmanagedDirectory` and never replaced. It copies the selection into `<operation_dir>/place`, swaps it into place, commits the record, then rescans the user root and advances the version. |
+| `uninstall(id)`, `uninstall_if(id, expected_instance_id)` | Checks any supplied identity under the operating lock. Deletes `<user root>/<id>` after a directory and link check, then the record, then rescans. A failed deletion keeps the record, the only proof of what the installation owns. |
+| `set_enabled_if(id, enabled, cwd, expected_instance_id)` | When an identity is supplied, checks it against the installation that selected this catalog Skill and commits per-Skill enablement under the operating lock. A missing or mismatched owner returns `StaleInstallation`. |
 | `installation(id)`, `installations()` | The record, after a query. |
+| `matching_installation(id, expected_instance_id)` | Captures a fresh record and checks any supplied identity before update acquires a source or remove touches the directory. |
 
 A Skill's revision is a digest over its regular files, by relative path and bytes, with `.git`
 skipped and symbolic links refused; files are read in chunks, and one larger than 8 MiB is
@@ -137,15 +141,6 @@ settings mutation was durably saved.
 `skills_replies_and_the_user_document_stay_safe`,
 `skills_startup_removes_a_staging_root_an_abnormal_end_left`.
 
-<!-- generated:plugin SkillsCatalog — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 进程 |
-| 注入 | `P:HostPlatform`、`P:PartRegistry`、`P:SkillSettingsHost` |
-| 提供 | `P:SkillsCatalog`、`P:SkillsCatalog#dim/skills/catalog-owner`、`P:dyn HostDispatch#skillsCatalog` |
-| 被注入于 | `Skills` |
-<!-- /generated -->
-
 ## Skills
 
 Owner: [skills/session.rs](../../../../crates/dim-agent-capabilities/src/skills/session.rs).
@@ -182,7 +177,7 @@ protocol, and the loaded body is the skill author's own text.
 | Service | Purpose |
 | --- | --- |
 | `P:SkillsCatalog#dim/skills/catalog-owner` | Query user/project skills; its `skills.catalog_changed` events drive replacement. |
-| `S:SessionConfig` | Select the Session working directory. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionLoader` | Lock-free creation of Session-owned content instances. |
 | `S:SessionLifecycle` | Start catalog-driven replacement only after the Session is published. |
 | `S:SkillsConfig` | The factory configuration of this plugin, registered and provided by `skills::install_with_config`; its `instructions` text replaces the built-in skill instructions when set, `skillsConfig.get` exposes it as data, and a profile that registers the parts without the install declares and reads none. |
@@ -260,15 +255,6 @@ The `skills` check is covered by `crates/dim-app-server/tests/transport_flow/ski
 `a_restored_session_keeps_the_block_in_its_recorded_input`) and
 `hooks_flow::a_prompt_submit_hook_precedes_a_referenced_skill`.
 
-<!-- generated:plugin Skills — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | `P:SkillsCatalog#dim/skills/catalog-owner`、`S:PromptRegistry`、`S:SessionConfig`、`S:SessionLifecycle`、`S:SessionLoader`、`S:SkillsConfig`、`S:SubmitChecks`、`S:ToolRegistry` |
-| 提供 | `S:SessionSkills` |
-| 被注入于 | `SkillsBranch` |
-<!-- /generated -->
-
 ## SkillsBranch
 
 Owner: [skills/session.rs](../../../../crates/dim-agent-capabilities/src/skills/session.rs).
@@ -301,7 +287,7 @@ dispatched face is not an entry in the generated `Services` map.
 | Service | Purpose |
 | --- | --- |
 | `S:SessionSkills` | Private typed key for the current view and change watch within the Skills owner. |
-| `B:BranchLifecycle` | Wait for activation; stop on closing. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:dyn ConfigureControl` | Adopt the changed list as prompt configuration. |
 
 ### Events and lifetime
@@ -317,15 +303,6 @@ Failed adoption is logged; a later view change can retry.
 [skills.rs](../../../../tests/integration/tests/skills.rs), especially
 `a_view_change_inside_a_turn_reaches_the_next_request` and
 `enablement_changes_the_list_and_loading`.
-
-<!-- generated:plugin SkillsBranch — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:BranchLifecycle`、`B:dyn ConfigureControl`、`S:SessionSkills` |
-| 提供 | `B:SkillsBranch`、`B:dyn HostDispatch#skillsBranch` |
-| 被注入于 | — |
-<!-- /generated -->
 
 ## SkillContentInstances
 
@@ -348,15 +325,6 @@ carries mutable per-Session definitions. See [Skills](Skills.md) for selection.
 [skills.rs](../../../../tests/integration/tests/skills.rs) covers independent
 instances and selective replacement through public Session flows.
 
-<!-- generated:plugin SkillContentInstances — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | — |
-| 提供 | — |
-| 被注入于 | — |
-<!-- /generated -->
-
 ## SkillContent
 
 Owner: [skills/content.rs](../../../../crates/dim-agent-capabilities/src/skills/content.rs).
@@ -375,12 +343,3 @@ The leaf publishes its immutable definition under the private key derived from
 
 [skills.rs](../../../../tests/integration/tests/skills.rs) covers loading actual
 content, selective replacement, disabled content and independent Session closure.
-
-<!-- generated:plugin SkillContent — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | — |
-| 提供 | `S:Contribution#user:graph` |
-| 被注入于 | — |
-<!-- /generated -->

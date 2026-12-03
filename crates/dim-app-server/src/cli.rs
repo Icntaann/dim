@@ -348,6 +348,10 @@ pub fn run_with(
         .init();
     let mut config = ServerConfig {
         websocket_address: Some(([127, 0, 0, 1], 8787).into()),
+        tool_modes: vec![
+            dim_agent_types::ToolMode::Codemode,
+            dim_agent_types::ToolMode::Shell,
+        ],
         ..Default::default()
     };
     #[cfg(debug_assertions)]
@@ -357,6 +361,7 @@ pub fn run_with(
     {
         config.startup_timeout = std::time::Duration::from_millis(timeout);
     }
+    let mut sharing_helper = None;
     let mut threads = 2usize;
     let mut model_config = None;
     let mut mock_model = false;
@@ -379,6 +384,11 @@ pub fn run_with(
                 )
             }
             "--no-ws" => config.websocket_address = None,
+            "--sharing-helper" => {
+                sharing_helper = Some(PathBuf::from(
+                    args.next().ok_or("--sharing-helper needs a path")?,
+                ))
+            }
             "--database" => {
                 config.database_path = Some(PathBuf::from(
                     args.next().ok_or("--database requires a path")?,
@@ -421,6 +431,13 @@ pub fn run_with(
                     args.next().ok_or("--defaults requires a path")?,
                 )?)
             }
+            _ if arg.starts_with("--defaults=") => {
+                let path = arg
+                    .strip_prefix("--defaults=")
+                    .filter(|path| !path.is_empty())
+                    .ok_or("--defaults requires a path")?;
+                config.plugin_defaults = Some(std::fs::canonicalize(path)?);
+            }
             "--python" => {
                 python = Some(PathBuf::from(
                     args.next().ok_or("--python requires a path")?,
@@ -428,7 +445,7 @@ pub fn run_with(
             }
             "--help" => {
                 println!(
-                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--defaults FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
+                    "dim-app-server (--product-home PATH | --model-config PATH | --mock-model) [--unix PATH | --pipe NAME] [--ws HOST:PORT | --no-ws] [--threads COUNT] [--home PATH | --database PATH] [--defaults FILE|--defaults=FILE] [--session-rows FILE] [--node PATH --js-runtime PATH] [--python PATH] [--web-assets PATH]\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
                      dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME"
@@ -539,6 +556,7 @@ pub fn run_with(
     config.user_agent = user_agent_from_environment()?;
     let mut agent_config = AgentConfig::default();
     if let Some(models) = &models {
+        config.compaction_settings = models.compaction_settings();
         config.model_catalog = Some(models.clone());
         agent_config.model = models.default_model().clone();
         config.session_defaults.model = dim_agent_types::ModelSelection {
@@ -575,6 +593,7 @@ pub fn run_with(
                         .unwrap_or_else(|| product_home.join("rust")),
                 )
                 .join(crate::storage::COMMAND_OUTPUT_DIRECTORY);
+            config.output_root = Some(output_root.clone());
             defaults::install_local_execution(
                 &mut builder,
                 ModelProviderPlugin::process,
@@ -602,7 +621,12 @@ pub fn run_with(
             } else {
                 defaults::install_compaction(
                     &mut builder,
-                    Arc::new(ProductContextModel),
+                    Arc::new(
+                        dim_agent_capabilities::compaction_settings::CompactionContextModel::new(
+                            Arc::new(ProductContextModel),
+                            config.compaction_settings.clone(),
+                        ),
+                    ),
                     ProductSummaryStrategyConfig::default(),
                 );
                 builder.require_feature(
@@ -623,6 +647,7 @@ pub fn run_with(
             {
                 super::create_private_directory(&root.join("scheduler"))?;
                 super::create_private_directory(&root.join("eventhub"))?;
+                super::create_private_directory(&root.join("workflow"))?;
             }
             install(&mut builder);
         } else if mock_model {
@@ -633,25 +658,97 @@ pub fn run_with(
             defaults::tool_host(&mut builder, Arc::new(MockTools));
             collaboration::install(&mut builder);
         }
+        let sharing_home = config.target_home.clone();
         let server = serve(builder, config).await?;
+        let endpoint = server
+            .unix_path
+            .clone()
+            .or_else(|| server.pipe_name.as_ref().map(PathBuf::from));
+        let shutdown = server.shutdown_signal();
+        let sharing_stop = tokio_util::sync::CancellationToken::new();
+        let helper = sharing_helper.or_else(|| {
+            std::env::current_exe().ok().map(|exe| {
+                exe.with_file_name(format!("dim-sharing{}", std::env::consts::EXE_SUFFIX))
+            })
+        });
+        let sharing = helper
+            .filter(|path| path.is_file())
+            .zip(sharing_home.zip(endpoint))
+            .map(|(helper, (home, endpoint))| {
+                tokio::spawn(supervise_sharing(
+                    helper,
+                    home,
+                    endpoint,
+                    sharing_stop.clone(),
+                ))
+            });
         println!(
             "{}",
             serde_json::json!({"unixPath": server.unix_path, "pipeName": server.pipe_name, "websocketAddress": server.websocket_address.map(|a| a.to_string())})
         );
-        let shutdown = server.shutdown_signal();
         let join = server.join();
         tokio::pin!(join);
-        tokio::select! {
+        let result = tokio::select! {
             result = &mut join => result,
             signal = tokio::signal::ctrl_c() => { signal?; shutdown.cancel(); join.await },
             signal = terminate_signal() => { signal?; shutdown.cancel(); join.await }
+        };
+        sharing_stop.cancel();
+        if let Some(task) = sharing {
+            let _ = task.await;
         }
+        result
     };
     let reason = runtime.block_on(operation)?;
     if reason == ShutdownReason::Forced {
         std::process::exit(0);
     }
     Ok(())
+}
+
+async fn supervise_sharing(
+    helper: PathBuf,
+    home: PathBuf,
+    endpoint: PathBuf,
+    stop: tokio_util::sync::CancellationToken,
+) {
+    use std::{process::Stdio, time::Duration};
+    let mut command = tokio::process::Command::new(helper);
+    command
+        .arg("--home")
+        .arg(home)
+        .arg("serve")
+        .arg(endpoint)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .kill_on_drop(true);
+    let mut delay = Duration::from_secs(1);
+    while !stop.is_cancelled() {
+        match command.spawn() {
+            Ok(mut child) => {
+                let lifetime = child.stdin.take();
+                tokio::select! {
+                    status = child.wait() => eprintln!("Remote sharing stopped: {status:?}"),
+                    () = stop.cancelled() => {
+                        drop(lifetime);
+                        if tokio::time::timeout(Duration::from_secs(15), child.wait())
+                            .await
+                            .is_err()
+                        {
+                            let _ = child.kill().await;
+                        }
+                        return;
+                    }
+                }
+            }
+            Err(error) => eprintln!("Remote sharing could not start: {error}"),
+        }
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(delay) => {}
+        }
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
 }
 
 async fn terminate_signal() -> std::io::Result<()> {

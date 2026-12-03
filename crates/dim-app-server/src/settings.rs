@@ -24,8 +24,10 @@ use std::{
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use declared::Declared;
+pub use declared::{
+    DocumentCheck, Settings, SourceDeclaration, Writer, holds_write_only, without_write_only,
+};
 pub(crate) use declared::{Read, Update};
-pub use declared::{Settings, SourceDeclaration, Writer, holds_write_only, without_write_only};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -230,8 +232,22 @@ impl SettingsService {
         ctx: &Ctx,
         declaration: SourceDeclaration,
     ) -> rutis::Result<()> {
+        self.register_declared_checked(ctx, declaration, None)
+    }
+
+    /// [`SettingsService::register_declared`] with the owner's rule beyond
+    /// the schema: an in-process Rust owner whose document has a typed
+    /// reader registers the reader's own decode, so an accepted write or
+    /// import is always one the reader decodes (#2235 PR 1b). The check runs
+    /// after the schema on every write and read.
+    pub fn register_declared_checked(
+        &self,
+        ctx: &Ctx,
+        declaration: SourceDeclaration,
+        check: Option<declared::DocumentCheck>,
+    ) -> rutis::Result<()> {
         let source = declaration.source.clone();
-        let declared = Declared::compile(declaration)
+        let declared = Declared::compile(declaration, check)
             .map_err(|reason| registration_failed(&source, reason))?;
         let (user_file, project_file) = declared.files();
         self.insert(
@@ -323,6 +339,19 @@ impl SettingsService {
             .iter()
             .map(|(path, index)| (*index, path.clone()))
             .collect()
+    }
+    /// Releases the directory descriptor held for `cwd`'s authorized root. The
+    /// authorization, its index and every path it produced stay: the next
+    /// operation on that root opens the directory the path names then. A `cwd`
+    /// this Service did not authorize is unchanged. The App Server releases
+    /// only once no loaded Session uses the project; releasing earlier would
+    /// still be correct, because a descriptor is reopened from its path, and
+    /// would only cost that open.
+    pub fn release_project(&self, cwd: &Path) {
+        let root = self.projects.lock().unwrap().get(cwd).copied();
+        if let Some(root) = root {
+            self.files.release_root(root);
+        }
     }
     /// Announces a committed write on the source's channel. Callers hold the
     /// commit order (the gate or the native connection), so events follow it.

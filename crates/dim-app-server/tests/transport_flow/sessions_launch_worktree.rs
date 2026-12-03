@@ -1,5 +1,6 @@
 use super::*;
-use dim_agent_runtime::SessionConfig;
+use dim_agent_runtime::SessionLines;
+use dim_agent_runtime::SessionScope;
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -25,7 +26,7 @@ impl CreationControl {
 }
 struct CreationGate {
     control: CreationControl,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
 }
 impl rutis::host::DynPlugin for CreationGate {
     fn name(&self) -> &str {
@@ -39,7 +40,14 @@ impl rutis::host::DynPlugin for CreationGate {
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let cwd = PathBuf::from(&config.cwd);
             if cwd.starts_with(&self.control.root) {
                 let (sender, receiver) = oneshot::channel();
@@ -153,11 +161,15 @@ async fn managed_launch_maps_root_and_subtree_and_restores_after_host_restart() 
             .await;
         let id = reply["sessionId"].as_str().unwrap();
         let tree = &reply["worktree"];
-        assert_eq!(tree.as_object().unwrap().len(), 6, "{tree}");
+        assert_eq!(tree.as_object().unwrap().len(), 7, "{tree}");
         let root = Path::new(tree["root"].as_str().unwrap());
         let cwd = Path::new(tree["cwd"].as_str().unwrap());
         assert_eq!(cwd, root.join(subtree));
         assert_eq!(tree["repository"], repo.join(".git").to_str().unwrap());
+        assert_eq!(
+            Path::new(tree["sourceCwd"].as_str().unwrap()),
+            repo.join(subtree)
+        );
         assert_eq!(tree["base"], head);
         assert_eq!(
             tree["branch"],
@@ -192,6 +204,11 @@ async fn managed_launch_maps_root_and_subtree_and_restores_after_host_restart() 
             .unwrap();
         assert_eq!(entry["sessions"], json!([id]), "{subtree}");
         assert_eq!(entry["root"], tree["root"], "{subtree}");
+        assert_eq!(
+            Path::new(entry["sourceCwd"].as_str().unwrap()),
+            repo.join(subtree),
+            "{subtree}"
+        );
         let attach = client
             .rpc("session.attach", json!({"sessionId":id, "expectedCwd":cwd}))
             .await;

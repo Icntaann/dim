@@ -145,8 +145,10 @@ On protected local protocol-v3 connections, `skills.catalog({cwd?})` returns the
 filePath, allowedTools, enabled, shadowedBy}`: `source` is `user`, `project` or
 `plugin:<plugin id>`, the root the Skill was found in; `shadowedBy` names the Skill whose
 same name takes precedence. Clients group entries by `source` and never parse `id`.
-`skills.set_enabled({cwd?, id, enabled})` writes the user's disabled set and returns the new
-`version`; `skills.refresh({cwd?})` rescans the user and project roots and returns the
+`skills.set_enabled({cwd?, id, enabled, expectedInstanceId?})` writes the user's disabled set
+and returns the catalog `version`. When supplied, `expectedInstanceId` must identify the current
+installation owning that catalog `id`. A mismatch returns `skills_install_stale` and leaves the
+Skill unchanged. `skills.refresh({cwd?})` rescans the user and project roots and returns the
 `version` and the `issues` of the rescan. The three persist in SQLite under native storage;
 legacy `skills.json` is only an import source.
 
@@ -655,12 +657,15 @@ The owner removes a completed flight and retains no directory-result cache.
 type AccountSnapshot = {
   credentialEpoch: string
   generation: number
-  account?: { issuer: string; subject: string; email?: string; name?: string; grantedScopes: string[] }
+  // `uid` is the issuer's canonical account identifier when it reports one;
+  // account identity checks keep comparing `issuer` and `subject`.
+  account?: { issuer: string; subject: string; uid?: string; email?: string; name?: string; grantedScopes: string[] }
 }
 // The plan and consumption of the signed-in account, as the provider projects
 // its account service's usage report. Parts the service does not report are
 // absent; an unlimited bucket reports its totals as 0 with `unlimited: true`.
 type Usage = {
+  planExpired?: boolean // true only when the provider confirms expiration
   subscriptionUrl?: string
   pricingUrl?: string
   subscriptionId?: number
@@ -862,8 +867,8 @@ Rows remain optional: a row genuinely Pending on a missing dependency does not d
 Session use; its methods may report `service_reloading` and its tools stay omitted until reload
 if absent at the first registry read. Successful submit/idle replies certify native processing,
 not execution of an omitted tool; the example prints durable history to show the actual result.
-A Session row reads its Session through `sessionIdentity` (`{sessionId, restored}`),
-`sessionConfig` (the creation configuration) and `sessionLifecycle` (`activated`, `closing`,
+A Session row reads its Session through `sessionScope` (`{sessionId, restored}`),
+`sessionScope` (the creation configuration) and `sessionLifecycle` (`activated`, `closing`,
 `hold`). It registers ``ctx.on(`session/${sessionId}`, ...)`` in its `apply` with that Session id. Its records are
 `SessionBroadcast`: `{kind: 'event', branchId, event}`, with the existing native AgentEvent
 serialization, or a `notice`, `fence` or `closed` record that an observer skips. Records of one

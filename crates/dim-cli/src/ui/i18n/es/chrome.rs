@@ -1,5 +1,103 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Listo",
+        "Account sharing changed." => "Ha cambiado el acceso compartido de la cuenta.",
+        "Dim account remote access" => "Acceso remoto con cuenta Dim",
+        "Add device" => "Añadir dispositivo",
+        "Authorized devices" => "Dispositivos autorizados",
+        "Allow connections" => "Permitir conexiones",
+        "Revoke all local pairings" => "Revocar todos los emparejamientos locales",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "¿Desconectar los terminales LAN y Tailscale y volver a emparejarlos?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "El acceso remoto con cuenta no está disponible en esta versión."
+        }
+        "Authorize and enable" => "Autorizar y activar",
+        "Enable a connection method first." => "Activa primero un método de conexión.",
+        "No authorized devices" => "No hay dispositivos autorizados",
+        "Revoke access" => "Revocar acceso",
+        "Device authorization" => "Autorización del dispositivo",
+        "Revoke access?" => "¿Revocar el acceso?",
+        "Show QR code" => "Mostrar código QR",
+        "Account invitation" => "Invitación de cuenta",
+        "Generate a new code" => "Generar otro código",
+        "Device authorized" => "Dispositivo autorizado",
+        "Enlarge the terminal to show the QR code." => "Amplía el terminal para ver el código QR.",
+        "Space toggle · Enter open · Esc back" => {
+            "Espacio activar/desactivar · Enter abrir · Esc volver"
+        }
+        "↑↓ move · Enter select · Esc back" => "↑↓ mover · Enter seleccionar · Esc volver",
+        "Sharing helper stopped." => "El proceso de acceso remoto se ha detenido.",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Tu plan de Dim ha caducado. Los modelos alojados por Dim no están disponibles."
+        }
+        "Renew your Dim plan: {url}" => "Renueva tu plan de Dim: {url}",
+        "Computers" => "Equipos",
+        "Reconnect {name}" => "Volver a conectar con {name}",
+        "Resume this view" => "Recuperar esta vista",
+        "Current" => "Actual",
+        "Ctrl+X forget pairing" => "Ctrl+X olvidar vinculación",
+        "Forget the saved pairing for {name}?" => "¿Olvidar la vinculación guardada con {name}?",
+        "Remembered" => "Guardado",
+        "Pairing required" => "Se requiere emparejamiento",
+        "New pairing code" => "Nuevo código de emparejamiento",
+        "Pairing code" => "Código de emparejamiento",
+        "Revoke all pairings" => "Revocar todos los emparejamientos",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "¿Desconectar todos los terminales compartidos y volver a emparejar los equipos?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Válido durante cinco minutos para un solo equipo."
+        }
+        "Pairing code expired." => "El código de emparejamiento ha caducado.",
+        "Enter the pairing code shown on the other computer" => {
+            "Introduce el código de emparejamiento que aparece en el otro equipo"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "El código no es válido o ha caducado. Genera uno nuevo en el otro equipo."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Se ha restablecido el emparejamiento. Genera un código nuevo en el otro equipo."
+        }
+        "Add by address…" => "Añadir por dirección…",
+        "Connection method" => "Método de conexión",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Nodo o etiqueta permitidos",
+        "Backend (system or node hostname)" => "Backend (system o nombre del nodo)",
+        "Pairing" => "Vinculación",
+        "Terminal" => "Terminal",
+        "Ready" => "Disponible",
+        "Starting…" => "Iniciando…",
+        "Tailscale is not running" => "Tailscale no se está ejecutando",
+        "Sign in to Tailscale" => "Inicia sesión en Tailscale",
+        "Tailscale node key expired" => "La clave del nodo de Tailscale ha caducado",
+        "Choose an allowed node or tag" => "Elige un nodo o una etiqueta permitidos",
+        "LAN or Tailscale" => "LAN o Tailscale",
+        "Connecting…" => "Conectando…",
+        "New session…" => "Nueva sesión…",
+        "Choose a directory" => "Elegir un directorio",
+        "Drives" => "Unidades",
+        "Parent" => "Directorio superior",
+        "Start a session here" => "Iniciar una sesión aquí",
+        "Enter a path…" => "Introducir una ruta…",
+        "Computer address" => "Dirección del equipo",
+        "Directory path" => "Ruta del directorio",
+        "Remember on this computer" => "Recordar en este equipo",
+        "Enter confirm · Esc back" => "Intro confirmar · Esc volver",
+        "choose a computer and session" => "elegir un equipo y una sesión",
+        "Finding computers…" => "Buscando equipos…",
+        "No computers" => "No hay equipos",
+        "This computer" => "Este equipo",
+        "Remote access" => "Acceso remoto",
+        "Allow connections to this computer" => "Permitir conexiones a este equipo",
+        "Computer name" => "Nombre del equipo",
+        "Addresses" => "Direcciones",
+        "y confirm · Esc cancel" => "y confirmar · Esc cancelar",
+        "Enter save · Esc cancel" => "Enter guardar · Esc cancelar",
+        "Loading…" => "Cargando…",
+        "Beginning of conversation" => "Inicio de la conversación",
+        "Tab / Enter complete" => "Tab / Enter completar",
         "Queue" => "Cola",
         "Export session" => "Exportar sesión",
         "Enter steer · x delete held · Esc close" => {
@@ -239,6 +337,25 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "Enlace abierto",
         "Link: {url}" => "Enlace: {url}",
         "Not available" => "No disponible",
+        "Compaction window" => "Ventana de compactación",
+        "Enter edit · r reset" => "Enter editar · r restablecer",
+        "↑↓ move · Esc close" => "↑↓ mover · Esc cerrar",
+        "Compaction window: {error}" => "Ventana de compactación: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter guardar la preferencia guardada · Esc cancelar"
+        }
+        "set at startup" => "establecido al iniciar",
+        "raised to the floor" => "elevado al mínimo",
+        "over capacity" => "sobre la capacidad",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · guardado {literal} ({reason})"
+        }
+        "Compaction settings are not available" => {
+            "Los ajustes de compactación no están disponibles"
+        }
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "Ventana de compactación {configured} elevada al suelo de forma {tokens} para el modelo actual"
+        }
         "files changed  {count}" => "archivos cambiados  {count}",
         "active session" => "sesión activa",
         "new-session draft" => "borrador de nueva sesión",
@@ -299,8 +416,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "Archivos",
         "Searching…" => "Buscando…",
-        "type filter · enter select · esc clear/close" => {
-            "escribe filtro · enter elegir · esc borrar/cerrar"
+        "type filter · enter select · esc back · closes at /" => {
+            "escribe filtro · enter elegir · esc atrás · cierra en /"
         }
         "↑↓ select · enter/tab insert · esc close" => {
             "↑↓ elegir · enter/tab insertar · esc cerrar"
@@ -328,7 +445,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Only in fullscreen (/tui)" => "Solo en pantalla completa (/tui)",
         "new session" => "nueva sesión",
         "resumed {id} · {count} messages" => "reanudada {id} · {count} mensajes",
-        " · earlier history: /timeline" => " · historial anterior: /timeline",
+        "Earlier messages · {key}" => "Mensajes anteriores · {key}",
+        "Clears terminal output from before Dim started" => {
+            "Borra la salida del terminal anterior al inicio de Dim"
+        }
         "Error: {message}" => "Error: {message}",
         "working…  {elapsed}" => "trabajando…  {elapsed}",
         "thinking…  {elapsed}" => "pensando…  {elapsed}",
@@ -446,7 +566,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thinking details" => "Detalles de razonamiento",
         "expanded" => "expandido",
         "collapsed" => "contraído",
-        "Mouse (fullscreen)" => "Ratón (pantalla completa)",
+        "Mouse" => "Ratón",
         "Permissions" => "Permisos",
         "Tool approvals" => "Aprobaciones",
         "Execution" => "Ejecución",
@@ -471,6 +591,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesiones",
+        "Recent sessions unavailable: {error}" => "Sesiones recientes no disponibles: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Todavía se está preparando un archivo adjunto; espera o cancela antes de cambiar de equipo."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Todavía hay dos borradores; borra uno antes de abrir la paleta de comandos."
+        }
         "Sessions · This workspace" => "Sesiones · Este espacio de trabajo",
         "Sessions · This repository" => "Sesiones · Este repositorio",
         "Sessions · All workspaces" => "Sesiones · Todos los espacios de trabajo",
@@ -979,6 +1106,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "{field}: {error}" => "{field}: {error}",
         "Prompts: {error}" => "Prompts: {error}",
+        "Tools" => "Herramientas",
+        "Tool mode" => "Modo de herramienta",
+        "Normal" => "Normal",
+        "Code Mode" => "Modo código",
+        "Shell" => "Shell",
         _ => return None,
     })
 }

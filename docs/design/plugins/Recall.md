@@ -40,8 +40,8 @@ three levels:
 3. **One thing.** Its full text, by id.
 
 A search (`about`, `tool`) returns the matching lines of level 2 from every turn, with the same
-ids. `about` matches each thing's full text (a call's whole input and result `content`, a reply's
-whole text), not the shortened line, so a word deep inside a fetched page or a sub-agent's report
+ids. `about` matches each thing's full text (a call's whole input, result `content` and declared
+effects, a reply's whole text), not the shortened line, so a word deep inside a fetched page or a sub-agent's report
 is found. Every result ends with the arguments of the next step, so the first call needs no prior
 knowledge.
 
@@ -87,7 +87,7 @@ Everything is computed from that one head, so a call never mixes two heads. An
 ancestor is still read to its cut. The pattern is the one `wait` already uses
 ([wait.rs](../../../crates/dim-agent-capabilities/src/wait.rs)): a Session tool that
 resolves the calling branch from `ToolExecutionContext.branch_id` through
-`TreeCommands`. Recall does not apply compaction: it walks the whole pinned history the
+`TimelineTree`. Recall does not apply compaction: it walks the whole pinned history the
 pages reach.
 
 Search has a separate candidate and verification path. It first selects origin
@@ -236,7 +236,7 @@ context is the origin of, or joined to, a thing (§14).
 
 | Thing | Line |
 | --- | --- |
-| Input | with user content: `user: <text>` (images as `[image]`), followed by `+ <blocks>` when it also carries blocks; with blocks only: `<blocks>: <first line of the first block's body>`. `<blocks>` names each block in order by its opening tag and attributes as written, or `block` for a block whose text opens with no tag, with `(current)` for a live block and `(ended)` for one that retires its `key` |
+| Input | with user content: `user: <text>` (images as `[image]`), followed by `+ <blocks>` when it also carries blocks; with blocks only: `<blocks>: <the first block's body as one line>`, or `<blocks>` alone when that body is empty. A block's body is the text between its opening tag and its own closing tag, so a tag inside the body stays; a block whose text opens with no tag has that text as its body. The body reads as one line: each run of whitespace in it, line breaks included, becomes one space, and nothing else is added, so a body whose first line only leads into the rest still says what follows. `<blocks>` names each block in order by its opening tag and attributes as written, or `block` for a block whose text opens with no tag, with `(current)` for a live block and `(ended)` for one that retires its `key` |
 | Your reply | `you: <text>`, thinking left out; an output that did not complete is `your reply was cut off (<reason>): <partial text>`, with the committed text and the outcome of its `step/model-output-end`; an output the head ends inside is `you (still writing): <text so far>` |
 | Tool call | `you called <tool> <input brief> → <ending>`; a call whose arguments never arrived is `you started calling <tool> (arguments not received) → <ending>` |
 | Interrupt | `the user interrupted the turn` |
@@ -292,7 +292,8 @@ context)` or `(ended)` where it applies, paged by characters like any thing.
 **The input brief** is generic, for every tool alike: the scalar fields of `input` as
 `key=value`, nested values as `{…}`. Opening the call shows the full input.
 
-**Every line has a fixed maximum length.** A line is one line: a quoted text is its first line.
+**Every line has a fixed maximum length.** A line is one line: a quoted text is its first line,
+except a block's body, which reads as one line with its whitespace joined (§3.4).
 Each variable part of a line is cut at 120 characters with `…`: a quoted text (user text, a reply,
 a block's body, a result), the input brief as a whole, `<blocks>`, a tool name, a turn's tool
 summary, a reason, a task id, an agent name, a mode or a parent line. No line has more than four
@@ -305,6 +306,12 @@ tunable limit.
 **The result** is the `content` text; blobs and images are `[file]` and `[image]`; context messages
 the tool added are `with <n> context messages`. Opening the call shows all of it. When the result
 arrives in a later minute than the call, the ending carries its time.
+
+**Declared effects** are what the tool declared it did beside its text, a file written or a
+command run ([Session Boundary §5](../contracts/session-boundary.md#5-context-mapping)). They are
+part of the call's record, not of the result text: the line leaves them out, and opening the call
+shows each one under the ending, `wrote <path>` or `ran <command> (exit <code>)`, `(signal <name>)`
+or no status, the command shortened as the digest shortens it.
 
 ### 3.5 Not telling twice
 
@@ -328,8 +335,8 @@ tools it called with counts, and its outcome from `turn/end` (`completed`, `fail
 The inputs that open a turn are the ones it consumed before its first model request; an input read
 later, such as a steer while it works, does not open it. The line gives the first user text among
 the opening inputs; when none of them carries user text (a Goal continuation, a message from
-another line), the first of them that carries a line write (§3.4), or else the driving input's
-`<blocks>`: the first opening input that is not Append, since an Append input joins the request
+another line), the first of them that carries a line write (§3.4), or else the driving input as its line
+reads, `<blocks>: <the first block's body as one line>`: the first opening input that is not Append, since an Append input joins the request
 but does not open the turn. A turn with no opening input has none of these: its line reads
 `turn: no opening input`.
 
@@ -353,6 +360,38 @@ descriptive only:
 All of them are core events, and the list is the allowlist of §3.2. Recall decides nothing from
 them; it only tells them. A change to
 their data contract that drops a join id of §3.2 breaks Recall.
+
+### 3.8 Person and other readers
+
+The projection is a component, [narrative.rs](../../../crates/dim-agent-capabilities/src/narrative.rs):
+it takes a Session's tree, a line id, the reader's own turn if it has one, a grammatical person,
+and the query of §5.2, and returns the page of §5.3 and §6. It reads and writes nothing else.
+`recall` is one reader: its own line, its own turn, the second person. Collaboration's
+`agent read` is another: a team member's current line, no turn of its own, the third person
+([Collaboration](Collaboration.md#read-a-members-line)).
+
+The second person is what §3.4 and §6 state. The third person tells the same lines and adds
+nothing; it only drops the address to the reader:
+
+| Second person | Third person |
+| --- | --- |
+| `you called` / `you started calling` | `called` / `started calling` |
+| `you`, `you (still writing)`, `your reply was cut off (<reason>)` | `reply`, `reply (still writing)`, `the reply was cut off (<reason>)` |
+| `(while you were working)` | `(while working)` |
+| `(current version in your context)` | `(current version)` |
+| `… summarized (that summary is in your context)` | `… summarized` |
+| `… without a message to you` | `… without a message` |
+
+Without a turn of its own, every turn without a `turn/end` on the read line is `in progress`.
+
+Every reader declares the query of §5.2 with the same schema properties, which the component
+owns (`narrative::query_properties`), so a reader's parameters cannot drift from what the
+projection accepts.
+
+A handle belongs to the line it was shown on (§4). A reader whose line can change between calls,
+as a member's current line can, may hold a handle the new line does not have; that handle is
+refused as any unknown id is (§6), and the refusal tells the reader to read again without `open`
+or `before`, which starts from the latest turns of the line it now reads.
 
 ## 4. Handles: time and event id
 
@@ -383,7 +422,7 @@ Registered with the Session's `toolRegistry` under the name `recall`
 | `name` | `recall` |
 | `risk` | `session` |
 | `source` | `extension` |
-| `description` | "Recall what happened earlier in this conversation, including what a compaction summarized: what the user said, what you did and what came back. With no arguments it lists past turns; open a turn or anything in it by its id, or search with about. A shortened input that ends in [input <id>] is read in full by opening that id." |
+| `description` | "Recall what happened earlier in this conversation, including what a compaction summarized: what the user said, what you did and what came back. With no arguments it lists past turns; open any line by its id, or search with about. A shortened input that ends in [input <id>] is read in full by opening that id." |
 
 The declaration is the only prompt. The summary, the replacement and the system prompt do not
 mention the tool (§7).
@@ -398,8 +437,8 @@ mention the tool (§7).
                "description": "Words to look for; all must appear, in any order, ignoring case."},
     "tool":   {"type": "string", "minLength": 1,
                "description": "Only calls to this tool."},
-    "before": {"type": "string", "description": "An id; show what came before it."},
-    "open":   {"type": "string", "description": "An id; show that turn, or that thing in full."},
+    "before": {"type": "string", "description": "A line's id; show what came before it."},
+    "open":   {"type": "string", "description": "A line's id; show it in full."},
     "offset": {"type": "integer", "minimum": 0,
                "description": "With open: continue from here, a line of a turn or a character of one thing."}
   },
@@ -491,7 +530,7 @@ End of turn. Open one: open=<id>.
 ```
 
 **One thing (`open=3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36`):** a heading line `14:04 3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36 you called web_fetch`, the full
-input, then the full result; then `Continue: open=3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36 offset=<next>.` or `End.`
+input, then the full result and the effects it declared (§3.4); then `Continue: open=3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36 offset=<next>.` or `End.`
 
 | Result | Last line |
 | --- | --- |
@@ -507,7 +546,7 @@ Errors (`ToolResult::error`) say how to fix the call:
 | `open` with `about`, `tool` or `before` | `recall: open shows one turn or thing; drop about, tool and before.` |
 | `offset` without `open` | `recall: offset needs open.` |
 | Wrong type, empty or whitespace-only string, `about` over 200 characters, unknown field | `recall: <field> must be <what>.` |
-| `open` or `before` is not the id of a line | `No turn or line has id <id>.` |
+| `open` or `before` is not the id of a line | `No turn or line has id <id>. Read without open or before for the latest turns.` |
 | `offset` past the end of a turn or a thing | `Turn <id> has <n> lines.` / `<id> has <len> characters.` |
 
 Host errors, as `wait` maps them: a branch facade read that fails because the Session is reloading
@@ -582,7 +621,7 @@ configured. Rejected:
 | Principles §4 rule 4 (no business meaning in core) | No core change. Recall itself also knows no producer: it tells runtime blocks by the tag and attributes of their text and by `key`/`retire`, so the Prompt, Goal and background-notification blocks need no case of their own. |
 | Principles §4 rule 5 (atomic batch) | Not applicable: it writes nothing; its read is pinned to one published head. |
 | Principles §4 rule 6 (context from handed-over events) | It selects with the context-assembly rules and adds only the public experience events it names; every other kind is not told. Its result reaches the model only as a tool result. |
-| Principles §4 rule 7 (public events and services) | It uses `TreeCommands`, the Branch facade and public events and their join ids. It reads no plugin's internal state. |
+| Principles §4 rule 7 (public events and services) | It uses `TimelineTree`, the Branch facade and public events and their join ids. It reads no plugin's internal state. |
 | Principles §4 rule 8 (infrastructure unchanged) | Timeline, Dispatcher, the envelope, assembly, the facades and the projection types are unchanged. |
 | Principles §4 rule 9 (only facts later decisions use) | No new event. |
 | Principles §1 (Capability and App Server boundary) | A Session Capability in `dim-agent-capabilities`, installed by `defaults::install_local_execution` beside `wait`, so the App Server's product and `--models` profiles both have it. |
@@ -643,7 +682,8 @@ in `crates/dim-app-server/tests` that finds `recall` in the tool table of both t
    text, tools with counts and outcome; `before=` pages back to `Nothing earlier.`
 2. **A turn.** Opening a turn tells its user text verbatim, its replies, each call with its result
    on one line, and an interrupt, in order, each with time and id.
-3. **One thing.** Opening a call's id shows its full input and result, 8,000 characters a page,
+3. **One thing.** Opening a call's id shows its full input and result and the effects it declared,
+   8,000 characters a page,
    paged with `offset` to
    `End.`; CJK text is never split. Opening one input that carries user content and three blocks
    shows the user content and then the three blocks in order, paged by characters across them.
@@ -702,7 +742,7 @@ in `crates/dim-app-server/tests` that finds `recall` in the tool table of both t
 ## 15. Ready
 
 Every rule and cited contract above was rechecked against main at
-`bf95eaf6` (events, Branch facade, `TreeCommands`, `wait`, ToolExecutor cancellation, the block
+`bf95eaf6` (events, Branch facade, `TimelineTree`, `wait`, ToolExecutor cancellation, the block
 producers, `session/forked`, ADR 001 of 2026-10-20).
 
 Approved as Ready by the maintainer (2026-10-21), with these decisions:
@@ -730,7 +770,7 @@ pub fn feature() -> Feature {
     Feature::new("Recall").session("Recall", |names| Ok(Box::new(RecallPlugin::new(names)?)))
 }
 pub struct RecallPlugin {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     tools: Key<ToolRegistry>,
 }
 impl RecallPlugin {
@@ -740,7 +780,7 @@ impl DynPlugin for RecallPlugin {
     // injects: [tree.erase(), tools.erase()]
     // apply: tools.register(ctx, ToolContribution { definition, handler: RecallTool(tree) })
 }
-struct RecallTool(Arc<TreeCommands>);
+struct RecallTool(Arc<TimelineTree>);
 impl ToolHandler for RecallTool { /* §3–§6 */ }
 
 // dim-agent-capabilities/src/defaults.rs, install_local_execution, beside wait::install

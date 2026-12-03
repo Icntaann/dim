@@ -1,3 +1,3 @@
 # The rutis Python runtime and SDK for `py:` rows; the version matches the
 # host's rutis (Cargo.toml) and runtime/package.json.
-rutis==0.23.0 --hash=sha256:39f9af00b04a9b764d8a16078330ac53af78b0c4ebc54ee1302de5dc4b8a672d
+rutis==0.25.0 --hash=sha256:6160082d2a389692a7cdac295cd9e6b1bb49b38f6552c4cb8122382f84ad026d

@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::TimelineQueryScope;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use rutis::host::CtxHost;
@@ -523,24 +524,22 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "fixture".into(),
-                model_id: "counter".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session.service::<Prompt>("main").unwrap(),
+        Some(ModelSelection {
+            provider_id: "fixture".into(),
+            model_id: "counter".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     assert!(matches!(
         session
             .service::<ContextPreparation>("main")
@@ -615,7 +614,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
         })
         .unwrap();
     let history = HistoryRenderer::default()
-        .context_in(&session, "main", source)
+        .context(session.line_of("main").unwrap().timeline(), source)
         .await
         .unwrap();
     assert_eq!(
@@ -630,7 +629,7 @@ async fn prepared_requests_use_saved_boundaries_and_growth_after_compaction_and_
     drop(session);
     store.context_pages.lock().unwrap().clear();
     let agent = MinimalHost::start(&profile).await.unwrap();
-    let session = agent.restore_session(id).await.unwrap();
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
     session
         .service::<ContextPreparation>("main")
         .unwrap()
@@ -738,7 +737,10 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
             },
         ));
         let agent = MinimalHost::start(&profile).await.unwrap();
-        let session = agent.restore_session("growth".into()).await.unwrap();
+        let session = agent
+            .restore_session("growth".into(), Default::default())
+            .await
+            .unwrap();
         session
             .submit(
                 "initialize on a real request".into(),
@@ -794,7 +796,10 @@ async fn growth_checks_seek_numeric_boundaries_across_larger_restored_histories(
         agent.close().await.unwrap();
         drop(session);
         let agent = MinimalHost::start(&profile).await.unwrap();
-        let session = agent.restore_session("growth".into()).await.unwrap();
+        let session = agent
+            .restore_session("growth".into(), Default::default())
+            .await
+            .unwrap();
         session
             .service::<ContextPreparation>("main")
             .unwrap()
@@ -870,25 +875,25 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let session_id = session.id().to_owned();
-        session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
-            .unwrap()
-            .configure_loaded(
-                Some(ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "test".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                vec![],
-            )
-            .await
-            .unwrap();
+        dim_agent_capabilities::prompt::configure_loaded(
+            session
+                .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            vec![],
+        )
+        .await
+        .unwrap();
         for text in ["first".repeat(256), "second".into()] {
             session
                 .submit(text, InputMode::Queue, "main")
@@ -905,7 +910,7 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
             EventKind::ContextCompaction(data) if matches!(data.outcome, ContextCompactionResult::Completed { .. }))));
         }
         let history = HistoryRenderer::default()
-            .context_in(&session, "main", first.through)
+            .context(session.line_of("main").unwrap().timeline(), first.through)
             .await
             .unwrap();
         let rendered = project_context_history(&history).unwrap();
@@ -952,7 +957,10 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         );
         resumed_builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&resumed_builder).await.unwrap();
-        let restored = agent.restore_session(session_id.clone()).await.unwrap();
+        let restored = agent
+            .restore_session(session_id.clone(), Default::default())
+            .await
+            .unwrap();
         let usage = restored
             .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
             .unwrap()
@@ -1005,7 +1013,10 @@ async fn persisted_usage_reads_and_restores_without_projecting_history() {
         store.context_pages.lock().unwrap().clear();
         store.property_queries.lock().unwrap().clear();
         let agent = MinimalHost::start(&resumed_builder).await.unwrap();
-        let restored = agent.restore_session(session_id).await.unwrap();
+        let restored = agent
+            .restore_session(session_id, Default::default())
+            .await
+            .unwrap();
         let usage = restored
             .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
             .unwrap()
@@ -1044,7 +1055,7 @@ impl ContextModel for CompleteRequestOnly {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_during_usage_result_publication_is_not_a_statistics_fault() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut pending) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -1072,24 +1083,24 @@ async fn closing_during_usage_result_publication_is_not_a_statistics_fault() {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        session
-            .service::<dim_agent_capabilities::prompt::Prompt>("main")
-            .unwrap()
-            .configure_loaded(
-                Some(ModelSelection {
-                    provider_id: "test".into(),
-                    model_id: "test".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                vec![],
-            )
-            .await
-            .unwrap();
+        dim_agent_capabilities::prompt::configure_loaded(
+            session
+                .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            Some(ModelSelection {
+                provider_id: "test".into(),
+                model_id: "test".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            vec![],
+        )
+        .await
+        .unwrap();
         session
             .submit("first".into(), InputMode::Queue, "main")
             .await
@@ -1163,25 +1174,25 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let id = session.id().to_owned();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     session
         .submit("saved input".into(), InputMode::Queue, "main")
         .await
@@ -1198,7 +1209,10 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
     resolver.0.store(false, Ordering::SeqCst);
     store.context_pages.lock().unwrap().clear();
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session(id.clone()).await.unwrap();
+    let session = agent
+        .restore_session(id.clone(), Default::default())
+        .await
+        .unwrap();
     let unavailable = session
         .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
         .unwrap()
@@ -1216,7 +1230,7 @@ async fn unavailable_usage_counter_does_not_fault_resume_and_can_recover() {
 
     resolver.0.store(true, Ordering::SeqCst);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session(id).await.unwrap();
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
     let restored = session
         .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
         .unwrap()
@@ -1248,24 +1262,24 @@ async fn unsupported_usage_counter_does_not_fall_back_to_history_projection() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     store.context_pages.lock().unwrap().clear();
     let result = session
         .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
@@ -1390,7 +1404,10 @@ async fn unconfigured_usage_does_not_project_legacy_messages() {
     );
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session("unconfigured".into()).await.unwrap();
+    let session = agent
+        .restore_session("unconfigured".into(), Default::default())
+        .await
+        .unwrap();
     let preparation = session
         .service::<dim_agent_capabilities::context_preparation::ContextPreparation>("main")
         .unwrap();
@@ -1450,7 +1467,7 @@ async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -1460,7 +1477,7 @@ async fn usage_reads_the_published_head_while_a_fact_is_in_flight() {
     session.idle("main").await.unwrap();
     hold.store(true, Ordering::SeqCst);
     session.interrupt("main", "usage read".into()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), in_flight.notified())
+    tokio::time::timeout(FLOW_GUARD, in_flight.notified())
         .await
         .expect("a fact is in flight");
     let preparation = session
@@ -1508,7 +1525,7 @@ async fn recovery_reads_a_fixed_committed_prefix_before_publication() {
         let through = timeline.committed();
         timeline.append(input()).unwrap();
         let recovered = tokio::time::timeout(
-            Duration::from_secs(1),
+            FLOW_GUARD,
             timeline_events(&timeline, TimelineQueryScope::Branch, ..=through),
         )
         .await
@@ -1551,7 +1568,7 @@ async fn recovery_reads_a_fixed_committed_prefix_before_publication() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_reload_recovers_the_old_terminal_before_its_publication() {
     for preparation in [false, true] {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut publications) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let terminal_committed = Arc::new(tokio::sync::Notify::new());
@@ -1598,7 +1615,7 @@ async fn model_reload_recovers_the_old_terminal_before_its_publication() {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
 
@@ -1682,7 +1699,7 @@ async fn model_reload_recovers_the_old_terminal_before_its_publication() {
 
 #[tokio::test]
 async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut publications) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let (ended, mut ends) = tokio::sync::mpsc::unbounded_channel();
@@ -1727,7 +1744,10 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
         reload.install(&mut builder, model.clone());
         defaults::install(&mut builder);
         let agent = MinimalHost::start(&builder).await.unwrap();
-        let session = agent.create_session(SessionConfig::default()).await.unwrap();
+        let session = agent
+            .create_session(SessionConfig::default(), Default::default())
+            .await
+            .unwrap();
         let old_loop = session.service::<dyn LoopState>("main").unwrap();
         let generation = || session.branch_diagnostics("main").unwrap().plugins
             .into_iter().find(|plugin| plugin.name == "Loop").unwrap();
@@ -1752,7 +1772,10 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
         drop(old_loop);
         let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         release.notify_one();
-        assert!(premature.is_err(), "stop returned before turn/end {end} publication: {premature:?}");
+        assert!(
+            premature.is_err(),
+            "stop returned before turn/end {end} publication: {premature:?}"
+        );
         let returned = stop.await.unwrap().unwrap();
         assert!(returned >= end, "stop returned {returned} before turn/end {end}");
         assert_eq!(chain_events(&session, "main", ..).await.unwrap().iter()
@@ -1779,7 +1802,7 @@ async fn either_context_read_failure_ends_the_turn_and_allows_the_next_input() {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         store.fail_at.store(
@@ -1854,7 +1877,7 @@ async fn each_model_step_reads_full_context_for_policy_and_streams_otherwise() {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         for input in ["x".repeat(1_500), "next".into(), "third".into()] {
@@ -2002,7 +2025,7 @@ async fn a_second_compaction_saves_a_snapshot_that_decodes() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     for input in [
@@ -2122,7 +2145,7 @@ async fn stop_is_dispatched_while_either_context_read_is_waiting() {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         store.pause_at.store(
@@ -2133,7 +2156,7 @@ async fn stop_is_dispatched_while_either_context_read_is_waiting() {
             .submit("read then stop".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), store.entered.notified())
+        tokio::time::timeout(FLOW_GUARD, store.entered.notified())
             .await
             .unwrap();
         let stopping = session.clone();
@@ -2143,7 +2166,7 @@ async fn stop_is_dispatched_while_either_context_read_is_waiting() {
                 .await
         });
         let mut dispatch = session.dispatch_watch("main").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             loop {
                 let interrupt = chain_events(&session, "main", ..)
                     .await
@@ -2163,7 +2186,7 @@ async fn stop_is_dispatched_while_either_context_read_is_waiting() {
         .await
         .expect("the cold read must not block stop dispatch");
         store.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(3), stop)
+        tokio::time::timeout(FLOW_GUARD, stop)
             .await
             .unwrap()
             .unwrap()
@@ -2213,7 +2236,7 @@ async fn configuration_reference_read_failure_aborts_resume_and_allows_retry() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let update = ConfigureUpdate {
@@ -2245,7 +2268,7 @@ async fn configuration_reference_read_failure_aborts_resume_and_allows_retry() {
     agent.close().await.unwrap();
 
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let failed = match agent.restore_session(id.clone()).await {
+    let failed = match agent.restore_session(id.clone(), Default::default()).await {
         Ok(_) => panic!("a missing configuration read must prevent publication"),
         Err(error) => error,
     };
@@ -2259,7 +2282,7 @@ async fn configuration_reference_read_failure_aborts_resume_and_allows_retry() {
     agent.close().await.unwrap();
 
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session(id).await.unwrap();
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
     session
         .submit("after recovery retry".into(), InputMode::Queue, "main")
         .await
@@ -2313,7 +2336,7 @@ async fn concurrent_system_adoptions_include_previous_unpublished_updates() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -2343,7 +2366,7 @@ async fn concurrent_system_adoptions_include_previous_unpublished_updates() {
             }],
             model: None,
         };
-        let (alpha, beta) = tokio::time::timeout(Duration::from_secs(3), async {
+        let (alpha, beta) = tokio::time::timeout(FLOW_GUARD, async {
             tokio::join!(
                 session.configure(update("alpha"), "main"),
                 session.configure(update("beta"), "main")
@@ -2480,7 +2503,7 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     let mut setup = None;
     for _ in 0..50 {
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         store.pause_preparation.store(true, Ordering::SeqCst);
@@ -2493,12 +2516,12 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), store.entered.notified())
+        tokio::time::timeout(FLOW_GUARD, store.entered.notified())
             .await
             .unwrap();
         let stopping = session.clone();
         let stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
-        tokio::time::timeout(Duration::from_secs(10), gate.entered.notified())
+        tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
             .await
             .unwrap();
         if session.state("main").unwrap().stopping {
@@ -2513,7 +2536,7 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     }
     let (session, stop) = setup.expect("a Session where the gate held the interrupt from Loop");
     store.release.notify_one();
-    let prepare = tokio::time::timeout(Duration::from_secs(10), async {
+    let prepare = tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
             if let Some(event) = events
@@ -2528,7 +2551,7 @@ async fn a_request_written_after_an_interrupt_loop_has_not_handled_does_not_run(
     .await
     .unwrap();
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), stop)
+    tokio::time::timeout(FLOW_GUARD, stop)
         .await
         .unwrap()
         .unwrap()
@@ -2591,7 +2614,7 @@ impl ModelDriver for HeldTextModel {
 /// client always sees it in one of the two (ADR agent-029, decision 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn progress_keeps_committed_output_until_it_is_published() {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (publication, mut publications) =
             tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
         let held = Arc::new(tokio::sync::Notify::new());
@@ -2633,7 +2656,7 @@ async fn progress_keeps_committed_output_until_it_is_published() {
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
@@ -2689,7 +2712,7 @@ async fn a_steer_during_the_context_read_ends_the_request_before_it_is_handed_ov
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     store.pause_preparation.store(true, Ordering::SeqCst);
@@ -2697,14 +2720,14 @@ async fn a_steer_during_the_context_read_ends_the_request_before_it_is_handed_ov
         .submit("first".into(), InputMode::Queue, "main")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), store.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, store.entered.notified())
         .await
         .unwrap();
     session
         .submit("STEER-MARKER".into(), InputMode::Steer, "main")
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+    tokio::time::timeout(FLOW_GUARD, session.idle("main"))
         .await
         .unwrap()
         .unwrap();
@@ -2773,7 +2796,7 @@ async fn a_below_threshold_preparation_reads_no_growing_turn_order() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let mut per_turn: Vec<Vec<Vec<String>>> = Vec::new();
@@ -2787,7 +2810,7 @@ async fn a_below_threshold_preparation_reads_no_growing_turn_order() {
         let calls = store.query_kinds.lock().unwrap()[before..].to_vec();
         per_turn.push(calls);
     }
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while store
             .query_kinds
             .lock()
@@ -3414,10 +3437,13 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
     ));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["echo".into()]),
-            ..Default::default()
-        })
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["echo".into()]),
+                ..Default::default()
+            },
+            Default::default(),
+        )
         .await
         .unwrap();
     let timeline = cell.get().unwrap();
@@ -3533,7 +3559,7 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
     agent.close().await.unwrap();
     let messages = counter.messages.load(Ordering::SeqCst);
     let agent = MinimalHost::start(&profile).await.unwrap();
-    let restored = agent.restore_session(id).await.unwrap();
+    let restored = agent.restore_session(id, Default::default()).await.unwrap();
     let reading = restored
         .service::<ContextPreparation>("main")
         .unwrap()
@@ -3541,7 +3567,10 @@ async fn usage_reuses_counted_messages_and_current_registry_tools_without_extra_
         .await
         .unwrap();
     let context = HistoryRenderer::default()
-        .context_in(&restored, "main", reading.through)
+        .context(
+            restored.line_of("main").unwrap().timeline(),
+            reading.through,
+        )
         .await
         .unwrap();
     let rendered = project_context_history(&context).unwrap();
@@ -3572,25 +3601,23 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(source.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let id = session.id().to_owned();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session.service::<Prompt>("main").unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     agent.close().await.unwrap();
     let key = TimelineKey {
         session_id: id.clone(),
@@ -3641,7 +3668,7 @@ async fn resuming_a_replacement_only_context_defers_missing_usage_until_a_reques
     let mut profile = builder_with_usage_resolver(counter.clone());
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
-    let session = agent.restore_session(id).await.unwrap();
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
     assert!(matches!(
         session
             .service::<ContextPreparation>("main")
@@ -3690,25 +3717,23 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(source.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let id = session.id().to_owned();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session.service::<Prompt>("main").unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     for text in ["first saved input", "second saved input"] {
         session
             .submit(text.into(), InputMode::Queue, "main")
@@ -3881,7 +3906,10 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         let mut profile = builder_with_usage_resolver(counter.clone());
         profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&profile).await.unwrap();
-        let session = agent.restore_session(id.clone()).await.unwrap();
+        let session = agent
+            .restore_session(id.clone(), Default::default())
+            .await
+            .unwrap();
         let value = session
             .service::<ContextPreparation>("main")
             .unwrap()
@@ -3943,7 +3971,10 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
             counter.messages.store(0, Ordering::SeqCst);
             store.context_pages.lock().unwrap().clear();
             let agent = MinimalHost::start(&profile).await.unwrap();
-            let session = agent.restore_session(id.clone()).await.unwrap();
+            let session = agent
+                .restore_session(id.clone(), Default::default())
+                .await
+                .unwrap();
             let reloaded = session
                 .service::<ContextPreparation>("main")
                 .unwrap()
@@ -3983,7 +4014,10 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         counter.messages.store(0, Ordering::SeqCst);
         store.context_pages.lock().unwrap().clear();
         let agent = MinimalHost::start(&profile).await.unwrap();
-        let session = agent.restore_session(id.clone()).await.unwrap();
+        let session = agent
+            .restore_session(id.clone(), Default::default())
+            .await
+            .unwrap();
         let value = session
             .service::<ContextPreparation>("main")
             .unwrap()
@@ -4017,7 +4051,10 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
         assert!(value.estimated_input_tokens > expected.estimated_input_tokens);
         agent.close().await.unwrap();
         let agent = MinimalHost::start(&profile).await.unwrap();
-        let session = agent.restore_session(id.clone()).await.unwrap();
+        let session = agent
+            .restore_session(id.clone(), Default::default())
+            .await
+            .unwrap();
         let reloaded = session
             .service::<ContextPreparation>("main")
             .unwrap()
@@ -4062,7 +4099,10 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .await
                 .unwrap();
             let agent = MinimalHost::start(&profile).await.unwrap();
-            let session = agent.restore_session(id.clone()).await.unwrap();
+            let session = agent
+                .restore_session(id.clone(), Default::default())
+                .await
+                .unwrap();
             assert!(matches!(
                 session
                     .service::<ContextPreparation>("main")
@@ -4083,7 +4123,7 @@ async fn usage_upgrades_saved_numbers_or_initializes_once_without_historical_res
                 .await
                 .unwrap();
             let context = HistoryRenderer::default()
-                .context_in(&session, "main", usage.through)
+                .context(session.line_of("main").unwrap().timeline(), usage.through)
                 .await
                 .unwrap();
             let messages = dim_agent_capabilities::history::context_messages(
@@ -4124,24 +4164,22 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
     ));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session.service::<Prompt>("main").unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await
@@ -4191,7 +4229,10 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
     let id = session.id().to_owned();
     agent.close().await.unwrap();
     let agent = MinimalHost::start(&profile).await.unwrap();
-    let session = agent.restore_session(id.clone()).await.unwrap();
+    let session = agent
+        .restore_session(id.clone(), Default::default())
+        .await
+        .unwrap();
     assert_eq!(
         session
             .service::<ContextPreparation>("main")
@@ -4258,7 +4299,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .await
         .unwrap();
     let agent = MinimalHost::start(&profile).await.unwrap();
-    let session = agent.restore_session(id).await.unwrap();
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
     assert!(matches!(
         session
             .service::<ContextPreparation>("main")
@@ -4279,7 +4320,7 @@ async fn child_tool_results_do_not_change_usage_live_after_reload_or_compaction(
         .await
         .unwrap();
     let context = HistoryRenderer::default()
-        .context_in(&session, "main", usage.through)
+        .context(session.line_of("main").unwrap().timeline(), usage.through)
         .await
         .unwrap();
     let messages = dim_agent_capabilities::history::context_messages(
@@ -4376,7 +4417,10 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
     );
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let error = match agent.restore_session(key.session_id.clone()).await {
+    let error = match agent
+        .restore_session(key.session_id.clone(), Default::default())
+        .await
+    {
         Ok(_) => panic!("legacy prompt adoption must require migration"),
         Err(error) => error,
     };
@@ -4417,7 +4461,10 @@ async fn legacy_prompt_references_migrate_explicitly_and_preserve_domain_task_st
         .await
         .unwrap();
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session(key.session_id).await.unwrap();
+    let session = agent
+        .restore_session(key.session_id, Default::default())
+        .await
+        .unwrap();
     let state = session
         .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>("main")
         .unwrap()
@@ -4472,41 +4519,39 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
         profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&profile).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let id = session.id().to_owned();
         let scope = PromptScope::Branch {
             timeline: "main".into(),
         };
-        session
-            .service::<Prompt>("main")
-            .unwrap()
-            .configure_loaded(
-                Some(ModelSelection {
-                    provider_id: "fixture".into(),
-                    model_id: "counter".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            Some(ModelSelection {
+                provider_id: "fixture".into(),
+                model_id: "counter".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            vec![(
+                PromptSourceTarget {
+                    source: "rules".into(),
+                    scope: scope.clone(),
+                },
+                Some(PromptEntry {
+                    source: "rules".into(),
+                    version: "1".into(),
+                    body: "inherited".into(),
+                    scope,
+                    delivery,
+                    order: 0,
                 }),
-                vec![(
-                    PromptSourceTarget {
-                        source: "rules".into(),
-                        scope: scope.clone(),
-                    },
-                    Some(PromptEntry {
-                        source: "rules".into(),
-                        version: "1".into(),
-                        body: "inherited".into(),
-                        scope,
-                        delivery,
-                        order: 0,
-                    }),
-                )],
-            )
-            .await
-            .unwrap();
+            )],
+        )
+        .await
+        .unwrap();
         let change = chain_events(&session, "main", ..)
             .await
             .unwrap()
@@ -4547,7 +4592,10 @@ async fn a_restore_asks_for_consumptions_only_for_the_inputs_it_adopts() {
         profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&profile).await.unwrap();
         store.property_queries.lock().unwrap().clear();
-        let session = agent.restore_session(id.clone()).await.unwrap();
+        let session = agent
+            .restore_session(id.clone(), Default::default())
+            .await
+            .unwrap();
         // The checkpoint rows the walk read: one per query whose kind is the
         // recovery key. Read them before anything else queries the store.
         let rows = store
@@ -4676,7 +4724,7 @@ async fn a_change_naming_two_inputs_waits_for_both() {
         profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&profile).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let id = session.id().to_owned();
@@ -4693,36 +4741,34 @@ async fn a_change_naming_two_inputs_waits_for_both() {
         };
         // Two Context-delivered sources in one adoption: one change naming the
         // two blocks that deliver them.
-        session
-            .service::<Prompt>("main")
-            .unwrap()
-            .configure_loaded(
-                Some(ModelSelection {
-                    provider_id: "fixture".into(),
-                    model_id: "counter".into(),
-                    capability_snapshot: None,
-                    config: None,
-                    metadata: None,
-                }),
-                vec![
-                    (
-                        PromptSourceTarget {
-                            source: "rules-a".into(),
-                            scope: scope.clone(),
-                        },
-                        Some(entry("rules-a", "A")),
-                    ),
-                    (
-                        PromptSourceTarget {
-                            source: "rules-b".into(),
-                            scope: scope.clone(),
-                        },
-                        Some(entry("rules-b", "B")),
-                    ),
-                ],
-            )
-            .await
-            .unwrap();
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            Some(ModelSelection {
+                provider_id: "fixture".into(),
+                model_id: "counter".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            }),
+            vec![
+                (
+                    PromptSourceTarget {
+                        source: "rules-a".into(),
+                        scope: scope.clone(),
+                    },
+                    Some(entry("rules-a", "A")),
+                ),
+                (
+                    PromptSourceTarget {
+                        source: "rules-b".into(),
+                        scope: scope.clone(),
+                    },
+                    Some(entry("rules-b", "B")),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
         let change = chain_events(&session, "main", ..)
             .await
             .unwrap()
@@ -4784,7 +4830,10 @@ async fn a_change_naming_two_inputs_waits_for_both() {
         if let Some(at) = hidden {
             *store.hidden_consumptions.lock().unwrap() = vec![change.inputs[at].clone()];
         }
-        let session = agent.restore_session(id.clone()).await.unwrap();
+        let session = agent
+            .restore_session(id.clone(), Default::default())
+            .await
+            .unwrap();
         let state = session
             .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&child)
             .unwrap()
@@ -4824,7 +4873,7 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -4832,28 +4881,26 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     let scope = PromptScope::Branch {
         timeline: "main".into(),
     };
-    session
-        .service::<Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            None,
-            vec![(
-                PromptSourceTarget {
-                    source: "rules".into(),
-                    scope: scope.clone(),
-                },
-                Some(PromptEntry {
-                    source: "rules".into(),
-                    version: "1".into(),
-                    body: "kept".into(),
-                    scope: scope.clone(),
-                    delivery: PromptDelivery::Context,
-                    order: 0,
-                }),
-            )],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session.service::<Prompt>("main").unwrap(),
+        None,
+        vec![(
+            PromptSourceTarget {
+                source: "rules".into(),
+                scope: scope.clone(),
+            },
+            Some(PromptEntry {
+                source: "rules".into(),
+                version: "1".into(),
+                body: "kept".into(),
+                scope: scope.clone(),
+                delivery: PromptDelivery::Context,
+                order: 0,
+            }),
+        )],
+    )
+    .await
+    .unwrap();
     agent.close().await.unwrap();
     drop(session);
 
@@ -4912,7 +4959,7 @@ async fn a_restore_reads_a_v1_checkpoints_boundary_from_source_through() {
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .restore_session(id)
+        .restore_session(id, Default::default())
         .await
         .expect("a v1 checkpoint restores");
     let state = session
@@ -4947,7 +4994,7 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -5151,7 +5198,7 @@ async fn a_line_starts_before_an_undelivered_removal_under_a_later_system_change
     );
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
-    let session = agent.restore_session(id).await.unwrap();
+    let session = agent.restore_session(id, Default::default()).await.unwrap();
     let child = session
         .branch(
             "main".into(),
@@ -5239,7 +5286,7 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -5374,7 +5421,7 @@ async fn a_long_inherited_suffix_keeps_each_consumption_query_bounded() {
     profile.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&profile).await.unwrap();
     let session = agent
-        .restore_session(id)
+        .restore_session(id, Default::default())
         .await
         .expect("the restore succeeds");
     let child = session
@@ -5477,7 +5524,7 @@ impl ModelDriver for PreparingAcrossReload {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_only_reload_hands_off_a_running_preparation_at_its_recovery_cut() {
     for window in ["before-cut", "after-cut", "query-failure"] {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             let (publication, mut publications) =
                 tokio::sync::mpsc::unbounded_channel::<DeferredPublication>();
             let call_written = Arc::new(tokio::sync::Notify::new());
@@ -5513,7 +5560,7 @@ async fn model_only_reload_hands_off_a_running_preparation_at_its_recovery_cut()
             builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
             let agent = MinimalHost::start(&builder).await.unwrap();
             let session = agent
-                .create_session(SessionConfig::default())
+                .create_session(SessionConfig::default(), Default::default())
                 .await
                 .unwrap();
             let parts = session.branch_diagnostics("main").unwrap().plugins;
@@ -5651,4 +5698,244 @@ async fn model_only_reload_hands_off_a_running_preparation_at_its_recovery_cut()
         .await
         .unwrap_or_else(|_| panic!("ModelProvider-only {window} handoff timed out"));
     }
+}
+
+struct SchemaSource {
+    sets: std::sync::Mutex<Vec<Arc<dim_agent_capabilities::tool_registry::ToolSourceSet>>>,
+    emitter: Option<(Ctx, rutis::host::InstanceId)>,
+}
+impl PublicService for SchemaSource {}
+impl SchemaSource {
+    fn shared() -> Arc<Self> {
+        Arc::new(Self {
+            sets: std::sync::Mutex::default(),
+            emitter: None,
+        })
+    }
+    fn offered(&self, sets: Vec<Arc<dim_agent_capabilities::tool_registry::ToolSourceSet>>) {
+        let (ctx, session) = self
+            .emitter
+            .as_ref()
+            .expect("offered after the source started");
+        *self.sets.lock().unwrap() = sets;
+        ctx.emit(dim_agent_capabilities::tool_registry::ToolProviderChanged {
+            name: dim_agent_capabilities::tool_registry::tool_provider_changes(*session),
+        })
+        .unwrap();
+    }
+}
+impl dim_agent_capabilities::tool_registry::ToolProvider for SchemaSource {
+    fn sets(&self) -> Vec<Arc<dim_agent_capabilities::tool_registry::ToolSourceSet>> {
+        self.sets.lock().unwrap().clone()
+    }
+}
+
+struct SchemaHandler;
+impl dim_agent_capabilities::tool_registry::ToolHandler for SchemaHandler {
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async { Ok(ToolResult::text("ok")) })
+    }
+}
+
+fn schema_set(
+    version: &str,
+    schema: serde_json::Value,
+) -> Arc<dim_agent_capabilities::tool_registry::ToolSourceSet> {
+    Arc::new(dim_agent_capabilities::tool_registry::ToolSourceSet {
+        key: "schema".into(),
+        version: version.into(),
+        tools: vec![Arc::new(
+            dim_agent_capabilities::tool_registry::ToolContribution {
+                definition: dim_agent_capabilities::tool_registry::definition(
+                    "report",
+                    "Report a result.",
+                    schema,
+                ),
+                handler: Arc::new(SchemaHandler),
+            },
+        )],
+    })
+}
+
+struct SchemaPlugin {
+    session: rutis::host::InstanceId,
+    key: Key<SchemaSource>,
+    tools: Key<dim_agent_capabilities::tool_registry::ToolRegistry>,
+    source: Arc<SchemaSource>,
+}
+impl DynPlugin for SchemaPlugin {
+    fn name(&self) -> &str {
+        "SchemaSource"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.tools.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let tools = ctx.require_at(&self.tools)?;
+            let source = Arc::new(SchemaSource {
+                sets: std::sync::Mutex::new(std::mem::take(&mut *self.source.sets.lock().unwrap())),
+                emitter: Some((ctx.clone(), self.session)),
+            });
+            ctx.provide_at(self.key.clone(), source.clone())?;
+            tools.register_source(ctx, "schema", source)?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+fn add_schema_source(builder: &mut AgentBuilder, source: Arc<SchemaSource>) {
+    names::register::<SchemaSource>(builder.catalog_mut(), Some(SESSION_GROUP));
+    builder.require_feature(
+        Feature::new("SchemaSource").session("SchemaSource", move |names| {
+            Ok(Box::new(SchemaPlugin {
+                session: names.instance(SESSION_GROUP)?,
+                key: names.key()?,
+                tools: names.key()?,
+                source: source.clone(),
+            }))
+        }),
+    );
+}
+
+#[tokio::test]
+async fn usage_reuses_a_warm_request_and_prices_a_changed_tool_schema() {
+    use dim_agent_capabilities::context_preparation::ContextPreparation;
+    use dim_agent_capabilities::tool_registry::ToolSourcesView;
+    let counter = Arc::new(ObservedCounter::default());
+    let source = SchemaSource::shared();
+    source
+        .sets
+        .lock()
+        .unwrap()
+        .push(schema_set("1", serde_json::json!({"type": "object"})));
+    let mut profile = builder_with_usage_resolver(counter.clone());
+    add_schema_source(&mut profile, source.clone());
+    let cell = Arc::new(std::sync::OnceLock::new());
+    let capture = cell.clone();
+    profile.require_feature(Feature::new("test.raw-timeline").branch(
+        "test.raw-timeline",
+        move |names| {
+            Ok(Box::new(super::manual_compaction::RawTimeline::new(
+                names,
+                capture.clone(),
+            )?))
+        },
+    ));
+    let agent = MinimalHost::start(&profile).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let timeline = cell.get().unwrap();
+    timeline
+        .append(
+            EventKind::ContextConfigured(ContextConfiguredData {
+                timeline: "main".into(),
+                revision: "fixture".into(),
+                previous: None,
+                prompt: None,
+                settings: Box::new(ModelConfiguration {
+                    provider_id: "fixture".into(),
+                    model_id: "counter".into(),
+                    capability_snapshot: None,
+                    tools: None,
+                    tool_sources: vec![],
+                    config: None,
+                    metadata: None,
+                }),
+                system: None,
+                system_source: None,
+            })
+            .into(),
+        )
+        .unwrap();
+    let preparation = session.service::<ContextPreparation>("main").unwrap();
+    session
+        .submit("bootstrap request".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let first = preparation.usage(CancellationToken::new()).await.unwrap();
+    let counted = counter.fixed.load(Ordering::SeqCst);
+    let bytes = counter.fixed_value.lock().unwrap().0;
+    assert!(
+        counter
+            .fixed_value
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .any(|name| name == "report"),
+        "the request declares the source tool"
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            preparation
+                .usage(CancellationToken::new())
+                .await
+                .unwrap()
+                .estimated_input_tokens,
+            first.estimated_input_tokens
+        );
+    }
+    assert_eq!(counter.fixed.load(Ordering::SeqCst), counted);
+    assert_eq!(counter.fixed_value.lock().unwrap().0, bytes);
+    session
+        .session_service::<SchemaSource>()
+        .unwrap()
+        .offered(vec![schema_set(
+            "2",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "flags": {"type": "array", "items": {"type": "string"}},
+                }
+            }),
+        )]);
+    let view = session.session_service::<ToolSourcesView>().unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            if view
+                .get()
+                .0
+                .get("schema")
+                .and_then(|status| status.adopted.as_deref())
+                == Some("2")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("source v2 visible");
+    session
+        .submit("second".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let after = preparation.usage(CancellationToken::new()).await.unwrap();
+    assert!(
+        after.estimated_input_tokens > first.estimated_input_tokens,
+        "the schema change is priced by the next request"
+    );
+    let changed = counter.fixed_value.lock().unwrap().0;
+    assert!(
+        changed > bytes,
+        "the fixed contribution counts the new schema"
+    );
+    let priced = counter.fixed.load(Ordering::SeqCst);
+    assert!(priced > counted, "the changed schema is counted again");
+    let settled = preparation.usage(CancellationToken::new()).await.unwrap();
+    assert_eq!(settled.estimated_input_tokens, after.estimated_input_tokens);
+    assert_eq!(counter.fixed.load(Ordering::SeqCst), priced);
+    agent.close().await.unwrap();
 }

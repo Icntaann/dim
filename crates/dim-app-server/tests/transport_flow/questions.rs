@@ -82,6 +82,182 @@ async fn waiting(client: &mut Client, sid: &str, request: &str, call: &str) {
     panic!("{call} never waited");
 }
 
+#[tokio::test]
+async fn an_unattached_client_discovers_and_clears_question_attention() {
+    let store = Store::new();
+    let server = launch_questions(&store).await;
+    let mut worker = Client::new_version(&server, false, 4).await;
+    let sid = session(&mut worker, true).await;
+    let mut watcher = Client::new_version(&server, false, 4).await;
+    assert_ok(&watcher.rpc("session.attention.watch", json!({})).await);
+    assert_ok(&watcher.rpc("session.attention.watch", json!({})).await);
+    let mut older = Client::new_version(&server, false, 3).await;
+    assert_ok(&older.rpc("session.attention.watch", json!({})).await);
+    let mut held =
+        dim_app_server::storage::timeline_testing::hold_publication(&sid, "main", "step/tool-call");
+    submit(&mut worker, &sid, ASK).await;
+    tokio::time::timeout(Duration::from_secs(10), held.arrived())
+        .await
+        .expect("the question reached the store");
+    let summaries = worker.rpc("session.summaries", json!({})).await;
+    let row = &summaries["result"][0];
+    assert_eq!(row["sessionId"], sid);
+    assert_eq!(row["pendingQuestionCount"], 0);
+    assert!(row.get("lastAttentionAt").is_none());
+    let pending = worker
+        .rpc(
+            "session.question.pending",
+            json!({"sessionId":sid,"branchId":"main"}),
+        )
+        .await;
+    assert_eq!(pending["result"]["batches"], json!([]));
+    assert_eq!(
+        watcher.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    assert!(
+        watcher
+            .notices
+            .iter()
+            .all(|notice| notice["method"] != "session.attention.changed")
+    );
+    held.release();
+    let change = watcher.notice("session.attention.changed").await;
+    assert_eq!(change["params"]["sessionId"], sid);
+    assert_eq!(change["params"]["pendingQuestionCount"], 1);
+    assert_eq!(
+        older.rpc("session.attention.list", json!({})).await["result"]["branches"],
+        json!([])
+    );
+    assert!(
+        older
+            .notices
+            .iter()
+            .all(|notice| notice["method"] != "session.attention.changed")
+    );
+    drop(watcher);
+    let asked = step(&mut worker, "tool-call").await;
+    let request_id = request(&asked);
+    let call_id = asked["event"]["data"]["calls"][0]["id"].as_str().unwrap();
+    assert_ok(&worker.rpc("session.detach", json!({"sessionId":sid})).await);
+    drop(worker);
+
+    let mut observer = Client::new_version(&server, false, 4).await;
+    for feature in [
+        "session.summaries.attention",
+        "session.attention.watch",
+        "session.attention.list",
+    ] {
+        assert!(
+            observer
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!(feature))
+        );
+    }
+    assert_ok(&observer.rpc("session.attention.watch", json!({})).await);
+    let summaries = observer.rpc("session.summaries", json!({})).await;
+    let page = observer.rpc("session.catalog", json!({"limit":1})).await;
+    let oldest = summaries["result"][0]["lastAttentionAt"].as_u64().unwrap();
+    for row in [&summaries["result"][0], &page["result"]["sessions"][0]] {
+        assert_eq!(row["sessionId"], sid);
+        assert_eq!(row["attachedClients"], 0);
+        assert_eq!(row["pendingQuestionCount"], 1);
+        assert_eq!(row["pendingApprovalCount"], 0);
+        assert_eq!(row["lastAttentionAt"], oldest);
+    }
+    for limit in [0, 201] {
+        assert_eq!(
+            app_error(
+                &observer
+                    .rpc("session.attention.list", json!({"limit":limit}))
+                    .await
+            ),
+            "invalid_params"
+        );
+    }
+    let listing = observer.rpc("session.attention.list", json!({})).await;
+    assert_eq!(
+        listing["result"],
+        json!({"branches":[{
+            "sessionId":sid,"branchId":"main","pendingApprovalCount":0,"pendingQuestionCount":1,"lastAttentionAt":oldest
+        }]})
+    );
+    assert_eq!(
+        change["params"],
+        json!({
+            "sessionId":sid,"pendingApprovalCount":0,"pendingQuestionCount":1,"lastAttentionAt":oldest
+        })
+    );
+    let routed = server.agent().unwrap().routed_session(&sid).unwrap();
+    assert_eq!(
+        routed
+            .scope()
+            .call(dim_agent_runtime::SessionCall::new(
+                "questions",
+                "pendingSummary",
+                vec![]
+            ))
+            .await
+            .unwrap(),
+        Some(json!({"count": 1, "oldestAt": oldest}))
+    );
+
+    assert_eq!(
+        routed
+            .scope()
+            .call(dim_agent_runtime::SessionCall::new(
+                "questions",
+                "pendingByBranch",
+                vec![]
+            ))
+            .await
+            .unwrap(),
+        Some(json!({"main":{"count":1,"oldestAt":oldest}}))
+    );
+
+    assert_ok(
+        &observer
+            .rpc("session.attach", json!({"sessionId":sid}))
+            .await,
+    );
+    assert_ok(&observer.rpc("session.question.respond", json!({
+        "sessionId":sid,"branchId":"main","requestId":request_id,"callId":call_id,"declined":true
+    })).await);
+    assert_eq!(
+        observer.notice("session.attention.changed").await["params"],
+        json!({
+            "sessionId":sid,"pendingApprovalCount":0,"pendingQuestionCount":0
+        })
+    );
+    let page = observer.rpc("session.catalog", json!({})).await;
+    let row = &page["result"]["sessions"][0];
+    assert_eq!(row["pendingQuestionCount"], 0);
+    assert!(row.get("lastAttentionAt").is_none());
+    let second = session(&mut observer, true).await;
+    let mut detached = Client::new_version(&server, false, 4).await;
+    assert_ok(&detached.rpc("session.attention.watch", json!({})).await);
+    submit(&mut observer, &second, ASK).await;
+    assert_eq!(
+        detached.notice("session.attention.changed").await["params"]["pendingQuestionCount"],
+        1
+    );
+    assert_ok(
+        &observer
+            .rpc("session.close", json!({"sessionId":second}))
+            .await,
+    );
+    assert_eq!(
+        detached.notice("session.attention.changed").await["params"],
+        json!({
+            "sessionId":second,"pendingApprovalCount":0,"pendingQuestionCount":0
+        })
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 /// Acceptance 1, 4 and 8 on the wire: the method is listed for the Session,
 /// rejected answers keep the call waiting, the first answer is the call's
 /// result and a second finds nothing; the batch's `step/tool-result` carries

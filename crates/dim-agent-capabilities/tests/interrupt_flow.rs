@@ -173,7 +173,8 @@ impl Extension {
         Ok(Self {
             barrier,
             dispatcher: names.key()?,
-            context_preparation: names.key()?,
+            context_preparation: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP).unwrap()),
             model_progress: names.state_cell()?,
             tool_executor: names.key()?,
         })
@@ -262,7 +263,7 @@ async fn interrupt_reaches_every_capability_before_native_cleanup_and_stop_waits
                 }),
         );
         let agent = MinimalHost::start(&builder).await.unwrap();
-        let session = soon(agent.create_session(SessionConfig::default()))
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
             .await
             .unwrap();
         let diagnostics = session.branch_diagnostics("main").unwrap();
@@ -276,15 +277,14 @@ async fn interrupt_reaches_every_capability_before_native_cleanup_and_stop_waits
         .unwrap();
         soon(native.started.notified()).await;
         let stopping = session.clone();
-        let mut stop =
+        let stop =
             tokio::spawn(async move { stopping.stop("main", "stop requested".into()).await });
         soon(native.cleaning.notified()).await;
         soon(extension.seen.notified()).await;
         assert!(!native.cleaned.load(Ordering::SeqCst));
         assert!(
-            tokio::time::timeout(Duration::from_millis(10), &mut stop)
-                .await
-                .is_err()
+            !stop.is_finished(),
+            "stop completed while native cleanup was held"
         );
         native.release.notify_one();
         soon(stop).await.unwrap().unwrap();
@@ -442,7 +442,7 @@ async fn input_written_before_an_interrupt_waits_for_the_next_driving_input() {
         }),
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -533,7 +533,7 @@ fn echoed(events: &[Arc<AgentEvent>], text: &str) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_input_after_a_stop_starts_a_turn() {
     let (agent, _gate) = gated().await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.stop("main", "operator stop".into()))
@@ -634,7 +634,7 @@ async fn a_tool_call_already_committed_when_the_interrupt_arrives_is_not_execute
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -708,7 +708,7 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
         }),
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -717,31 +717,28 @@ async fn stop_waits_for_an_interrupted_turn_whose_start_is_not_yet_dispatched() 
         .unwrap();
     soon(gate.entered.notified()).await;
     let stopping = session.clone();
-    let mut stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
-    while !chain_events(&session, "main", ..)
-        .await
-        .unwrap()
-        .iter()
-        .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
-    {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let stop = tokio::spawn(async move { stopping.stop("main", "user stop".into()).await });
+    until_events(&session, |events| {
+        events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::StopInterrupt(_)))
+    })
+    .await;
     gate.release.notify_one();
     soon(end_gate.entered.notified()).await;
     assert_eq!(
         session.get::<LoopSnapshot>("main").unwrap().unwrap().phase,
         LoopPhase::Idle
     );
-    let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
+    assert!(
+        !stop.is_finished(),
+        "Idle does not acknowledge turn/end dispatch"
+    );
     session
         .submit("later work".into(), InputMode::Queue, "main")
         .await
         .unwrap();
     end_gate.release.notify_one();
-    assert!(
-        premature.is_err(),
-        "Idle does not acknowledge turn/end dispatch: {premature:?}"
-    );
     soon(next_model.started.notified()).await;
     let returned = soon(stop).await.unwrap().unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -857,12 +854,18 @@ async fn until_events(
     check: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
     soon(async {
+        let mut published = session
+            .publication("main")
+            .expect("main is a published line")
+            .watch();
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
             if check(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the expected event");
+            }
         }
     })
     .await
@@ -896,7 +899,7 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -1061,7 +1064,7 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
     let mut builder = channel_builder(model.clone());
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -1205,7 +1208,7 @@ async fn a_steer_during_preparation_ends_the_request_before_the_model_call() {
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -1315,7 +1318,7 @@ async fn a_steer_consumed_after_the_first_output_waits_for_the_output_end() {
     );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -1527,7 +1530,7 @@ async fn a_steer_is_not_consumed_between_a_failed_call_and_its_terminal() {
     let (gate, hold) = hold_terminal(&mut builder);
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -1590,7 +1593,7 @@ async fn a_steer_is_not_consumed_between_a_failed_preparation_and_its_terminal()
     let (gate, hold) = hold_terminal(&mut builder);
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -1614,7 +1617,7 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     let mut builder = channel_builder(model.clone());
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -1641,9 +1644,12 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
 
     // Another id names no open turn: nothing is written.
     assert_eq!(
-        control
-            .stop_turn("not-the-open-turn", "operator stop".into())
-            .unwrap(),
+        dim_agent_capabilities::agent_loop::stop_turn(
+            &control,
+            "not-the-open-turn",
+            "operator stop".into(),
+        )
+        .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1654,10 +1660,10 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     );
 
     // The open turn is stopped, and its model call is cancelled.
-    let sequence = control
-        .stop_turn(&turn, "operator stop".into())
-        .unwrap()
-        .expect("the open turn is stopped");
+    let sequence =
+        dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
+            .unwrap()
+            .expect("the open turn is stopped");
     soon(cancel.cancelled()).await;
     drop(chunks);
     let events = until_events(&session, |events| {
@@ -1690,9 +1696,12 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
         .count();
     assert_eq!(
-        control
-            .stop_turn(&turn, "operator stop again".into())
-            .unwrap(),
+        dim_agent_capabilities::agent_loop::stop_turn(
+            &control,
+            &turn,
+            "operator stop again".into(),
+        )
+        .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1841,14 +1850,17 @@ async fn an_interrupt_while_a_later_segment_waits_cancels_those_calls() {
     dim_agent_capabilities::register_names(&mut builder);
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig {
-        tools: Some(vec!["x0".into(), "x1".into(), "c2".into()]),
-        permission_policy: PermissionPolicy {
-            preset: PermissionPreset::FullAccess,
-            ..Default::default()
+    let session = soon(agent.create_session(
+        SessionConfig {
+            tools: Some(vec!["x0".into(), "x1".into(), "c2".into()]),
+            permission_policy: PermissionPolicy {
+                preset: PermissionPreset::FullAccess,
+                ..Default::default()
+            },
+            ..SessionConfig::default()
         },
-        ..SessionConfig::default()
-    }))
+        Default::default(),
+    ))
     .await
     .unwrap();
     session

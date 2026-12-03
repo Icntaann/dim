@@ -383,6 +383,94 @@ fn retry_forbidden_roundtrips_and_rejects_invalid_contracts() {
 }
 
 #[test]
+fn retry_boundary_roundtrips_and_rejects_invalid_contracts() {
+    use std::sync::Arc;
+    let old = fixture("step/model-output-end", Some("failed"));
+    // A failure written before the retry boundary existed still decodes and
+    // re-encodes without it.
+    let old_event: AgentEvent = serde_json::from_value(old.clone()).unwrap();
+    equal_json(&serde_json::to_value(old_event).unwrap(), &old);
+
+    let mut event = old;
+    event["data"]["failure"] = json!({
+        "kind": "server_error",
+        "status": 503,
+        "cause": [],
+        "attempts": 2,
+        "waitedMs": 0,
+        "retried": true,
+        "thinkingPartId": "second"
+    });
+    let decoded = serde_json::from_value::<AgentEvent>(event.clone());
+    assert!(
+        decoded.is_ok(),
+        "the terminal fact carries its retry boundary: {}",
+        serde_json::to_string(&event).unwrap()
+    );
+    let decoded = decoded.unwrap();
+    equal_json(&serde_json::to_value(&decoded).unwrap(), &event);
+    let decoded_v1: v1::AgentEvent = serde_json::from_value(event.clone()).unwrap();
+    equal_json(&serde_json::to_value(decoded_v1).unwrap(), &event);
+    let outbound = serde_json::to_value(
+        v1::SharedEvent::new(Arc::new(
+            serde_json::from_value::<AgentEvent>(event.clone()).unwrap(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    equal_json(&outbound, &event);
+
+    // A failure that was not retried omits both fields; `retried: false` is
+    // accepted and re-encoded by its omission.
+    let mut allowed = fixture("step/model-output-end", Some("failed"));
+    allowed["data"]["failure"] = json!({
+        "kind": "server_error",
+        "attempts": 1,
+        "waitedMs": 0,
+        "retried": false
+    });
+    let decoded: AgentEvent = serde_json::from_value(allowed).unwrap();
+    let encoded = serde_json::to_value(&decoded).unwrap();
+    assert!(
+        encoded["data"]["failure"].get("retried").is_none(),
+        "{encoded}"
+    );
+    assert!(
+        encoded["data"]["failure"].get("thinkingPartId").is_none(),
+        "{encoded}"
+    );
+
+    for retried in [json!("yes"), json!(1), json!(null)] {
+        let mut invalid = fixture("step/model-output-end", Some("failed"));
+        invalid["data"]["failure"] = json!({
+            "kind": "server_error",
+            "attempts": 1,
+            "waitedMs": 0,
+            "retried": retried
+        });
+        assert!(
+            serde_json::from_value::<AgentEvent>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+
+    for part in [json!(1), json!(null), json!(false)] {
+        let mut invalid = fixture("step/model-output-end", Some("failed"));
+        invalid["data"]["failure"] = json!({
+            "kind": "server_error",
+            "attempts": 2,
+            "waitedMs": 0,
+            "retried": true,
+            "thinkingPartId": part
+        });
+        assert!(
+            serde_json::from_value::<AgentEvent>(invalid.clone()).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn handover_roundtrips_and_rejects_invalid_contracts() {
     use std::sync::Arc;
     // The frozen fixtures hold `input/message` records only in the v1
@@ -840,4 +928,38 @@ fn a_system_source_round_trips_and_an_older_record_keeps_its_system() {
     let decoded: ContextConfiguredData = serde_json::from_value(older).unwrap();
     assert_eq!(decoded.system_source, None);
     assert_eq!(decoded.system, data.system);
+}
+
+/// #2235 PR 1b: token and percentage startup windows serialize exactly as
+/// before the explicit marker; only a bare explicit `auto` carries it.
+#[test]
+fn the_startup_window_serializes_unchanged_for_token_and_percentage_adoptions() {
+    for window in [128_000, 40_000, 1_000_000, 2_000] {
+        let startup = ModelStartup {
+            connection: None,
+            auto_compact_window: Some(window),
+            auto_compact_window_explicit: false,
+        };
+        assert_eq!(
+            serde_json::to_string(&startup).unwrap(),
+            format!(r#"{{"autoCompactWindow":{window}}}"#),
+            "a token or percentage window must not change its serialization"
+        );
+        let parsed: ModelStartup =
+            serde_json::from_str(&serde_json::to_string(&startup).unwrap()).unwrap();
+        assert_eq!(parsed, startup);
+    }
+    // The explicit `auto` marker appears only for an explicit auto adoption.
+    let explicit_auto = ModelStartup {
+        connection: None,
+        auto_compact_window: None,
+        auto_compact_window_explicit: true,
+    };
+    assert_eq!(
+        serde_json::to_string(&explicit_auto).unwrap(),
+        r#"{"autoCompactWindowExplicit":true}"#
+    );
+    // An older record without the marker still parses, defaulting false.
+    let legacy: ModelStartup = serde_json::from_str(r#"{"autoCompactWindow":128000}"#).unwrap();
+    assert!(!legacy.auto_compact_window_explicit);
 }

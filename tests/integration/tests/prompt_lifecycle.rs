@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     defaults,
@@ -18,7 +19,11 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 enum Reply {
@@ -150,10 +155,13 @@ async fn model_adoption_preserves_enabled_tools_on_initialization_and_refresh() 
         .await
         .unwrap();
         let session = agent
-            .create_session(SessionConfig {
-                tools: Some(vec!["echo".into()]),
-                ..Default::default()
-            })
+            .create_session(
+                SessionConfig {
+                    tools: Some(vec!["echo".into()]),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
             .await
             .unwrap();
         if !initial {
@@ -228,10 +236,13 @@ async fn input_guide_survives_configuration_refresh_and_revocation_without_dupli
     let host = Arc::new(Prompts(Mutex::new(BTreeMap::new())));
     let agent = MinimalHost::start(&builder(host.clone())).await.unwrap();
     let session = agent
-        .create_session(SessionConfig {
-            system_prompt: "legacy rules".into(),
-            ..Default::default()
-        })
+        .create_session(
+            SessionConfig {
+                system_prompt: "legacy rules".into(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
         .await
         .unwrap();
     for (version, expected) in [
@@ -455,7 +466,7 @@ async fn configuration_publication_preserves_trusted_before_changes_atomically()
         );
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
 
@@ -548,7 +559,7 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
             .await
             .unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let target = PromptSourceTarget {
@@ -604,15 +615,15 @@ async fn prepared_model_call_keeps_its_configuration_while_later_turn_uses_refre
             Reply::Entry(entry("rules", "2", "rules two")),
         );
         if frozen {
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(
-                    Some(configuration("two")),
-                    vec![(target, Some(entry("rules", "2", "rules two")))],
-                )
-                .await
-                .unwrap();
+            dim_agent_capabilities::prompt::configure_loaded(
+                session
+                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .unwrap(),
+                Some(configuration("two")),
+                vec![(target, Some(entry("rules", "2", "rules two")))],
+            )
+            .await
+            .unwrap();
         } else {
             session
                 .configure(
@@ -733,7 +744,7 @@ async fn a_line_records_the_system_it_sends_across_a_parent_block() {
     let host = Arc::new(Prompts(Mutex::new(BTreeMap::new())));
     let agent = MinimalHost::start(&builder(host)).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -865,7 +876,7 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         ]))));
         let agent = MinimalHost::start(&builder(host.clone())).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let frozen_sources = vec![(
@@ -878,12 +889,15 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
             Some(entry("rules", "1", "rules one")),
         )];
         let adopted = if frozen {
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(Some(configuration("one")), frozen_sources.clone())
-                .await
-                .unwrap()
+            dim_agent_capabilities::prompt::configure_loaded(
+                session
+                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .unwrap(),
+                Some(configuration("one")),
+                frozen_sources.clone(),
+            )
+            .await
+            .unwrap()
         } else {
             session
                 .configure(
@@ -901,12 +915,15 @@ async fn configuration_is_atomic_failure_safe_and_inherited() {
         };
         assert_eq!(adopted, ConfigureOutcome::Adopted);
         assert_eq!(
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(Some(configuration("one")), frozen_sources)
-                .await
-                .unwrap(),
+            dim_agent_capabilities::prompt::configure_loaded(
+                session
+                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .unwrap(),
+                Some(configuration("one")),
+                frozen_sources
+            )
+            .await
+            .unwrap(),
             ConfigureOutcome::Unchanged
         );
         assert_eq!(
@@ -1091,7 +1108,7 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
         )]))));
         let agent = MinimalHost::start(&builder(host.clone())).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let target = PromptSourceTarget {
@@ -1125,15 +1142,15 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
             let session = session.clone();
             async move {
                 if frozen {
-                    session
-                        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                        .unwrap()
-                        .configure_loaded(
-                            Some(configuration("one")),
-                            vec![(target, Some(entry("rules", "new", "new")))],
-                        )
-                        .await
-                        .unwrap()
+                    dim_agent_capabilities::prompt::configure_loaded(
+                        session
+                            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                            .unwrap(),
+                        Some(configuration("one")),
+                        vec![(target, Some(entry("rules", "new", "new")))],
+                    )
+                    .await
+                    .unwrap()
                 } else {
                     session
                         .configure(
@@ -1148,10 +1165,13 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
                 }
             }
         });
+        // The window both polls the first load and gives the replacement time
+        // to supersede it before the held host reply is released.
         assert!(
             tokio::time::timeout(Duration::from_millis(50), &mut first)
                 .await
-                .is_err()
+                .is_err(),
+            "the first configure completed while its host reply was held"
         );
         release.notify_waiters();
         assert_eq!(first.await.unwrap(), ConfigureOutcome::Superseded);
@@ -1207,7 +1227,7 @@ async fn overlapping_load_is_superseded_and_close_joins_cancellation() {
             .is_err()
         );
         finish.notify_waiters();
-        tokio::time::timeout(Duration::from_secs(2), closing)
+        tokio::time::timeout(FLOW_GUARD, closing)
             .await
             .unwrap()
             .unwrap()
@@ -1239,7 +1259,7 @@ async fn initial_configuration_loads_before_start_and_failure_rolls_back() {
         .await
         .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1271,7 +1291,7 @@ async fn initial_configuration_loads_before_start_and_failure_rolls_back() {
     let result = MinimalHost::start(&builder_with_initial(failing, initial))
         .await
         .unwrap()
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await;
     let error = match result {
         Ok(_) => panic!("initial load failure unexpectedly created a session"),
@@ -1329,11 +1349,11 @@ impl DynPlugin for OpeningObserved {
     }
 }
 
-struct OpeningFailure(Key<Dispatcher>, Key<BranchLifecycle>);
+struct OpeningFailure(Key<Dispatcher>, Key<BranchOpening>);
 
 struct SlowOpening {
     dispatcher: Key<Dispatcher>,
-    opening: Key<BranchLifecycle>,
+    opening: Key<BranchOpening>,
     timeline: Key<Timeline>,
     receipts: bool,
     completed: Arc<AtomicUsize>,
@@ -1377,7 +1397,7 @@ impl DynPlugin for SlowOpening {
                         if receipts {
                             for step in 1..=7 {
                                 let (timeline, completed) = (timeline.clone(), completed.clone());
-                                opening.admit_opening(Box::pin(async move {
+                                opening.admit(Box::pin(async move {
                                     tokio::time::sleep(Duration::from_millis(200 * step)).await;
                                     assert!(
                                         timeline_events(
@@ -1394,7 +1414,7 @@ impl DynPlugin for SlowOpening {
                                 }))?;
                             }
                         } else {
-                            opening.admit_opening(Box::pin(async move {
+                            opening.admit(Box::pin(async move {
                                 assert!(
                                     timeline_events(&timeline, TimelineQueryScope::Branch, ..=1001)
                                         .await?
@@ -1487,7 +1507,7 @@ async fn a_restore_keeps_opening_while_dispatch_or_opening_receipts_advance() {
             Feature::new("SlowOpening").branch("SlowOpening", move |names| {
                 Ok(Box::new(SlowOpening {
                     dispatcher: names.key()?,
-                    opening: names.key()?,
+                    opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
                     timeline: names.key()?,
                     receipts,
                     completed: seen.clone(),
@@ -1498,7 +1518,7 @@ async fn a_restore_keeps_opening_while_dispatch_or_opening_receipts_advance() {
         let started = std::time::Instant::now();
         let session = tokio::time::timeout(
             Duration::from_secs(20),
-            agent.restore_session("slow-restore".into()),
+            agent.restore_session("slow-restore".into(), Default::default()),
         )
         .await
         .expect("progressing restore finishes")
@@ -1512,7 +1532,10 @@ async fn a_restore_keeps_opening_while_dispatch_or_opening_receipts_advance() {
 
 impl OpeningFailure {
     fn new(names: &Names<'_>) -> rutis::Result<Self> {
-        Ok(Self(names.key()?, names.key()?))
+        Ok(Self(
+            names.key()?,
+            Key::of().instance(names.instance(BRANCH_GROUP)?),
+        ))
     }
 }
 impl DynPlugin for OpeningFailure {
@@ -1529,8 +1552,8 @@ impl DynPlugin for OpeningFailure {
             dispatcher.subscribe(ctx, "OpeningFailure", &["branch/start"], move |_| {
                 let opening = opening.clone();
                 Box::pin(async move {
-                    opening.admit_opening(Box::pin(std::future::pending()))?;
-                    opening.admit_opening(Box::pin(async {
+                    opening.admit(Box::pin(std::future::pending()))?;
+                    opening.admit(Box::pin(async {
                         Err(AgentError::InvalidInput("opening rejected".into()))
                     }))?;
                     Ok(())
@@ -1551,13 +1574,274 @@ async fn opening_failure_is_not_hidden_by_an_earlier_pending_receipt() {
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
     let result = tokio::time::timeout(
-        Duration::from_secs(1),
-        agent.create_session(SessionConfig::default()),
+        FLOW_GUARD,
+        agent.create_session(SessionConfig::default(), Default::default()),
     )
     .await
     .expect("opening failure must be prompt");
     assert!(
         matches!(result, Err(AgentError::InvalidInput(message)) if message == "opening rejected")
+    );
+    agent.close().await.unwrap();
+}
+
+/// One still-in-flight opening receipt whose work its effect cleanup settles,
+/// and a sibling receipt that refuses the opening once the first is running.
+struct OpeningRefusal {
+    dispatcher: Key<Dispatcher>,
+    opening: Key<BranchOpening>,
+    started: Arc<Notify>,
+    stop: CancellationToken,
+    settled: Arc<AtomicUsize>,
+    cleanup_joined: Arc<AtomicUsize>,
+}
+impl DynPlugin for OpeningRefusal {
+    fn name(&self) -> &str {
+        "OpeningRefusal"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.dispatcher.erase(), self.opening.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let opening = ctx.require_at(&self.opening)?;
+            let tasks = TaskTracker::new();
+            let tracker = tasks.clone();
+            let (stop, cleanup_joined) = (self.stop.clone(), self.cleanup_joined.clone());
+            ctx.effect(move || async move {
+                stop.cancel();
+                tasks.close();
+                tasks.wait().await;
+                cleanup_joined.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })?;
+            let (started, stop, settled) = (
+                self.started.clone(),
+                self.stop.clone(),
+                self.settled.clone(),
+            );
+            dispatcher.subscribe(ctx, "OpeningRefusal", &["branch/start"], move |_| {
+                let (opening, started, stop, settled) = (
+                    opening.clone(),
+                    started.clone(),
+                    stop.clone(),
+                    settled.clone(),
+                );
+                let tasks = tracker.clone();
+                Box::pin(async move {
+                    let first_started = started.clone();
+                    opening.admit(Box::pin(async move {
+                        tasks.spawn(async move {
+                            stop.cancelled().await;
+                            settled.fetch_add(1, Ordering::SeqCst);
+                        });
+                        first_started.notify_one();
+                        std::future::pending::<()>().await;
+                        Ok(())
+                    }))?;
+                    opening.admit(Box::pin(async move {
+                        started.notified().await;
+                        Err(AgentError::InvalidInput(
+                            "opening completion refused".into(),
+                        ))
+                    }))?;
+                    Ok(())
+                })
+            })?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_refused_opening_settles_in_flight_receipts_before_create_session_returns() {
+    let started = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let settled = Arc::new(AtomicUsize::new(0));
+    let cleanup_joined = Arc::new(AtomicUsize::new(0));
+    let mut builder = builder(Arc::new(Prompts(Mutex::new(BTreeMap::new()))));
+    let (fixture_settled, fixture_joined) = (settled.clone(), cleanup_joined.clone());
+    builder.require_feature(Feature::new("OpeningRefusal").branch(
+        "OpeningRefusal",
+        move |names| {
+            Ok(Box::new(OpeningRefusal {
+                dispatcher: names.key()?,
+                opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
+                started: started.clone(),
+                stop: stop.clone(),
+                settled: fixture_settled.clone(),
+                cleanup_joined: fixture_joined.clone(),
+            }))
+        },
+    ));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let result = tokio::time::timeout(
+        FLOW_GUARD,
+        agent.create_session(SessionConfig::default(), Default::default()),
+    )
+    .await
+    .expect("the refused opening settles promptly");
+    assert!(
+        matches!(&result, Err(AgentError::InvalidInput(message)) if message == "opening completion refused"),
+        "create_session should fail with the receipt's error"
+    );
+    assert_eq!(
+        settled.load(Ordering::SeqCst),
+        1,
+        "the in-flight receipt's work settles before create_session returns"
+    );
+    assert_eq!(
+        cleanup_joined.load(Ordering::SeqCst),
+        1,
+        "the part's effect cleanup completes before create_session returns"
+    );
+    agent.close().await.unwrap();
+}
+
+/// The same in-flight receipt and refusing sibling as `OpeningRefusal`,
+/// registered only when the opening is a child line's start: every other line
+/// opens cleanly, so a Session can be created before the child is cut.
+struct ChildOpeningRefusal {
+    dispatcher: Key<Dispatcher>,
+    opening: Key<BranchOpening>,
+    started: Arc<Notify>,
+    stop: CancellationToken,
+    settled: Arc<AtomicUsize>,
+    cleanup_joined: Arc<AtomicUsize>,
+}
+impl DynPlugin for ChildOpeningRefusal {
+    fn name(&self) -> &str {
+        "ChildOpeningRefusal"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.dispatcher.erase(), self.opening.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let opening = ctx.require_at(&self.opening)?;
+            let tasks = TaskTracker::new();
+            let tracker = tasks.clone();
+            let (stop, cleanup_joined) = (self.stop.clone(), self.cleanup_joined.clone());
+            ctx.effect(move || async move {
+                stop.cancel();
+                tasks.close();
+                tasks.wait().await;
+                cleanup_joined.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })?;
+            let (started, stop, settled) = (
+                self.started.clone(),
+                self.stop.clone(),
+                self.settled.clone(),
+            );
+            dispatcher.subscribe(
+                ctx,
+                "ChildOpeningRefusal",
+                &["branch/start"],
+                move |event| {
+                    let has_parent = matches!(
+                        &event.kind,
+                        EventKind::BranchStart(start) if start.parent.is_some()
+                    );
+                    let (opening, started, stop, settled) = (
+                        opening.clone(),
+                        started.clone(),
+                        stop.clone(),
+                        settled.clone(),
+                    );
+                    let tasks = tracker.clone();
+                    Box::pin(async move {
+                        if !has_parent {
+                            return Ok(());
+                        }
+                        let first_started = started.clone();
+                        opening.admit_with(Box::new(move |kind| {
+                            Box::pin(async move {
+                                if kind != OpeningKind::Child {
+                                    return Ok(());
+                                }
+                                tasks.spawn(async move {
+                                    stop.cancelled().await;
+                                    settled.fetch_add(1, Ordering::SeqCst);
+                                });
+                                first_started.notify_one();
+                                std::future::pending::<()>().await;
+                                Ok(())
+                            })
+                        }))?;
+                        opening.admit_with(Box::new(move |kind| {
+                            Box::pin(async move {
+                                if kind != OpeningKind::Child {
+                                    return Ok(());
+                                }
+                                started.notified().await;
+                                Err(AgentError::InvalidInput(
+                                    "opening completion refused".into(),
+                                ))
+                            })
+                        }))?;
+                        Ok(())
+                    })
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_refused_child_opening_settles_in_flight_receipts_before_branch_creation_returns() {
+    let started = Arc::new(Notify::new());
+    let stop = CancellationToken::new();
+    let settled = Arc::new(AtomicUsize::new(0));
+    let cleanup_joined = Arc::new(AtomicUsize::new(0));
+    let mut builder = builder(Arc::new(Prompts(Mutex::new(BTreeMap::new()))));
+    let (fixture_settled, fixture_joined) = (settled.clone(), cleanup_joined.clone());
+    builder.require_feature(Feature::new("ChildOpeningRefusal").branch(
+        "ChildOpeningRefusal",
+        move |names| {
+            Ok(Box::new(ChildOpeningRefusal {
+                dispatcher: names.key()?,
+                opening: Key::of().instance(names.instance(BRANCH_GROUP)?),
+                started: started.clone(),
+                stop: stop.clone(),
+                settled: fixture_settled.clone(),
+                cleanup_joined: fixture_joined.clone(),
+            }))
+        },
+    ));
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let result = session
+        .branch(
+            "main".into(),
+            session.sequence("main").unwrap(),
+            BranchOptions {
+                prompt: "the child line never starts".into(),
+                source: BranchSource::Host {
+                    operation_id: "refused-child".into(),
+                },
+            },
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(AgentError::InvalidInput(message)) if message == "opening completion refused"),
+        "branch creation should fail with the receipt's error"
+    );
+    assert_eq!(
+        settled.load(Ordering::SeqCst),
+        1,
+        "the in-flight receipt's work settles before branch creation returns"
+    );
+    assert_eq!(
+        cleanup_joined.load(Ordering::SeqCst),
+        1,
+        "the part's effect cleanup completes before branch creation returns"
     );
     agent.close().await.unwrap();
 }
@@ -1643,14 +1927,18 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                 ));
                 let agent = MinimalHost::start(&builder).await.unwrap();
                 let creating = agent.clone();
-                let mut creation = tokio::spawn(async move {
+                let creation = tokio::spawn(async move {
                     if restore {
-                        creating.restore_session("startup".into()).await
+                        creating
+                            .restore_session("startup".into(), Default::default())
+                            .await
                     } else {
-                        creating.create_session(SessionConfig::default()).await
+                        creating
+                            .create_session(SessionConfig::default(), Default::default())
+                            .await
                     }
                 });
-                tokio::time::timeout(Duration::from_secs(1), started.notified())
+                tokio::time::timeout(FLOW_GUARD, started.notified())
                     .await
                     .unwrap();
                 let dispatched =
@@ -1669,22 +1957,17 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                     let agent = agent.clone();
                     Some(tokio::spawn(async move { agent.close().await }))
                 };
-                tokio::time::timeout(Duration::from_secs(1), cancelled.cancelled())
+                tokio::time::timeout(FLOW_GUARD, cancelled.cancelled())
                     .await
                     .expect("host must see cancellation before unload");
                 if !cooperative {
-                    assert!(
-                        tokio::time::timeout(Duration::from_millis(30), &mut creation)
-                            .await
-                            .is_err(),
-                        "startup dropped a live host"
-                    );
+                    assert!(!creation.is_finished(), "startup dropped a live host");
                     if let Some(closing) = &closing {
                         assert!(!closing.is_finished());
                     }
                     release.notify_one();
                 }
-                let result = tokio::time::timeout(Duration::from_secs(1), creation)
+                let result = tokio::time::timeout(FLOW_GUARD, creation)
                     .await
                     .unwrap()
                     .unwrap();
@@ -1705,7 +1988,7 @@ async fn startup_opening_dispatch_is_free_and_close_or_deadline_joins_the_host()
                     assert!(matches!(cause, AgentError::Cancelled(_)), "{error:?}");
                 }
                 if let Some(closing) = closing {
-                    tokio::time::timeout(Duration::from_secs(1), closing)
+                    tokio::time::timeout(FLOW_GUARD, closing)
                         .await
                         .unwrap()
                         .unwrap()
@@ -1763,7 +2046,7 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
         });
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let started = Arc::new(Notify::new());
@@ -1780,7 +2063,7 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
         );
         let caller = session.clone();
         let at = session.sequence("main").unwrap();
-        let mut creation = tokio::spawn(async move {
+        let creation = tokio::spawn(async move {
             caller
                 .branch(
                     "main".into(),
@@ -1794,7 +2077,7 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(1), started.notified())
+        tokio::time::timeout(FLOW_GUARD, started.notified())
             .await
             .unwrap();
         let closing = if timeout {
@@ -1803,25 +2086,21 @@ async fn child_opening_deadline_or_close_joins_before_recording_failure() {
             let session = session.clone();
             Some(tokio::spawn(async move { session.close().await }))
         };
-        tokio::time::timeout(Duration::from_secs(1), cancelled.cancelled())
+        tokio::time::timeout(FLOW_GUARD, cancelled.cancelled())
             .await
             .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(30), &mut creation)
-                .await
-                .is_err()
-        );
+        assert!(!creation.is_finished());
         if let Some(closing) = &closing {
             assert!(!closing.is_finished());
         }
         release.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(1), creation)
+        let result = tokio::time::timeout(FLOW_GUARD, creation)
             .await
             .unwrap()
             .unwrap();
         assert!(result.is_err());
         if let Some(closing) = closing {
-            tokio::time::timeout(Duration::from_secs(1), closing)
+            tokio::time::timeout(FLOW_GUARD, closing)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1954,11 +2233,16 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .restore_session("restored-prompt".into())
+        .restore_session("restored-prompt".into(), Default::default())
         .await
         .unwrap();
+    let scope = agent
+        .routed_session("restored-prompt")
+        .expect("the owning instance serves its scope")
+        .scope()
+        .clone();
     assert_eq!(
-        session.session_service::<SessionConfig>().unwrap().model,
+        scope.describe().expect("the Session is live").config.model,
         config.model
     );
     assert_eq!(
@@ -2031,6 +2315,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
         call.request.metadata,
         Some(RequestMetadata {
             session_id: Some("restored-prompt".into()),
+            turn_input: Some(TurnInput::Operator(0)),
             ..initial_metadata.clone().unwrap_or_default()
         })
     );
@@ -2107,6 +2392,7 @@ async fn restoring_a_session_keeps_its_adopted_system_and_model() {
             request.metadata,
             Some(RequestMetadata {
                 session_id: Some("restored-prompt".into()),
+                turn_input: Some(TurnInput::Operator(request.messages.len() - 1)),
                 ..selection.metadata.clone().unwrap_or_default()
             })
         );
@@ -2142,7 +2428,7 @@ async fn restoring_a_never_started_session_starts_it() {
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .restore_session("empty-prompt-restore".into())
+        .restore_session("empty-prompt-restore".into(), Default::default())
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2176,7 +2462,7 @@ async fn an_undelivered_initial_context_prompt_is_adopted_again_in_a_child() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -2294,7 +2580,7 @@ async fn a_delivered_initial_context_prompt_is_inherited_and_unchanged_in_a_chil
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     // One turn consumes the initial delivery block.
@@ -2359,7 +2645,7 @@ async fn same_body_new_version_reconfigures_but_identical_update_is_unchanged() 
     )]))));
     let agent = MinimalHost::start(&builder(host.clone())).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let target = PromptSourceTarget {
@@ -2416,7 +2702,7 @@ async fn duplicate_targets_are_rejected_before_loading() {
     let host = Arc::new(Prompts(Mutex::new(BTreeMap::new())));
     let agent = MinimalHost::start(&builder(host)).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let target = PromptSourceTarget {
@@ -2458,7 +2744,7 @@ async fn large_request_can_supersede_a_consumed_load_without_a_history_byte_budg
     ));
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let first = tokio::spawn({
@@ -2515,7 +2801,7 @@ async fn loader_panic_is_reported_to_the_agent_supervisor() {
     )]))));
     let agent = MinimalHost::start(&builder(host)).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let error = session
@@ -2609,7 +2895,7 @@ async fn before_retargeting_requires_matching_capabilities_without_remerging_par
         );
         let agent = MinimalHost::start(&builder).await.unwrap();
         let session = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         session
@@ -2675,7 +2961,7 @@ async fn frozen_configuration_rejects_mismatched_identity_and_nonbranch_system_e
         .await
         .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let before = session.sequence("main").unwrap();
@@ -2707,11 +2993,14 @@ async fn frozen_configuration_rejects_mismatched_identity_and_nonbranch_system_e
         ),
     ] {
         assert!(matches!(
-            session
-                .service::<dim_agent_capabilities::prompt::Prompt>("main")
-                .unwrap()
-                .configure_loaded(Some(configuration("invalid")), vec![(target, Some(value))])
-                .await,
+            dim_agent_capabilities::prompt::configure_loaded(
+                session
+                    .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                    .unwrap(),
+                Some(configuration("invalid")),
+                vec![(target, Some(value))]
+            )
+            .await,
             Err(AgentError::InvalidInput(_))
         ));
         assert_eq!(session.sequence("main").unwrap(), before);

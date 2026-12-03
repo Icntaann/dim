@@ -13,7 +13,7 @@ pub mod mentions;
 pub mod palette;
 
 use ratatui::buffer::Buffer;
-use ratatui::layout::Rect;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::StatefulWidgetRef;
@@ -51,6 +51,7 @@ struct Token {
     /// sent as a link to its path, or an image the model accepts as the
     /// image itself.
     file: Option<std::path::PathBuf>,
+    target_image: Option<bool>,
     /// What an image's sent form changed, after its marker's index.
     details: String,
 }
@@ -112,9 +113,21 @@ pub enum Outcome {
     Pass,
 }
 
+pub(super) struct SavedDraft {
+    area: TextArea,
+    state: TextAreaState,
+    tokens: Vec<Token>,
+    shell: Option<Shell>,
+    skill_draft: bool,
+    recalled: Option<String>,
+    saved_draft: String,
+    saved_shell: Option<Shell>,
+}
+
 pub struct Composer {
     area: TextArea,
     state: TextAreaState,
+    pub(super) skill_draft: bool,
     tokens: Vec<Token>,
     history: Vec<String>,
     history_index: Option<usize>,
@@ -122,12 +135,16 @@ pub struct Composer {
     shell: Option<Shell>,
     saved_shell: Option<Shell>,
     palette: PaletteState,
+    /// The command list a panel opened from the palette returns to: its
+    /// query and the row Enter took.
+    palette_return: Option<(String, usize)>,
     context: crate::ui::commands::Context,
     skills: Vec<palette::Skill>,
     /// Whether the model takes images; unknown counts as yes.
     accepts_images: bool,
     /// The files `@` searches, once the working directory is known.
     mentions: Option<mentions::Mentions>,
+    remote: Option<mentions::Remote>,
     /// Whether the picker names its root in the title, for a screen that
     /// shows no other directory the files come from.
     names_root: bool,
@@ -139,6 +156,7 @@ impl Composer {
         Self {
             area: TextArea::new(),
             state: TextAreaState::default(),
+            skill_draft: false,
             tokens: Vec::new(),
             history,
             history_index: None,
@@ -146,12 +164,23 @@ impl Composer {
             shell: None,
             saved_shell: None,
             palette: PaletteState::default(),
+            palette_return: None,
             context: crate::ui::commands::Context::default(),
             skills: Vec::new(),
             accepts_images: true,
             mentions: None,
+            remote: None,
             names_root: false,
             picker: mentions::Picker::default(),
+        }
+    }
+
+    pub fn set_remote(&mut self, target: std::sync::Arc<crate::devices::Target>, cwd: String) {
+        self.remote = Some(mentions::Remote::new(target, cwd));
+    }
+    pub fn set_remote_cwd(&mut self, cwd: &str) {
+        if let Some(remote) = &mut self.remote {
+            remote.set_cwd(cwd)
         }
     }
 
@@ -182,6 +211,49 @@ impl Composer {
     /// What the palette weighs availability against.
     pub fn set_context(&mut self, context: crate::ui::commands::Context) {
         self.context = context;
+    }
+
+    /// Whether [`take_draft`] would return a draft.
+    pub(super) fn has_draft(&self) -> bool {
+        !self.is_empty() || self.shell.is_some() || self.skill_draft || self.history_index.is_some()
+    }
+
+    pub(super) fn take_draft(&mut self) -> Option<SavedDraft> {
+        if !self.has_draft() {
+            return None;
+        }
+        Some(SavedDraft {
+            recalled: self.history_index.take().map(|i| {
+                self.history.get(i).cloned().unwrap_or_else(|| {
+                    format!("{}{}", self.shell.map_or("", Shell::prefix), self.text())
+                })
+            }),
+            area: std::mem::replace(&mut self.area, TextArea::new()),
+            saved_draft: std::mem::take(&mut self.saved_draft),
+            saved_shell: self.saved_shell.take(),
+            state: std::mem::take(&mut self.state),
+            tokens: std::mem::take(&mut self.tokens),
+            shell: self.shell.take(),
+            skill_draft: std::mem::take(&mut self.skill_draft),
+        })
+    }
+
+    pub(super) fn put_draft(&mut self, draft: SavedDraft) {
+        self.history_index = draft.recalled.map(|entry| {
+            self.history
+                .iter()
+                .position(|h| h == &entry)
+                .unwrap_or(self.history.len())
+        });
+        self.saved_draft = draft.saved_draft;
+        self.saved_shell = draft.saved_shell;
+        self.area = draft.area;
+        self.area.set_cursor(self.area.text().len());
+        self.state = draft.state;
+        self.tokens = draft.tokens;
+        self.shell = draft.shell;
+        self.skill_draft = draft.skill_draft;
+        self.renumber();
     }
 
     /// Replaces the draft (for example with a message taken back from the
@@ -227,6 +299,7 @@ impl Composer {
                         content: String::new(),
                         block: Some(block),
                         file: None,
+                        target_image: None,
                         details: String::new(),
                     });
                 }
@@ -243,6 +316,17 @@ impl Composer {
         }
         for part in parts {
             let (buffer, content, block) = match part {
+                DraftPart::File {
+                    path,
+                    label,
+                    target_image,
+                } => {
+                    let content = file_link(&label, &path);
+                    self.insert_token(label, content, None, Some(path), String::new());
+                    self.tokens.last_mut().expect("inserted token").target_image =
+                        target_image.then_some(true);
+                    continue;
+                }
                 DraftPart::Text(text) => {
                     self.area.insert_str(&text);
                     continue;
@@ -254,6 +338,11 @@ impl Composer {
                     ),
                     text,
                     None,
+                ),
+                DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => (
+                    text.clone(),
+                    text.clone(),
+                    Some(dim_agent_types::ContentBlock::Text { text }),
                 ),
                 DraftPart::Block(block) => ("[Image]".to_owned(), String::new(), Some(block)),
             };
@@ -267,6 +356,7 @@ impl Composer {
                 content,
                 block,
                 file: None,
+                target_image: None,
                 details: String::new(),
             });
         }
@@ -323,6 +413,7 @@ impl Composer {
                         content: String::new(),
                         block: Some(block),
                         file: None,
+                        target_image: None,
                         details: String::new(),
                     });
                 }
@@ -407,12 +498,14 @@ impl Composer {
 
     pub fn clear(&mut self) {
         self.area.set_text("");
+        self.skill_draft = false;
         self.tokens.clear();
         self.history_index = None;
         self.saved_draft.clear();
         self.shell = None;
         self.saved_shell = None;
         self.palette = PaletteState::default();
+        self.palette_return = None;
         self.picker = mentions::Picker::default();
         self.state = TextAreaState::default();
     }
@@ -441,6 +534,22 @@ impl Composer {
 
     pub fn palette_open(&self) -> bool {
         self.command_query().is_some()
+    }
+
+    /// The command list a panel opened from here returns to, taken once.
+    pub(crate) fn take_palette_return(&mut self) -> Option<(String, usize)> {
+        self.palette_return.take()
+    }
+
+    /// Puts the command list back as a panel found it: the query it held and
+    /// the row it selected.
+    pub(crate) fn restore_palette(&mut self, query: &str, selected: usize) {
+        self.clear();
+        let text = format!("/{query}");
+        self.area.set_text(&text);
+        self.area.set_cursor(text.len());
+        self.palette.set_query(query);
+        self.palette.selected = selected;
     }
 
     pub(crate) fn palette_rows(&self) -> Vec<crate::ui::rows::Row> {
@@ -543,10 +652,15 @@ impl Composer {
             }
             KeyCode::Enter => {
                 let row = rows.get(self.palette.current(&rows))?;
+                if matches!(row.kind, crate::ui::rows::Kind::Skill) && newline_key(&key) {
+                    return None;
+                }
                 match Self::row_command(row, &query) {
                     Some(command) => {
                         let name = command.name.to_owned();
+                        let menu = (query.clone(), self.palette.current(&rows));
                         self.clear();
+                        self.palette_return = Some(menu);
                         Some(Outcome::Command {
                             name,
                             args: String::new(),
@@ -606,8 +720,9 @@ impl Composer {
                 format!("/{} ", command.name)
             }
             crate::ui::rows::Kind::Command(command) => format!("/{}", command.name),
-            crate::ui::rows::Kind::Skill(name) => {
-                self.fill_skill(name);
+            crate::ui::rows::Kind::Skill => {
+                self.clear();
+                self.prepend_skill(&row.label);
                 return Outcome::Handled;
             }
             crate::ui::rows::Kind::Heading | crate::ui::rows::Kind::Item => {
@@ -619,22 +734,20 @@ impl Composer {
         Outcome::Handled
     }
 
-    /// Fills a Skill's reference as one element: the draft holds
-    /// `/skill:<name> ` and draws the Skill's name, so the operator reads the
-    /// reference they chose rather than the parser's namespace. The element is
-    /// what keeps the two apart: its buffer text is submitted, its
-    /// display line is painted, and cursor, wrap and delete stay atomic over it.
-    fn fill_skill(&mut self, name: &str) {
-        self.clear();
-        let token = format!("{}{name}", dim_agent_types::skill_token::PREFIX);
-        self.area
-            .insert_element(&token, TOKEN_KIND, Some(token_line(&skill_label(name))));
+    pub fn prepend_skill(&mut self, reference: &str) {
+        self.skill_draft = true;
+        self.area.set_cursor(0);
+        self.area.insert_element(reference, TOKEN_KIND, None);
         self.area.insert_str(" ");
+        self.area.set_cursor(self.area.text().len());
     }
 
     /// The `@` mention being typed, unless Esc closed it.
     fn mention(&self) -> Option<mentions::Trigger> {
-        if self.shell.is_some() || self.palette_open() || self.mentions.is_none() {
+        if self.shell.is_some()
+            || self.palette_open()
+            || (self.mentions.is_none() && self.remote.is_none())
+        {
             return None;
         }
         let trigger = mentions::trigger(self.area.text(), self.area.cursor())?;
@@ -648,17 +761,23 @@ impl Composer {
 
     /// True when the picker needs a frame: more files were found.
     pub fn mention_tick(&mut self) -> bool {
-        self.mention_open() && self.mentions.as_mut().is_some_and(|m| m.changed())
+        self.mention_open()
+            && (self.remote.as_mut().is_some_and(|m| m.changed())
+                || self.mentions.as_mut().is_some_and(|m| m.changed()))
     }
 
     /// Whether the `@` index still owes a walk: true before the first draft
     /// starts one, while it runs, and false once one has finished.
     pub fn mention_searching(&self) -> bool {
-        self.mentions.as_ref().is_some_and(|m| m.searching())
+        self.remote.as_ref().is_some_and(|m| m.searching())
+            || self.mentions.as_ref().is_some_and(|m| m.searching())
     }
 
     fn mention_candidates(&mut self, query: &str) -> Vec<mentions::Candidate> {
         self.picker.follow(query);
+        if let Some(remote) = &mut self.remote {
+            return remote.candidates(query);
+        }
         self.mentions
             .as_mut()
             .map(|m| m.candidates(query))
@@ -684,10 +803,22 @@ impl Composer {
             KeyCode::Enter | KeyCode::Tab => {
                 let mut candidates = self.mention_candidates(&trigger.query);
                 if candidates.is_empty() {
-                    return None;
+                    return self
+                        .remote
+                        .as_ref()
+                        .is_some_and(mentions::Remote::searching)
+                        .then_some(Outcome::Handled);
                 }
                 let candidate =
                     candidates.swap_remove(self.picker.selected.min(candidates.len() - 1));
+                if candidate.target_image == Some(true)
+                    && self.accepts_images
+                    && self.image_count() >= MAX_IMAGES
+                {
+                    return Some(Outcome::Rejected(
+                        t("A submission accepts at most 20 images").to_owned(),
+                    ));
+                }
                 self.accept_mention(&trigger, candidate);
                 Some(Outcome::Handled)
             }
@@ -705,7 +836,12 @@ impl Composer {
             self.area.set_cursor(range.start + label.len());
             return;
         }
-        let path = std::path::absolute(&candidate.path).unwrap_or(candidate.path);
+        let target_image = candidate.target_image;
+        let path = if target_image.is_some() {
+            candidate.path
+        } else {
+            std::path::absolute(&candidate.path).unwrap_or(candidate.path)
+        };
         let display = Line::from(Span::styled(
             label.clone(),
             Style::default().add_modifier(Modifier::BOLD),
@@ -726,6 +862,7 @@ impl Composer {
             label,
             block: None,
             file: Some(path),
+            target_image,
             details: String::new(),
         });
         self.renumber();
@@ -736,6 +873,9 @@ impl Composer {
         let trigger = self.mention()?;
         let candidates = self.mention_candidates(&trigger.query);
         let searching = self.mention_searching();
+        if let Some(reason) = self.remote.as_ref().and_then(|m| m.result.as_ref().err()) {
+            return Some(vec![crate::sanitize::safe_line(t(reason))]);
+        }
         let root = self
             .mentions
             .as_ref()
@@ -832,7 +972,12 @@ impl Composer {
                     ));
                 }
                 if command.argument.is_some()
-                    && let Some(image) = self.tokens.iter().find(|token| token.block.is_some())
+                    && let Some(image) = self.tokens.iter().find(|token| {
+                        token.block.is_some()
+                            || (self.remote.is_some()
+                                && token.file.is_some()
+                                && token.target_image.is_none())
+                    })
                 {
                     return Outcome::Rejected(tf(
                         "/{name} takes text only; remove {label} to send",
@@ -852,10 +997,7 @@ impl Composer {
             Err(reason) => return Outcome::Rejected(reason),
         };
         self.clear();
-        if parts
-            .iter()
-            .any(|part| matches!(part, DraftPart::Block(_) | DraftPart::Paste(_)))
-        {
+        if parts.iter().any(|part| !matches!(part, DraftPart::Text(_))) {
             return Outcome::SubmitDraft {
                 text: expanded,
                 parts,
@@ -881,6 +1023,38 @@ impl Composer {
             match self.tokens.iter().find(|t| t.id == element.id) {
                 Some(token) => {
                     let part = match (&token.block, &token.file) {
+                        (_, Some(_))
+                            if token.target_image == Some(false)
+                                || (token.target_image.is_some() && !self.accepts_images) =>
+                        {
+                            typed.push_str(&token.content);
+                            at = element.range.end;
+                            continue;
+                        }
+                        (_, Some(path)) if token.target_image == Some(true) => DraftPart::File {
+                            path: path.clone(),
+                            label: token.buffer.clone(),
+                            target_image: true,
+                        },
+                        (_, Some(path))
+                            if self.remote.is_some()
+                                && (!self.accepts_images
+                                    || (token.block.is_none()
+                                        && !crate::images::is_image(path))) =>
+                        {
+                            DraftPart::File {
+                                path: path.clone(),
+                                label: path
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy()
+                                    .into_owned(),
+                                target_image: false,
+                            }
+                        }
+                        (Some(block @ dim_agent_types::ContentBlock::Text { .. }), None) => {
+                            DraftPart::Block(block.clone())
+                        }
                         (Some(_), None) if !self.accepts_images => {
                             return Err(tf(
                                 "The current model does not accept images; remove {label} to send",
@@ -938,6 +1112,11 @@ impl Composer {
         let mut images = self.image_count();
         let mut plan = Vec::new();
         for path in paths {
+            if self.remote.is_some() && path.is_dir() {
+                return Err(
+                    "Select a file to upload; use @ to reference a target directory".into(),
+                );
+            }
             let path = std::path::absolute(path).map_err(|error| error.to_string())?;
             let name = path
                 .file_name()
@@ -999,7 +1178,8 @@ impl Composer {
             .iter()
             .filter(|t| {
                 matches!(t.block, Some(dim_agent_types::ContentBlock::Image { .. }))
-                    || t.file.as_deref().is_some_and(crate::images::is_image)
+                    || t.target_image
+                        .unwrap_or_else(|| t.file.as_deref().is_some_and(crate::images::is_image))
             })
             .count()
     }
@@ -1051,13 +1231,13 @@ impl Composer {
     /// at the end (or at the start of a single line) walks back toward the
     /// saved draft.
     fn browse_history(&mut self, up: bool) -> bool {
-        if self.history.is_empty() {
+        if self.history.is_empty() && (up || self.history_index.is_none()) {
             return false;
         }
         let cursor = self.area.cursor();
         let len = self.area.text().len();
         let single_line = !self.area.text().contains('\n');
-        let browsing = self.history_index.is_some_and(|i| i < self.history.len());
+        let browsing = self.history_index.is_some();
         if up {
             if cursor != 0 {
                 return false;
@@ -1174,6 +1354,7 @@ impl Composer {
             content,
             block,
             file,
+            target_image: None,
             details,
         });
         self.renumber();
@@ -1182,7 +1363,11 @@ impl Composer {
     /// Whether the token is sent as an image block: the decision `parts`
     /// makes when the draft goes.
     fn is_image(&self, token: &Token) -> bool {
+        if let Some(image) = token.target_image {
+            return self.accepts_images && image;
+        }
         match (&token.block, &token.file) {
+            (Some(dim_agent_types::ContentBlock::Text { .. }), None) => false,
             (Some(_), None) => true,
             (Some(_), Some(_)) => self.accepts_images,
             (None, Some(path)) => self.accepts_images && crate::images::is_image(path),
@@ -1231,6 +1416,19 @@ impl Composer {
             }
             token.label = label.clone();
             self.area.set_element_display(id, Some(token_line(&label)));
+        }
+    }
+
+    /// Place the cursor at `cell` and clear the selection. Both `cell` and the
+    /// rendered textarea `area` use screen columns and rows counted from the
+    /// top of the unclipped dock. Clicks outside `area` are ignored.
+    pub fn click(&mut self, cell: Position, area: Rect) {
+        if let Some(offset) = self
+            .area
+            .buffer_pos_at_screen(cell.x, cell.y, area, self.state)
+        {
+            self.area.clear_selection();
+            self.area.set_cursor(offset);
         }
     }
 
@@ -1443,23 +1641,6 @@ fn image_details(image: &crate::images::Attached) -> String {
     details
 }
 
-/// What the draft draws for the Skill reference the operator filled: the name
-/// alone, so the input reads `/status` and not the parser's `/skill:status`.
-///
-/// A name that is also a command the input dispatches keeps the canonical
-/// token, because `/status` would read as that command while the draft is
-/// still a message (Skills §9, `submit`).
-fn skill_label(name: &str) -> String {
-    let clashes = crate::ui::commands::COMMANDS
-        .iter()
-        .any(|command| command.slash && (command.name == name || command.aliases.contains(&name)));
-    if clashes {
-        format!("{}{name}", dim_agent_types::skill_token::PREFIX)
-    } else {
-        format!("/{name}")
-    }
-}
-
 /// A token's text as the draft draws it: the accent the input uses for what
 /// is not typed text.
 fn token_line(text: &str) -> Line<'static> {
@@ -1544,6 +1725,7 @@ mod tests {
             content: parts
                 .iter()
                 .map(|part| match part {
+                    DraftPart::File { .. } => panic!("local image was not materialized"),
                     DraftPart::Text(text) => {
                         dim_agent_types::ContentBlock::Text { text: text.clone() }
                     }
@@ -1589,6 +1771,7 @@ mod tests {
         let content: Vec<serde_json::Value> = parts
             .iter()
             .map(|part| match part {
+                DraftPart::File { .. } => panic!("expected a prepared transcript"),
                 DraftPart::Text(text) | DraftPart::Paste(text) => {
                     serde_json::json!({"type": "text", "text": text})
                 }
@@ -2441,11 +2624,14 @@ mod tests {
         assert!(c.is_empty());
     }
 
-    /// Enter on a Skill row fills its `/skill:<name>` token and sends nothing;
-    /// Tab fills the same token.
     #[test]
-    fn a_skill_row_fills_the_marker_without_sending() {
-        for code in [KeyCode::Enter, KeyCode::Tab] {
+    fn a_skill_row_completes_without_sending_and_preserves_newline_keys() {
+        for event in [
+            key(KeyCode::Enter),
+            key(KeyCode::Tab),
+            KeyEvent::new(KeyCode::Enter, Modifiers::SHIFT),
+            KeyEvent::new(KeyCode::Enter, Modifiers::ALT),
+        ] {
             let mut c = Composer::new(Vec::new());
             c.set_skills(vec![palette::Skill {
                 name: "commit".into(),
@@ -2454,8 +2640,15 @@ mod tests {
                 display_description: None,
             }]);
             typed(&mut c, "/comm");
-            assert_eq!(c.handle_key(key(code)), Outcome::Handled);
-            assert_eq!(c.text(), "/skill:commit ", "{code:?}");
+            assert!(!c.submits(&event));
+            let result = c.handle_key(event);
+            if event.mods != Modifiers::NONE {
+                assert_eq!(result, Outcome::Handled);
+                assert_eq!(c.text(), "/comm\n");
+            } else {
+                assert_eq!(result, Outcome::Handled);
+                assert_eq!(c.text(), "/skill:commit ");
+            }
             assert!(!c.palette_open());
         }
     }
@@ -2550,13 +2743,26 @@ mod tests {
         let (rows, cursor) = c.render_rows(40, MAX_INPUT_ROWS, &theme.palette);
         assert_eq!(rows.len(), MAX_INPUT_ROWS);
         assert!((cursor.1 as usize) < rows.len());
+
+        for (ending, column) in [("ZZ", 19), ("界", 18)] {
+            let final_line = format!("BND{}{}", "Z".repeat(15), ending);
+            let draft = format!("{}{final_line}", "0123456789\n".repeat(9));
+            c.set_draft(&draft);
+            let (rows, cursor) = c.render_rows(21, MAX_INPUT_ROWS, &theme.palette);
+            assert_eq!(cursor, (0, MAX_INPUT_ROWS as u16 - 1));
+            assert!(drawn_token(&rows).0.contains(&final_line));
+            c.handle_key(key(KeyCode::Backspace));
+            let (_, cursor) = c.render_rows(21, MAX_INPUT_ROWS, &theme.palette);
+            assert_eq!(cursor, (column, MAX_INPUT_ROWS as u16 - 1));
+            assert_eq!(
+                c.text(),
+                &draft[..draft.len() - ending.chars().last().unwrap().len_utf8()]
+            );
+        }
     }
 
-    /// A Skill the palette filled draws its name, and the draft still submits
-    /// and keeps `/skill:<name> `: the display is a projection over one element,
-    /// not a change to the text.
     #[test]
-    fn a_filled_skill_draws_its_name_and_submits_its_token() {
+    fn a_filled_skill_draws_and_submits_the_same_token() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let palette = theme.palette;
 
@@ -2572,9 +2778,16 @@ mod tests {
 
         let (rows, cursor) = c.render_rows(60, MAX_INPUT_ROWS, &palette);
         let (drawn, bold) = drawn_token(&rows);
-        assert_eq!(drawn.trim_end(), "/status", "{rows:?}");
-        assert_eq!(bold, "/status", "the whole reference is one unit: {rows:?}");
-        assert_eq!(cursor, (8, 0), "the cursor sits after the drawn name");
+        assert_eq!(drawn.trim_end(), "/skill:status", "{rows:?}");
+        assert_eq!(
+            bold, "/skill:status",
+            "the whole reference is one unit: {rows:?}"
+        );
+        assert_eq!(
+            cursor,
+            (14, 0),
+            "the cursor sits after the reference and space"
+        );
 
         assert_eq!(
             c.text(),
@@ -2659,10 +2872,8 @@ mod tests {
         assert_eq!(c.text(), "", "the reference goes as one unit");
     }
 
-    /// A filled reference wraps as its drawn name does, so a narrow input holds
-    /// the name and never the prefix.
     #[test]
-    fn a_filled_skill_wraps_by_its_drawn_name() {
+    fn a_filled_skill_wraps_without_losing_its_prefix() {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let mut c = Composer::new(Vec::new());
         c.set_skills(vec![palette::Skill {
@@ -2675,11 +2886,12 @@ mod tests {
         assert_eq!(c.handle_key(key(KeyCode::Tab)), Outcome::Handled);
         let (rows, _) = c.render_rows(8, MAX_INPUT_ROWS, &theme.palette);
         let (drawn, bold) = drawn_token(&rows);
-        assert!(
-            drawn.starts_with("/status"),
-            "the name is drawn, not the prefix: {rows:?}"
+        assert_eq!(
+            drawn.lines().collect::<String>(),
+            "/skill:status",
+            "{rows:?}"
         );
-        assert_eq!(bold, "/status", "{rows:?}");
+        assert_eq!(bold, "/skill:status", "{rows:?}");
     }
 
     /// The characters the input rows draw, and the ones among them drawn bold.

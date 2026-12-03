@@ -34,6 +34,12 @@ it. Headless `--image` arguments use the invoking process's current directory, l
 command-line file arguments. Paths returned by `attachment.put` are already paths on the
 Session's resource node; the CLI uses them directly without local path resolution.
 
+For a shared target, a dropped file, clipboard item or `--image` argument belongs to the
+keyboard computer. On submit the target imports those bytes into the selected Session.
+An `@` selection comes from that target's workspace and keeps its target path. The composer
+keeps the original filename as the link label. With a text-only model a dropped image file
+can be uploaded as a file link. [Shared terminal file input](research/native-session-file-input.md)
+
 ## Scrollback layout
 
 ```text
@@ -113,8 +119,16 @@ Selection never submits the draft. A missing or unreadable directory produces an
 Text wraps at the available width; long labels truncate for display without changing paths.
 When the draft exceeds the available rows, the input scrolls to keep its cursor visible and
 leaves room for status. Resize recomputes that viewport. Cursor movement and deletion respect
-Unicode grapheme boundaries and display widths. Terminal control characters are escaped at
+Unicode grapheme boundaries and display widths. An exactly full final display row reserves
+the next empty row for its end caret, including that row in viewport scrolling.
+Terminal control characters are escaped at
 display, while the submitted text and file bytes retain their original values.
+
+```text
+Exactly full final row       End caret (viewport follows)
+| BNDZZZZZZZZZZZZZZZ界 |     | BNDZZZZZZZZZZZZZZZ界 |
+                            | ^                    |
+```
 
 ## Editing and insertion
 

@@ -202,16 +202,22 @@ export interface WorktreeRequest {
   branch?: string;
 }
 /** The created worktree (worktree management §3): the task id, the management
- * root and the directory the Session starts in. */
+ * root, the directory the Session starts in and the canonical source workspace
+ * it was created from. */
 export interface WorktreeReply {
   taskId: string;
   root: string;
   cwd: string;
   repository: string;
+  /** The canonical source workspace the creation started from; absent only in a
+   * reply from a daemon that predates the field. */
+  sourceCwd?: string;
   base: string;
   branch: string;
 }
 export interface LaunchRequest {
+  /** Stable retry key; absent: create every time. */
+  launchId?: string | null;
   agent?: string | null;
   cwd: string;
   model?: ModelId | null;
@@ -231,19 +237,6 @@ export interface LaunchReply {
   /** The created worktree; omitted when the request did not ask for one. */
   worktree?: WorktreeReply;
 }
-export interface RawBlock {
-  text: string;
-  key?: { use: 'live' | 'retire'; name: string } | null;
-}
-export interface InputWrite extends SessionRef {
-  mode: 'queue' | 'steer' | 'append';
-  submissionId: string;
-  rawBlocks: RawBlock[];
-  content: ContentBlock[];
-}
-export interface InputReceipt { inputId: string; sequence: number }
-export interface LookupRequest extends SessionRef { submissionId: string }
-export type LookupReply = { status: 'accepted'; inputId: string; sequence: number } | { status: 'unknown' };
 export interface HistoryRequest extends SessionRef {
   after?: number | null;
   through?: number | null;
@@ -259,29 +252,28 @@ export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
 /** The services Dim's Rust types serve to other languages, by name:
  * `ctx.use<Services['name']>('name')`. */
 export type {
-  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionFault, SessionIdentity, SessionLifecycle,
-  TimelineIdentity, TreeCommands, PermissionState, SessionPermissions, SessionsErrorThrown,
+  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionDescription, SessionFault, SessionLifecycle,
+  TimelineTree, PermissionState, SessionPermissions, SessionsErrorThrown,
+  HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
+  ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
+  SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,
+  ShellRequest, ShellWrite, ShellCommandStart, ShellJobStart, ShellResize, OutputLimits,
+  SpawnWithStdinRequest, SpawnWithStdinReply, ConfinedRequest, ConfinedReply, ChildPathRequest,
+  RemoveOutputDirectoryRequest,
   WorkflowFiles, WorkflowFileEntry, WorkflowRoot, WorkflowFilesErrorThrown,
   UiResources, PublishFile, ResourceRef, ResourceErrorThrown,
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
-export interface WithdrawRequest extends SessionRef { inputId: string; reason?: string | null }
-/** Whether an input is still pending on the branch (session access §2): from
- * its write until consumption or deletion. An id the branch does not hold is
- * not pending. */
-export interface PendingRequest extends SessionRef { inputId: string }
-export type WithdrawReply = { status: 'deleted'; sequence: number } | { status: 'notHeld' };
-export interface StopRequest extends SessionRef { reason?: string | null }
-export interface SequenceReply { sequence: number }
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
-export interface SessionsError { code: SessionsErrorCode; message: string; retryable: boolean }
+/** The failure a `sessions` call reports: the generated union, so each code carries
+ * the details the server sends (`reason`, `line`, `service`, `name`, `data`), plus
+ * the envelope's own `retryable`, which every code answers. */
+export type SessionsError = import('./branch-services.js').SessionsError & { retryable: boolean };
 export type SessionsResult<T> = { ok: true; value: T } | { ok: false; error: SessionsError };
 
 /** Process service `sessions`; these methods are not terminal RPC methods. */
 export interface Sessions {
   launch(request: LaunchRequest): Promise<SessionsResult<LaunchReply>>;
-  input(request: InputWrite): Promise<SessionsResult<InputReceipt>>;
-  lookup(request: LookupRequest): Promise<SessionsResult<LookupReply>>;
   /** Whether the id still exists: absent means deleted, and a closed,
    * restorable Session exists. Reads only; never acquires or restores a
    * Session. */
@@ -290,11 +282,17 @@ export interface Sessions {
    * default and no history page. */
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
   history(request: HistoryRequest): Promise<SessionsResult<HistoryPage>>;
-  withdraw(request: WithdrawRequest): Promise<SessionsResult<WithdrawReply>>;
-  pending(request: PendingRequest): Promise<SessionsResult<{ pending: boolean }>>;
-  stop(request: StopRequest): Promise<SessionsResult<SequenceReply>>;
-  idle(request: SessionRef): Promise<SessionsResult<SequenceReply>>;
   delete(request: { sessionId: string }): Promise<SessionsResult<Record<string, never>>>;
+  /** Calls a data face of a live Session, or of one of its lines, by id
+   * (#2127). Agents loads and holds the Session for the call. A target that
+   * cannot be selected answers `no_session`, `session_closing`,
+   * `session_reloading` (retry later), `session_unavailable` (report the
+   * reason), `no_line` or `no_service` (the target does not provide the
+   * service); the target owner's own failure is `routed` with its name and
+   * message. */
+  call<C extends import('./branch-services.js').SessionsCall>(
+    request: C,
+  ): Promise<SessionsResult<import('./branch-services.js').ReplyOf<C>>>;
 }
 
 /** One type an `eventHub` source declares (design A.1). */
@@ -621,6 +619,7 @@ export interface SessionFiles {
   put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
+  size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
   register(request: { sessionId: string; path: string }): Promise<Record<string, never>>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
   owned_paths(request: { sessionId: string }): Promise<{ paths: string[] }>;
@@ -636,6 +635,8 @@ export interface ManagedSearch {
 }
 
 export interface WorktreeDirectory { repository: string; root: string }
+/** One Session's recorded managed-worktree creation: the Session, the directory's Git common directory and root, and the canonical source workspace the worktree was created from. */
+export type WorktreeOrigin = { sessionId: string; repository: string; root: string; source: string }
 export interface TimelineReadScope {
   key: { sessionId: string; branchId: string };
   through: number;
@@ -675,7 +676,7 @@ export interface SqliteStorage extends Pick<TimelineStore, "createSession" | "se
   storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
 }
 
-/** Process repository operations for trusted plugins; ids are not scoped to the caller. Create/fork/delete reject ids that are not one normal path component. */
+/** Process repository operations for trusted plugins; ids are not scoped to the caller. Create/fork admit only lowercase ASCII ids — one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name — and reject an id that differs from a stored one only by case or would share its output directory with a stored legacy id under a supported filesystem's identity rules; delete applies only the single normal path component check. */
 export interface Store {
   query(request: { scope: TimelineReadScope; query: import('./branch-services.js').QuerySpec; page?: import('./branch-services.js').QueryPage | null }): Promise<{ result: import('./branch-services.js').QueryOutput; next: import('./branch-services.js').QueryCursor | null }>;
   /** Stored page: database sequence and closed=false; the lifecycle owner supplies live enrichment. */
@@ -695,14 +696,16 @@ export interface Store {
   sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string }) | null }): Promise<{}>;
+  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
   worktreeDirectories(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
   sessionsUnderWorkspace(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;
   worktreeUsages(request: WorktreeDirectory): Promise<{ usages: { sessionId: string; subtree: string }[] }>;
-  /** Callback runs under the native ownership mutex: do not await createOwnedSession, fork, delete, removeWorktreeDirectory, removeWorktree, removeUnregisteredDirectory or worktreeAssociations.associate from it. */
+  /** Each given Session's recorded managed-worktree creation, with its canonical source workspace; Sessions without one are absent. */
+  worktreeOrigins(request: { sessionIds: string[] }): Promise<{ origins: WorktreeOrigin[] }>;
+  /** The root is checked and registered under the native ownership mutex, then the callback runs outside it; creation, fork, association, directory-record deletion and removal at, under or above the root stay refused until it returns. */
   removeWorktree(request: WorktreeDirectory, remove: (path: string) => Promise<void>): Promise<{ removed: boolean }>;
-  /** Removes an unregistered directory after the final workspace check; the callback runs under the native ownership mutex, which the removal holds until the callback finishes. */
+  /** Removes an unregistered directory after the final workspace check; the callback runs outside the native ownership mutex and the path stays refused as above until it returns. */
   removeUnregisteredDirectory(request: { root: string }, remove: (path: string) => Promise<void>): Promise<{ removed: boolean }>;
 }
 
@@ -741,7 +744,8 @@ export interface TimelineStore {
   /** Registration completes before return; observe later admissions, without replay of earlier batches. */
   commits(request: { sessionId: string }, listener: (completion: TimelineStoreCompletion) => void | Promise<void>): Promise<{ subscriptionId: string }>;
   closeCommits(request: { subscriptionId: string }): Promise<{}>;
-  /** Prepare the backend record; the lifecycle owner initializes and publishes the Agent Session. */
+  /** Prepare the backend record; the lifecycle owner initializes and publishes the Agent Session.
+   * The id is caller-selected and admits the same rule as create/fork targets: one to sixty-four characters of `[a-z0-9_-]`, never a Windows reserved device name, rejected with `invalid` before anything is written, as is an id differing from a stored one only by case or sharing its output directory with a stored legacy id; a byte-identical duplicate rejects `storage`. Ids already stored stay readable, deletable and usable as fork sources unchanged. */
   createSession(request: { sessionId: string; config: SessionConfig }): Promise<{}>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Drain accepted storage writes; does not close the Agent Session or its admission. */

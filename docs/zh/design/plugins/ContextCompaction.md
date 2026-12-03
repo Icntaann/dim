@@ -47,8 +47,8 @@ F1 把压缩分成三层（§2.2），并新增：
  |    提供 S:CompactionStrategyHost(Some(摘要策略))                  |
  |  ContextMethods（新部件）                                         |
  |    把 session.context 注册到 sessionMethods：compact, usage       |
- |      compact -> TreeCommands.get(b).service::<AgentLoop>().compact()
- |      usage   -> TreeCommands.get(b).service::<ContextPreparation>().usage()
+ |      compact -> TimelineTree.get(b).service::<AgentLoop>().compact()
+ |      usage   -> TimelineTree.get(b).service::<ContextPreparation>().usage()
  +---------------------------------^---------------------------------+
             Rpc（C1）分发 ---------'
  分支作用域（一个 Timeline，一个 Dispatcher）
@@ -64,7 +64,7 @@ F1 把压缩分成三层（§2.2），并新增：
  +-------------------------------------------------------------------+
 ```
 
-`ProductContextModel` 不需要任何服务，所以是一个普通的 Session 值。ContextMethods 与策略部件分开：分支注入 `CompactionStrategyHost`，它的提供者不能依赖由分支树提供的 `TreeCommands`。
+`ProductContextModel` 不需要任何服务，所以是一个普通的 Session 值。ContextMethods 与策略部件分开：分支注入 `CompactionStrategyHost`，它的提供者不能依赖由分支树提供的 `TimelineTree`。
 
 ### 2.1 手动步骤放在哪里
 
@@ -131,11 +131,11 @@ Session 值不持有状态。解析出的连接只存在于一次策略调用内
 | 端口 | Session 值 | 方法 | F1 实现 |
 | --- | --- | --- | --- |
 | `ContextModel`（收窄） | `ContextModelHost(Option<Arc<dyn ResolveContextModel>>)`（现有） | `context_window`、`output_tokens`、`threshold_tokens`、`count_tokens`；`compact` 移出 | `ProductContextModel`（§5.1） |
-| `CompactionStrategy`（新） | `CompactionStrategyHost(Option<Arc<dyn CompactionStrategy>>)` | `name`、`replacement_size(model)`、`compact(input, cancel) -> Completed {retain_from, replacement, strategy, diagnostics} \| Skipped {reason, diagnostics} \| Failed {error, diagnostics} \| Err(HostError)` | `ProductSummaryStrategy`（§5.2） |
+| `CompactionStrategy`（新） | `CompactionStrategyHost(Option<Arc<dyn CompactionStrategy>>)` | `name`、`replacement_size(model, budget)`、`compact(input, cancel) -> Completed {retain_from, replacement, strategy, diagnostics} \| Skipped {reason, diagnostics} \| Failed {error, diagnostics} \| Err(HostError)` | `ProductSummaryStrategy`（§5.2） |
 
 两个值在每种配置中都显式绑定，与现在的 `ContextModelHost` 一样。两者都是 `Some` 时策略存在。只有一个是 `Some` 属于装配缺陷，ContextPreparation 装载时报告。
 
-`replacement_size(model)` 是 `compact` 返回的消息的计划 token 数：摘要的目标 `S`（§13.3）加上一条空的 `summary_message` 包装，按 `count_tokens` 计数。`S` 来自策略的工厂配置——与它的提示词声明的是同一条规则——所以计划不会与摘要器脱节。保留规则在策略运行之前预留这块空间（§5.3）。它是计划大小，不是硬上限：`maxTokens` 仍为 `output_tokens`，超出 `S` 的回复照常完成，并在诊断里报告它实际的大小。`Completed` 的 `replacement` 是策略自己的消息；记录里的 `replacement` 由 ContextPolicy 用它、清单和钉住的输入组合而成（§4.3、§5.9、§5.10）。
+`replacement_size(model, budget)` 是 `compact` 返回的消息的计划 token 数：摘要的目标 `S`（§13.3）加上一条空的 `summary_message` 包装，按 `count_tokens` 计数。`budget` 是 §5.3 中本步骤的塑形预算 `B`——自动触发取压缩预算，手动步骤与预算恢复取物理输入预算——`S` 是它的 `min(α × O, β × budget)`：计划与为它预留空间的保留规则测量同一份预算，手动与恢复步骤不会错估它们替换的内容。`S` 来自策略的工厂配置——与它的提示词声明的是同一条规则——所以计划不会与摘要器脱节。保留规则在策略运行之前预留这块空间（§5.3）。它是计划大小，不是硬上限：`maxTokens` 仍为 `output_tokens`，超出 `S` 的回复照常完成，并在诊断里报告它实际的大小。`Completed` 的 `replacement` 是策略自己的消息；记录里的 `replacement` 由 ContextPolicy 用它、清单和钉住的输入组合而成（§4.3、§5.9、§5.10）。
 
 `compact` 把策略内部的失败报告为 `Failed {error, diagnostics}`，而不是 `Err`：结果携带与完成时相同的诊断，所以 `failed` 事实与其它事实一样报告尝试次数、用量和耗时（§4.3）。`Err` 只留给取消，以及任何模型工作之前的失败。
 
@@ -190,7 +190,7 @@ Session 值不持有状态。解析出的连接只存在于一次策略调用内
   - 原来的 `cursor` 是 `HistoryEntry` 的 id，例如 `<event id>:block:<i>`，依赖可注入的 `HistoryRenderer` 的 id 方案。换一个渲染器，旧记录就会失效。
   - 记录是用户和其他状态机从历史中读取的内容，所以必须引用 Timeline 事件，而不是渲染细节。事件 id 在 fork 继承前缀时也保持稳定。
   - 有了 K 轮保留，切点自然就是最早保留轮的第一个事件，本身就是事件边界。
-- **投影时的映射。** ContextPolicy 和 `history.rs` 把 `retain_from` 映射到当前渲染中的位置：按序号，第一条来源事件在 `retain_from` 或之后的渲染条目。为此 `HistoryEntry` 携带放置它的事件的 id（`source`），条目自身的 id 方案因此不再重要。
+- **投影时的映射。** ContextPolicy 和 `history.rs` 把 `retain_from` 映射到当前渲染中的位置：按序号，第一条来源事件在 `retain_from` 或之后的渲染条目。为此 `HistoryEntry` 携带放置它的事件的 id（`source`），条目自身的 id 方案因此不再重要。裁剪点可以是两个上下文标记都为假的事件。即使没有快照，重放也按该事件在固定分支链中的位置定位。若它位于前缀末尾，检查点包含在它之前累积的全部投影状态。
 
 **重放规则（所有策略）：**
 
@@ -288,7 +288,7 @@ pub trait ContextModel { fn context_window(&self) -> f64; fn output_tokens(&self
 pub struct HistoryEntry { /* 现有 */ pub source: String }   // 放置它的事件的 id
 pub trait CompactionStrategy: Send + Sync + 'static {
     fn name(&self) -> &str;                            // 写入开始事实，例如 "summary"
-    fn replacement_size(&self, model: &dyn ContextModel) -> f64;   // 计划中的替换 token 数
+    fn replacement_size(&self, model: &dyn ContextModel, budget: f64) -> f64;   // 按该预算计划的替换 token 数
     fn compact(&self, input: CompactionInput, cancel: CancellationToken)
         -> HostFuture<'_, StrategyOutcome>; }          // Completed | Skipped | Failed
 pub struct StrategyDiagnostics { pub model_call_count: u64, pub usage: Option<Usage>,
@@ -318,7 +318,7 @@ pub struct ProductContextModel;                    // ResolveContextModel，无�
 pub struct ProductSummaryStrategyPlugin { host: DepKey<CompactionStrategyHost> }   // new(names)
 //   Deps = (Keyed<ModelHost>, Keyed<ProviderConnectionResolver>)；提供 CompactionStrategyHost
 pub struct ContextMethodsPlugin;
-//   Deps = (Keyed<TreeCommands>, Keyed<SessionMethods>)；methods.register(ctx, "session.context", ..)
+//   Deps = (Keyed<TimelineTree>, Keyed<SessionMethods>)；methods.register(ctx, "session.context", ..)
 
 // dim-app-server/src/cli.rs 的 defaults::install_compaction，每种会压缩的配置共用这一处安装；
 // 产品配置传入 ProductContextModel 和产品 home，--models 配置传入 AimuxModels 和它的 --home：
@@ -342,12 +342,26 @@ builder.session_value(Arc::new(ContextModelHost(Some(model))))
 | --- | --- |
 | `context_window` | `snapshot.capabilities.contextWindow`，即目录值，含其现有覆盖 |
 | `output_tokens` | 采用后的输出额度：`request.config.maxTokens`，由 Provider 按声明的一对上限推导为 `max(1, min(声明的 maxOutputTokens, 131,072, contextWindow / 2))`。存储值缺失或高于该函数时，在请求边界读取时修复；声明值 `maxOutputTokens` 本身不被改写。该额度约束的是整个回复而不只是答案：会思考的请求从其中为答案保留 `answer_tokens`，因此压缩按请求总共可花费的上限来计划 |
-| `threshold_tokens` | `B − reserve`，其中 `B = context_window − output_tokens`（输入预算），`reserve = min(max(0.10 × B, 16,000), 0.20 × B)`。余量用来吸收下一个请求的估算误差；它是暂定的经验值，不能覆盖每一个没有提供方基线的请求（[研究 §3.3、§6.4](../research/compaction-trigger.md#33-建议)） |
+| `threshold_tokens` | `B_c − reserve`，其中 `B_c` 是下文的压缩预算，`reserve = min(max(0.10 × B_c, 16,000), 0.20 × B_c)`。余量用来吸收下一个请求的估算误差；它是暂定的经验值，不能覆盖每一个没有提供方基线的请求（[研究 §3.3、§6.4](../research/compaction-trigger.md#33-建议)） |
+| `compaction_budget` | 采用启动压缩窗口 `W` 时为 `min(B, max(0, W − O))`，否则为物理输入预算 `B = context_window − output_tokens`。`O` 是有效窗口内的输出预留，上限为窗口的一半：`O = min(output_tokens, W / 2)`。压缩预算为自动压缩塑形：本文所有按 `B` 缩放的部分——§5.3、§5.6、§5.9、§5.10 的保留、上限、再增长、钉住输入和清单份额——都按它缩放，而校验、溢出恢复、摘要分块和手动切点继续按物理预算 `B` 缩放（#2235） |
 | `count_tokens` | 序列化后的系统提示、消息和工具声明的 UTF-8 字节数除以 4；每个图片部件按固定 1,600 token 计。暂定（#128）。用于：在提供方的 `prompt_tokens` 之上算增量、第一个请求、`validate`、以及检查压缩是否减少了输入 |
 
 `--models` 配置从模型文件解析同样的窗口事实：`AimuxModels` 按请求的 provider 与 model id 读取对应的模型条目，在加载条目时按文件的声明推导输出额度；请求的能力快照保持未设置，所以能力未知时图片照常发出。
 
-**容量与启动触发窗口。** 窗口事实是模型目录里的值及其覆盖：`B`、`0.5 × B`、`0.25 × B` 和 `S` 都随声明的容量缩放。输出额度是 Provider 采用的值，而不是声明的最大值：回复上限（131,072 token）与窗口的一半共同约束它，所以即使来源声明的输出等于或高于窗口，`B` 也至少是窗口的一半。采用的 [startup](../model-startup.md) `auto_compact_window = W` 只把 `threshold_tokens` 限制在 `max(0, W − output_tokens)`：有效阈值是它与上面的 `B − reserve` 中的较小者。输出额度仍然被预留；更小的触发窗口既不降低实际容量，也不改变分块、保留、再增长或手动压缩。Provider 校验 W 为正且不超过采用值。没有 W（包括 startup `auto`）时阈值不变。压缩没有自己的容量上限；不同的实际容量由 Provider 或现有的 `contextWindow` 覆盖声明。
+**容量与启动触发窗口。** 窗口事实是模型目录里的值及其覆盖：`B`、`0.5 × B`、`0.25 × B` 和 `S` 都随声明的容量缩放。输出额度是 Provider 采用的值，而不是声明的最大值：回复上限（131,072 token）与窗口的一半共同约束它，所以即使来源声明的输出等于或高于窗口，`B` 也至少是窗口的一半。
+
+采用的 [startup](../model-startup.md) `auto_compact_window = W` 把预算拆成两份（#2235）：物理输入预算 `B` 仍是校验、溢出恢复、摘要分块和手动压缩测量的对象，而为自动压缩塑形的一切都按压缩预算 `B_c = min(B, max(0, W − O))` 缩放——有效阈值、保留尾部份额、压缩后上限（含重新规划的触发）、再增长门槛、钉住输入与清单份额，以及自动步骤里的摘要替换目标——每个步骤都按它自己的塑形预算来量（§13.3）。更小的塑形窗口从不降低实际容量：合法地超出 `W` 的轮次压缩而不是报错，压缩随后按时把上下文收回到塑形预算之内。超出模型容量的 token 值照常在校验时报错；低于下限 `min(32,000, 容量的 10%)` 的值抬升到该下限；采用它的操作的回复携带这次抬升，客户端把它作为一次性提示展示（#2235）。百分比按采用容量换算。没有 W（包括 startup `auto`）时 `B_c` 就是 `B`，一切不变。压缩没有自己的容量上限；不同的实际容量由 Provider 或现有的 `contextWindow` 覆盖声明。
+
+#### 5.1.1 持久化窗口（#2235 PR 1b）
+
+没有 startup 窗口的会话仍可能为自动压缩塑形：`compaction` 设置源（[settings-service](../appserver/settings-service.md)）携带 `{"default": "auto", "models": {"<provider>/<model>": …, "<model>": …}}`，值是 `auto`、token 数（整数，或带 `k`/`m` 后缀的字符串）或采用容量的百分比——与 startup 值解析出的形状相同。每次准备时模型栈都重新读取该文档，所以写入在下一次请求起生效，无需重启。请求模型生效的窗口依次取：精确的 `<provider>/<model>` 键、裸 `<model>` 键、`default`；显式 `"auto"` 条目同样算命中，覆盖外层的非 auto 层。启动时采用了显式窗口——包括显式 `auto`——的会话从不读持久化层：显式配置继续支配，无论文档怎么写。塑形后的窗口进入准备的方式与采用的 startup 窗口完全一致，所以 §5.1 中所有随 startup 窗口塑形的部分对持久化窗口原样生效。
+
+持久化层与 startup 层有两条规则上的差别：
+
+- **软上限。** 超出模型容量的持久化 token 值不报错：回退到模型推导的默认值。startup 值仍按 §5.1 在校验时报错；只有持久化文档是软的。
+- **静默下限。** 低于下限 `min(32,000, 容量的 10%)` 的持久化显式值夹取到下限而不报错，运行时只记日志。客户端写入一个值时通过共享的纯塑形函数知道同样的几何，保存那一刻如果解析得出模型的窗口，就报告一次这次抬升；它检查的窗口依次取自：已附着会话采用的能力快照、provider catalog——凡有启动声明窗口时启动值优先——以及会话自己的 usage 事实；没有任何来源知道窗口时，文档原样保存，行内显示字面值。
+
+持久化文档读取失败视同无配置：准备回退到模型推导窗口，而不是让请求失败。
 
 ### 5.2 ProductSummaryStrategy
 
@@ -365,7 +379,7 @@ builder.session_value(Arc::new(ContextModelHost(Some(model))))
 - **记录文本。** 按角色标注的文本：工具调用写名称和输入，工具结果写文本，图片写 `[image]`。
 - **分块。** 一次调用的输入预算为 `context_window − output_tokens`，用 `count_tokens` 对整个摘要请求（系统提示、携带的摘要、外层格式和本块）计数，与其他所有请求的计数方式相同，不另设按字符计的规则。更长的记录分块折叠：每次调用拿到当前摘要和能放下的条目。单条放不下的，按字节在 UTF-8 字符边界上从中间截断，截断标记计入预算，并计入 `compactedToolPayloadCount`。
 - **被截断的回复。** 停在 `max_tokens` 的回复（思考可能用掉大部分额度）不算摘要。该块在最接近中间的条目分隔处（或字符边界）一分为二，逐半折叠；小于 2 KiB 仍被截断时压缩失败，达到重试上限时也失败（见下文工作量有界），所以任何记录都不会保留被截断的文本（#169）。每一半都携带前一半的摘要，所以调用前会再次按预算检查它的整个请求；不再放得下的一半继续一分为二，文本全部保留；携带的摘要与包装在没有任何转录内容时也放不下，则压缩失败，不发送该请求。
-- **替换大小。** 策略按 `replacement_size(model)` 规划它的替换内容：目标 `S`（§13.3，`S = min(α × O, β × B)`，来自策略的工厂配置）加上一条空的 `summary_message` 的 token 数。在 §13.4 的评估做出选择之前，`α = 0.5`、`β = 0.10`（暂定，与 `RETAINED_SHARE` 同级）；提示词里的目标句仍是 §13 的决定，本设计不添加。它是计划大小：`maxTokens` 仍为 `O`，超出 `S` 的回复照常保留，事实报告它实际的大小（§4.3）。
+- **替换大小。** 策略按 `replacement_size(model, budget)` 规划它的替换内容：目标 `S`（§13.3，`S = min(α × O, β × budget)`，取本步骤的塑形预算，来自策略的工厂配置）加上一条空的 `summary_message` 的 token 数。在 §13.4 的评估做出选择之前，`α = 0.5`、`β = 0.10`（暂定，与 `RETAINED_SHARE` 同级）；提示词里的目标句仍是 §13 的决定，本设计不添加。它是计划大小：`maxTokens` 仍为 `O`，超出 `S` 的回复照常保留，事实报告它实际的大小（§4.3）。
 - **工作量有界。** 一次压缩至多发出 `chunkCount + SUMMARY_RETRY_LIMIT` 个摘要请求，`chunkCount` 是诊断里各次折叠的块数（截断回复拆出的对半也计入），`SUMMARY_RETRY_LIMIT` 是本模块的暂定常量 `8`。额外的 `8` 覆盖共享失败策略的重试：每个请求都计入 `modelCallCount`，在发出时计数，无论该尝试是否产生了流——策略的 host 外包一层在委托前计数的驱动，因此任何流之前的可重试失败也花掉额度。因携带的摘要放不下而重新拆分的片段不发送任何请求，所以拆截断回复只会增加 `chunkCount`，不会耗尽额度；这种拆分由 `MIN_CHUNK_BYTES` 兜底。已发出的请求达到 `chunkCount + SUMMARY_RETRY_LIMIT` 时，包装层在下一个请求到达提供方之前就拒绝它，返回非暂时性错误，失败策略因此不再重试；结果为 `failed`，不生效。`modelCallCount` 是已发出的请求数（§4.3）。
 - **重新规划时的工作量有界。** §5.3 第 4 步可能为同一次压缩再次调用策略。拿到上一遍诊断（`CompactionInput.prior`）的那一遍沿用同一份额度，而不是重新开一份：它的计数从该遍的 `chunkCount`、`compactedToolPayloadCount`、`droppedMessageCount` 和 `cutOffCount` 起算，额度为 `chunkCount + SUMMARY_RETRY_LIMIT` 减去上一遍已发出的请求数，因此一次压缩无论跑几遍，至多发出 `chunkCount + SUMMARY_RETRY_LIMIT` 个摘要请求。它的 `chunkCount` 等计数于是描述整次压缩，而它的 `modelCallCount` 只计自己的请求；ContextPolicy 把两遍的计数和用量加进那一份已提交的结果（§5.3）。
 - **摘要实质性。** 非空在每条回复上强制：回复去掉空白后没有文本时 `summarize` 让压缩失败（`failed`，回复 `compaction_failed`，不是跳过：跳过意味着没有东西可压缩）。折叠后的摘要始终是最后一条回复，所以压缩提交的摘要从不为空。要求的部分属于 [#429 的产品策略](../../../design/compaction-quality.md#77-model-facing-prompts-429)，由 §13.4 的评估决定：本设计不改提示词，各部分在声明它们的提示词落地时一并加入检查。
@@ -376,12 +390,12 @@ builder.session_value(Arc::new(ContextModelHost(Some(model))))
 
 `compact_step` 就是把 `ContextPolicy::prepare` 中现有的压缩部分抽出来：
 
-1. **不可压缩部分与保留界限。** 令 `B = context_window − output_tokens`（§5.1），一次压缩在某个切点上无法压缩的部分是：
+1. **不可压缩部分与保留界限。** 本次步骤的塑形预算：自动触发取模型的压缩预算，手动步骤与预算恢复取物理输入预算（#2235）；下文的 `B` 就是这个塑形预算，所以没有启动窗口时每个式子都不变。不可压缩部分超过塑形预算一半的压缩回退到最晚的、仍保留内容的切点，并带上空间不足标记，再增长门槛把住下一次尝试（§5.6）；预算不抬升出本次步骤自己的塑形预算。一次压缩在某个切点上无法压缩的部分是：
    - 请求框架：system prompt、工具声明，以及准备阶段在历史之后追加的消息；
    - 切点处的带 key 基线；
    - 切点之前、进行中轮次已消费的钉住输入（§5.9），按该切点自己的大小计；
    - 清单在它自己的上限内占用的空间，即 `0.05 × B`（§5.10）；
-   - 策略的替换内容，按 `replacement_size(model)` 计（§4.2）；重新规划时改用第一遍实际产出的替换内容来量（第 4 步）。
+   - 策略的替换内容，按 `replacement_size(model, B)` 计（§4.2），其中 `B` 是本步骤的塑形预算；重新规划时改用第一遍实际产出的替换内容来量（第 4 步）。
 
    `resident(cut)` 是这些部分用 `count_tokens` 求和的结果，该切点的尾部预算为 `min(RETAINED_SHARE × B, 0.5 × B − resident(cut))`，其中 `RETAINED_SHARE = 0.25`（暂定，#128）。尾部是从切点起的条目。带 key 的基线属于不可压缩部分，因为每次切割后都会重放它；它不再像 #128 那样计入尾部预算，所以只有当 `0.5 × B − resident` 是约束项时，带 key 的块才会缩短尾部。
 
@@ -390,6 +404,8 @@ builder.session_value(Arc::new(ContextModelHost(Some(model))))
    候选切点的最后一个落在上下文最后的事件上。该事件没有放置条目时，这个切点替换全部，保留的尾部为零；只要该切点上的不可压缩部分在 `0.5 × B` 以内它就放得下，所以在没有保留内容的切点放得下时，它就是界限：压缩不留任何原样尾部，请求只剩不可压缩部分，被替换的内容仍可通过 Recall 读回。这改变了 #169 只允许预算恢复替换全部的做法。
 
    连这个切点都放不下时不设界限。此时取最晚的、仍保留内容的切点（预算恢复时可以替换全部），有两种情况在上限之上完成。不可压缩部分本身就超过 `0.5 × B` 时，已完成结果带上空间不足标记（第 5 步）。上下文最后的事件放置的条目放不下时，该事件之后没有切点，那些条目只能留下，而压缩无法压缩的每个部分都放得下，所以结果不带标记。
+
+   手动步骤按物理输入预算塑形，所以它按 token 规则的切点保留完整容量允许的份额；按轮次开头的规则是语义切点，不随预算缩放。
 2. **开始。** 追加 `context/compaction-start`，带调用方的 id、`command`、`through`、`trigger` 和 `strategy.name()`。自动阈值触发时，按一条保守的计划大小启发式，压缩在调用策略之前就在这里收尾：切点替换的条目——减去替换内容改为携带、而不是丢掉的钉住输入（§5.9），加上下一份摘要读取并替换的上一次替换内容的策略部分——挤出的 token 不超过 `replacement_size`（§4.2）时，追加与没有切点的策略相同的跳过：`skipped`（`nothing_to_compact`）、`modelCallCount` 为 0。`replacement_size` 是计划目标，不是对回复的限制：实际摘要可能更小，也可能更大，所以在这里跳过的压缩，是按计划大小衡量不值得花一次摘要请求的那种，实际摘要小到能通过第 4 步验收的情况可能被推迟。再增长规则（§5.6）把住下一次尝试，放不下的请求仍由预算恢复兜底，推迟因此有界。手动压缩和预算恢复始终调用策略：用户要求了这次手动压缩，小于计划的实际摘要仍能让它要压缩的请求变小；恢复则别无选择。
 3. **策略与组合。** 调用 `strategy.compact`，传入 `retain_limit`、合法切点 `cuts` 和 `trigger`。若在策略返回之前被取消，就为该开始追加 `cancelled` 结果并返回 `Cancelled`；`Failed` 结果写成带诊断的 `failed` 结果。随后组合记录里的替换内容——策略的消息、有条目时的清单（§5.10）、钉住的输入（§5.9），按这个顺序——并记录 `replacement_parts`（§4.3）。
 4. **验收与唯一一次重新规划。** 对任何策略都检查：
@@ -509,7 +525,7 @@ consume pending inputs --> prepare next request
 - `ContextPolicy::prepare` 改为调用 `compact_step`。ContextPreparation 注入 `CompactionStrategyHost`；两个宿主都是 `Some` 时它才有策略。
 - **触发点。** 估算未超过输入预算时，阈值压缩只在以下两条同时成立时于 `prepare` 中运行：
   - 估算达到 `threshold_tokens`（现有）；
-  - 自分支最近一次压缩尝试以来，至少累积了 `0.25 × B` 的新历史。新历史是由该尝试的 `context/compaction-start` 的 `through` 之后的事件放置的条目，用 `count_tokens` 逐个计数后求和。该尝试是任何触发原因、任何结局的最近一条开始事实；分支上没有开始事实时，全部历史都算新历史。
+  - 自分支最近一次压缩尝试以来，至少累积了 `0.25 × B_c` 的新历史：这个份额让狭窄的自定义窗口不会每一轮都发起压缩（#2235）。新历史是由该尝试的 `context/compaction-start` 的 `through` 之后的事件放置的条目，用 `count_tokens` 逐个计数后求和。该尝试是任何触发原因、任何结局的最近一条开始事实；分支上没有开始事实时，全部历史都算新历史。
 
     “`through` 之后”按上下文自己的分支感知顺序判定，绝不比较原始的序号：`through` 是写下这条开始的那个分支的序号，经 `ContextHistory.positions` 映射到该分支在它或之前的最后一个已提交事件，条目自己的事件在上下文顺序上晚于它就算新历史。子分支继承了父分支的事件，却从 1 重新编自己的序号，所以子分支较小的序号在继承来的尝试之后仍然算新：父分支刚压缩完就 fork 出的分支，从自己的历史再增长；同一分支的历史行为与此前的直接序号比较完全相同。
 
@@ -566,7 +582,7 @@ consume pending inputs --> prepare next request
   这就是把线性滚动规则用在钉住内容上：上一个切点之前的任何东西都不再读，携带的钉住内容靠复制而不是重新推导。没有这样一次压缩时，钉住内容就是这一轮自 `turn/start` 起消费的输入，同上。
 - **不涉及快照。** 携带的钉住内容来自已提交的 `context/compaction` 和固定上下文的事件，二者都是事实；投影快照只是缓存（§5.8）。所以一个在轮次 `turn/start` 之后恢复的快照，或者一个无法解码的快照，都不会改变任何钉住内容：无论快照是否保存，替换内容都相同。
 - **哪些部分。** 输入的用户内容，以及每个不声明 `key` 的 `InputBlock::Raw`，各自按渲染器为它放置的消息。这个渲染是投影自己的规则，与渲染器共用，所以钉住的文本正是模型当时看到的内容。声明了 key 的块不论是否 retire 都排除：带 key 的基线重放这个 key 的当前值，而 retire 就是 key 的不存在。输入只靠它的事件和这些公开字段区分；不解析输入文本里的任何标记，所以写入带 key 内容的插件（例如 TimelineTree 的分支上下文）按它的 key 排除，从不按文本判断。上一份记录写下的钉住内容本身已经是渲染好的消息，原样携带。
-- **预算。** 钉住的消息总共至多 `0.1 × B`，按 `count_tokens` 对整份列表计数——携带的钉住内容与这一轮的新输入合在一起。全部放得下时原样钉住；放不下时，每个输入在预算的一份均分内保留头尾，并带一个指名它 `input/message` 事件 id 的标记——Recall 打开该输入时用的把手（[Recall §4](Recall.md#4-把手时间与事件-id)）——分到连标记都放不下的那一份时只保留标记。携带的钉住内容保留它自己那个输入的把手：先去掉上一次截断留下的标记再重新测量，最后保留头尾加上指名它原本 `input/message` id 的把手。上一份记录没有给出 id 的钉住内容保留头尾、不带把手，携带着它的那份记录也因此没有 `pinned_inputs`（§4.3）。
+- **预算。** 钉住的消息总共至多 `0.1 × B`——本次步骤的塑形预算：自动触发取 `B_c`，手动步骤与预算恢复取物理输入预算（§5.3）——按 `count_tokens` 对整份列表计数——携带的钉住内容与这一轮的新输入合在一起。全部放得下时原样钉住；放不下时，每个输入在预算的一份均分内保留头尾，并带一个指名它 `input/message` 事件 id 的标记——Recall 打开该输入时用的把手（[Recall §4](Recall.md#4-把手时间与事件-id)）——分到连标记都放不下的那一份时只保留标记。携带的钉住内容保留它自己那个输入的把手：先去掉上一次截断留下的标记再重新测量，最后保留头尾加上指名它原本 `input/message` id 的把手。上一份记录没有给出 id 的钉住内容保留头尾、不带把手，携带着它的那份记录也因此没有 `pinned_inputs`（§4.3）。
 - **位置。** 替换内容的最后几条消息（§4.3），在策略的消息和清单之后，让这一轮的话正好接在保留的尾部之前。携带的钉住内容排在之后消费的输入之前，所以替换内容按事件顺序读。
 - **界限。** 钉住的消息计入 `0.5 × B` 上限的不可压缩部分（§5.3），并且保存在记录的 `replacement` 里，所以重放不需要自己的规则。
 - **已经结束的轮次。** 钉住内容只属于进行中的轮次。已完成的压缩其 `turn_id` 不是在进行的这一轮时不予携带：它的钉住内容像其它条目一样被摘要，不会再次钉住。
@@ -581,7 +597,7 @@ consume pending inputs --> prepare next request
 - **逐次滚动。** 固定上下文中最近一次已完成压缩的 `digest_entries` 提供该次切点之前声明的条目，像钉住内容一样从已提交的记录复制（§5.9），所以滚动读取不早于上一个切点的任何事件，也不解析任何内容。自该切点起的扫描，从固定上下文携带的第一条位于该切点处或其后的事件开始：不放置自己条目的切点，落到重放携带的下一条事件上。视图既不能作为携带的事件、也不能作为所应用压缩的切点放置的切点，不记录清单。上一份清单消息从不送给摘要器（§5.2）：被带过来的摘要只有策略的那一部分。模型既不写也不选清单，任何策略都不能丢弃或改动它，因为策略层在策略返回之后才组合它。
 - **每个键一条。** 条目的键是它的类型加上它的路径或缩短后的命令。键已存在的声明替换那条条目，并占据它最近一次声明的位置，所以同一个文件再次写入、或同一条命令再次运行，都只是一条带最新结果的条目，条目按各自最近一次声明的顺序排列。
 - **每条条目的大小。** 命令在条目里保留前 200 个字符，按转义之前的计数；更长时在末尾用 `…` 标出截断，键就是缩短后的命令，调用的完整命令留在它的结果上，Recall 可以打开（[需求 §7.2](../compaction-quality.md#72-recall)）。路径保持原样：它是精确的标识符，缩短的路径什么都不指代。命令的最坏情况是 200 个各占四字节的字符，而转义能把一个字符放大到五字节（`&` 变成 `&amp;`），所以条目至多 1,000 字节——按悲观的每字节一个 token 计约 1,000 token，低于 §13.3 表中最小 `B` 处的整个上限（24,000，即 1,200 token），但并非远低于它。路径只受平台限制：Linux 允许 4,096 字节。单条就超过上限的条目像更早的条目一样被删除，`dropped` 置位，它的结果仍可经 Recall 读回，所以只要上限放得下，最新的条目就在。
-- **上限。** 清单部分至多 `0.05 × B`，按它渲染后的消息用 `count_tokens` 计数——是钉住输入份额的一半，于是摘要按其计划大小（至多 `0.1 × B`，§13.3）、钉住内容（`0.1 × B`，§5.9）、清单与保留尾部（`0.25 × B`，§5.3）合起来正好占满 `0.5 × B` 的上限；请求框架和带 key 的基线同样是不可压缩部分，因此缩短的是尾部。超出上限时从最前面删除——即最近一次声明最早的那些——并在部分里说明更早的效果没有列出；记录的 `dropped` 置位，这条说明保留在此后的每一份清单里，因为那些条目不会再回来。被删掉的声明并没有丢失：它们的结果和事件仍在 Timeline 里，Recall 可以读回（[需求 §7.2](../compaction-quality.md#72-recall)）。连那条注记都放不下时，条目依然全部删除，注记照样保留：后续的清单必须带着它。保留规则按这个上限规划清单，因为它的条目取决于规划正在选择的切点（§5.3 第 1 步）。
+- **上限。** 清单部分至多 `0.05 × B`——本次步骤的塑形预算（§5.3）——按它渲染后的消息用 `count_tokens` 计数——是钉住输入份额的一半，于是摘要按其计划大小（至多 `0.1 × B`，§13.3）、钉住内容（`0.1 × B`，§5.9）、清单与保留尾部（`0.25 × B`，§5.3）合起来正好占满 `0.5 × B` 的上限；请求框架和带 key 的基线同样是不可压缩部分，因此缩短的是尾部。超出上限时从最前面删除——即最近一次声明最早的那些——并在部分里说明更早的效果没有列出；记录的 `dropped` 置位，这条说明保留在此后的每一份清单里，因为那些条目不会再回来。被删掉的声明并没有丢失：它们的结果和事件仍在 Timeline 里，Recall 可以读回（[需求 §7.2](../compaction-quality.md#72-recall)）。连那条注记都放不下时，条目依然全部删除，注记照样保留：后续的清单必须带着它。保留规则按这个上限规划清单，因为它的条目取决于规划正在选择的切点（§5.3 第 1 步）。
 - **一条消息，排在策略之后。** 清单是一条像摘要一样标为数据的消息，放在策略的消息之后、钉住的输入之前（§4.3）。它是一条携带 `<dim-digest>` … `</dim-digest>` 的 user 消息，带与 `<dim-summary>` 相同的提醒：它是关于已经发生之事的数据，当前对话为准。`replacement_parts.digest` 在清单有内容时为 `1`——条目，或“更早的效果没有列出”那条注记——没有内容时为 `0`，`digest_entries` 恰在它为 `1` 时写出；缺少该字段的记录按同样方式读取。
 - **它的引导条目。** `<dim-digest>` 是运行时写下的标记，所以输入引导在与消息同一次改动里描述它（先例 `63ebed59`；[#429](../compaction-quality.md#77-面向模型的提示词429) 要求运行时写下的每个标记都有条目）。该条目说明这个标记是什么——运行时对工具所声明效果的记述，用运行时自己的话——它是数据而不是指令，当前对话和工作区的当前状态在冲突时为准，因为列出的文件可能已经变化、列出的结果是调用当时观察到的那个，并且下一次压缩的清单取代它。
 - **渲染。** 每条条目一行：`wrote <路径>`；或 `ran exit <码>: <命令>`、`ran signal <信号名>: <命令>`、`ran exit not observed: <命令>`，其中的状态取最近一次声明记录的那个。`ran exit not observed` 只声称这一点，涵盖交接、被取消的调用、被工具停止和输出丢失四种情况。路径或命令中的反斜杠写成 `\\`，各种行终止符各自写成自己的转义：`\n`、`\r`、`\u0085`、`\u2028`、`\u2029`。外层文本像摘要一样转义 `&`、`<`、`>`。状态在条目开头有固定的文法，命令是它之后的全部内容，所以任何命令文本都不会被读成另一个状态，也不会自己起一行。这些行永不被读回。
@@ -650,7 +666,7 @@ consume pending inputs --> prepare next request
 | §4 规则 4（核心无业务含义） | Timeline、Dispatcher 和门面不变。清单由 ContextPolicy 从 `step/tool-result` 事实上的声明组合；核心没有任何部分认识效果类型。 |
 | §4 规则 5（原子批次） | 每次新写入都是一个事件。 |
 | §4 规则 6（上下文只来自交接后的事件） | 替换内容只经已完成事实的投影到达模型。待处理输入不被步骤消费（AGENTS 规则 10）。 |
-| §4 规则 7（公开事件与服务） | `TreeCommands`、`PublicService` 上的 `Branch::service`、`ProviderConnectionResolver`、`ModelHost`、`sessionMethods`。 |
+| §4 规则 7（公开事件与服务） | `TimelineTree`、`PublicService` 上的 `Branch::service`、`ProviderConnectionResolver`、`ModelHost`、`sessionMethods`。 |
 | §4 规则 8（基础设施不变） | Dispatcher、信封、rutis、loader、Agent 装配和门面都不改。有一处基础设施改动（#130）：Timeline 与两个存储的快照锚定不再了解 `context/compaction`，只保留结构检查，所有者的解码回调接收锚点事件。需求来自 Timeline 自身：它不能了解事件内容（原则 §4 规则 4；Timeline 只检查信封与核心保留领域，ADR 001）。它在 Timeline 自己的合同内闭环：快照是带结构锚点的缓存。有效快照的行为不变，无效快照算作缓存未命中。|
 | §4 规则 9（只写需要的事实） | `context/compact` 由 Loop 后续的决定和重载读取。`context/compaction` 用于投影。按维护者的决定，`context/compaction-start` 和可见的结果都是事实，理由有两条。第一，它们不只是驱动某个状态机：用户和其他状态机读取历史时需要这些内容（任何时候接入的 UI 都必须看到压缩正在进行，或者它是怎样结束的）。第二，重载结算要用它们：没有结果的开始意味着当时有压缩在途。Loop 和 ContextPreparation 由开始与结果的配对重建，这比只靠指令更精确：它能区分运行中和待处理，也覆盖自动压缩。用量查询不写任何东西。已完成结果的 `modelUsage` 与 `insufficientSpace` 是这条必需事实上的描述性字段：触发点读最近一条开始事实的 `through`，预算恢复读预算，只有客户端读成本和标记。清单不新增事实：它由 `step/tool-result` 事实本来就携带的声明组合进现有的替换内容。后续压缩的滚动正是已完成结果以数据形式保存条目的原因（`digest_entries`）：那个决定读这个字段，绝不读渲染出的消息，而这个字段是投影本来就会读取的事实上的可选部分。 |
 | ADR 002 D1（作用域） | 窗口事实、策略和方法：Session。指令、步骤和压缩槽：分支，在 Loop 中。钉住、清单、保留规则和标记是分支作用域的 ContextPolicy 工作：它们读分支的事件并组合它的记录。 |
@@ -699,13 +715,13 @@ consume pending inputs --> prepare next request
 | 半途的压缩 | 从不续做；结算为 `cancelled`（§5.8） |
 | 摘要器推理（#170） | `off`（§13.2）。评估（[研究笔记](../research/summary-eval.md)）在 OpenAI 兼容类上让 `off` 通过，且没有别的分组的 `F` 比它高出 `δ` 以上，所以该值是策略常量，并移除 `compaction.json`。决定在跑过的类上做出；对 OpenAI Responses 与 Anthropic 预算式思考是暂定的（§13.4“覆盖”），评估由 [#565](https://github.com/arcships/dim/issues/565) 跟踪 |
 | 摘要目标长度（#170） | 不写指令（§13.3）。第二阶段每个分组都通过；不写指令分组的截断与失败不高于任何目标分组，所以都不保留。计划大小用 α = 0.5、β = 0.10 |
-| 窗口上限 | 窗口事实是模型目录值及其覆盖；`B`、`0.5 × B`、`0.25 × B` 和 `S` 随容量缩放。`output_tokens` 是 Provider 采用后的输出额度：由声明的一对上限推导，以回复上限和窗口的一半为界，所以 `B` 至少是窗口的一半；存储的配置在读取时按同一规则修复（§5.1）。Startup 可以单独限制自动触发窗口，同时预留该额度 |
+| 窗口上限 | 窗口事实是模型目录值及其覆盖；`B`、`0.5 × B`、`0.25 × B` 和 `S` 随容量缩放。`output_tokens` 是 Provider 采用后的输出额度：由声明的一对上限推导，以回复上限和窗口的一半为界，所以 `B` 至少是窗口的一半；存储的配置在读取时按同一规则修复（§5.1）。采用的启动压缩窗口按其压缩预算重塑自动压缩，同时预留该额度（§5.1） |
 | `0.5 × B` 上限 | 尾部预算为 `min(0.25 × B, 0.5 × B − resident)`，替换内容按 `replacement_size` 规划（§13.3 的 `S`，暂定 α = 0.5、β = 0.10）；没有尾部放得下时，界限是替换全部的切点；仍在上限之上的已完成结果在提交任何事实之前，按替换内容的实际大小重新规划一次，只写下这一次的结局；标记按写下的结果的总数测量，所以在上限之上的结果总带着它（§5.3）。`0.5` 份额是暂定的（#428） |
 | 空间不足 | 恰好出现在已完成压缩总数超过 `0.5 × B` 时的一个描述性 `insufficientSpace` 对象，按从大到小列出覆盖差额的不可压缩部分，从不是保留的尾部；没有决定读它（§4.3、§5.3） |
-| 再增长 | 自动阈值压缩需要最近一次压缩尝试的 `through` 之后有 `0.25 × B` 的条目，按上下文的分支感知顺序判定：`through` 映射到写下它的分支在它或之前的最后一个已提交事件，所以 fork 出的子分支从自己的历史再增长；预算恢复例外，每个请求运行一次（§5.6、§5.3） |
+| 再增长 | 自动阈值压缩需要最近一次压缩尝试的 `through` 之后有 `0.25 × B_c` 的条目，按上下文的分支感知顺序判定：`through` 映射到写下它的分支在它或之前的最后一个已提交事件，所以 fork 出的子分支从自己的历史再增长；预算恢复例外，每个请求运行一次（§5.6、§5.3） |
 | 恢复后的失败 | 恢复压缩之后仍超过 `B` 的请求带着错误失败，错误指出让请求超出的东西——不可压缩部分，或最后的事件放置的条目——不再压缩（§5.3、§6） |
-| 第 2 类 (a) 钉住 | 在 ContextPolicy 而不是策略：切点之前进行中轮次的输入，排除带 key 的块，至多 `0.1 × B`（暂定，#428），保留头尾和 `input/message` id；同一轮次里更晚的压缩原样携带上一份结果的钉住部分，与它切点或之后消费的输入在同一份额度下合并，两者都从已提交事实读取，缺快照也不变（§5.9） |
-| 第 3a 类清单 | 工具契约的效果声明（[工具契约 A.6](../contracts/session-boundary.md#a6-工具效果)）只取自被替换范围的 `step/tool-result` 事件，不取自任何其他事实，折叠成替换内容里的一条数据消息，在策略的消息之后、钉住的输入之前；每个路径或命令一条，带最新结果，命令缩短为前 200 个字符并标出截断；条目以数据形式保存在记录上（`digest_entries`），从它滚动，绝不从渲染解析；至多 `0.05 × B`（暂定，#428），超出时删除最近一次声明最早的条目，它们的事件由 Recall 读回；输入引导随消息一起获得 `<dim-digest>` 条目（§5.10） |
+| 第 2 类 (a) 钉住 | 在 ContextPolicy 而不是策略：切点之前进行中轮次的输入，排除带 key 的块，至多 `0.1 × B`——本次步骤的塑形预算：自动触发取 `B_c`，手动步骤与预算恢复取物理输入预算——（暂定，#428），保留头尾和 `input/message` id；同一轮次里更晚的压缩原样携带上一份结果的钉住部分，与它切点或之后消费的输入在同一份额度下合并，两者都从已提交事实读取，缺快照也不变（§5.9） |
+| 第 3a 类清单 | 工具契约的效果声明（[工具契约 A.6](../contracts/session-boundary.md#a6-工具效果)）只取自被替换范围的 `step/tool-result` 事件，不取自任何其他事实，折叠成替换内容里的一条数据消息，在策略的消息之后、钉住的输入之前；每个路径或命令一条，带最新结果，命令缩短为前 200 个字符并标出截断；条目以数据形式保存在记录上（`digest_entries`），从它滚动，绝不从渲染解析；至多 `0.05 × B`，与钉住输入同为本次步骤的塑形预算（暂定，#428），超出时删除最近一次声明最早的条目，它们的事件由 Recall 读回；输入引导随消息一起获得 `<dim-digest>` 条目（§5.10） |
 | 摘要工作量 | 每次压缩至多 `chunkCount + 8` 个请求，每个在发出时计数，重新规划的两遍合计；`modelCallCount` 和 `durationMs` 报告它们，`modelUsage` 累加它们的用量（§5.2、§4.3） |
 | 摘要实质性 | 非空在每条回复上强制，所以提交的摘要从不为空；各部分在 [#429 的产品策略](../../../design/compaction-quality.md#77-model-facing-prompts-429) 声明它们时一并加入检查（§5.2） |
 
@@ -715,7 +731,7 @@ consume pending inputs --> prepare next request
 
 测试用产品配置的 App Server 连接一个上下文窗口很小的 mock HTTP 提供方，也用同样的 App Server 连接一个模型条目声明了小窗口的 `--models` 文件（`crates/dim-app-server/tests`），另加 `crates/dim-agent-capabilities/tests` 中的 Loop 与策略流程测试。
 
-1. **自动。** 超过阈值、且自上一次压缩以来已有 `0.25 × B` 的新历史后，下一次准备依次写 `context/budget`、`context/compaction-start {trigger: threshold}`。所选切点挤出的 token 多于替换内容的计划大小时，它还发出一个摘要请求，并提交 `completed` 的 `context/compaction`：带该请求的 id 和 `start`，没有 `command`，`strategy: "summary"`，`replacement` 只有一条消息，`retain_from` 为保留尾部放得进 `min(0.25 × B, 0.5 × B − resident)` 的最早合法切点（§5.3）。模型请求以这条消息开头，原样保留该尾部。产品窗口事实给出余量的上限、下限和比例（32k/8k → 19,200；128k/8k → 104,000；1M/128k → 784,800）。一个大轮次之后的许多小轮次会保留两轮以上；当 `0.5 × B` 是约束项（框架或基线占去上限的大部分）时，切点后会重放的带 key 块比同样内容不带 key 时保留的轮次少。所选切点挤出的 token 不超过该计划大小时，不发出摘要请求：同一次准备写 `skipped` 的 `context/compaction`，原因 `nothing_to_compact`，`modelCallCount` 为 0（`an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_replacement`，位于 `transport_flow/compaction.rs`）。
+1. **自动。** 超过阈值、且自上一次压缩以来已有 `0.25 × B_c` 的新历史后，下一次准备依次写 `context/budget`、`context/compaction-start {trigger: threshold}`。所选切点挤出的 token 多于替换内容的计划大小时，它还发出一个摘要请求，并提交 `completed` 的 `context/compaction`：带该请求的 id 和 `start`，没有 `command`，`strategy: "summary"`，`replacement` 只有一条消息，`retain_from` 为保留尾部放得进 `min(0.25 × B, 0.5 × B − resident)` 的最早合法切点（§5.3）。模型请求以这条消息开头，原样保留该尾部。产品窗口事实给出余量的上限、下限和比例（32k/8k → 19,200；128k/8k → 104,000；1M/128k → 784,800）。一个大轮次之后的许多小轮次会保留两轮以上；当 `0.5 × B` 是约束项（框架或基线占去上限的大部分）时，切点后会重放的带 key 块比同样内容不带 key 时保留的轮次少。所选切点挤出的 token 不超过该计划大小时，不发出摘要请求：同一次准备写 `skipped` 的 `context/compaction`，原因 `nothing_to_compact`，`modelCallCount` 为 0（`an_automatic_compaction_skips_a_cut_that_removes_no_more_than_its_replacement`，位于 `transport_flow/compaction.rs`）。
 2. **预算恢复。** 准备阶段的估算超过 `B` 时直接以 `trigger: provider_output_budget_exhausted` 压缩，不受阈值与再增长门槛限制。本地恢复成功时不产生模型失败结果，只在压缩完成后调用模型。有提供方基线时，本地计数放得进窗口、但基线估算超过 `B` 的请求会恢复；基线估算放得下的不会。
 3. **手动，没有 turn。** `session.context.compact` 只写 `context/compact`、`context/compaction-start {command}` 和 `context/compaction {command, start}`；没有 `turn/*`、`step/*` 或 `model/call`。回复为 `completed`。两轮的 Session 上切点为最新一轮的开头；该轮的输入本身超出尾部预算时，切点在这一轮内部。
 4. **手动，turn 内。** 序列为 `step/tool-result` → `context/compaction-start {turn_id, command}` → `context/compaction {turn_id, command, start}` → 下一个请求的 `step/model-start`，该请求基于压缩后的上下文准备。
@@ -743,16 +759,16 @@ consume pending inputs --> prepare next request
    - 在以上所有测试中（成功、跳过、失败、中断、重载、崩溃），每条 `context/compaction-start` 都恰好有一条带其 `start` 的 `context/compaction`，也没有结果引用不存在的 `start`。
 9. **`0.5 × B` 上限。** 在输出额度大的模型（200,000 / 64,000）、12,000 token 的框架、没有进行中轮次时，压缩后的第一个请求按 `count_tokens` 计至多 `0.5 × B`，它的尾部就是预算 `min(0.25 × B, 0.5 × B − resident)`——按暂定目标为 34,000 token。框架占去上限的大部分时，压缩保留的轮次比同样历史下小框架时更少。没有尾部放得下时，压缩替换全部，于是第一个请求就是不可压缩部分，进行中轮次的输入被钉住，不留原样尾部。摘要超出计划大小时压缩照常完成，压缩后大小在诊断里。
 10. **空间不足标记。** 在 32,000 / 8,000 上，12,000 token 的框架加上按计划大小的摘要本身已超过 `0.5 × B`：压缩完成，它的诊断带上 `insufficientSpace`，指出框架的各部分和摘要，而不指出小的部分。在 200,000 / 64,000 上同样的框架让压缩留在上限之下，不带标记。不可压缩部分本身放得下、结果却仍落在 `0.5 × B` 之上时——超出计划大小的摘要经过唯一一次重新规划后仍留下尾部，或第二遍报告没有内容可加、第一份结果生效——同样带标记，标记按总数指出覆盖差额的各部分，摘要最大时排第一。每个带标记的结果其 `estimatedOutputTokens` 都在 `0.5 × B` 之上，每个没有标记的已完成结果都不超过 `0.5 × B`。
-11. **再增长。** 一次已完成的自动压缩之后，在阈值处、新历史不足 `0.25 × B` 的准备不写 `context/compaction-start`；累积到 `0.25 × B` 之后才写。因为没有新历史，跳过或失败的自动压缩不会在同一段历史上重试，手动压缩可以在同一段历史上运行。
+11. **再增长。** 一次已完成的自动压缩之后，在阈值处、新历史不足 `0.25 × B_c` 的准备不写 `context/compaction-start`；累积到 `0.25 × B_c` 之后才写。因为没有新历史，跳过或失败的自动压缩不会在同一段历史上重试，手动压缩可以在同一段历史上运行。
 12. **一次恢复压缩。** 恢复下压缩不受再增长规则约束照常运行。恢复后的请求仍超过 `B` 时，turn 带着指出让它超出的东西的错误失败，该请求不再压缩，恢复压缩之后不再有 `model/call`。
-13. **第 2 类 (a) 钉住。** 切点在进行中的轮次里时，替换内容按事件顺序原样带上这一轮已消费的输入，与模型当时看到的一致，包括加入这一轮的 steer；带 key 的块不论是否 retire 都不重复；切点之后消费的输入不重复；输入超过 `0.1 × B` 的一轮里，每个输入保留头尾和它的 `input/message` id；切点在轮次开头或更早轮次时不钉住。
+13. **第 2 类 (a) 钉住。** 切点在进行中的轮次里时，替换内容按事件顺序原样带上这一轮已消费的输入，与模型当时看到的一致，包括加入这一轮的 steer；带 key 的块不论是否 retire 都不重复；切点之后消费的输入不重复；输入超过 `0.1 × B`（本次步骤的塑形预算）的一轮里，每个输入保留头尾和它的 `input/message` id；切点在轮次开头或更早轮次时不钉住。
 14. **线性滚动。** 在数倍于窗口的历史上做一次压缩，摘要请求只携带上一份替换内容的摘要部分和钉住部分以及新切出来的条目：任何早于上一个切点放置的条目都不出现，上一份的清单消息不发送——它的条目从记录的 `digest_entries` 滚进新的替换内容。
 15. **工作量有界。** 每次回复都被截断的摘要器在至多 `chunks + 8` 个请求之后记录 `failed`；每块截断一次的摘要器以每块一个请求加它的重试完成。任何流之前就失败的摘要器，其重试也记在同一额度里：额度内再也折不完的压缩记录 `failed`，`modelCallCount` 等于已折分块数加 `8`，提供方恰好收到这么多请求。每条失败路径为其开始记录一条 `context/compaction`，失败或取消的压缩让投影保持原样。
 16. **成本。** 已完成压缩的诊断带上 `modelCallCount`、`durationMs`、按各次请求累加的输入、输出和缓存 token 的 `modelUsage`，以及压缩前后的大小；没有发过请求的压缩不带 `modelUsage`。发出过请求之后在策略内部失败的压缩，其 `failed` 事实带上同样的字段。
 17. **摘要实质性。** 为空或只有空白的回复让压缩失败：事实为 `failed`，回复为 `compaction_failed`，不生效。折叠后的摘要是最后一条回复，所以从不为空；各部分在声明它们的提示词落地时检查。
-18. **清单。**（a）`write`、`edit` 或 `exec` 的结果在 `step/tool-result` 中携带它的声明，常驻 shell 的 `execute` 结果同样携带它跑过的命令，`read` 的结果不带；失败的调用只声明它已完成的效果。被取消的调用携带它的工具为此返回的声明：已经开始跑的命令会被列出，不带退出状态，而 `write` 和 `edit` 不声明任何效果。（b）被替换事件声明过效果的已完成压缩，在策略的消息之后、钉住的输入之前携带一条 `<dim-digest>` 消息，`replacement_parts.digest = 1`，`digest_entries` 以数据形式保存同一批条目；每个路径或命令一条，带最新结果，按最近一次声明的顺序排列；重载之后以及在其后 fork 的分支上投影出相同的消息；携带该消息的请求也携带它的 `<dim-digest>` 引导条目。（c）第二次压缩读第一份记录的 `digest_entries` 并加入新的声明，不重读第一个切点之前的任何事件，也不解析第一条消息；它的摘要请求携带上一份摘要部分，不带上一份清单消息。（d）声明多于 `0.05 × B` 时从前端删除条目，`dropped` 置位，部分里说明更早的效果没有列出，每条被删声明的事件都能经 Recall 读回，单条就超过上限的条目同样被删除——删到一条不剩时，消息只带那条注记，`digest_entries` 为 `{entries: [], dropped: true}`，之后没有新声明的压缩仍带着它——超过 200 个字符的命令以标出截断的缩短形式出现，而它的结果仍然保存完整文本。（e）没有条目且没有删除过条目的压缩不带清单消息，`replacement_parts.digest = 0`，也不带 `digest_entries`；在清单出现之前写下的记录仍然原样重放，且不贡献任何条目。
-19. **一轮之内多次压缩的钉住。** 一轮里压缩两次时，两次替换内容都钉住这一轮的输入，而且两个运行——一个保存投影快照，一个关闭快照编码——产出完全相同的替换内容：钉住内容来自已提交的记录，而不是快照。这一轮在两次压缩之间消费的 steer，按事件顺序钉在携带的钉住内容之后。恰好在第一个切点上消费的输入留在那个切点的尾部、不重复；晚一些的切点替换掉它时把它钉住。合并后的钉住内容超过 `0.1 × B` 时，每项保留头尾，并带上指名它自己 `input/message` id 的把手，携带的那项也一样；上一份记录没有给出 id 的携带内容保留头尾、不带把手，新记录同样不给 id。
-20. **fork 之后的再增长。** 在父分支第一次完成压缩之后立刻 fork 出的子分支，在自己新历史累积到 `0.25 × B` 时于阈值处压缩：父分支的 `through` 映射到父分支在上下文顺序上它或之前的最后一个事件，所以子分支较小的本地序号不会被当成旧历史。按流程测试的数字——`B = 4,032`、阈值 3,000、估算 3,602、1,500 字符的输入——子分支写下 `threshold` 开始，不触发恢复。同一分支的再增长行为与之前完全相同。
+18. **清单。**（a）`write`、`edit` 或 `exec` 的结果在 `step/tool-result` 中携带它的声明，常驻 shell 的 `execute` 结果同样携带它跑过的命令，`read` 的结果不带；失败的调用只声明它已完成的效果。被取消的调用携带它的工具为此返回的声明：已经开始跑的命令会被列出，不带退出状态，而 `write` 和 `edit` 不声明任何效果。（b）被替换事件声明过效果的已完成压缩，在策略的消息之后、钉住的输入之前携带一条 `<dim-digest>` 消息，`replacement_parts.digest = 1`，`digest_entries` 以数据形式保存同一批条目；每个路径或命令一条，带最新结果，按最近一次声明的顺序排列；重载之后以及在其后 fork 的分支上投影出相同的消息；携带该消息的请求也携带它的 `<dim-digest>` 引导条目。（c）第二次压缩读第一份记录的 `digest_entries` 并加入新的声明，不重读第一个切点之前的任何事件，也不解析第一条消息；它的摘要请求携带上一份摘要部分，不带上一份清单消息。（d）声明多于 `0.05 × B`（本次步骤的塑形预算）时从前端删除条目，`dropped` 置位，部分里说明更早的效果没有列出，每条被删声明的事件都能经 Recall 读回，单条就超过上限的条目同样被删除——删到一条不剩时，消息只带那条注记，`digest_entries` 为 `{entries: [], dropped: true}`，之后没有新声明的压缩仍带着它——超过 200 个字符的命令以标出截断的缩短形式出现，而它的结果仍然保存完整文本。（e）没有条目且没有删除过条目的压缩不带清单消息，`replacement_parts.digest = 0`，也不带 `digest_entries`；在清单出现之前写下的记录仍然原样重放，且不贡献任何条目。
+19. **一轮之内多次压缩的钉住。** 一轮里压缩两次时，两次替换内容都钉住这一轮的输入，而且两个运行——一个保存投影快照，一个关闭快照编码——产出完全相同的替换内容：钉住内容来自已提交的记录，而不是快照。这一轮在两次压缩之间消费的 steer，按事件顺序钉在携带的钉住内容之后。恰好在第一个切点上消费的输入留在那个切点的尾部、不重复；晚一些的切点替换掉它时把它钉住。合并后的钉住内容超过 `0.1 × B`（本次步骤的塑形预算）时，每项保留头尾，并带上指名它自己 `input/message` id 的把手，携带的那项也一样；上一份记录没有给出 id 的携带内容保留头尾、不带把手，新记录同样不给 id。
+20. **fork 之后的再增长。** 在父分支第一次完成压缩之后立刻 fork 出的子分支，在自己新历史累积到 `0.25 × B_c` 时于阈值处压缩：父分支的 `through` 映射到父分支在上下文顺序上它或之前的最后一个事件，所以子分支较小的本地序号不会被当成旧历史。按流程测试的数字——`B = 4,032`、阈值 3,000、估算 3,602、1,500 字符的输入——子分支写下 `threshold` 开始，不触发恢复。同一分支的再增长行为与之前完全相同。
 21. **唯一一次重新规划。** 计划大小两倍的摘要、且还留着可移除的尾部时，压缩把切点后移：一条开始、一条结果、更晚的 `retain_from`、`modelCallCount` 累加两遍、不带标记，之后的请求至多 `0.5 × B`。第二份摘要再次超出时带标记完成，标记指名 `summary`，不再有第三次策略调用。第一遍就替换全部时不重新规划，它的标记照常生效。恢复下的重新规划是同一次压缩的第二遍，而不是第二次压缩，恢复仍然每个请求只运行一次。两遍共用一个请求额度：合计至多 `chunkCount + SUMMARY_RETRY_LIMIT` 个请求，那一份结果累加两遍的调用与用量。
 
 ## 12. 实现说明
@@ -823,12 +839,12 @@ consume pending inputs --> prepare next request
 
 **指令。** 有目标时，系统提示末尾加一句：“Keep the summary under about S tokens; write less when the transcript needs less.” 每次折叠都用同一句，所以分块折叠时携带的摘要保持有界。这句话是策略的工厂配置（`length_sentence`）：一个带一个 `{target}` 占位符的模板，占位符填入 token 数；评估中的候选整句替换它（§13.4、§13.5）。
 
-**S 的推导。** 令 `O = model.output_tokens()`（摘要请求作为 `maxTokens` 得到的额度），`B = context_window − O`（输入预算）：
+**S 的推导。** 令 `O = model.output_tokens()`（摘要请求作为 `maxTokens` 得到的额度），`budget` 为本步骤的塑形预算——自动触发取模型的压缩预算 `B_c`（§5.1），手动压缩和预算恢复取物理输入预算（§5.3）：
 
-`S = min(α × O, β × B)`，向下取整到 100 的倍数。
+`S = min(α × O, β × budget)`，向下取整到 100 的倍数。
 
 - `α × O` 为思考和超出留下 `(1 − α) × O` 的额度，遵守指令的摘要不会碰到 `max_tokens`。
-- `β × B` 限制替换内容在之后每个请求中占用的份额。压缩后上下文约为 `S` 加清单（至多 `0.05 × B`，§5.10）、钉住的输入（至多 `0.1 × B`，§5.9）和保留的尾部（至多 `0.25 × B`，§5.3），所以 `β = 0.10` 使其不超出 `0.5 × B`（§5.3），低于触发点。
+- `β × budget` 限制替换内容在之后每个请求中占用的份额。压缩后上下文约为 `S` 加清单、钉住的输入和保留的尾部：四项都按本步骤的塑形预算缩放——自动触发为 `B_c`，手动压缩和预算恢复为物理输入预算（§5.3、§5.9、§5.10）——所以 `β = 0.10` 使整体不超出本步骤塑形预算的一半（§5.3），自动步骤低于触发点。
 - S 是软指令。`maxTokens` 仍为 `O`：在 S 处设硬上限会让每次超出都变成被截断的回复，再被对半拆分重试（#169）。
 
 评估的候选（§13.4）：`α ∈ {0.25, 0.5}`、`β ∈ {0.05, 0.10}`，以及不写指令。

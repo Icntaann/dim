@@ -5,6 +5,7 @@ pub mod cli;
 pub mod codex_oauth;
 pub mod collaboration;
 mod collaboration_model_policy;
+pub mod compaction_settings;
 mod connection;
 mod control;
 mod exec_shell_settings;
@@ -31,6 +32,8 @@ pub mod provider_settings;
 pub mod runtime_manager;
 pub mod session_grants;
 pub mod session_language;
+mod session_tool_mode;
+mod session_tree;
 pub mod session_typescript;
 pub mod settings;
 pub mod settings_methods;
@@ -81,6 +84,14 @@ pub struct ServerConfig {
     pub pipe_name: Option<String>,
     pub websocket_address: Option<SocketAddr>,
     pub database_path: Option<PathBuf>,
+    /// The root Session output directories join under, when it is not
+    /// `<database directory>/command-output` (session files §3.1): a host
+    /// whose command-output layout moves away from the database — the CLI's
+    /// split home, the xtask harness — names it here so the Session-id
+    /// admission compares resolved output directories against the root the
+    /// writing side actually uses (#2204). Rust-internal: it stays out of
+    /// every serialized configuration and protocol surface.
+    pub output_root: Option<PathBuf>,
     pub target_home: Option<PathBuf>,
     pub product_home: Option<PathBuf>,
     /// The user home the process reports, `$HOME` by default. A host that
@@ -93,7 +104,15 @@ pub struct ServerConfig {
     pub daemon_profile: protocol::DaemonProfile,
     /// Admission is disabled until the product execution profile is installed.
     pub session_execution: bool,
+    /// The tool modes the assembly can serve: `hello.features` advertises each
+    /// as `session.tool_mode.<mode>`.
+    pub tool_modes: Vec<dim_agent_types::ToolMode>,
     pub model_catalog: Option<Arc<dim_agent_aimux::AimuxModels>>,
+    /// The late binding between the process's model stacks, wired while the
+    /// host builds them, and the compaction port the `compaction` settings
+    /// row publishes (#2235 PR 1b). A process serving no compaction-reading
+    /// model stack leaves the cell empty and its resolutions are unchanged.
+    pub compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
     /// The override `DIM_USER_AGENT` names, read and validated once by the
     /// process that hosts models and passed to this Server's Aimux part.
     /// `None` leaves dim's built-in User-Agent, subject to the `provider`
@@ -143,6 +162,7 @@ impl Default for ServerConfig {
             pipe_name: None,
             websocket_address: Some(([127, 0, 0, 1], 0).into()),
             database_path: None,
+            output_root: None,
             target_home: None,
             product_home: None,
             platform_home: None,
@@ -150,7 +170,9 @@ impl Default for ServerConfig {
             session_typescript: None,
             daemon_profile: protocol::DaemonProfile::Mock,
             session_execution: true,
+            tool_modes: vec![],
             model_catalog: None,
+            compaction_settings: Default::default(),
             user_agent: None,
             file_roots: vec![],
             session_defaults: SessionConfig::default(),
@@ -208,6 +230,18 @@ pub enum ShutdownReason {
 #[cfg(feature = "testing")]
 #[derive(Default)]
 pub struct UnregisteredRemovalHold {
+    pub reached: tokio::sync::Notify,
+    pub release: tokio::sync::Notify,
+}
+
+/// Feature `testing`: a hold on one managed worktree creation at a point a test
+/// picked: after it registered the directory it chose and before it builds
+/// there, after it found the directory free and before it registers it, or in a
+/// failed creation before its rollback removes the worktree. It notifies
+/// `reached` once held and returns once `release` is notified.
+#[cfg(feature = "testing")]
+#[derive(Default)]
+pub struct WorktreeCreationHold {
     pub reached: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
 }
@@ -346,15 +380,6 @@ impl RunningServer {
     ) {
         dim_agent_capabilities::session_broadcast::notify(&self.root, session_id, notice);
     }
-    /// The `sessions.idle` admission signal of the current Agents
-    /// generation, notified once a call is waiting on its branch. Feature
-    /// `testing` only.
-    #[cfg(feature = "testing")]
-    pub fn idle_admitted(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.root
-            .get::<AgentIndex>()
-            .map(|index| index.idle_admitted())
-    }
     /// Holds the next unregistered worktree removal after its content check,
     /// so a test can create a Session before the store's final check. Feature
     /// `testing` only.
@@ -363,6 +388,55 @@ impl RunningServer {
         self.root
             .get::<worktrees::ManagedWorktrees>()
             .map(|managed| managed.hold_next_unregistered_removal())
+    }
+    /// Names the task id the next managed worktree creation tries first, so a
+    /// test can make it meet a path a removal registered. Answers whether the
+    /// part is present. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn prefer_next_worktree_task_id(&self, task_id: &str) -> bool {
+        match self.root.get::<worktrees::ManagedWorktrees>() {
+            Some(managed) => {
+                managed.prefer_next_task_id(task_id);
+                true
+            }
+            None => false,
+        }
+    }
+    /// Holds the next managed worktree creation after it checked its directory
+    /// and before it builds there, so a test can remove that path in between.
+    /// Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_creation(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_creation())
+    }
+    /// Holds the next managed worktree creation after it found its directory
+    /// free and before it registers that path, so a test can let a rollback of
+    /// that path run in between. Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_creation_check(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_creation_check())
+    }
+    /// Holds the next failed managed worktree creation before its rollback
+    /// removes the worktree it built, so a test can register that path first.
+    /// Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_rollback(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_rollback())
+    }
+    /// Holds the next catalog enrichment before it reads the managed worktree
+    /// root, so a test can cancel the read while that lookup is pending.
+    /// Feature `testing` only.
+    #[cfg(feature = "testing")]
+    pub fn hold_next_worktree_source(&self) -> Option<Arc<WorktreeCreationHold>> {
+        self.root
+            .get::<worktrees::ManagedWorktrees>()
+            .map(|managed| managed.hold_next_source())
     }
     /// Holds the next subscription's `follow` task open until `release`, so a
     /// test can keep an attach or detach in flight at a known point. Feature
@@ -624,6 +698,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         config.daemon_profile = protocol::DaemonProfile::Product;
     }
     builder.require_part("AgentsSession");
+    builder.require_part(dim_agent_capabilities::environment_clients::BRANCH_PART);
     #[cfg(not(unix))]
     if config.unix_path.is_some() {
         return Err(ServerError::Configuration(
@@ -897,14 +972,21 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let (Some(path), Some(files_root)) = (&config.database_path, session_files_root) {
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
+        let output_root = config.output_root.clone();
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
             move |_| {
-                Ok(Box::new(match &assembly_progress {
-                    Some(assembly_progress) => storage::SqliteStoragePlugin::new(path.clone())
-                        .with_assembly_progress(assembly_progress.clone()),
+                let plugin = match &output_root {
+                    Some(output_root) => storage::SqliteStoragePlugin::new(path.clone())
+                        .with_output_root(output_root.clone()),
                     None => storage::SqliteStoragePlugin::new(path.clone()),
+                };
+                Ok(Box::new(match &assembly_progress {
+                    Some(assembly_progress) => {
+                        plugin.with_assembly_progress(assembly_progress.clone())
+                    }
+                    None => plugin,
                 }))
             },
         )?);
@@ -1056,6 +1138,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     if let Some(home_root) = execution_root {
         let platform_home = config.platform_home.clone();
         mcp::install(&mut builder);
+        builder.require_part(dim_agent_capabilities::execution_settings::prompt::BRANCH_PART);
         if native_home.is_some() {
             dim_agent_attachments::install(&mut builder);
         }
@@ -1097,6 +1180,18 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
             ))
         })?);
+        {
+            let cell = config.compaction_settings.clone();
+            rows.push(register_part(
+                &mut builtins,
+                builder.catalog(),
+                move |names| {
+                    Ok(Box::new(
+                        compaction_settings::CompactionSettingsPlugin::new(names, cell.clone())?,
+                    ))
+                },
+            )?);
+        }
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(prompt_settings::PromptSettingsPlugin::new(names)?))
         })?);
@@ -1621,19 +1716,17 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
         ("agentIndex", "owner-api"),
-        ("agentLoop", "hot-path"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
         ("configureControl", "hot-path"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
-        ("contextPreparation", "hot-path"),
+        ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
         ("fileStorage", "object"),
         ("grokOAuthService", "secret"),
         ("historyRenderer", "hot-path"),
-        ("hostPlatform", "object"),
         ("loader", "owner-api"),
         ("loopState", "hot-path"),
         // Session creation calls it directly; no leaf needs the service.
@@ -1643,15 +1736,12 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("openAICodexOAuthService", "secret"),
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
-        ("prompt", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
         ("providerService", "secret"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("settingsService", "owner-api"),
         ("timelineFactory", "control"),
-        ("timelineTree", "owner-api"),
-        ("timelineTreeControl", "owner-api"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),
         ("uiExtensions", "control"),

@@ -35,6 +35,7 @@ Prerequisites:
 | Requirement | Notes |
 | --- | --- |
 | `target/debug/dimcode` | Built from the checkout; `--binary` names another build |
+| Native sharing helpers | Build `dim-terminal-transport` and run `node scripts/build-sharing.mjs target/debug` to exercise device switching and remote attachments. A standalone CLI still exercises the local computer picker. The runner reports the remote-only attachment scenario as skipped when the helper is absent. |
 | `target/debug/dim-app-server` | The provider scenario's `--server` profile; `--binary` looks for it beside the CLI, and the case names the build command when it is missing |
 | tmux | 3.2 or newer, on macOS or Linux. `pane_dead_signal` arrived in 3.3: on 3.2 the field is unknown, so a signal death reports an empty status and fails the case instead of naming the signal. tmux 3.6a exits at `new-session -x -y` when `window-size manual` is in the startup config, so the harness sets it per window after `new-session` (#1890) |
 | Node.js | The version in `.node-version`; the suite and its fixture are plain ES modules |
@@ -43,8 +44,8 @@ Prerequisites:
 The suite is Unix-only because tmux is. Windows keeps its native boundary checks
 in the `windows-cli` job: `cargo test --locked -p dim-cli --lib`, and the
 Windows-only boundary flows that the same job runs for Windows storage,
-host-platform and named-pipe paths and on full sweeps. The component-level
-terminal tests that do not need tmux also run there.
+host-platform, named-pipe and worktree-removal paths and on full sweeps. The
+component-level terminal tests that do not need tmux also run there.
 
 ## What a case runs
 
@@ -99,23 +100,38 @@ daemon. `--keep` leaves the home and raw streams in place for inspection.
 
 | Area | Scenario | Verifies |
 | --- | --- | --- |
+| terminal-modes | `earlier_reveals_resumed_history_in_both_modes` | Scrollback shows the warning above the oldest message. A pre-Dim shell marker is present before paging and absent after redraw; messages stay in order and the draft survives without a screen switch. Fullscreen shows no clearing warning and reveals the page at the join. PageUp and upward wheel scrolling stop silently at the actual start, PageDown still moves, and explicit `/earlier` reports the beginning in both modes |
 | terminal-modes | `scrollback_streams_and_exits_cleanly` | The default scrollback mode, streamed answer, committed history, `/exit`, `Bye!`, exit 0, no alternate screen, cursor restored, OSC 7501 working/clear |
 | terminal-modes | `fullscreen_switches_screens_and_restores_the_terminal` | Fullscreen takes the alternate screen; `/tui` leaves and re-enters it; the multiplexer's `ModifyOtherKeys` enable/reset pair appears and balances; the last screen switch is a leave, so the final exit cannot lean on the first `/tui` |
 | terminal-modes | `fullscreen_tool_body_click_collapses_only_its_node` | Fullscreen opens a tool batch and `exec` call via SGR mouse clicks, verifies drag, double-click, bracketed paste, and a near-deadline resize do not collapse it, and verifies clicking an output row in a scrolled 92×14 pane collapses only that call while re-anchoring its header and the reply below in view |
 | terminal-modes | `resize_rewraps_history_without_losing_rows` | Resizing to 60x18 and 140x40 keeps the message and answer, rewraps rows, and draws to the new width: the capture is taken only after the product's own `CSI 3J` reflow and completed frame, tmux reports the target pane size, and the new frame is stable at that width |
 | terminal-modes | `resize_during_a_stream_rewraps_and_finishes` | A resize while the fixture streams repaints the live output at the new width, keeps the streamed text, and the run still finishes |
 | terminal-modes | `resize_during_thinking_rewraps_multiline_history` | Expanded reasoning streams in a turn sent as three lines; five resizes (100x24, 60x24, 120x40, 45x18, 100x36) keep every user line and every reasoning line, the transcript settles as a thought, and the answer still arrives |
+| composer | `scrollback_keeps_native_mouse_with_a_draft` | With tmux `mouse on` and an attached client, check that scrollback never enables mouse reporting, that the wheel moves tmux history and a drag copies a history marker, both with an empty composer and with an unsent draft, that no model request is sent meanwhile, and that Enter then sends the draft unchanged |
+| composer | `fullscreen_composer_click_places_the_cursor` | Click-to-insert in ASCII and scrolled, wrapped wide text. Releasing in another cell, dragging back to the pressed cell, or typing before release preserves the insertion point |
+| composer | `fullscreen_composer_click_with_a_clipped_task_strip` | In a short pane with three background tasks, clicking the top visible row of a wrapped draft inserts there. The textarea scrolls inside a padded composer box |
 | composer | `composer_edits_multiline_and_stores_a_large_paste` | `Ctrl+J` newline editing, backspace, a five-line bracketed paste stored as an attachment, and the exact prompt text the model receives |
+| composer | `composer_caret_tracks_a_full_final_row` | At 28×18 and 80×24, exact-width ASCII and final two-cell Han rows keep the scrolled caret at the insertion point; Backspace submits the exact edited text. Mixed ASCII/Han arrows preserve terminal-cell movement, snap away from a Han character's second cell and restore the preferred column |
+| composer | `remote_attachment_draft_survives_refusal_and_uncertain_delivery` | Reconcile a lost receipt on the original Session and line. A refused retry restores an editable draft with its confirmed attachment in fullscreen and line mode. Rapid line-mode typing opens one completion connection. |
+| composer | `remote_draft_uploads_local_bytes_and_mentions_target_files` | Drag a local file and complete a same-named target file through the native relay. Compare text and image contents in both TUI layouts, line mode and headless image input. |
 | composer | `file_mention_inserts_a_workspace_link` | The `@` picker lists the `--cwd` workspace, inserts the chosen file, and completes a directory prefix to the file under it; the prompt carries both as absolute links |
 | no-session | `home_commands_without_a_session_answer_and_send_nothing` | `/export`, `/queue` and `/mcp list` run from the palette over a draft answer at home in both layouts, the draft returns to the composer after each, no command sends it, and the fixture model receives no request; `/agent` and a valued `/effort` stay with `tui_home_commands_without_a_session_answer_and_send_nothing` in CI |
 | hooks | `hook_context_and_stop_follow_up_stay_status_rows` | A prompt hook's context draws one closed row, named in the singular for its one line, and reaches the model after the operator's words; a stop hook's follow-up draws its own closed row and starts a turn; neither body nor the `<dim-hooks>` marker reaches the transcript; three `/tools` toggles open and close both |
+| commands | `remote_resume_lists_sibling_worktree_sessions` | Both layouts list a sibling checkout’s Session and find a single checkout’s Session when the remote path has a trailing slash. Git is unavailable to the terminal. |
+| commands | `devices_open_remote_directory_and_return_to_local` | Pair from either layout, browse a remote directory, attach and reconnect. Switch with a pending approval, a recalled prompt, a non-default line draft or a Timeline cut and resume each at its original destination. |
+| commands | `devices_list_active_and_recent_by_activity` | One activity-ordered Session list: open rows with the green dot, up to 20 recent rows, opening a recent row without a restore, and the empty target note. |
+| commands | `settings_refresh_open_tailnet_addresses` | Publish ready, node-key-expired and renewed listener snapshots in the isolated sharing home. Both open Settings pages withdraw and restore the IP without navigation, and the pairing code stays the same. |
+| commands | `settings_manage_inbound_sharing` | With the Alpha sharing helpers alongside the CLI, toggle LAN independently, rename the computer, pair and reconnect from a second home using the displayed IP and code, and revoke local pairings from Settings. Source-only builds omit the entry. |
 | commands | `slash_palette_lists_curated_commands_and_settings` | The palette's curated order and filter, the Settings panel, and `/keys` output |
 | commands | `palette_tab_completes_and_enter_runs_the_command` | `Tab` completes the command without running it, three `Tab`s keep completing and never exit the palette, and `Enter` still runs it, in both layouts |
+| commands | `command_panel_round_trip_restores_draft_and_paste` | Ctrl+O over a draft and a paste token, a Settings panel round trip back to the filtered list and unfiltered root, and the last Esc restoring the draft and token in both layouts |
 | runs | `streaming_status_reports_and_interrupts` | The status row says `working…`/`esc interrupt`, OSC 7501 reports `working`, `Escape` interrupts with the recorded reason, and the status settles; with `DIM_TERMINAL_PROGRESS=on`, OSC 9;4 draws the working bar and takes it down when the run settles, and the last sequence the pane receives after exit is that clear |
 | runs | `composer_borders_match_in_scrollback_and_fullscreen` | A slow-thinking turn in both scrollback and fullscreen at 100 and 60 columns places the run status, `esc interrupt`, and context usage together on the composer's bottom border, keeps the model on the top border (beside `! shell mode` in scrollback), and leaves only the permission preset on the footer line |
 | input-queue | `queue_holds_steers_and_deletes` | Held messages in queue mode, the `Queue (n)` strip, `/queue`, `x` deletion read from the panel's own rows, `Enter` steer, the applied row in the transcript, and the deleted input never entering it |
 | approvals | `approval_panel_allows_one_command` | The permission panel names the tool and command, `y` allows once, the command output returns to the model, and the status is blocked before the answer |
 | approvals | `question_panel_answer_reaches_the_next_request` | The question panel's options, the review step, and the chosen label in the tool result the model receives |
+| skills | `scrollback_skill_draft_at_home_and_over_a_question`, `fullscreen_skill_draft_at_home_and_over_a_question` | Skill completion before the first Session and after `/new`; task and answer reach the model separately when `/skills` returns to a draft over a pending question |
+| skills | `scrollback_question_arrives_during_completion`, `fullscreen_question_arrives_during_completion` | A question arrives with `/goal` or a Skill row selected, or after editing before a Skill token; the draft keeps the keys and cancellation returns to the question |
 | tasks | `background_task_row_and_tasks_panel` | A background command's task row, `1 in background`, the Background tasks panel, and stopping it with `x` |
 | tasks | `task_strip_stays_and_switches_the_open_detail` | Two background commands keep their `◐` rows under an open task detail: in fullscreen a row click opens live output with `Esc close`, a second row click switches the detail, and Esc returns to the composer with its draft; in scrollback `/tasks` → Enter keeps the strip and `Esc back` |
 | members | `member_conversation_and_stop_all` | A delegated member's task row, the member conversation's heading and transcript, `Ctrl+X` stop-all, and the leader's settled turn; read-only input and the leader draft stay with `tui_member_conversation_is_read_only_and_preserves_the_leader_draft` in CI |
@@ -163,7 +179,7 @@ CI (#1810).
 | Normal exit and interruption | `scrollback_streams_and_exits_cleanly`, `npm_launcher_streams_and_passes_interrupts`, `streaming_status_reports_and_interrupts` | `exit::ctrl_c_*` (CI, admitted: backpressure has no tmux equivalent) |
 | Composer editing and paste | `composer_edits_multiline_and_stores_a_large_paste` | `interactive_composer_preserves_multiline_pastes_and_edits_atomic_markers` (CI) |
 | File mentions and attachments | `file_mention_inserts_a_workspace_link`, `composer_edits_multiline_and_stores_a_large_paste` | `tui_at_mentions_pick_files_from_the_working_directory` (moved), paste flows (CI) |
-| Slash commands and panels | `slash_palette_lists_curated_commands_and_settings`, `palette_tab_completes_and_enter_runs_the_command` | `tui_palette_tab_only_completes_and_enter_still_runs` (moved); palette and panel flows in `session_management`, `skills`, `workflow`, `mcp` (CI) |
+| Slash commands and panels | `slash_palette_lists_curated_commands_and_settings`, `palette_tab_completes_and_enter_runs_the_command`, `command_panel_round_trip_restores_draft_and_paste` | `tui_palette_tab_only_completes_and_enter_still_runs` (moved); palette and panel flows in `session_management`, `skills`, `workflow`, `mcp` (CI) |
 | Missing session | `home_commands_without_a_session_answer_and_send_nothing` | `tui_mcp_without_a_session_reports_the_catalog_only` (CI: the scenario sees the answer but not that the daemon stays quiet); `tui_home_commands_without_a_session_answer_and_send_nothing` (CI: also runs `/agent` and a valued `/effort` without a model and keeps the daemon quiet); `tui_shell_session_creation_failure_…` (CI) |
 | Hook rows | `hook_context_and_stop_follow_up_stay_status_rows` | `tui_draws_a_prompt_hooks_context_as_a_status_row` (moved); `tui_draws_a_stop_hooks_follow_up_as_one_row` (CI: the resumed `resumed session · N messages` count it is skipped by needs a resumed transcript) and `tui_draws_an_operators_own_hook_marker_verbatim` (CI) |
 | Input suggestions | `prompt_suggestion_offers_and_takes_the_next_message`, `suggestion_asks_nothing_while_a_draft_exists` | four offer cases (moved); `enter_on_an_empty_composer_leaves_the_offer` (CI: the scrollback `Enter` on an empty composer); `a_narrow_terminal_…`, `settings_…` and the pending-question/goal suppression (CI) |
@@ -425,12 +441,16 @@ component and protocol tests do not already cover.
 CI keeps:
 
 - Ordinary workspace tests: the `dim-cli` component render and keyboard tests,
-  `dim-app-server` protocol and transport flows, the 422 non-TUI `cli_flow*`
-  cases (`--no-tui`, `exec`, piped prompts, ACP, `staged_update::recovery::`,
-  and the scripted daemon flows), and the 287 TUI cases #1810 still tracks
-  (including the 6 `staged_update::tui_update::` cases, which use the debug-only
-  `DIM_TEST_RELEASE_BUILD=1` override instead of a separate release-stamped
-  build step).
+  `dim-app-server` protocol and transport flows, the 389 non-TUI `cli_flow*`
+  cases (`--no-tui`, `exec`, piped prompts, ACP, and the scripted daemon flows),
+  and the 281 TUI cases #1810 still tracks.
+- The dedicated `dev-tests` step: the 7 `staged_update::recovery::`, 6
+  `staged_update::tui_update::`, 6 `daemon_replace::build_identity::` and 20
+  `daemon_startup_progress::` cases. It runs when their owning test files or
+  the production paths they protect change. The `tui_update` cases use the
+  debug-only `DIM_TEST_RELEASE_BUILD=1` override instead of a separate
+  release-stamped build step. When the dedicated step is selected, the two
+  runs together keep the original 422 non-TUI and 287 TUI `cli_flow*` cases.
 - The explicit `cli_flow` step that names the 12 `--ignored` production and
   line-mode flows one by one: the production App Server, the account and
   permission presets, the real-owner MCP/hooks/workflow writes, and the

@@ -1030,8 +1030,7 @@ fn tui_workflow_panel_lists_definitions() {
         terminal.until("Stage build: invalid reference");
         terminal.until("and 11 more");
         terminal.until("toggle");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1076,8 +1075,7 @@ fn tui_workflow_save_command_writes_a_definition() {
         shown.send(()).unwrap();
         terminal.write(b"/workflow:save\r");
         terminal.until("Saved nightly-check. It stays disabled until you enable it.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1177,17 +1175,15 @@ fn tui_workflow_panel_starts_a_run_with_parameters() {
             fs::read_to_string(&template).unwrap(),
             "{\n  \"target\": \"\"\n}\n"
         );
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/tasks\r");
         terminal.until("review-and-fix");
         terminal.write(b"\r");
         terminal.until("Run: wf-1");
         // Back to the list, then out of the panel.
         terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.until_gone("Run: wf-1");
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1335,8 +1331,7 @@ fn tui_workflow_panel_keeps_a_runs_parameters_for_its_own_definition() {
         terminal.until("Analyze");
         terminal.raw(b"\x14");
         terminal.until("Started review-and-fix: wf-3.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1408,8 +1403,7 @@ fn tui_workflow_run_leaves_a_listed_default_unsent() {
     terminal.until("review-and-fix");
     terminal.raw(b"\x14");
     terminal.until("Started review-and-fix: wf-1.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1498,8 +1492,7 @@ fn tui_workflow_panel_starts_a_run_on_the_shown_line() {
     terminal.until("Release notes");
     terminal.raw(b"\x14");
     terminal.until("Started release-notes: wf-2.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1565,8 +1558,7 @@ fn tui_workflow_starts_without_a_session_and_reports_nowhere() {
     terminal.until("Release notes");
     terminal.raw(b"\x14");
     terminal.until("Started release-notes: wf-3.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1630,8 +1622,7 @@ fn tui_workflow_panel_reports_a_conflict_and_rereads() {
         terminal.raw(b"\x05");
         terminal.until("The definition changed since it was read; nothing was written.");
         terminal.until("Your text is kept in");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1664,8 +1655,7 @@ fn tui_workflow_panel_refuses_a_rename_and_keeps_the_draft() {
         terminal.raw(b"\x05");
         terminal.until("A definition's name is its key");
         terminal.until("Your text is kept in");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1701,8 +1691,7 @@ fn tui_workflow_save_is_refused_when_the_daemon_cannot_write() {
     shown.send(()).unwrap();
     terminal.write(b"/workflow:save\r");
     terminal.until("This daemon lists workflow definitions but cannot add them.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1745,8 +1734,7 @@ fn tui_workflow_save_reports_an_invalid_definition_and_keeps_the_draft() {
         terminal.until("Your text is kept in");
         terminal.raw(b"\x0e");
         terminal.until("Stage build: invalid reference");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -1784,8 +1772,7 @@ fn tui_workflow_panel_offers_no_write_without_the_settings_methods() {
         "no edit without settings.read: {}",
         terminal.transcript
     );
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1837,15 +1824,6 @@ fn workflow_commands_write_and_enable_against_the_real_owner() {
         .spawn()
         .unwrap();
     let _daemon = OwnedDaemon(socket.clone());
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !socket.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "the daemon did not listen:\n{}",
-            fs::read_to_string(home.0.join("daemon.log")).unwrap_or_default()
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
     let advertised = || -> Option<bool> {
         let stream = UnixStream::connect(&socket).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -1876,6 +1854,8 @@ fn workflow_commands_write_and_enable_against_the_real_owner() {
             "Workflow's methods were not advertised:\n{}",
             fs::read_to_string(home.0.join("daemon.log")).unwrap_or_default()
         );
+        // A hello that answered before the plugin advertised is the only
+        // reason to retry; a refused connect retries at the same cadence (#2216).
         thread::sleep(Duration::from_millis(100));
     }
     let run = |args: &[&str], stdin: Option<&str>| {

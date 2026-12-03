@@ -4,6 +4,7 @@
 
 use crate::ui::commands::Command;
 use crate::ui::i18n::t;
+use crate::ui::line_input::window;
 use crate::ui::render::panel::IDLE_MARKER;
 use crate::ui::text::{display_width, truncate_cells};
 use crate::ui::theme::Palette;
@@ -11,6 +12,7 @@ use crate::ui::theme::ansi::{Paint, fg, paint};
 
 const ROW_INDENT: usize = 2;
 const DETAIL_GAP: usize = 2;
+const STATUS_WIDTH: usize = 2;
 const ESC_CLOSE: &str = "esc close";
 
 #[derive(Debug, Clone)]
@@ -19,7 +21,7 @@ pub enum Kind {
     /// A row of a plain list panel (sessions).
     Item,
     Command(&'static Command),
-    Skill(String),
+    Skill,
 }
 
 /// One palette row: label (bold), detail, and the key that runs it at the
@@ -33,6 +35,8 @@ pub struct Row {
     /// Shown unbolded and faint with `(unavailable)` beside the label; still
     /// runs, and the app says why it cannot.
     pub unavailable: bool,
+    /// An open Session: the device picker draws a status dot for it.
+    pub active: bool,
 }
 
 impl Row {
@@ -85,6 +89,8 @@ pub fn title_room(inner: usize) -> usize {
 pub struct Columns {
     /// Where details start, counted from the label.
     label: usize,
+    /// Whether rows reserve the two-cell active-status column.
+    status: bool,
 }
 
 impl Columns {
@@ -117,46 +123,93 @@ impl Columns {
         let room = inner.saturating_sub(ROW_INDENT);
         Self {
             label: (label + DETAIL_GAP).min((room / 2).max(command).min(room).max(1)),
+            status: rows.iter().any(|row| row.active),
         }
     }
 
     /// Where a row's detail starts, counted from the panel's first column.
     pub fn detail(&self) -> usize {
-        ROW_INDENT + self.label
+        ROW_INDENT + if self.status { STATUS_WIDTH } else { 0 } + self.label
     }
 }
 
 const UNAVAILABLE: &str = " (unavailable)";
+
+/// A row's inline editor state while it owns the detail column: the draft
+/// text replaces the detail and the cursor's byte offset in it places the
+/// caret (#2235 PR 1b).
+pub struct RowEdit {
+    pub draft: String,
+    /// Byte offset of the cursor in `draft`.
+    pub cursor: usize,
+}
+
+impl RowEdit {
+    pub fn new(draft: &str, cursor: usize) -> Self {
+        Self {
+            draft: draft.to_owned(),
+            cursor,
+        }
+    }
+}
 
 /// One row in the shared columns: label (bold), detail (muted), key (keybind
 /// colour, at the right edge). An unavailable row carries its marker beside
 /// the label and is drawn unbolded and faint throughout, including on the
 /// selection highlight.
 pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &Palette) -> String {
+    panel_row_caret(row, None, selected, inner, columns, p).0
+}
+
+/// [`panel_row`], and the caret's column inside the row when the row is
+/// inline-edited: the editor keeps one cell for a cursor at the end of the
+/// draft and scrolls sideways so the cursor always shows (#2235 PR 1b).
+pub fn panel_row_caret(
+    row: &Row,
+    edit: Option<&RowEdit>,
+    selected: bool,
+    inner: usize,
+    columns: Columns,
+    p: &Palette,
+) -> (String, Option<usize>) {
     if !row.selectable() {
-        return paint(
-            &truncate_cells(&row.label, inner),
-            Paint {
-                fg: Some(&p.muted),
-                bold: true,
-                ..Paint::default()
-            },
+        return (
+            paint(
+                &truncate_cells(&row.label, inner),
+                Paint {
+                    fg: Some(&p.muted),
+                    bold: true,
+                    ..Paint::default()
+                },
+            ),
+            None,
         );
     }
     let marker = if row.unavailable { t(UNAVAILABLE) } else { "" };
     let marker_width = display_width(marker);
+    let status = if columns.status {
+        if row.active { "● " } else { "  " }
+    } else {
+        ""
+    };
+    let status_width = display_width(status);
     let key = row
         .key
         .as_deref()
         .map(|key| format!("{}{key}", " ".repeat(DETAIL_GAP)))
         .filter(|key| {
-            ROW_INDENT + display_width(&row.label) + marker_width + display_width(key) <= inner
+            ROW_INDENT
+                + status_width
+                + display_width(&row.label)
+                + marker_width
+                + display_width(key)
+                <= inner
         })
         .unwrap_or_default();
     let room = inner
-        .saturating_sub(ROW_INDENT + display_width(&key))
+        .saturating_sub(ROW_INDENT + status_width + display_width(&key))
         .max(1);
-    let limit = if row.detail.is_empty() || columns.label >= room {
+    let limit = if row.detail.is_empty() && edit.is_none() || columns.label >= room {
         room
     } else {
         room.min(columns.label.saturating_sub(DETAIL_GAP).max(1))
@@ -177,21 +230,54 @@ pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &
             truncate_cells(&row.label, limit - marker_width)
         )
     };
-    let detail = if row.detail.is_empty() {
-        String::new()
-    } else {
-        let gap = columns
-            .label
-            .saturating_sub(display_width(&label))
-            .max(DETAIL_GAP);
-        let available = room.saturating_sub(display_width(&label));
-        if available <= gap {
-            String::new()
-        } else {
-            truncate_cells(&format!("{}{}", " ".repeat(gap), row.detail), available)
+    let gap = columns
+        .label
+        .saturating_sub(display_width(&label))
+        .max(DETAIL_GAP);
+    let available = room.saturating_sub(display_width(&label));
+    let (detail, caret) = match edit {
+        Some(edit) if available > gap => {
+            // The cursor window fills the detail column: the draft's own
+            // text scrolls, never the row around it.
+            let (shown, column) = window(&edit.draft, edit.cursor, available - gap);
+            (
+                format!("{}{}", " ".repeat(gap), shown),
+                Some(ROW_INDENT + status_width + display_width(&label) + gap + column),
+            )
         }
+        _ => (
+            if row.detail.is_empty() || available <= gap {
+                String::new()
+            } else {
+                truncate_cells(&format!("{}{}", " ".repeat(gap), row.detail), available)
+            },
+            None,
+        ),
     };
-    let used = ROW_INDENT + display_width(&label) + display_width(&detail) + display_width(&key);
+    let painted = finish_row(row, selected, inner, key, status, label, detail, p);
+    (painted, caret)
+}
+
+/// The paint half of a row, shared by the plain and the edited path.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each painted part keeps its own style; the caller assembles them"
+)]
+fn finish_row(
+    row: &Row,
+    selected: bool,
+    inner: usize,
+    key: String,
+    status: &str,
+    label: String,
+    detail: String,
+    p: &Palette,
+) -> String {
+    let used = ROW_INDENT
+        + display_width(status)
+        + display_width(&label)
+        + display_width(&detail)
+        + display_width(&key);
     let fill = " ".repeat(inner.saturating_sub(used));
     let part = |text: &str, fg: &str, bold: bool| {
         paint(
@@ -221,8 +307,17 @@ pub fn panel_row(row: &Row, selected: bool, inner: usize, columns: Columns, p: &
         (&p.text, &p.muted, &p.keybind)
     };
     format!(
-        "{}{}{}{}",
+        "{}{}{}{}{}",
         part(IDLE_MARKER, text, false),
+        part(
+            status,
+            if row.active && !selected {
+                &p.success
+            } else {
+                text
+            },
+            false
+        ),
         part(&label, text, true),
         part(&format!("{detail}{fill}"), faint, false),
         part(&key, keyed, true),

@@ -47,15 +47,20 @@ pub enum InputCommit {
 /// The facade of one published branch for callers outside its subtree:
 /// validated input, stop, idle, configuration, read-only history and
 /// capability state. It cannot write arbitrary events; the branch tree owns
-/// the [`TimelineContext`] behind it.
+/// the [`BranchRuntime`] behind it.
 #[derive(Clone)]
-pub struct Branch(pub(crate) Arc<TimelineContext>);
+pub struct Branch(pub(crate) Arc<BranchRuntime>);
 impl Branch {
     pub fn id(&self) -> &str {
         self.0.id()
     }
     pub fn is_closing(&self) -> bool {
         self.0.is_closing()
+    }
+    /// Whether this line's own `branch/end` has committed: from then on it
+    /// takes no new input.
+    pub fn ended(&self) -> bool {
+        self.0.ended()
     }
     /// Reloading while Loop is being replaced.
     pub fn state(&self) -> Result<BranchStatus> {
@@ -78,14 +83,17 @@ impl Branch {
     pub async fn input(&self, data: InputMessageData) -> Result<Arc<AgentEvent>> {
         self.0.input(data).await
     }
-    /// [`Self::input`], also saying whether this call wrote the input. The
-    /// append under the commit lock decides, so concurrent duplicates cannot
-    /// both answer [`InputCommit::Written`].
-    pub(crate) async fn input_commit(
+    /// [`Self::input`] only while the branch's last assigned sequence is still
+    /// `head`: a fact behind `head` writes nothing and answers `None`, even for
+    /// a submission id already committed. Otherwise it answers as
+    /// [`Self::input`] does: the committed event, or the input already
+    /// committed with its submission id.
+    pub async fn input_if_head(
         &self,
         data: InputMessageData,
-    ) -> Result<(Arc<AgentEvent>, InputCommit)> {
-        self.0.input_commit(data).await
+        head: u64,
+    ) -> Result<Option<Arc<AgentEvent>>> {
+        self.0.input_if_head(data, head).await
     }
     /// Appends validated inputs as one atomic batch, in the given order: the
     /// events commit at contiguous sequences and publish together. Every

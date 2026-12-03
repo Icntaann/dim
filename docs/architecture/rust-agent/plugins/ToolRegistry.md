@@ -26,9 +26,30 @@ with the flow test that asserts it.
 | Service | Purpose |
 | --- | --- |
 | `S:ToolHost` | Host definitions and execution handlers. |
-| `S:SessionConfig` | The mount list (`tools`): which host and registered tools are declared, and in which order. |
-| `S:SessionIdentity` | Supply the owning Session id in a foreign tool's neutral call and the `tool.attach` span. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionLifecycle` | `activated()` starts the background refresh task once the Session is published; `closing()` ends it. |
+
+## Tool modes
+
+The registry holds the Session's chosen `ToolMode` (initialised from
+`SessionConfig.tool_mode`) and projects its callable set under the mode in
+force ([agent tool modes](../../../design/agent-tool-modes.md)):
+
+| Mode | Visible (a request's declarations) | Delegated (a Code Mode child) |
+| --- | --- | --- |
+| `normal` | every mounted tool except `codemode` and `execute` | none |
+| `codemode` | `codemode` and `skill` | every mounted tool except `codemode` |
+| `shell` | `execute`, `ask_user`, `goal_update` and `recall` | none |
+
+`effective_tool_mode` falls back to `normal` when the mode's entry tool is not
+mounted. `session.tool_mode.update` replaces the live mode through
+`set_tool_mode`; the next input application pins it, and neither the projection
+nor the update re-adopts the callable set.
+
+The operator's update writes the record and replaces the live mode; a
+registration is an ordinary source refresh. A request declares the visible set
+of the live effective mode.
 
 ## Handler contract
 
@@ -142,7 +163,7 @@ how Sessions unload and restore; App Server recovery is described in
 
 Initial attachment and adoption satisfy
 [Session boundary A.5](../../../design/contracts/session-boundary.md#a5-tool-contribution)
-through ToolBinding initialization and the existing Prompt / BranchLifecycle path,
+through ToolBinding initialization and the existing Prompt / BranchOpening path,
 before Session publication and input admission. A branch whose configuration
 has no tool part declares the registry's current host and registered tools
 through PrepareModelHost / `bind_current` on each request; a registration change
@@ -177,7 +198,7 @@ malformed results, retained handlers of an unloaded row, and cancellation withou
 | §4 rule 5 | Memory notifications add no Timeline batches; existing producers retain atomic commit ownership. |
 | §4 rule 6 | Declarations reach model context through Prompt adoption; results use ToolExecutor. |
 | §4 rule 7 | Parts register through ToolRegistry's public `register`; private provider state is not read. |
-| §4 rule 8 | No infrastructure change: registration is an effect of the caller (`ctx.effect`, the bridge's `caller_row`); adoption uses `SessionLifecycle`, ToolBinding initialization and BranchLifecycle. |
+| §4 rule 8 | No infrastructure change: registration is an effect of the caller (`ctx.effect`, the bridge's `caller_row`); adoption uses `SessionLifecycle`, ToolBinding initialization and BranchOpening. |
 | §4 rule 9 | Registry availability stays in memory and process logs, not new Timeline facts. |
 | §1 | ToolRegistry owns its table and attachment; App Server remains assembly only. |
 | ADR 002 D1 | The registry and contributions belong to one Session. |
@@ -190,12 +211,3 @@ malformed results, retained handlers of an unloaded row, and cancellation withou
 
 None. Registration is [rutis usage R6](../../../design/rutis-usage.md#r6-contributions-register-with-their-owner),
 owned by Dim and built on existing rutis effects and the bridge's calling row.
-
-<!-- generated:plugin ToolRegistry — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | `S:SessionConfig`、`S:SessionIdentity`、`S:SessionLifecycle`、`S:ToolHost` |
-| 提供 | `S:ToolRegistry`、`S:ToolSourcesView`、`S:dyn HostDispatch#toolRegistry`、`S:dyn HostDispatch#toolSourcesView` |
-| 被注入于 | `BranchTool`、`ContextUsage`、`HooksBranch`、`Questions`、`Recall`、`Skills`、`ToolBinding`、`Wait` |
-<!-- /generated -->

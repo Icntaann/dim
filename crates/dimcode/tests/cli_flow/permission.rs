@@ -1928,8 +1928,7 @@ fn tui_permissions_panel_lists_command_rules_and_returns() {
         // Esc returns to the Permissions panel the row was opened from.
         terminal.raw(b"\x1b");
         terminal.until("Workspace write");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -2029,8 +2028,7 @@ fn tui_permissions_panel_adds_and_removes_command_rules() {
         terminal.until("Rule removed: allow exact `cargo test -p dim-cli`.");
         terminal.raw(b"\x1b");
         thread::sleep(Duration::from_millis(200));
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -2097,8 +2095,7 @@ fn tui_permissions_panel_opens_a_placeholder_template() {
         // Esc leaves the rule panel for the one the row was opened from.
         terminal.raw(b"\x1b");
         thread::sleep(Duration::from_millis(200));
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());
@@ -2144,8 +2141,7 @@ fn tui_permissions_panel_reports_a_raced_remove() {
     terminal.until("Command rules changed since they were read; nothing was removed.");
     terminal.raw(b"\x1b");
     thread::sleep(Duration::from_millis(200));
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2198,8 +2194,7 @@ fn tui_permissions_panel_shows_a_rule_written_elsewhere_on_the_next_read() {
     terminal.until("Reloaded.");
     terminal.raw(b"\x1b");
     thread::sleep(Duration::from_millis(200));
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -2240,8 +2235,7 @@ fn tui_permissions_arguments_open_the_panel_and_are_not_ignored() {
         // The line is drawn after the list it arrived with, so this proves
         // it survived the slow read rather than lingering from before it.
         terminal.until("Use the line prompt or dimcode permissions.");
-        terminal.raw(b"\x1b");
-        thread::sleep(Duration::from_millis(200));
+        terminal.leave_command_bar();
         terminal.write(b"/exit\r");
         terminal.until("Bye!");
         assert!(terminal.wait().success());

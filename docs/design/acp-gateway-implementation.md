@@ -389,7 +389,7 @@ cancel 到达 submit reply 之前时保留 cancel 标志，等拿到 input id �
 
 | 原生数据 | ACP 输出 / 首版处理 |
 | --- | --- |
-| main `session.model.progress` 与 `step/text` / `step/thinking` | agent message/thought chunks；每 request 维护已发 Unicode scalar 区间。committed delta 是事实，progress 是可替换预览；重放、重连及 emoji 不重复、不截断。每个 chunk 带 `messageId`：assistant 文本/思考用产生它的 model request id，实时流与 `session/load` 重放同一条消息得到同一个 id |
+| `session.model.progress` 的正文与 `step/text` / `step/thinking` | agent message chunks 与 agent thought chunks；每 request 维护已发 Unicode scalar 区间。正文的 progress 是可替换预览，committed delta 是事实。思考只在 `step/thinking` 提交后发出，progress 里未提交的 thinking 不发：被替换或重试的尝试不会出现在客户端，也不会压掉成功尝试更短的思考；这是相对实时思考有意的行为变化。重放、重连及 emoji 不重复、不截断。每个 chunk 带 `messageId`：assistant 文本/思考用产生它的 model request id，实时流与 `session/load` 重放同一条消息得到同一个 id |
 | main `input/message` + applied/consumed/deleted | 有效 user message chunks；raw-only inputs 不显示，deleted 输入不进入有效回放；自己发出的 prompt 不重复 echo。chunk 的 `messageId` 是该输入自己的 Timeline event id，加载的 Skill 那一行属于操作者的这条消息；输入里的 image block 也投影为 image chunk：带 `fileId` 或内联 `data` 的图片才投影，只有 URL 的图片省略，引用附件的图片由 Gateway 调 `attachment.read` 逐张读取字节填入 `data`，每张解码后最多 16 MiB |
 | Gateway 自己产生的文本（submit check 的拒绝、命令失败） | 仍是 agent message chunk，`messageId` 由产生它的那次操作决定，放在 `gateway` 命名空间下，因此不可能是 model request id 或 input event id：拒绝用 `["gateway","refusal",<submissionId>]`，命令失败用 `["gateway","command",<commandId>]`。这两条都不是某个模型答复的延续，id 只承诺同一操作稳定、不同操作不同，客户端据此把提示归到发起它的操作 |
 | `step/tool-use-start`、`step/tool-use`、`step/tool-call`、`step/tool-start` | tool_call / tool_call_update，真实工具名、输入、位置和 pending/in_progress；ACP toolCallId 由 `(branchId,requestId,callId)` 确定性编码，避免模型在后续 request 重用 callId。native 回答仍用原始身份，显示 id 不充当 task id。title 命名工具作用的对象而非工具名：`read`/`write`/`edit` 用路径（`read` 给了范围时带行区间），`glob`/`grep` 用模式加被搜索路径，`web_fetch` 用 URL，`exec` 用模型自己的 `title` 或压成一行的命令，`web_search` 用其 `query`；kind 按工具映射到 `ToolKind`；带路径调用输出 `locations`，`read` 带起始行。Dim 在模型开始写调用时就发 `tool-use-start`，此时参数未知，因此第一条消息只命名工具，携带 `rawInput` 的那条消息才带 title/kind/locations |
@@ -494,7 +494,7 @@ live `session.submit` 仅将[原生保证集合](../../crates/dim-app-server/REA
 | D. 有依据的 Lody 子集 | 已完成接线：history/forkAtTurn/compaction、startup model/mode、后台 task、最小 subagent snapshots | 公开 stdio flows 覆盖固定头历史、真实终态锚点、task 与父工具独立、压缩取消、同 member 多次委派的 run 身份、startup model 优先级、三种 permission mode 与非 new 覆盖拒绝，以及断线 unknown/恢复新 activation。Lody GUI 基本聊天通过；不能据协议流测试声明所有 GUI 扩展已验收 |
 | E. 连接恢复、宿主退出与实机 | 已完成：RPC recovery、dimcode 原生入口、文档和验收记录 | 本轮 CLI 回归 123 passed、11 ignored、1 个恢复截止用例 filtered；Node MCP stdio 流程单独通过。覆盖不重发不确定变更、请求取消、输出预算、卸载结算。macOS acpx 基本聊天通过；Lody GUI MCP 工具验收受登录页阻塞，真实 OAuth、Windows/Linux 和发布包待验收。证据见验收记录 |
 
-这是串行交付范围，不为每个字段建立独立任务或 agent。实际实现路径引入 crate/依赖时运行 xtask check；装配变化按项目规则生成 graph，禁止手写 generated 输出。
+这是串行交付范围，不为每个字段建立独立任务或 agent。实际实现路径引入 crate/依赖时运行 xtask check。
 
 A 的消融复核：传输只保留一份，CLI 继续拥有 daemon 启动策略；删除了可由 hello features 直接判断的重复 shutdown flag。ConnectionConfig 是连接身份、profile 校验和重连所需的实际边界输入；callback 模块只拥有 I/O，没有账户业务。未发现可进一步删除且不损害既有行为的结构。
 

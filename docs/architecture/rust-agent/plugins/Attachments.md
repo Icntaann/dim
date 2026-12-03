@@ -10,7 +10,7 @@ The model reads that path with `read` like any file. Design:
 
 | Service | Purpose |
 | --- | --- |
-| `S:SessionIdentity` | The Session a put stores for; Rpc already resolved it from `sessionId`. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `P:SessionFiles` | SessionStore's `sessionFiles` data face (§9 of its owner contract). In this graph it is a graph-only fixture that stores nothing. |
 | `S:SessionMethods` | Register the `attachment` namespace from `apply`, until this part unloads. |
 
@@ -60,15 +60,6 @@ covers `attachment.put` through Rpc (the reply, the model reading the file
 with `read` without approval, rejections, a storage failure, a closed Session
 and `unknown_method`), and an unload, a Session record gone before the commit
 and an inactive node at the `sessionMethods` contract.
-
-<!-- generated:plugin Attachments — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | `P:SessionFiles`、`S:SessionIdentity`、`S:SessionMethods` |
-| 提供 | — |
-| 被注入于 | — |
-<!-- /generated -->
 
 ## File import and image reads
 

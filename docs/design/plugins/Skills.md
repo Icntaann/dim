@@ -126,6 +126,7 @@ could add. It writes nothing. `cwd` is the project directory the caller has open
   "installations": [
     {
       "id": "acme-skills",
+      "instanceId": "4f991844-73cc-4a2e-80cf-774c28c156ca",
       "source": {"git": "https://example.com/acme/skills", "ref": "main", "commit": "1a2b3c4d"},
       "revision": "sha256:…",
       "skills": [{"path": "writing/review", "id": "user:acme-skills/writing/review"}]
@@ -194,15 +195,38 @@ carries the record before the update under `previous`, so the caller can show wh
 changed: equal revisions mean the source had not moved. Update is also the repair for a recorded
 installation whose directory was removed by hand.
 
-The record read before the source is acquired is what the update may replace. The install compares
-it with the record under its lock: one that another client removed, or replaced with another source
-or revision, while the source was being acquired refuses with `skills_install_unknown` and changes
-nothing, so a slow clone cannot undo a removal or a newer installation.
+Install, update and list expose an opaque `instanceId` in each installation record, including
+`previous`. It identifies one lifetime at the named id. Update retains it even when content
+changes. Creation and explicit overwrite mint a new identity even for identical content.
+
+`skills.update` and `skills.remove` accept an optional string `expectedInstanceId`. With a
+condition, a missing or different instance fails with `skills_install_stale` before source
+acquisition or deletion. After acquisition the owner compares again under the lock that covers
+placement and record commit. A mismatch leaves the directory, record and enablement intact.
+An update also compares the complete pre-acquisition record, so it cannot supersede a
+concurrent change to the same instance. For that conflict, or a missing or replaced record
+on an unconditional update, the existing `skills_install_unknown` result applies.
+
+A client tracking its own installation retains the returned identity and refreshes its list on
+stale. It stops if a server omits the identity or rejects the condition.
+
+`skills.set_enabled` takes a catalog Skill `id`, `enabled`, optional `cwd` and optional string
+`expectedInstanceId`. Clients can use the Skill `id` and installation `instanceId` returned by
+`skills.installations`. Under the installation lock the owner checks that the record both has
+that identity and lists that exact Skill, then writes the disabled set against the checked
+settings revision. A removed, replaced or unrelated installation returns `skills_install_stale`
+and leaves settings and files intact. Success returns the catalog `version`. Omitting the
+condition preserves ordinary per-Skill enablement for user, project and plugin Skills.
+
+These guarantees cover clients using the same catalog owner. The local product daemon holds
+exclusive admission to its database; independent stores pointed at the same file tree do not
+share an installation owner.
 
 ### 2.5 Remove
 
-`skills.remove` takes an installation id, deletes `<user skills root>/<id>` after the same shape
-check the owner applies to its own directories (exactly that path, real directories, no symbolic
+`skills.remove` checks the optional condition under the same owner lock, then deletes
+`<user skills root>/<id>` after the shape check the owner applies to its directories
+(exactly that path, real directories, no symbolic
 link component), removes the record, rescans the user root and advances the version; its reply is
 the new catalog version. A recorded installation whose directory is already gone removes its
 record only. Unrelated Skills, other installations and plugin-owned Skills are untouched.
@@ -217,8 +241,9 @@ A Skill installation is not a plugin: it has no manifest, no loader row, no enab
 its own, and no `plugin.*` operation accepts it. `skills.install` creates an installation, or
 replaces one the record holds when the user confirms `overwrite`; an id that matches a plugin's
 name is simply a new installation, and installing it changes no plugin state. `skills.update` and
-`skills.remove` accept only ids the Skills record holds, and answer `skills_install_unknown` for
-anything else, a plugin id included.
+`skills.remove` accept only ids the Skills record holds. An absent id (including a plugin id)
+answers `skills_install_unknown` for an unconditional request or `skills_install_stale` for a
+conditional request.
 Plugin packages that carry Skills stay visible in the same settings page and keep their lifecycle
 (`plugin.enable`, `plugin.disable`, `plugin.update`, `plugin.remove`), and their Skills keep the
 `plugin:<plugin id>:` ids and the `pluginSkills` roots SkillsCatalog already holds.
@@ -232,7 +257,8 @@ Plugin packages that carry Skills stay visible in the same settings page and kee
 | `skills_preview_stale` | a selected Skill's files changed since the preview, bundled files included | preview again and reselect |
 | `skills_selection_invalid` | an install id that is not `[a-z0-9_-]{1,64}`, an empty or repeated selection, a path the scan did not find, a repeated name in the selection, a link inside a selected Skill, or a Skill file larger than the digest limit | correct the request |
 | `skills_install_exists` | the id is recorded and `overwrite` is false | confirm overwrite or choose another id |
-| `skills_install_unknown` | update or remove of an id the record does not hold, or an update whose record was removed or replaced while its source was acquired | refresh `skills.installations` and retry |
+| `skills_install_unknown` | an unconditional request targets a missing or replaced record, or an update's captured record changed within the same instance | refresh `skills.installations` and retry |
+| `skills_install_stale` | a conditional update, removal or enablement names a missing or different instance, or the instance does not own the Skill being toggled | stop the mutation and refresh `skills.installations` |
 | `skills_install_unmanaged` | `<user skills root>/<id>` exists but no record owns it; the reply names the Skills found there | choose another id, or move that directory |
 | `skills_install_conflict` | a selected name is already provided by a user-root Skill outside this installation | remove or rename the other Skill, or drop the selection |
 | `skills_install_failed` | copying or swapping the files failed; the previous state was restored | retry |
@@ -243,11 +269,16 @@ Plugin packages that carry Skills stay visible in the same settings page and kee
 ## 3. Events and state
 
 The installation record is part of the Skills business document in the user scope: one map from
-installation id to its source, revision and selected paths. It is written only through the Skills
+installation id to its instance identity, source, revision and selected paths. It is written only through the Skills
 storage port (`SkillSettings`), the same path that already carries the disabled ids and the plugin
 roots, with the same revision-conflict retry. Fields this version does not know are preserved, so
 a newer document read by an older process is not lost, and no format version is introduced: the
 document has always tolerated unknown members and the new field is additive.
+
+Existing records acquire a random identity at the storage boundary. The Skills storage adapter
+persists all missing identities with a revision-checked Settings write before returning them to
+the catalog. On conflict it rereads the document.
+No marker is written into Skill content.
 
 The record is business memory that survives a reload; nothing else is stored. The preview is not
 kept, not on the host and not in the browser's persistence.
@@ -264,6 +295,7 @@ observes files the record does not own.
   "disabledSkillIds": ["user:archive"],
   "installations": {
     "acme-skills": {
+      "instanceId": "4f991844-73cc-4a2e-80cf-774c28c156ca",
       "source": {"git": "https://example.com/acme/skills", "ref": "main", "commit": "1a2b3c4d"},
       "revision": "sha256:…",
       "skills": ["writing/review", "writing/edit"]
@@ -344,6 +376,7 @@ Owner-side additions (Rust, `dim-agent-capabilities`):
 
 ```rust
 pub struct SkillInstallation {
+    pub instance_id: Uuid,
     pub source: SkillInstallSource,
     /// Revision of the installed selection, in install order.
     pub revision: String,
@@ -372,6 +405,8 @@ pub enum Replace {
     Recorded,
     /// Replace exactly this record; anything else is `UnknownInstallation`.
     Expected(SkillInstallation),
+    /// A missing or different instance is StaleInstallation.
+    Conditional(SkillInstallation),
 }
 
 // SkillSettings gains, next to set_plugin:
@@ -382,12 +417,13 @@ fn set_installation(
 ```
 
 Owner operations on the catalog: `preview(root, id, cwd)`, `install(id, source, root,
-operation_dir, skills, replace)`, `uninstall(id)`, `installation(id)` and `installations()`. The
-first two return the previous record and the new catalog version.
+operation_dir, skills, replace)`, `uninstall(id)`, `uninstall_if(id, expected_instance_id)`,
+`matching_installation(id, expected_instance_id)`, `installation(id)` and `installations()`.
+Install and update return the previous record when present and the new catalog version.
 
 `SkillSettingsSnapshot` gains `installations: BTreeMap<String, SkillInstallation>`, and
 `SkillDocument` in the App Server serializes it under `installations` with unknown members
-preserved. New `SkillsError` variants: `InstallationExists`, `UnknownInstallation`,
+preserved. New `SkillsError` variants: `InstallationExists`, `UnknownInstallation`, `StaleInstallation`,
 `StalePreview { expected, found }`, `SelectionInvalid(String)`, `InstallConflict(String)`,
 `UnmanagedDirectory(String)`, `InstallIo(String)`; the App Server maps them to the codes in §2.7.
 `SourceInvalid` and `AcquireFailed` stay on the App Server side, where acquisition happens.
@@ -425,7 +461,11 @@ legacy connection refuse them; a credential-bearing URL and a failing clone prod
 errors without the URL or Git's stderr; a source whose link leaves it, a directory no record owns
 and a path source's preview write nothing outside the expected places; the staging root an
 abnormal end leaves behind is gone after a restart; `skills.json` keeps unrelated fields and a
-document written before this field existed still loads.
+document written before this field existed still loads. A legacy installation receives the same
+persisted `instanceId` across restarts. Install, update and list agree on identity. Explicit
+overwrite and removal followed by identical reinstall each change it. A current identity can
+toggle a selected Skill and observe the returned catalog version. Stale updates, removes and
+enablement changes preserve the replacement's files, record and enablement.
 
 Rendered verification follows the [Web workspace's Skills interaction](../web-workspace.md#skills-interaction):
 desktop and compact layouts, installed catalog, search, scope, collapsed details, enablement,
@@ -475,15 +515,8 @@ round trip, and no AgentLoop change. The design is:
   move the highlight off the characters. A surface that already maps a byte range onto what it
   paints uses that mapping directly; one that wraps the text itself carries each drawn
   character's source byte out of the wrap and shares that one wrap with the plain rows.
-- **A filled reference shows its name, and only its name.** The CLI input draws a reference the
-  palette filled as the Skill's name (`/status`), and holds `/skill:<name> ` as its text: the name
-  is what the operator chose and what they read back, while the token stays what is submitted
-  and kept in the input history. The name is a projection over that text and never a
-  rewrite of it, so a Skill loads identically whether it was drawn by name or typed in full, and
-  text the operator typed is always drawn as typed. A name that is also a command the input
-  dispatches keeps the canonical token in the draft, because the plain name would read as that
-  command while the draft is still a message. The CLI's selection and copying behavior is
-  defined in [CLI commands](../cli-commands.md#command-menu); other surfaces state their own presentation.
+- The native CLI's selection, copying and transcript behavior is defined in
+  [CLI commands](../cli-commands.md#command-menu); other surfaces state their own presentation.
 - **`$skill: <name>` keeps loading.** Inputs and habits from before this token keep working, so
   the parser accepts the old marker too: `$skill:`, optional spaces, then the run of
   non-whitespace characters that follows, matched exactly. No client writes it any more and the
@@ -524,9 +557,9 @@ round trip, and no AgentLoop change. The design is:
   so it sees the added block after the operator's text, exactly as it sees a `UserPromptSubmit`
   context (Hooks A.6.2). A reader that wants the operator's words alone leaves it out the same
   way, as SessionTitle's title text does ([SessionTitle §0.1](SessionTitle.md#01-fields-read-for-one-title-attempt)).
-- **Clients show one line.** A text block of an operator input's `user` content that is not the
+- **Clients do not show the instructions.** A text block of an operator input's `user` content that is not the
   first block and that `dim_agent_types::markup::runtime_element` names `dim-skill` is shown as
-  one line naming the loaded Skill, never as its text ([clients](../clients.md)); the same
+  one line naming the loaded Skill, except in the native TUI, which omits the block ([clients](../clients.md)); the same
   predicate tells a `dim-hooks` block beside it apart, which a client shows as its own row
   (Hooks §3.3). The ACP gateway applies the same rule when it
   replays an input to the editor on `session/load` and on a history read, and it delimits each
@@ -536,6 +569,7 @@ round trip, and no AgentLoop change. The design is:
   edit or fork takes the operator's text only, so resending does not load the Skill twice. Export
   keeps the raw record.
 - **The palettes offer the token, not a marker.** The CLI and web `/` menus list enabled,
-  unshadowed, user-invocable Skills whose names the token can carry, and choosing one fills
-  `/skill:<name> ` and sends nothing. Typing `/skill:` narrows the menu to Skills. Neither palette
+  unshadowed, user-invocable Skills whose names the token can carry. The web completes a selection
+  without sending; native keys follow [CLI commands](../cli-commands.md#command-menu).
+  Typing `/skill:` narrows the menu to Skills. Neither palette
   writes the old marker.

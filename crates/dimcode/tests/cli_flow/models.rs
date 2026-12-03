@@ -1009,11 +1009,10 @@ fn tui_models_area_opens_and_toggles_a_model() {
     terminal.raw(b"\t");
     terminal.until("ID flash");
     terminal.raw(b"\x1b");
-    terminal.raw(b"\x1b");
     // The area closes to the Provider list, which closes to the picker, and
     // the picker closes to the prompt.
-    terminal.raw(b"\x1b");
-    terminal.raw(b"\x1b");
+    terminal.leave_command_bar();
+    terminal.write(b"\x1b[27u");
     terminal.until("Ask anything...");
     home.kill(&terminal);
     terminal.wait();
@@ -1099,7 +1098,8 @@ fn tui_models_area_offers_no_toggle_for_an_unavailable_model() {
     terminal.until("Disabled Tuned.");
     // The area closes to the Provider list, which closes to the picker, and
     // the picker closes to the prompt.
-    terminal.raw(b"\x1b\x1b\x1b");
+    terminal.leave_command_bar();
+    terminal.write(b"\x1b[27u");
     terminal.until("Ask anything...");
     home.kill(&terminal);
     terminal.wait();

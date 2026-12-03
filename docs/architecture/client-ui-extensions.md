@@ -2,9 +2,7 @@
 
 The [client UI design](../design/client-ui-extensions.md) owns the public
 contract. These are App Server presentation/resource owners, not Capabilities.
-They emit no Timeline events and do not alter agent execution. The generated
-[App Server assembly](rust-agent/generated/app-server/services.md) records their
-current bindings.
+They emit no Timeline events and do not alter agent execution.
 
 UiExtensions is an independently enabled process row that registers its Session
 part. It lives in the App Server crate because its owners serve every connected
@@ -14,7 +12,7 @@ HTTP to these owners, while the Web client owns mounting and selection.
 | Part | Scope | Dependencies | Provides |
 | --- | --- | --- | --- |
 | UiExtensions | process | managementMethods, partRegistry, fileStorage | uiExtensions |
-| UiResources | Session | sessionIdentity, sessionLifecycle, fileStorage | uiResources |
+| UiResources | Session | sessionScope, sessionLifecycle, fileStorage | uiResources |
 
 PluginManager registers UI content independently of code rows. UiExtensions
 copies regular files through FileStorage into a private generation directory,

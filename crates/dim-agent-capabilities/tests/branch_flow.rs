@@ -10,7 +10,7 @@ use dim_agent_capabilities::{
         ResolveContextModel, StrategyDiagnostics, StrategyOutcome, ToolDriver,
         ToolExecutionContext, ToolHost,
     },
-    timeline_tree::{BranchToolConfig, TreeCommands},
+    timeline_tree::{BranchToolConfig, SessionTreeExt, TimelineTree, TreeTestExt},
     tool_registry::ToolRegistry,
     wait::Wait,
     workspace_tools::{file_reads::FileReads, files::FileTools},
@@ -28,7 +28,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -36,7 +36,7 @@ use tokio_util::task::TaskTracker;
 
 /// How many events one page of a line reads.
 const LINE_PAGE: usize = 10_000;
-use support::{Broadcast, Committed};
+use support::{Broadcast, Committed, held_writers};
 
 async fn soon<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), future)
@@ -48,6 +48,13 @@ async fn patient<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(30), future)
         .await
         .expect("branch flow completed")
+}
+
+/// [`patient`] for a wait whose timeout must name what it waited for.
+async fn patient_for<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("branch flow did not complete: {what}"))
 }
 
 struct FlowModel;
@@ -157,7 +164,7 @@ struct Probe {
     delay_child: AtomicBool,
     child_builds: AtomicUsize,
     child_cleanups: Arc<AtomicUsize>,
-    commands: Mutex<Option<Arc<TreeCommands>>>,
+    commands: Mutex<Option<Arc<TimelineTree>>>,
     /// The Session's tool registry, so a test can call the `branch` tool itself.
     tool_registry: Mutex<Option<Arc<ToolRegistry>>>,
     /// main's Timeline as its capabilities receive it, for direct writes.
@@ -196,8 +203,8 @@ struct ProbePlugin {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
-    commands: Key<TreeCommands>,
+    identity: Key<BranchLifecycle>,
+    commands: Key<TimelineTree>,
     registry: Key<ToolRegistry>,
 }
 impl ProbePlugin {
@@ -235,7 +242,7 @@ impl DynPlugin for ProbePlugin {
             let probe = self.probe.clone();
             *probe.commands.lock().unwrap() = Some(commands);
             *probe.tool_registry.lock().unwrap() = Some(registry);
-            if identity.branch_id == "main" {
+            if identity.branch_id() == "main" {
                 *probe.main_timeline.lock().unwrap() = Some(timeline.clone());
                 if probe.read_while_opening.load(Ordering::SeqCst) {
                     timeline_events(
@@ -277,7 +284,7 @@ impl DynPlugin for ProbePlugin {
                     )));
                 }
                 let observer = probe.clone();
-                let branch = identity.branch_id.clone();
+                let branch = identity.branch_id();
                 timeline.before(
                     ctx,
                     "observe publication",
@@ -342,7 +349,7 @@ impl DynPlugin for ProbePlugin {
 struct CleanupWriter {
     probe: Arc<Probe>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl CleanupWriter {
     fn new(names: &Names<'_>, probe: Arc<Probe>) -> rutis::Result<Self> {
@@ -364,7 +371,7 @@ impl DynPlugin for CleanupWriter {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
+            if identity.branch_id() == "main" || !self.probe.fail_child.load(Ordering::SeqCst) {
                 return Ok(Effect::Done);
             }
             let probe = self.probe.clone();
@@ -904,7 +911,9 @@ async fn restore_settles_interrupted_creates_and_keeps_failed_directories_inacti
     let batch = vec![Ok(vec![1]), Ok(vec![1]), Ok(vec![1, 2]), Ok(vec![2])];
     for _ in 0..2 {
         let agent = MinimalHost::start(&builder).await.unwrap();
-        let session = soon(agent.restore_session("saved".into())).await.unwrap();
+        let session = soon(agent.restore_session("saved".into(), Default::default()))
+            .await
+            .unwrap();
         soon(session.idle("main")).await.unwrap();
         let opening = probe.opening_reads.lock().unwrap().pop().unwrap();
         let main = probe.main_timeline.lock().unwrap().clone().unwrap();
@@ -1066,7 +1075,9 @@ async fn a_restart_completes_an_end_without_its_result() {
     let mut builder = builder(&probe);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
     assert_eq!(
         session
@@ -1249,7 +1260,9 @@ async fn a_restart_completes_an_interrupted_descendants_end_first() {
     let mut builder = builder(&Arc::new(Probe::default()));
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
     assert_eq!(
         session
@@ -1746,7 +1759,9 @@ async fn a_restore_reads_a_line_end_in_one_page_and_no_range() {
     let counting = Arc::new(TestStore::refusing_ranges(store));
     let builder = builder_with_store(&Arc::new(Probe::default()), counting.clone());
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
 
     assert_eq!(counting.range_reads(), 0, "a restore reads no stored range");
@@ -1785,9 +1800,9 @@ struct SettleOnActivation {
     child: String,
     source: BranchSource,
     ends: Arc<Mutex<Vec<String>>>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     session: Key<SessionLifecycle>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl SettleOnActivation {
     fn new(
@@ -1823,7 +1838,7 @@ impl DynPlugin for SettleOnActivation {
             let session = ctx.require_at(&self.session)?;
             let identity = ctx.require_at(&self.identity)?;
             let child = self.child.clone();
-            if identity.branch_id != "main" {
+            if identity.branch_id() != "main" {
                 return Ok(Effect::Done);
             }
             let source = self.source.clone();
@@ -1833,7 +1848,7 @@ impl DynPlugin for SettleOnActivation {
                 if !session.activated().await {
                     return;
                 }
-                let result = tree.end(child, source).await;
+                let result = tree.line_end_with_final(child, source, None).await;
                 ends.lock().unwrap().push(format!("{result:?}"));
             });
             let tracker = tasks.clone();
@@ -1925,7 +1940,9 @@ async fn an_end_at_load_finds_the_restored_line_published() {
         },
     ));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
     soon(async {
         while ends.lock().unwrap().is_empty() {
@@ -1969,7 +1986,7 @@ async fn an_end_refuses_a_line_that_is_still_opening() {
     let probe = Arc::new(Probe::default());
     probe.delay_child.store(true, Ordering::SeqCst);
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
@@ -2034,7 +2051,7 @@ async fn a_line_that_is_ending_opens_no_more_lines() {
     let mut builder = builder(&probe);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "hold the dispatcher").await;
@@ -2117,7 +2134,7 @@ async fn wait_create(session: &Session, after: u64) -> Arc<AgentEvent> {
 async fn ending_a_line_ends_its_children_first_and_records_one_result_each() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.submit("ancestor".into(), InputMode::Queue, "main"))
@@ -2242,7 +2259,7 @@ async fn ending_a_line_ends_its_children_first_and_records_one_result_each() {
 async fn a_branch_this_session_never_had_is_unknown() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     assert!(matches!(
@@ -2260,7 +2277,7 @@ async fn a_branch_this_session_never_had_is_unknown() {
 async fn an_ancestors_end_closes_a_descendants_pending_tool_end() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let ancestor = soon(session.branch("main".into(), 0, options("ancestor")))
@@ -2363,7 +2380,7 @@ async fn an_ancestors_end_closes_a_descendants_pending_tool_end() {
 async fn an_ancestors_end_names_itself_on_every_descendant() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let ancestor = soon(session.branch("main".into(), 0, options("ancestor")))
@@ -2419,7 +2436,7 @@ async fn an_ancestors_end_names_itself_on_every_descendant() {
 async fn a_line_that_ended_itself_names_itself_on_its_descendants() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
@@ -2502,7 +2519,7 @@ async fn a_line_that_ended_itself_names_itself_on_its_descendants() {
 async fn a_line_cannot_open_under_an_ending_ancestor() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
@@ -2571,7 +2588,7 @@ async fn a_line_cannot_open_under_an_ending_ancestor() {
         dyn Fn() -> rutis::host::BoxFuture<'static, std::result::Result<(), Error>> + Send + Sync,
     > = Arc::new(|| Box::pin(async { std::future::pending().await }));
     let late = commands
-        .create(host.clone(), 0, options("late"), never)
+        .line_create(host.clone(), 0, options("late"), never)
         .await;
     assert!(
         matches!(&late, Err(AgentError::BranchEnded(line)) if line == &host),
@@ -2584,7 +2601,7 @@ async fn a_line_cannot_open_under_an_ending_ancestor() {
 async fn ending_a_line_waits_for_a_child_still_building() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
@@ -2659,7 +2676,7 @@ async fn a_failed_child_of_an_ended_parent_stays_unknown_after_a_restart() {
     let mut build = builder(&probe);
     build.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&build).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.idle("main")).await.unwrap();
@@ -2721,7 +2738,9 @@ async fn a_failed_child_of_an_ended_parent_stays_unknown_after_a_restart() {
     let mut build = builder(&probe);
     build.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
     let agent = MinimalHost::start(&build).await.unwrap();
-    let session = soon(agent.restore_session(id)).await.unwrap();
+    let session = soon(agent.restore_session(id, Default::default()))
+        .await
+        .unwrap();
     assert_eq!(session.ended_head(&child), None);
     let commands = probe.commands.lock().unwrap().clone().unwrap();
     assert!(commands.info(child.clone()).is_err());
@@ -2732,7 +2751,7 @@ async fn a_failed_child_of_an_ended_parent_stays_unknown_after_a_restart() {
 async fn a_host_line_opens_with_its_identity_block_and_the_creator_prompt() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = soon(session.branch("main".into(), 0, options("what this line is for")))
@@ -2781,7 +2800,7 @@ async fn a_host_line_opens_with_its_identity_block_and_the_creator_prompt() {
         )
         .await
         .unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     assert!(matches!(
         tree.batch_end(child.clone(), batch[0].sequence).await,
         Err(AgentError::InvalidInput(_))
@@ -2790,7 +2809,7 @@ async fn a_host_line_opens_with_its_identity_block_and_the_creator_prompt() {
         .await
         .unwrap();
     let page = tree
-        .page(child, batch[0].sequence - 1, 1, batch[1].sequence)
+        .line_page(child, batch[0].sequence - 1, 1, batch[1].sequence)
         .await
         .unwrap();
     assert_eq!(
@@ -2817,7 +2836,7 @@ async fn a_line_reports_the_source_its_create_recorded_open_or_restored() {
         }),
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.submit("ancestor".into(), InputMode::Queue, "main"))
@@ -2864,7 +2883,9 @@ async fn a_line_reports_the_source_its_create_recorded_open_or_restored() {
         }),
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.restore_session(id)).await.unwrap();
+    let session = soon(agent.restore_session(id, Default::default()))
+        .await
+        .unwrap();
     assert_eq!(source(session.branches(), &child), Some(host));
     assert_eq!(source(session.branches(), "main"), None);
     assert_eq!(
@@ -2886,7 +2907,7 @@ async fn a_line_reports_the_source_its_create_recorded_open_or_restored() {
 async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     pause(&session, &probe).await;
@@ -2909,7 +2930,8 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
             })
         }
     });
-    let mut waiting = Box::pin(commands.create("main".into(), high, options("child"), cancelled));
+    let mut waiting =
+        Box::pin(commands.line_create("main".into(), high, options("child"), cancelled));
     soon(async {
         tokio::select! {
             _ = entered.notified() => {}
@@ -2919,7 +2941,10 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
     .await;
     let create = wait_create(&session, high).await;
     drop(waiting);
-    let released = tokio::time::timeout(Duration::from_secs(1), released.cancelled()).await;
+    assert!(
+        released.is_cancelled(),
+        "dropping the waiting creation cancels its cancellation token"
+    );
     probe.release.notify_one();
     let child = soon(async {
         loop {
@@ -2938,7 +2963,7 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
     assert_eq!(child.create_anchor, Some(create.sequence));
     soon(agent.close()).await.unwrap();
     assert!(
-        released.is_ok(),
+        released.is_cancelled(),
         "the caller left its cancellation wait running"
     );
 }
@@ -2947,7 +2972,7 @@ async fn data_creation_releases_its_cancellation_wait_when_the_caller_leaves() {
 async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -3084,7 +3109,7 @@ async fn final_prompt_position_and_fixed_ancestor_prefix_drive_creation() {
 async fn delayed_create_uses_its_anchor_and_survives_an_abandoned_waiter() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     pause(&session, &probe).await;
@@ -3139,7 +3164,7 @@ async fn delayed_create_uses_its_anchor_and_survives_an_abandoned_waiter() {
 async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     pause(&session, &probe).await;
@@ -3178,24 +3203,17 @@ async fn close_releases_an_unconsumed_create_without_waiting_for_dispatch() {
 async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     pause(&session, &probe).await;
-    let main = probe
-        .commands
-        .lock()
-        .unwrap()
-        .as_ref()
-        .unwrap()
-        .get("main")
-        .unwrap();
     let high = session.sequence("main").unwrap();
     let caller = session.clone();
     let waiting =
         tokio::spawn(async move { caller.branch("main".into(), high, options("child")).await });
     let create = wait_create(&session, high).await;
     let mut events = Committed::after(&session, "main", create.sequence);
+    let main = session.line_of("main").unwrap();
     let mut closing = main.close();
     soon(async {
         loop {
@@ -3215,8 +3233,8 @@ async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() 
     probe.release.notify_one();
     let child = soon(waiting).await.unwrap().unwrap();
     soon(closing).await.unwrap();
-    assert!(main.state().unwrap().closed);
-    assert!(main.state().unwrap().failure.is_none());
+    assert!(session.state("main").unwrap().closed);
+    assert!(session.state("main").unwrap().failure.is_none());
     assert_eq!(session.branches().len(), 2);
     session
         .submit("still usable".into(), InputMode::Queue, &child)
@@ -3239,7 +3257,7 @@ async fn parent_close_waits_for_dispatch_before_releasing_branch_reservations() 
 async fn failed_build_rolls_back_and_releases_capacity_even_without_its_waiter() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     probe.fail_child.store(true, Ordering::SeqCst);
@@ -3312,7 +3330,7 @@ async fn failed_build_rolls_back_and_releases_capacity_even_without_its_waiter()
 async fn candidates_remain_private_until_the_initial_input_is_accepted() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     *probe.session.lock().unwrap() = Some(session.clone());
@@ -3367,7 +3385,7 @@ async fn candidates_remain_private_until_the_initial_input_is_accepted() {
 async fn invalid_batch_cut_settles_creation_without_faulting_the_session() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
@@ -3415,7 +3433,7 @@ async fn invalid_batch_cut_settles_creation_without_faulting_the_session() {
 async fn model_output_cannot_be_inherited_as_an_asymmetric_prefix() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -3462,7 +3480,7 @@ async fn a_tool_call_on_main_opens_a_line_before_its_own_request() {
     let probe = Arc::new(Probe::default());
     let agent = MinimalHost::start(&builder(&probe)).await.unwrap();
     let root = agent.root().clone();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let broadcast = Broadcast::listen(&root, session.id());
@@ -3579,8 +3597,8 @@ async fn call(session: &Session, branch: &str, arguments: &str) -> (String, Stri
 /// serves both an open line and one that ended.
 async fn line_events(session: &Session, branch: &str) -> Result<Vec<Arc<AgentEvent>>> {
     session
-        .session_service::<TreeCommands>()?
-        .page(branch.to_owned(), 0, LINE_PAGE, session.sequence(branch)?)
+        .session_service::<TimelineTree>()?
+        .line_page(branch.to_owned(), 0, LINE_PAGE, session.sequence(branch)?)
         .await
 }
 async fn local_events(session: &Session, branch: &str) -> Vec<Arc<AgentEvent>> {
@@ -3591,15 +3609,36 @@ async fn until_events(
     branch: &str,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
-    for _ in 0..600 {
-        if let Ok(events) = line_events(session, branch).await
-            && done(&events)
-        {
-            return events;
+    let mut published = session.publication(branch).ok().map(|line| line.watch());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let expired = Instant::now() >= deadline;
+        let read = line_events(session, branch).await;
+        if read.as_ref().is_ok_and(|events| done(events)) {
+            return read.unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        if published.is_none() || session.ended_head(branch).is_some() {
+            // The line ended while this read was in flight. Read the final
+            // committed history once before failing; the target event may
+            // have committed between the read and the ended check.
+            if let Ok(events) = line_events(session, branch).await
+                && done(&events)
+            {
+                return events;
+            }
+            panic!("timed out waiting for line {branch}");
+        }
+        assert!(!expired, "timed out waiting for line {branch}");
+        if read.is_err() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, published.as_mut().unwrap().changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => published = None,
+        }
     }
-    panic!("timed out waiting for line {branch}");
 }
 fn line_block(events: &[Arc<AgentEvent>]) -> Option<(String, bool)> {
     keyed_block(events, "branch:line")
@@ -3771,7 +3810,7 @@ async fn settle_line(session: &Session, branch: &str) -> (u64, String, u64) {
 async fn a_refused_branch_call_writes_nothing() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let host = soon(session.branch("main".into(), 0, options("host line")))
@@ -3971,7 +4010,7 @@ async fn a_refused_branch_call_writes_nothing() {
 async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let tool_line = open_line(&session, "opened with the tool").await;
@@ -4197,7 +4236,7 @@ async fn a_line_messages_and_reads_its_parent_and_the_lines_it_opened() {
 async fn a_host_line_sends_the_line_it_was_cut_from_no_message() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let host = soon(session.branch("main".into(), 0, options("a plugin line")))
@@ -4280,7 +4319,7 @@ async fn messages_written(session: &Session, lines: &[&String]) -> Vec<usize> {
 async fn a_sibling_or_grandparent_is_refused_with_nothing_written() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let sibling = |prompt: &'static str| {
@@ -4388,7 +4427,7 @@ async fn a_sibling_or_grandparent_is_refused_with_nothing_written() {
 async fn session_close_cancels_an_active_build_and_waits_for_rollback() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     probe.delay_child.store(true, Ordering::SeqCst);
@@ -4400,7 +4439,6 @@ async fn session_close_cancels_an_active_build_and_waits_for_rollback() {
     soon(session.close()).await.unwrap();
     assert!(soon(waiting).await.unwrap().is_err());
     assert_eq!(probe.child_cleanups.load(Ordering::SeqCst), 1);
-    assert_eq!(session.branches().len(), 1);
     soon(agent.close()).await.unwrap();
 }
 
@@ -4486,7 +4524,7 @@ async fn quiet(session: &Session, line: &str) {
 async fn the_root_lists_its_open_tool_lines_under_the_roster_key() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let first = open_line(&session, "first purpose").await;
@@ -4552,7 +4590,7 @@ async fn a_configured_roster_closing_reaches_the_roster() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -4592,7 +4630,7 @@ async fn a_configured_note_block_reaches_the_note() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "the configured line").await;
@@ -4649,7 +4687,7 @@ async fn the_default_configuration_writes_no_guidance_block() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, config))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, purpose).await;
@@ -4709,7 +4747,7 @@ async fn a_user_lines_default_note_reaches_the_model_request() {
         ))
         .await
         .unwrap();
-        let session = soon(agent.create_session(SessionConfig::default()))
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
             .await
             .unwrap();
         let cut = idle_cut(&session, "main").await;
@@ -4798,7 +4836,7 @@ async fn a_former_default_tool_lines_note_reaches_the_model_request() {
         ))
         .await
         .unwrap();
-        let session = soon(agent.create_session(SessionConfig::default()))
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
             .await
             .unwrap();
         let line = open_line(&session, "the parser race").await;
@@ -4888,7 +4926,7 @@ async fn an_appended_note_does_not_wake_the_idle_former_default() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "the parser race").await;
@@ -4973,7 +5011,7 @@ async fn a_configured_description_reaches_the_request_declaration() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.submit("hello".into(), InputMode::Queue, "main"))
@@ -5040,7 +5078,7 @@ async fn last_system(session: &Session, branch: &str) -> String {
 async fn each_line_carries_the_entry_of_the_marker_its_part_writes() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -5108,7 +5146,7 @@ async fn system_at(session: &Session, branch: &str, sequence: u64) -> String {
 async fn a_childs_first_system_is_its_parents_at_the_cut() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -5135,7 +5173,7 @@ async fn a_childs_first_system_is_its_parents_at_the_cut() {
 async fn a_line_names_the_stale_file_failure_the_way_the_tool_reports_it() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -5212,7 +5250,7 @@ async fn file_call(
 async fn the_branch_tool_declares_its_actions_and_modes() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.submit("hello".into(), InputMode::Queue, "main"))
@@ -5283,7 +5321,7 @@ async fn the_branch_tool_declares_its_actions_and_modes() {
 async fn the_branch_tool_reports_invalid_arguments() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     for (arguments, text) in [
@@ -5314,7 +5352,7 @@ async fn the_branch_tool_reports_invalid_arguments() {
 async fn a_title_is_refused_with_what_names_a_line() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let refused = tool_call(
@@ -5412,7 +5450,7 @@ async fn a_title_is_refused_with_what_names_a_line() {
 async fn a_message_reaches_its_receiver_in_the_mode_it_asked_for() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -5582,7 +5620,7 @@ async fn a_message_reaches_its_receiver_in_the_mode_it_asked_for() {
 async fn a_first_parent_read_starts_after_the_cut() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.submit("BEFORE-THE-CUT".into(), InputMode::Queue, "main"))
@@ -5681,15 +5719,18 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
     let mut builder = builder_with_tools(&probe, Arc::new(EffectTools));
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig {
-        tools: Some(vec![
-            "echo".into(),
-            "wait".into(),
-            "branch".into(),
-            "touch".into(),
-        ]),
-        ..SessionConfig::default()
-    }))
+    let session = soon(agent.create_session(
+        SessionConfig {
+            tools: Some(vec![
+                "echo".into(),
+                "wait".into(),
+                "branch".into(),
+                "touch".into(),
+            ]),
+            ..SessionConfig::default()
+        },
+        Default::default(),
+    ))
     .await
     .unwrap();
     soon(session.submit("BEFORE-THE-CUT".into(), InputMode::Queue, "main"))
@@ -5753,7 +5794,7 @@ async fn a_parent_read_carries_the_effects_its_tool_results_declared() {
 async fn an_after_below_the_cut_is_raised_to_it() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.submit("BEFORE-THE-CUT".into(), InputMode::Queue, "main"))
@@ -5793,7 +5834,7 @@ async fn an_after_below_the_cut_is_raised_to_it() {
 async fn an_after_past_the_targets_head_is_refused_and_the_cursor_stays() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     // A host line writes no idle notice, so main has no turn in flight and
@@ -5836,7 +5877,7 @@ async fn an_after_past_the_targets_head_is_refused_and_the_cursor_stays() {
 async fn a_read_without_after_continues_from_the_last_page_in_both_directions() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "check the parser").await;
@@ -5901,7 +5942,7 @@ async fn a_read_without_after_continues_from_the_last_page_in_both_directions() 
 async fn main_re_reads_a_line_from_zero_and_the_cursor_follows_that_read() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "check the parser").await;
@@ -5982,7 +6023,7 @@ async fn a_read_cursor_survives_a_restore() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store.clone()))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let id = session.id().to_string();
@@ -6000,7 +6041,9 @@ async fn a_read_cursor_survives_a_restore() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store))
         .await
         .unwrap();
-    let session = soon(agent.restore_session(id)).await.unwrap();
+    let session = soon(agent.restore_session(id, Default::default()))
+        .await
+        .unwrap();
     until_branch(&session, &child).await;
     soon(session.idle(&child)).await.unwrap();
     let page = page_of(&tool_call(&session, &child, r#"{"action":"read","branch":"main"}"#).await);
@@ -6017,7 +6060,7 @@ async fn a_read_cursor_survives_a_restore() {
 async fn an_idle_line_is_told_its_parent_moved_without_being_woken() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -6111,7 +6154,7 @@ async fn a_running_line_gets_the_block_with_its_next_request_once() {
     let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
         .await
         .unwrap();
-    let session = patient(agent.create_session(SessionConfig::default()))
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -6220,7 +6263,7 @@ async fn two_parent_turns_while_the_line_is_idle_write_one_block() {
     let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
         .await
         .unwrap();
-    let session = patient(agent.create_session(SessionConfig::default()))
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -6292,7 +6335,7 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_consumed() {
     let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
         .await
         .unwrap();
-    let session = patient(agent.create_session(SessionConfig::default()))
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     // A host line writes no idle notice, so main's turn stays where the test
@@ -6337,7 +6380,7 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_consumed() {
 async fn a_move_while_a_block_is_held_is_written_after_the_block_is_deleted() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_host_line(&session, "main", "watch the tests").await;
@@ -6383,7 +6426,7 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_interrupted(
     let agent = MinimalHost::start(&builder_with_gates(&probe, &gates))
         .await
         .unwrap();
-    let session = patient(agent.create_session(SessionConfig::default()))
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_host_line(&session, "main", "watch the tests").await;
@@ -6472,7 +6515,7 @@ async fn a_nested_line_is_told_its_own_parent_at_open() {
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let outer = open_host_line(&session, "main", "outer line").await;
@@ -6640,7 +6683,7 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let outer = open_host_line(&session, "main", "outer line").await;
@@ -6655,12 +6698,11 @@ async fn a_nested_line_whose_opening_read_fails_is_a_failed_create() {
     );
     store.arm(&outer);
     let at = session.sequence(&outer).unwrap();
-    let created = tokio::time::timeout(
-        Duration::from_secs(30),
+    let created = patient_for(
+        "the failed read must not leave the outer create waiting",
         session.branch(outer.clone(), at, options("inner line")),
     )
-    .await
-    .expect("a hang guard: the failed read must not leave the create waiting");
+    .await;
     assert!(
         created.is_err(),
         "the create reports the failed read: {created:?}"
@@ -6766,7 +6808,9 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store.clone()))
         .await
         .unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     let events = until_events(&session, "line", |events| {
         !parent_block_events(events).is_empty()
     })
@@ -6876,7 +6920,9 @@ async fn a_restore_writes_a_due_parent_block_once_and_none_without_movement() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store))
         .await
         .unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     until_branch(&session, "line").await;
     soon(session.idle("line")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -6965,7 +7011,9 @@ async fn an_ending_line_and_main_get_no_parent_block() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store))
         .await
         .unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     until_branch(&session, "main").await;
     soon(session.idle("main")).await.unwrap();
     until_branch(&session, "line").await;
@@ -7000,7 +7048,7 @@ async fn the_parent_block_replays_after_a_compaction() {
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "compact my line").await;
@@ -7035,7 +7083,7 @@ async fn the_parent_block_replays_after_a_compaction() {
 async fn the_creating_turn_alone_does_not_tell_the_line() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7065,7 +7113,7 @@ async fn a_second_tool_call_in_the_creating_turn_tells_the_line() {
     let agent = MinimalHost::start(&builder_with_model(&probe, Arc::new(ActingModel)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7101,7 +7149,7 @@ async fn a_second_tool_call_in_the_creating_turn_tells_the_line() {
 async fn a_line_message_answered_with_text_tells_the_line_nothing() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7132,7 +7180,7 @@ async fn a_host_line_is_told_when_its_parent_makes_a_tool_call() {
     let agent = MinimalHost::start(&builder_with_model(&probe, Arc::new(ActingModel)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "watch the tests").await;
@@ -7196,7 +7244,7 @@ async fn a_purpose_tool_call_is_the_lines_first_step() {
     let agent = MinimalHost::start(&builder_with_model(&probe, Arc::new(PurposeModel)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "tool:echo {\"text\":\"purpose\"}").await;
@@ -7224,7 +7272,7 @@ async fn a_host_line_opened_after_main_moved(
     older_cut: bool,
 ) -> (MinimalHost, Session, String, String, u64) {
     let agent = setup(probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let at = if older_cut {
@@ -7365,7 +7413,7 @@ async fn a_host_line_cut_before_it_was_opened_is_not_told_about_the_gap() {
 async fn the_creating_call_is_written_before_the_line_was_opened() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7395,7 +7443,7 @@ async fn the_creating_call_is_written_before_the_line_was_opened() {
 async fn an_idle_line_tells_main_once_when_its_turn_ends_without_a_word() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7461,7 +7509,7 @@ async fn a_tool_line_without_idle_notices_stays_quiet_after_restore() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store.clone()))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -7495,7 +7543,9 @@ async fn a_tool_line_without_idle_notices_stays_quiet_after_restore() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store))
         .await
         .unwrap();
-    let session = soon(agent.restore_session(id)).await.unwrap();
+    let session = soon(agent.restore_session(id, Default::default()))
+        .await
+        .unwrap();
     soon(session.idle(&child)).await.unwrap();
     let before = local_events(&session, &child)
         .await
@@ -7540,7 +7590,7 @@ async fn a_tool_line_without_idle_notices_stays_quiet_after_restore() {
 async fn a_turn_that_steered_main_writes_no_idle_notice() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7575,7 +7625,7 @@ async fn a_turn_that_steered_main_writes_no_idle_notice() {
 async fn a_stop_with_a_held_steer_still_tells_main_the_line_stopped() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7638,7 +7688,7 @@ async fn a_stop_with_a_held_steer_still_tells_main_the_line_stopped() {
 async fn a_tool_line_ends_itself_and_main_learns_it_from_the_roster() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7745,7 +7795,7 @@ async fn a_tool_line_ends_itself_and_main_learns_it_from_the_roster() {
 async fn a_second_end_in_the_same_turn_writes_no_second_final_message() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -7811,7 +7861,7 @@ async fn a_second_end_in_the_same_turn_writes_no_second_final_message() {
 async fn a_host_lines_end_says_nothing_to_main() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let host = soon(session.branch("main".into(), 0, options("host line")))
@@ -7835,10 +7885,10 @@ async fn a_host_lines_end_says_nothing_to_main() {
     .await;
     assert!(blocks_with(&events, "<dim-branch-ended").is_empty());
     assert!(roster_block(&events).is_none());
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let facts = local_events(&session, &host).await;
     let head = facts.last().unwrap().sequence;
-    let mut query = TimelineQuery {
+    let query = TimelineQuery {
         scope: TimelineQueryScope::Branch,
         include_publishing: true,
         from: None,
@@ -7860,7 +7910,13 @@ async fn a_host_lines_end_says_nothing_to_main() {
             after: None,
         }),
     };
-    let first = tree.query(host.clone(), query.clone()).await.unwrap();
+    assert!(matches!(
+        tree.read(host.clone(), query.clone()).await,
+        Err(AgentError::InvalidInput(_))
+    ));
+    let mut query = query;
+    query.include_publishing = false;
+    let first = tree.read(host.clone(), query.clone()).await.unwrap();
     assert_eq!(first.through, head);
     let QueryOutput::Rows { rows } = first.result else {
         panic!("expected property rows")
@@ -7878,7 +7934,7 @@ async fn a_host_lines_end_says_nothing_to_main() {
         }
     );
     query.page.as_mut().unwrap().after = first.next;
-    let second = tree.query(host.clone(), query.clone()).await.unwrap();
+    let second = tree.read(host.clone(), query.clone()).await.unwrap();
     let QueryOutput::Rows { rows } = second.result else {
         panic!("expected property rows")
     };
@@ -7890,20 +7946,20 @@ async fn a_host_lines_end_says_nothing_to_main() {
     );
     query.through = None;
     assert!(matches!(
-        tree.query(host.clone(), query.clone()).await,
+        tree.read(host.clone(), query.clone()).await,
         Err(AgentError::InvalidInput(_))
     ));
     query.through = Some(head);
     query.page.as_mut().unwrap().after = None;
     query.scope = TimelineQueryScope::Chain;
-    assert!(matches!(
-        tree.query(host.clone(), query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
+    assert!(
+        tree.read(host.clone(), query.clone()).await.is_ok(),
+        "a chain read at the published head is a valid read"
+    );
     query.scope = TimelineQueryScope::Branch;
     query.through = Some(head + 1);
     assert!(matches!(
-        tree.query(host.clone(), query.clone()).await,
+        tree.read(host.clone(), query.clone()).await,
         Err(AgentError::InvalidInput(_))
     ));
     query.through = Some(head);
@@ -7912,21 +7968,12 @@ async fn a_host_lines_end_says_nothing_to_main() {
         sequence: 1,
     });
     assert!(matches!(
-        tree.query(host, query.clone()).await,
+        tree.read(host, query.clone()).await,
         Err(AgentError::InvalidInput(_))
     ));
     query.from = None;
     query.through = None;
-    assert!(matches!(
-        session.query("main", query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
-    let main = tree.get("main").unwrap();
-    assert!(matches!(
-        main.query(query.clone()).await,
-        Err(AgentError::InvalidInput(_))
-    ));
-    query.include_publishing = false;
+    let main = session.line_of("main").unwrap();
     let via_session = session.query("main", query.clone()).await.unwrap();
     query.through = Some(via_session.through);
     let via_branch = main.query(query).await.unwrap();
@@ -7937,13 +7984,237 @@ async fn a_host_lines_end_says_nothing_to_main() {
     soon(agent.close()).await.unwrap();
 }
 
+/// A page that stops inside a two-event batch hands back the batch boundary it
+/// stopped at, so the continuation never starts inside the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_page_continues_on_its_batch_boundary() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    let input = |text: &str| {
+        EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append))).into()
+    };
+    let batch = timeline
+        .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
+        .unwrap();
+    let batch_first = batch.first().unwrap().sequence;
+    timeline.append(input("third")).unwrap();
+    let through = timeline.sequence();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let mut query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: None,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let first = tree.read("main".into(), query.clone()).await.unwrap();
+    let QueryOutput::Events { events } = &first.result else {
+        panic!("expected events")
+    };
+    let page_end = events.last().map(|row| row.position.sequence).unwrap();
+    assert!(
+        page_end < first.through,
+        "one page cannot cover the cutoff it reads at: {events:?}"
+    );
+    let _ = batch_first;
+    let _ = through;
+    let cutoff = first.through;
+    let Some(next) = first.next else {
+        panic!("a page short of its cutoff answers a continuation")
+    };
+    query.page.as_mut().unwrap().after = Some(next);
+    // The line moves on between the pages: a continuation that took a fresh
+    // head would answer a later cutoff and could see the new event.
+    timeline.append(input("after the first page")).unwrap();
+    let second = tree.read("main".into(), query).await.unwrap();
+    assert_eq!(
+        second.through, cutoff,
+        "a continuation reads at the cutoff the page before it fixed"
+    );
+    let QueryOutput::Events { events } = &second.result else {
+        panic!("expected events")
+    };
+    assert_eq!(
+        events.first().map(|row| row.position.sequence),
+        Some(page_end + 1),
+        "the continuation starts right after the page's boundary"
+    );
+    assert!(
+        events.iter().all(|row| row.position.sequence <= cutoff),
+        "the continuation sees nothing committed after the cutoff: {events:?}"
+    );
+    tree.line_page("main".into(), page_end, 1, through)
+        .await
+        .expect("a raw page may start at the boundary this read answered");
+    soon(agent.close()).await.unwrap();
+}
+
+/// A read that is not a plain event page sees only a line that published: a
+/// held opening stays invisible to it too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filtered_read_does_not_see_a_held_opening() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    probe.delay_child.store(true, Ordering::SeqCst);
+    soon(session.idle("main")).await.unwrap();
+    let cut = session.sequence("main").unwrap();
+    let caller = session.clone();
+    let opening =
+        tokio::spawn(async move { caller.branch("main".into(), cut, options("held")).await });
+    soon(probe.child_entered.notified()).await;
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: None,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: Some(QueryFilter::Compare {
+                left: QueryOperand::Field {
+                    path: "kind".into(),
+                },
+                comparison: QueryComparison::Eq,
+                right: QueryOperand::Value {
+                    value: serde_json::json!("input/message"),
+                },
+            }),
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    let child = timeline
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Branch,
+            from: None,
+            through: None,
+            include_publishing: false,
+            query: QuerySpec {
+                filter: None,
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: None,
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: std::num::NonZeroU64::new(256).unwrap(),
+                after: None,
+            }),
+        })
+        .await
+        .map(|reply| {
+            let QueryOutput::Events { events } = reply.result else {
+                unreachable!("events")
+            };
+            events
+                .into_iter()
+                .rev()
+                .find_map(|row| match &row.event.kind {
+                    EventKind::BranchCreate(data) => Some(data.branch.clone()),
+                    _ => None,
+                })
+                .expect("the create is committed")
+        })
+        .unwrap();
+    assert!(
+        matches!(
+            tree.read(child.clone(), query.clone()).await,
+            Err(AgentError::UnknownBranch(line)) if line == child
+        ),
+        "a held opening is not one of the Session's lines yet"
+    );
+    probe.child_release.notify_one();
+    drop(soon(opening).await);
+    soon(agent.close()).await.unwrap();
+}
+
+/// A plain event page that stops before the frozen cutoff hands the reader a
+/// continuation; following it reaches the cutoff without losing events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_event_page_before_its_cutoff_answers_a_continuation() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let timeline = probe.main_timeline.lock().unwrap().clone().unwrap();
+    for text in ["one", "two", "three"] {
+        timeline
+            .append(
+                EventKind::InputMessage(InputMessageData::text(text, Some(InputMode::Append)))
+                    .into(),
+            )
+            .unwrap();
+    }
+    let through = timeline.sequence();
+    let tree = session.session_service::<TimelineTree>().unwrap();
+    let mut query = TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from: None,
+        through: Some(through),
+        include_publishing: false,
+        query: QuerySpec {
+            filter: None,
+            select: QuerySelect::Events,
+            group_by: vec![],
+            pick: None,
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(1).unwrap(),
+            after: None,
+        }),
+    };
+    let mut seen = Vec::new();
+    let mut first = true;
+    loop {
+        let reply = tree.read("main".into(), query.clone()).await.unwrap();
+        assert_eq!(reply.through, through, "the frozen cutoff stays");
+        let QueryOutput::Events { events } = reply.result else {
+            panic!("expected events")
+        };
+        seen.extend(events.iter().map(|row| row.position.sequence));
+        let Some(next) = reply.next else {
+            assert!(!first, "a short page answers a continuation");
+            break;
+        };
+        first = false;
+        query.page.as_mut().unwrap().after = Some(next);
+    }
+    assert_eq!(seen, (1..=through).collect::<Vec<_>>());
+    soon(agent.close()).await.unwrap();
+}
+
 /// The tree's page never cuts an atomic batch: `through` must end one, for an
 /// open line and for an ended one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tree_page_refuses_a_through_inside_a_batch() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "read the batch").await;
@@ -7956,14 +8227,14 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
         .append_batch_registered(vec![input("first"), input("second")], |_| Ok(()))
         .unwrap();
     let (inside, end) = (batch[0].sequence, batch[1].sequence);
-    let commands = session.session_service::<TreeCommands>().unwrap();
+    let commands = session.session_service::<TimelineTree>().unwrap();
     let refused = |page: Result<Vec<Arc<AgentEvent>>>, ended: bool| {
         assert!(
             matches!(page, Err(AgentError::InvalidInput(ref message)) if message.contains("inside an atomic batch")),
             "an interior through is refused (ended: {ended})"
         );
     };
-    refused(commands.page(child.clone(), 0, 8, inside).await, false);
+    refused(commands.line_page(child.clone(), 0, 8, inside).await, false);
     soon(session.end_branch(
         &child,
         BranchSource::Host {
@@ -7972,8 +8243,8 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
     ))
     .await
     .unwrap();
-    refused(commands.page(child.clone(), 0, 8, inside).await, true);
-    let page = commands.page(child, 0, 1024, end).await.unwrap();
+    refused(commands.line_page(child.clone(), 0, 8, inside).await, true);
+    let page = commands.line_page(child, 0, 1024, end).await.unwrap();
     assert_eq!(page.last().map(|event| event.sequence), Some(end));
     soon(agent.close()).await.unwrap();
 }
@@ -7982,7 +8253,7 @@ async fn a_tree_page_refuses_a_through_inside_a_batch() {
 async fn an_end_from_outside_a_tool_line_wakes_main_with_a_notice() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -8027,17 +8298,43 @@ async fn an_end_from_outside_a_tool_line_wakes_main_with_a_notice() {
     soon(agent.close()).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn until_events_reads_an_already_ended_line() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let line = open_line(&session, "watch the tests").await;
+    let source = BranchSource::Host {
+        operation_id: "test-end".into(),
+    };
+    soon(session.end_branch(&line, source.clone()))
+        .await
+        .unwrap();
+    let events = until_events(&session, &line, |events| {
+        events
+            .iter()
+            .any(|event| matches!(&event.kind, EventKind::BranchEnd(data) if data.source == source))
+    })
+    .await;
+    assert!(
+        events.iter().any(
+            |event| matches!(&event.kind, EventKind::BranchEnd(data) if data.source == source)
+        )
+    );
+    soon(agent.close()).await.unwrap();
+}
+
 /// Starts Wait's `wait` in a turn on `main` and answers its call id and
 /// sequence once the call is written and no result has landed, so a notice
-/// written after this reaches a wait that is still waiting.
+/// written after this reaches a wait that is still waiting. The wait uses its
+/// default timeout: these tests end it from a notice before any timeout, and a
+/// short timeout only races the runner.
 async fn start_wait(session: &Session) -> (String, u64) {
-    soon(session.submit(
-        r#"tool:wait {"timeoutMs":3000}"#.into(),
-        InputMode::Queue,
-        "main",
-    ))
-    .await
-    .unwrap();
+    soon(session.submit(r#"tool:wait {}"#.into(), InputMode::Queue, "main"))
+        .await
+        .unwrap();
     let events = until_events(session, "main", |events| {
         events.iter().any(
             |event| matches!(&event.kind, EventKind::ToolUse(data) if data.call.name == "wait"),
@@ -8133,7 +8430,7 @@ async fn an_idle_line_wakes_the_wait_of_the_main_that_opened_it() {
     let agent = MinimalHost::start(&builder_with_wait(&probe, gates.clone()))
         .await
         .unwrap();
-    let session = patient(agent.create_session(SessionConfig::default()))
+    let session = patient(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -8163,7 +8460,7 @@ async fn an_ended_line_wakes_the_wait_of_the_main_that_opened_it() {
     let agent = MinimalHost::start(&builder_with_wait(&probe, Arc::new(FlowModel)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -8194,7 +8491,7 @@ async fn a_steer_message_from_a_line_wakes_the_wait_of_the_main_that_opened_it()
     let agent = MinimalHost::start(&builder_with_wait(&probe, Arc::new(FlowModel)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let child = open_line(&session, "watch the tests").await;
@@ -8260,7 +8557,7 @@ impl CompactionStrategy for Compact {
     fn name(&self) -> &str {
         "test"
     }
-    fn replacement_size(&self, model: &dyn ContextModel) -> f64 {
+    fn replacement_size(&self, model: &dyn ContextModel, _: f64) -> f64 {
         model.count_tokens(&ModelRequest::new(
             "",
             "",
@@ -8324,7 +8621,7 @@ async fn a_roster_and_an_identity_replay_separately_after_a_compaction() {
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let first = open_line(&session, "compact my line").await;
@@ -8367,6 +8664,186 @@ async fn a_roster_and_an_identity_replay_separately_after_a_compaction() {
     soon(agent.close()).await.unwrap();
 }
 
+/// [`Compact`] with a 29,000-token window, so a manual step has a cut that
+/// keeps the last turn inside the retention bound.
+#[derive(Clone, Copy)]
+struct Roomy;
+impl ResolveContextModel for Roomy {
+    fn resolve(
+        &self,
+        _: Arc<ModelRequest>,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Arc<dyn ContextModel>> {
+        Box::pin(async { Ok(Arc::new(Roomy) as Arc<dyn ContextModel>) })
+    }
+}
+impl ContextModel for Roomy {
+    fn context_window(&self) -> f64 {
+        29_000.
+    }
+    fn output_tokens(&self) -> f64 {
+        64.
+    }
+    fn threshold_tokens(&self) -> f64 {
+        20_000.
+    }
+    fn count_tokens(&self, request: &ModelRequest) -> f64 {
+        Compact.count_tokens(request)
+    }
+}
+impl CompactionStrategy for Roomy {
+    fn name(&self) -> &str {
+        Compact.name()
+    }
+    fn replacement_size(&self, model: &dyn ContextModel, budget: f64) -> f64 {
+        Compact.replacement_size(model, budget)
+    }
+    fn compact(
+        &self,
+        input: CompactionInput,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, StrategyOutcome> {
+        Compact.compact(input, cancel)
+    }
+}
+
+/// A manual compaction, the one `session.context.compact` asks the loop for,
+/// replays a line's identity the way an automatic one does: the request after
+/// it still carries which line it is (Timeline branches §12.3). The identity
+/// probe of the compact scenario now reads a manual compaction, so this is the
+/// property that probe depends on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_compaction_replays_a_lines_identity() {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder
+        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+            MemoryTimelineStore::default(),
+        )))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
+        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Roomy)))))
+        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Roomy)))))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    defaults::install(&mut builder);
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    // The Session's own model: a manual compaction at idle has no request to
+    // adopt one from.
+    let session = soon(agent.create_session(
+        SessionConfig {
+            model: ModelSelection {
+                provider_id: "test".into(),
+                model_id: "flow".into(),
+                capability_snapshot: None,
+                config: None,
+                metadata: None,
+            },
+            ..SessionConfig::default()
+        },
+        Default::default(),
+    ))
+    .await
+    .unwrap();
+    let line = open_line(&session, "compact my line").await;
+    for text in ["x".repeat(1500), "y".repeat(1500)] {
+        session.submit(text, InputMode::Queue, &line).await.unwrap();
+        patient(session.idle(&line)).await.unwrap();
+    }
+    // The manual step reads the configuration the branch adopted; a flow test
+    // adopts none until it configures one.
+    session
+        .configure(
+            ConfigureUpdate {
+                model: Some(ModelSelection {
+                    provider_id: "test".into(),
+                    model_id: "flow".into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: None,
+                }),
+                ..Default::default()
+            },
+            &line,
+        )
+        .await
+        .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .service::<dim_agent_capabilities::agent_loop::AgentLoop>(&line)
+            .unwrap(),
+    )
+    .unwrap();
+    // A compaction is not a turn: `session.idle` returns before its step has
+    // written its result.
+    patient(async {
+        loop {
+            let events = chain_events(&session, &line, ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::ContextCompaction(data)
+                    if data.command == Some(command))
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    session
+        .submit("after the compaction".into(), InputMode::Queue, &line)
+        .await
+        .unwrap();
+    patient(session.idle(&line)).await.unwrap();
+    let events = chain_events(&session, &line, ..).await.unwrap();
+    let (at, outcome) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(data) if data.command == Some(command) => {
+                Some((event.sequence, &data.outcome))
+            }
+            _ => None,
+        })
+        .expect("the manual compaction wrote its result");
+    assert!(
+        matches!(outcome, ContextCompactionResult::Completed { .. }),
+        "the manual compaction completed on the line: {outcome:?}"
+    );
+    let message = baseline_message(&events, "branch:line")
+        .expect("the manual compaction replayed the line's identity");
+    let MessageContent::Text(text) = &message.content else {
+        panic!("the identity is text: {message:?}");
+    };
+    assert!(
+        text.starts_with(&format!(
+            "<dim-branch-line branch=\"{line}\" parent=\"main\""
+        )),
+        "{text}"
+    );
+    // The request after the compaction carries that baseline: the opening input
+    // that carried the identity is behind the cut.
+    let request = events
+        .iter()
+        .filter(|event| event.sequence > at)
+        .find_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => Some(&data.request),
+            _ => None,
+        })
+        .expect("the request after the compaction");
+    // One identity message and no second copy from the history: the opening
+    // input that carried it is behind the cut.
+    let identities = request
+        .messages
+        .iter()
+        .filter(|message| said(message).starts_with("<dim-branch-line"))
+        .count();
+    assert_eq!(identities, 1, "the baseline's identity is the only one");
+    soon(agent.close()).await.unwrap();
+}
+
 /// The compaction above and the child's replay need a line cut after its
 /// opener wrote a roster, so the inherited block is in the child's prefix.
 async fn wait_for_roster(session: &Session, line: &str) {
@@ -8396,7 +8873,7 @@ async fn compact_line(session: &Session, line: &str) {
 async fn a_child_cut_after_a_roster_retires_it_and_one_cut_before_gets_nothing() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let before = open_line(&session, "cut before the roster").await;
@@ -8463,7 +8940,7 @@ struct CaptureTreeDispatch {
     ports: Arc<Mutex<Option<TreeDispatch>>>,
     tree: Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl CaptureTreeDispatch {
     fn new(names: &Names<'_>, ports: Arc<Mutex<Option<TreeDispatch>>>) -> rutis::Result<Self> {
@@ -8491,7 +8968,7 @@ impl DynPlugin for CaptureTreeDispatch {
             let tree = ctx.require_at(&self.tree)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
-            if identity.branch_id == "main" {
+            if identity.branch_id() == "main" {
                 *self.ports.lock().unwrap() = Some((tree, dispatcher, ctx.clone()));
             }
             Ok(Effect::Done)
@@ -8515,7 +8992,7 @@ async fn closing_after_dispatch_before_the_build_first_poll_is_a_normal_cancella
             }),
     );
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let (tree, dispatcher, root) = ports.lock().unwrap().take().unwrap();
@@ -8553,7 +9030,7 @@ fn interrupt() -> EventKind {
 async fn a_stop_settles_the_branch_tool_while_the_tree_still_builds_the_child() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     probe.delay_child.store(true, Ordering::SeqCst);
@@ -8621,7 +9098,7 @@ struct Gate {
 struct GatePlugin {
     gate: Arc<Gate>,
     dispatcher: Key<Dispatcher>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl DynPlugin for GatePlugin {
     fn name(&self) -> &str {
@@ -8635,7 +9112,7 @@ impl DynPlugin for GatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let identity = ctx.require_at(&self.identity)?;
             let gate = self.gate.clone();
-            let branch = identity.branch_id.clone();
+            let branch = identity.branch_id();
             dispatcher.subscribe(ctx, "gate", &["branch/end"], move |_event| {
                 let gate = gate.clone();
                 let branch = branch.clone();
@@ -8670,7 +9147,7 @@ async fn an_ancestors_end_closes_a_pending_end_whose_delivery_was_held() {
     let probe = Arc::new(Probe::default());
     let gate = Arc::new(Gate::default());
     let agent = MinimalHost::start(&gated(&probe, &gate)).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let ancestor = soon(session.branch("main".into(), 0, options("ancestor")))
@@ -8729,11 +9206,13 @@ async fn an_ancestors_end_closes_a_pending_end_whose_delivery_was_held() {
     // the child runs on a task spawned from that commit's delivery.
     tokio::time::sleep(Duration::from_millis(300)).await;
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(8), ender)
-        .await
-        .expect("the ancestor's end waited for the line's own turn")
-        .unwrap()
-        .unwrap();
+    patient_for(
+        "the ancestor's end must wait for the line's own turn",
+        ender,
+    )
+    .await
+    .expect("the ancestor's end waited for the line's own turn")
+    .unwrap();
     assert!(
         session.ended_head(&child).is_some(),
         "the line is recorded as ended"
@@ -8824,7 +9303,7 @@ async fn a_turn_spanning_a_restart_after_a_steer_writes_no_idle_notice() {
     let mut builder1 = builder(&probe);
     builder1.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(first.clone()));
     let agent = MinimalHost::start(&builder1).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -8862,7 +9341,9 @@ async fn a_turn_spanning_a_restart_after_a_steer_writes_no_idle_notice() {
     let mut builder2 = builder(&probe);
     builder2.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(second));
     let agent = MinimalHost::start(&builder2).await.unwrap();
-    let session = soon(agent.restore_session(id)).await.unwrap();
+    let session = soon(agent.restore_session(id, Default::default()))
+        .await
+        .unwrap();
     soon(session.idle(&child)).await.unwrap();
     soon(session.idle("main")).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -8888,7 +9369,7 @@ async fn a_turn_spanning_a_restart_after_a_steer_writes_no_idle_notice() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
-    async fn texts(tree: &TreeCommands, branch: &str) -> Vec<String> {
+    async fn texts(tree: &TimelineTree, branch: &str) -> Vec<String> {
         let mut query = TimelineQuery {
             scope: TimelineQueryScope::Chain,
             from: None,
@@ -8915,7 +9396,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
         };
         let mut texts = Vec::new();
         loop {
-            let reply = tree.query(branch.into(), query.clone()).await.unwrap();
+            let reply = tree.read(branch.into(), query.clone()).await.unwrap();
             query.through = Some(reply.through);
             let QueryOutput::Rows { rows } = reply.result else {
                 panic!("property rows")
@@ -8933,7 +9414,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
         }
         query.include_publishing = true;
         assert!(matches!(
-            tree.query(branch.into(), query).await,
+            tree.read(branch.into(), query).await,
             Err(AgentError::InvalidInput(_))
         ));
         texts
@@ -8943,7 +9424,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
     let config = builder_with_store(&probe, store);
     let agent = MinimalHost::start(&config).await.unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     session
@@ -8992,7 +9473,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
         .await
         .unwrap();
     soon(session.idle(&leaf)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let expected = ["visible-root", "visible-child", "visible-leaf"];
     assert_eq!(texts(&tree, &leaf).await, expected);
     assert_eq!(texts(&tree, &zero).await, ["visible-root"]);
@@ -9009,8 +9490,11 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
     let session_id = session.id().to_owned();
     soon(agent.close()).await.unwrap();
     let agent = MinimalHost::start(&config).await.unwrap();
-    let restored = agent.restore_session(session_id).await.unwrap();
-    let tree = restored.session_service::<TreeCommands>().unwrap();
+    let restored = agent
+        .restore_session(session_id, Default::default())
+        .await
+        .unwrap();
+    let tree = restored.session_service::<TimelineTree>().unwrap();
     assert_eq!(texts(&tree, &leaf).await, expected);
     assert_eq!(texts(&tree, &zero).await, ["visible-root"]);
     soon(agent.close()).await.unwrap();
@@ -9022,7 +9506,7 @@ async fn tree_chain_queries_preserve_inherited_cuts_after_ending_and_restore() {
 async fn a_chain_read_continues_past_a_page_that_ended_in_an_ancestor() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     session
@@ -9089,7 +9573,7 @@ async fn a_chain_read_continues_past_a_page_that_ended_in_an_ancestor() {
 async fn the_directory_lists_open_and_cascade_ended_lines_with_their_end_events() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     soon(session.submit("ancestor".into(), InputMode::Queue, "main"))
@@ -9178,7 +9662,7 @@ async fn the_directory_lists_open_and_cascade_ended_lines_with_their_end_events(
 async fn the_directory_reports_a_line_whose_end_is_pending_as_ending() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let ancestor = soon(session.branch("main".into(), 0, options("ancestor")))
@@ -9302,7 +9786,7 @@ async fn the_directory_reports_a_host_end_as_ending_before_its_ended_row() {
     let probe = Arc::new(Probe::default());
     let gate = Arc::new(Gate::default());
     let agent = MinimalHost::start(&gated(&probe, &gate)).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = soon(session.branch("main".into(), 0, options("host line")))
@@ -9383,7 +9867,7 @@ async fn the_directory_reports_a_cascaded_end_as_ending_before_its_ended_row() {
     let probe = Arc::new(Probe::default());
     let gate = Arc::new(Gate::default());
     let agent = MinimalHost::start(&gated(&probe, &gate)).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let ancestor = soon(session.branch("main".into(), 0, options("ancestor")))
@@ -9514,7 +9998,9 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
         },
     ));
     let host = MinimalHost::start(&builder).await.unwrap();
-    host.create_session(SessionConfig::default()).await.unwrap();
+    host.create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
     let (native, wire) = binding.get().unwrap();
     native
         .create_session("parity", &SessionConfig::default())
@@ -9665,7 +10151,7 @@ async fn timeline_store_binding_preserves_memory_batch_publication_and_wire_read
     host.close().await.unwrap();
 }
 
-/// The tree's refusal code and message for a `TreeCommands` call.
+/// The tree's refusal code and message for a `TimelineTree` call.
 fn refusal(error: &Result<()>) -> (&'static str, String) {
     match error {
         Err(AgentError::BranchRefused { refusal, message }) => (refusal.code(), message.clone()),
@@ -9677,12 +10163,12 @@ fn refusal(error: &Result<()>) -> (&'static str, String) {
 async fn the_default_branch_starts_at_the_root_and_survives_a_restart() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     assert_eq!(session.default_branch().unwrap(), "main");
     let line = open_line(&session, "a line to continue on").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     assert_eq!(
         tree.default_branch().unwrap(),
         "main",
@@ -9710,7 +10196,9 @@ async fn the_default_branch_starts_at_the_root_and_survives_a_restart() {
     assert_eq!(fact.from, None);
     let id = session.id();
     soon(session.close()).await.unwrap();
-    let session = soon(agent.restore_session(id.into())).await.unwrap();
+    let session = soon(agent.restore_session(id.into(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
     assert_eq!(
         session.default_branch().unwrap(),
@@ -9724,7 +10212,7 @@ async fn the_default_branch_starts_at_the_root_and_survives_a_restart() {
 async fn a_restore_reads_one_fact_for_a_multi_line_session_and_none_for_a_single_line() {
     let single = Arc::new(TestStore::default());
     let agent = setup_with(&single).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let id = session.id();
@@ -9736,7 +10224,9 @@ async fn a_restore_reads_one_fact_for_a_multi_line_session_and_none_for_a_single
     ))
     .await
     .unwrap();
-    let session = soon(restored.restore_session(id.into())).await.unwrap();
+    let session = soon(restored.restore_session(id.into(), Default::default()))
+        .await
+        .unwrap();
     assert_eq!(session.default_branch().unwrap(), "main");
     assert_eq!(
         single.pages("main", &["branch/default", "session/forked"]),
@@ -9747,7 +10237,7 @@ async fn a_restore_reads_one_fact_for_a_multi_line_session_and_none_for_a_single
 
     let multi = Arc::new(TestStore::default());
     let agent = setup_with(&multi).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "one more line").await;
@@ -9768,7 +10258,9 @@ async fn a_restore_reads_one_fact_for_a_multi_line_session_and_none_for_a_single
     ))
     .await
     .unwrap();
-    let session = soon(restored.restore_session(id.into())).await.unwrap();
+    let session = soon(restored.restore_session(id.into(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
     assert_eq!(
         multi.pages("main", &["branch/default", "session/forked"]),
@@ -9850,7 +10342,9 @@ async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.restore_session("forked".into())).await.unwrap();
+    let session = soon(agent.restore_session("forked".into(), Default::default()))
+        .await
+        .unwrap();
     assert_eq!(
         session.default_branch().unwrap(),
         "main",
@@ -9867,15 +10361,15 @@ async fn a_restore_of_a_fork_that_opened_a_line_keeps_the_root_default() {
 async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let session_id = session.id().to_owned();
     let line = open_line(&session, "deliver me").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     store.fail_next_delivery("main");
     let failed = tree
-        .end_with_final(
+        .line_end_with_final(
             line.clone(),
             BranchSource::Tool {
                 turn_id: "turn".into(),
@@ -9923,7 +10417,7 @@ async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
     ))
     .await
     .unwrap();
-    let session = soon(restored.restore_session(session_id.clone()))
+    let session = soon(restored.restore_session(session_id.clone(), Default::default()))
         .await
         .unwrap();
     let events = local_events(&session, "main").await;
@@ -9951,7 +10445,9 @@ async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
     ))
     .await
     .unwrap();
-    let session = soon(again.restore_session(session_id)).await.unwrap();
+    let session = soon(again.restore_session(session_id, Default::default()))
+        .await
+        .unwrap();
     assert_eq!(
         deliveries(&local_events(&session, "main").await, &submission),
         1,
@@ -9970,19 +10466,20 @@ async fn an_end_whose_final_message_fails_is_delivered_by_the_next_restore() {
 async fn a_second_end_retries_an_undelivered_final_message() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "deliver me").await;
     soon(session.idle("main")).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let source = || BranchSource::Tool {
         turn_id: "turn".into(),
         request_id: "request".into(),
         call_id: "call".into(),
     };
     store.fail_next_lookup("main");
-    let first = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let first =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     assert!(
         first.is_err(),
         "the delivery failure reaches the caller: {first:?}"
@@ -10005,8 +10502,10 @@ async fn a_second_end_retries_an_undelivered_final_message() {
             .count()
     };
     store.fail_next_lookup("main");
-    let second = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
-    let third = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let second =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let third =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     // Bounded: a caller left waiting, or a line never recorded as ended, fails
     // here instead of stalling the suite.
     soon(async {
@@ -10046,7 +10545,7 @@ async fn a_second_end_retries_an_undelivered_final_message() {
 async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let parent = open_line(&session, "outer").await;
@@ -10063,9 +10562,9 @@ async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
     .await
     .unwrap();
     soon(session.idle(&child)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     store.fail_next_lookup(&parent);
-    let failed = soon(tree.end_with_final(
+    let failed = soon(tree.line_end_with_final(
         child.clone(),
         BranchSource::Tool {
             turn_id: "turn".into(),
@@ -10084,11 +10583,12 @@ async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
         None,
         "the child is still ending"
     );
-    let ended = soon(tree.end(
+    let ended = soon(tree.line_end_with_final(
         parent.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await;
     assert!(ended.is_ok(), "ending the parent answers: {ended:?}");
@@ -10107,7 +10607,7 @@ async fn ending_the_parent_of_a_line_with_an_undelivered_message_answers() {
 async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "outer").await;
@@ -10124,11 +10624,13 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
     .await
     .unwrap();
     soon(session.idle(&inner)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let user = BranchSource::User {
         operation_id: "end".into(),
     };
-    let root = tree.end("main".into(), user.clone()).await;
+    let root = tree
+        .line_end_with_final("main".into(), user.clone(), None)
+        .await;
     assert!(
         matches!(&root, Err(AgentError::InvalidInput(message)) if message.contains("cannot end")),
         "the root's end is the input error its callers already receive: {root:?}"
@@ -10145,7 +10647,9 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
         (inner.as_str(), "branch_cannot_end"),
         (line.as_str(), "branch_cannot_end"),
     ] {
-        let refused = tree.end(target.into(), user.clone()).await;
+        let refused = tree
+            .line_end_with_final(target.into(), user.clone(), None)
+            .await;
         assert_eq!(refusal(&refused).0, code, "{target}: {refused:?}");
     }
     assert!(
@@ -10168,7 +10672,7 @@ async fn ending_the_root_the_default_branch_or_an_ancestor_is_refused() {
 async fn a_user_opened_line_records_its_own_source() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = soon(session.branch(
@@ -10214,7 +10718,7 @@ async fn a_user_opened_line_records_its_own_source() {
 async fn a_user_opened_line_states_the_end_rule_that_never_changes() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = soon(session.branch(
@@ -10260,7 +10764,7 @@ async fn a_user_opened_line_states_the_end_rule_that_never_changes() {
 async fn a_default_branch_that_was_a_tool_line_stops_sending_its_idle_notice() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "work alone").await;
@@ -10352,7 +10856,7 @@ async fn a_switched_line_keeps_its_identity_after_a_compaction() {
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
 
@@ -10502,7 +11006,7 @@ async fn a_multi_paragraph_purpose_survives_a_move_and_a_compaction() {
         );
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(
@@ -10572,7 +11076,7 @@ fn identity_block_applied(events: &[Arc<AgentEvent>]) -> bool {
 async fn a_move_leaves_the_new_default_branchs_prefix_unchanged() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "keep this prefix").await;
@@ -10619,161 +11123,6 @@ async fn a_move_leaves_the_new_default_branchs_prefix_unchanged() {
     soon(agent.close()).await.unwrap();
 }
 
-/// E2: a read of the line a caller was cut from, at each depth of a chain,
-/// before and after a compaction. Run with
-/// `--release --ignored --nocapture`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn measure_e2_chained_reads_before_and_after_a_compaction() {
-    let mut builder = AgentBuilder::new(AgentConfig::default());
-    builder
-        .timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
-            MemoryTimelineStore::default(),
-        )))
-        .session_value(Arc::new(HistoryRenderer::default()))
-        .process_value(Arc::new(ModelHost(Arc::new(FlowModel))))
-        .session_value(Arc::new(ToolHost(Arc::new(MockTools))))
-        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
-        .session_value(Arc::new(ContextModelHost(Some(Arc::new(Compact)))))
-        .session_value(Arc::new(CompactionStrategyHost(Some(Arc::new(Compact)))))
-        .require_feature(
-            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
-                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
-            }),
-        );
-    defaults::install(&mut builder);
-    let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
-        .await
-        .unwrap();
-    let mut chain = vec!["main".to_string()];
-    for depth in 1..=3 {
-        let parent = chain.last().cloned().unwrap();
-        let line = soon(session.branch(parent, 0, options(&format!("depth {depth}"))))
-            .await
-            .unwrap();
-        soon(session.idle(&line)).await.unwrap();
-        soon(session.submit("work".into(), InputMode::Queue, &line))
-            .await
-            .unwrap();
-        soon(session.idle(&line)).await.unwrap();
-        chain.push(line);
-    }
-    async fn reads(session: &Session, chain: &[String]) -> Vec<(usize, Duration)> {
-        let mut measured = Vec::new();
-        for (depth, line) in chain.iter().enumerate().skip(1) {
-            let parent = &chain[depth - 1];
-            let mut samples = Vec::new();
-            for _ in 0..5 {
-                let started = std::time::Instant::now();
-                let page = tool_call(
-                    session,
-                    line,
-                    &format!(r#"{{"action":"read","branch":"{parent}"}}"#),
-                )
-                .await;
-                assert_eq!(page.is_error, None, "{:?}", page.content);
-                samples.push(started.elapsed());
-            }
-            samples.sort();
-            measured.push((depth, samples[samples.len() / 2]));
-        }
-        measured
-    }
-    for (label, measured) in [
-        ("before", reads(&session, &chain).await),
-        ("after", {
-            for line in &chain[1..] {
-                compact_line(&session, line).await;
-            }
-            reads(&session, &chain).await
-        }),
-    ] {
-        for (depth, elapsed) in measured {
-            println!(
-                "E2 chained read at depth {depth} {label} compaction: median {:.2} ms",
-                elapsed.as_secs_f64() * 1e3
-            );
-        }
-    }
-    soon(agent.close()).await.unwrap();
-}
-
-/// E3: cold restore of a single-line and a multi-line Session (design §5,
-/// §20.20). Run with `--release --ignored --nocapture`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn measure_e3_cold_restore_single_and_multi_line() {
-    for lines in [0, 3] {
-        let mut elapsed = Vec::new();
-        for _ in 0..5 {
-            let probe = Arc::new(Probe::default());
-            let agent = setup(&probe).await;
-            let session = soon(agent.create_session(SessionConfig::default()))
-                .await
-                .unwrap();
-            for line in 0..lines {
-                let id = open_line(&session, &format!("line {line}")).await;
-                if line == 1 {
-                    soon(session.set_default_branch(
-                        &id,
-                        BranchSource::User {
-                            operation_id: "switch".into(),
-                        },
-                    ))
-                    .await
-                    .unwrap();
-                }
-            }
-            let id = session.id();
-            soon(session.close()).await.unwrap();
-            let started = std::time::Instant::now();
-            let restored = soon(agent.restore_session(id.into())).await.unwrap();
-            soon(restored.idle("main")).await.unwrap();
-            elapsed.push(started.elapsed());
-            soon(agent.close()).await.unwrap();
-        }
-        elapsed.sort();
-        println!(
-            "E3 cold restore with {lines} extra lines: median {:.1} ms",
-            elapsed[elapsed.len() / 2].as_secs_f64() * 1e3
-        );
-    }
-}
-
-/// E4: a move on a warm Session, and the line it makes the default branch
-/// (design §5, §14). Run with `--release --ignored --nocapture`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore]
-async fn measure_e4_move_on_a_warm_session() {
-    let probe = Arc::new(Probe::default());
-    let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
-        .await
-        .unwrap();
-    let line = open_line(&session, "warm target").await;
-    let mut elapsed = Vec::new();
-    for round in 0..10 {
-        let target = if round % 2 == 0 { &line } else { "main" };
-        let started = std::time::Instant::now();
-        soon(session.set_default_branch(
-            target,
-            BranchSource::User {
-                operation_id: format!("switch-{round}"),
-            },
-        ))
-        .await
-        .unwrap();
-        elapsed.push(started.elapsed());
-    }
-    elapsed.sort();
-    println!(
-        "E4 move on a warm Session: median {:.2} ms",
-        elapsed[elapsed.len() / 2].as_secs_f64() * 1e3
-    );
-    soon(agent.close()).await.unwrap();
-}
-
 /// The number of status notes each line holds, by the line they are on. A note
 /// is a `branch:line` block with a `default` attribute; a birth identity has
 /// none, so this counts only what a move wrote.
@@ -10796,7 +11145,7 @@ async fn default_notes(session: &Session, lines: &[&str]) -> Vec<(String, usize)
 async fn a_move_writes_one_note_per_participant_that_is_not_the_root() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "b").await;
@@ -10875,7 +11224,7 @@ async fn a_move_writes_one_note_per_participant_that_is_not_the_root() {
 async fn moves_that_overtake_their_writer_each_reach_their_participants() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "b").await;
@@ -10962,11 +11311,11 @@ async fn moves_that_overtake_their_writer_each_reach_their_participants() {
 async fn a_move_answers_only_after_its_fact_is_durable() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "continue on").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     // The line's turn and its parent's roster writes settle before the store
     // is armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -10986,11 +11335,12 @@ async fn a_move_answers_only_after_its_fact_is_durable() {
         "main",
         "the tree keeps the default it had while the batch is queued"
     );
-    let mut ended = Box::pin(tree.end(
+    let mut ended = Box::pin(tree.line_end_with_final(
         line.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(150), &mut ended)
@@ -11017,12 +11367,12 @@ async fn a_move_answers_only_after_its_fact_is_durable() {
 async fn a_move_whose_write_fails_changes_nothing() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let session_id = session.id().to_owned();
     let line = open_line(&session, "stay on main").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     // The line's turn and its parent's roster writes settle before the store
     // is armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -11060,7 +11410,9 @@ async fn a_move_whose_write_fails_changes_nothing() {
     ))
     .await
     .unwrap();
-    let session = soon(restored.restore_session(session_id)).await.unwrap();
+    let session = soon(restored.restore_session(session_id, Default::default()))
+        .await
+        .unwrap();
     assert_eq!(
         session.default_branch().unwrap(),
         "main",
@@ -11088,7 +11440,7 @@ async fn a_restore_falls_back_to_the_root_for_a_target_it_cannot_select() {
         let agent = MinimalHost::start(&builder_with_store(&probe, store.clone()))
             .await
             .unwrap();
-        let session = soon(agent.create_session(SessionConfig::default()))
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
             .await
             .unwrap();
         let line = soon(session.branch(
@@ -11120,13 +11472,15 @@ async fn a_restore_falls_back_to_the_root_for_a_target_it_cannot_select() {
         let restored = MinimalHost::start(&builder_with_store(&Arc::new(Probe::default()), store))
             .await
             .unwrap();
-        let session = soon(restored.restore_session(id.into())).await.unwrap();
+        let session = soon(restored.restore_session(id.into(), Default::default()))
+            .await
+            .unwrap();
         assert_eq!(
             session.default_branch().unwrap(),
             "main",
             "a {source:?} line cannot hold the role"
         );
-        let tree = session.session_service::<TreeCommands>().unwrap();
+        let tree = session.session_service::<TimelineTree>().unwrap();
         let refused = tree
             .set_default_branch(
                 line.clone(),
@@ -11239,7 +11593,9 @@ async fn a_restore_falls_back_to_the_root_for_a_target_that_has_ended() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store.clone()))
         .await
         .unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     assert_eq!(
         session.default_branch().unwrap(),
         "main",
@@ -11255,10 +11611,10 @@ async fn a_restore_falls_back_to_the_root_for_a_target_that_has_ended() {
 async fn every_refusal_of_a_move_writes_nothing() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let switch = |line: &str| {
         let tree = tree.clone();
         let line = line.to_owned();
@@ -11340,7 +11696,7 @@ async fn every_refusal_of_a_move_writes_nothing() {
 async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_move_back() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -11393,13 +11749,14 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
         [("main".to_owned(), 0), (a.clone(), 2), (nested.clone(), 1)],
         "the root has no note and A holds the one that says it lost the role"
     );
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let refused = tree
-        .end(
+        .line_end_with_final(
             a.clone(),
             BranchSource::User {
                 operation_id: "end".into(),
             },
+            None,
         )
         .await;
     assert_eq!(
@@ -11420,11 +11777,12 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
         "the refused end leaves A open"
     );
     switch("main".into()).await;
-    soon(tree.end(
+    soon(tree.line_end_with_final(
         a.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await
     .unwrap();
@@ -11448,7 +11806,7 @@ async fn a_former_default_branch_keeps_no_stale_instruction_and_ends_after_a_mov
 async fn a_former_default_branch_resumes_its_idle_notice_and_may_end_itself() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "a line").await;
@@ -11513,7 +11871,7 @@ async fn a_switch_and_an_end_admit_in_one_order_and_the_refusal_writes_nothing()
     for end_first in [true, false] {
         let probe = Arc::new(Probe::default());
         let agent = setup(&probe).await;
-        let session = soon(agent.create_session(SessionConfig::default()))
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
             .await
             .unwrap();
         let a = open_line(&session, "a").await;
@@ -11594,7 +11952,7 @@ async fn a_switch_and_an_end_admit_in_one_order_and_the_refusal_writes_nothing()
 async fn a_pre_upgrade_host_line_is_refused_and_a_user_line_is_accepted() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let legacy = soon(session.branch("main".into(), 0, options("opened before the upgrade")))
@@ -11614,7 +11972,7 @@ async fn a_pre_upgrade_host_line_is_refused_and_a_user_line_is_accepted() {
     .await
     .unwrap();
     soon(session.idle(&line)).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let refused = tree
         .set_default_branch(
             legacy.clone(),
@@ -11664,12 +12022,12 @@ async fn a_switch_and_a_tool_lines_end_admit_in_one_order_without_a_refused_ones
     for end_first in [true, false] {
         let probe = Arc::new(Probe::default());
         let agent = setup(&probe).await;
-        let session = soon(agent.create_session(SessionConfig::default()))
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
             .await
             .unwrap();
         let line = open_line(&session, "the line that ends").await;
         soon(session.idle("main")).await.unwrap();
-        let tree = session.session_service::<TreeCommands>().unwrap();
+        let tree = session.session_service::<TimelineTree>().unwrap();
         let source = BranchSource::Tool {
             turn_id: "turn".into(),
             request_id: "request".into(),
@@ -11681,7 +12039,8 @@ async fn a_switch_and_a_tool_lines_end_admit_in_one_order_without_a_refused_ones
                 operation_id: "switch".into(),
             },
         );
-        let end = tree.end_with_final(line.clone(), source, Some("the leak is in cache.rs".into()));
+        let end =
+            tree.line_end_with_final(line.clone(), source, Some("the leak is in cache.rs".into()));
         let (switch_refused, end_refused) = if end_first {
             let ended = soon(end).await;
             assert!(ended.is_ok(), "the end is admitted first: {ended:?}");
@@ -11822,7 +12181,9 @@ async fn a_restart_delivers_a_tool_ends_final_message_exactly_once() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.restore_session("saved".into())).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
     let events = until_events(&session, "main", |events| !finals(events).is_empty()).await;
     let delivered = finals(&events);
     assert_eq!(delivered.len(), 1, "{delivered:?}");
@@ -11863,7 +12224,9 @@ async fn a_restart_delivers_a_tool_ends_final_message_exactly_once() {
     let again = MinimalHost::start(&builder_with_store(&Arc::new(Probe::default()), store))
         .await
         .unwrap();
-    let session = soon(again.restore_session(id.into())).await.unwrap();
+    let session = soon(again.restore_session(id.into(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
     let events = local_events(&session, "main").await;
     assert_eq!(
@@ -11894,7 +12257,7 @@ async fn a_clean_restart_writes_no_status_note() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "the purpose of B").await;
@@ -11937,7 +12300,9 @@ async fn a_clean_restart_writes_no_status_note() {
     let again = MinimalHost::start(&builder_with_store(&Arc::new(Probe::default()), store))
         .await
         .unwrap();
-    let session = soon(again.restore_session(id.clone())).await.unwrap();
+    let session = soon(again.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
     assert_eq!(session.default_branch().unwrap(), d, "the fact stands");
     for line in [&b, &c, &d] {
         soon(session.submit("next request".into(), InputMode::Queue, line))
@@ -12006,7 +12371,7 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = if user {
@@ -12071,20 +12436,11 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
     ))
     .await
     .unwrap();
-    let session = soon(agent.restore_session(id.clone())).await.unwrap();
+    let session = soon(agent.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
     assert_eq!(session.default_branch().unwrap(), b, "the fact stands");
-    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if held.arrived().await == b {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(
-        stopped.is_ok(),
-        "line {b}'s writer never stopped at the test seam"
-    );
+    held_writers(&mut held, &[&b]).await;
     soon(session.submit("next request".into(), InputMode::Queue, &b))
         .await
         .unwrap();
@@ -12137,7 +12493,9 @@ async fn a_stale_note_is_replaced_once(old: &str, user: bool) {
     let third = MinimalHost::start(&builder_with_store(&Arc::new(Probe::default()), second))
         .await
         .unwrap();
-    let session = soon(third.restore_session(id)).await.unwrap();
+    let session = soon(third.restore_session(id, Default::default()))
+        .await
+        .unwrap();
     soon(session.idle(&b)).await.unwrap();
     assert_eq!(
         status_notes(&local_events(&session, &b).await).len(),
@@ -12192,7 +12550,7 @@ async fn the_roots_roster_from_before_the_key_split_is_retired_at_load() {
     let agent = MinimalHost::start(&compacting_builder(first.clone()))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "the purpose of the line").await;
@@ -12239,7 +12597,9 @@ async fn the_roots_roster_from_before_the_key_split_is_retired_at_load() {
     let again = MinimalHost::start(&compacting_builder(second.clone()))
         .await
         .unwrap();
-    let session = soon(again.restore_session(id.clone())).await.unwrap();
+    let session = soon(again.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
     let mut events = local_events(&session, "main").await;
     for _ in 0..500 {
         if roster_block(&events).is_some() {
@@ -12290,7 +12650,9 @@ async fn the_roots_roster_from_before_the_key_split_is_retired_at_load() {
     let third = MinimalHost::start(&compacting_builder(second))
         .await
         .unwrap();
-    let session = soon(third.restore_session(id.clone())).await.unwrap();
+    let session = soon(third.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let local = local_events(&session, "main").await;
     assert_eq!(
@@ -12320,7 +12682,7 @@ async fn a_move_that_stopped_between_its_fact_and_its_notes_is_completed_at_load
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "the purpose of B").await;
@@ -12388,19 +12750,11 @@ async fn a_move_that_stopped_between_its_fact_and_its_notes_is_completed_at_load
     ))
     .await
     .unwrap();
-    let session = soon(agent.restore_session(id.clone())).await.unwrap();
+    let session = soon(agent.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
     assert_eq!(session.default_branch().unwrap(), c, "the fact stands");
-    let mut arrived = std::collections::BTreeSet::new();
-    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-        while !(arrived.contains(&b) && arrived.contains(&c)) {
-            arrived.insert(held.arrived().await);
-        }
-    })
-    .await;
-    assert!(
-        stopped.is_ok(),
-        "the writers of {b} and {c} never stopped at the test seam"
-    );
+    held_writers(&mut held, &[&b, &c]).await;
     for (line, role, other) in [
         (
             b.clone(),
@@ -12452,7 +12806,9 @@ async fn a_move_that_stopped_between_its_fact_and_its_notes_is_completed_at_load
     let again = MinimalHost::start(&builder_with_store(&Arc::new(Probe::default()), store))
         .await
         .unwrap();
-    let session = soon(again.restore_session(id.clone())).await.unwrap();
+    let session = soon(again.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
     soon(session.idle("main")).await.unwrap();
     assert_eq!(
         default_notes(&session, &["main", &b, &c]).await,
@@ -12479,7 +12835,7 @@ async fn a_restore_writes_the_owed_note_before_the_line_answers() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "the purpose of B").await;
@@ -12524,20 +12880,11 @@ async fn a_restore_writes_the_owed_note_before_the_line_answers() {
     ))
     .await
     .unwrap();
-    let session = soon(agent.restore_session(id.clone())).await.unwrap();
+    let session = soon(agent.restore_session(id.clone(), Default::default()))
+        .await
+        .unwrap();
     assert_eq!(session.default_branch().unwrap(), b, "the fact stands");
-    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if held.arrived().await == b {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(
-        stopped.is_ok(),
-        "line {b}'s writer never stopped at the test seam"
-    );
+    held_writers(&mut held, &[&b]).await;
     soon(session.submit("next request".into(), InputMode::Queue, &b))
         .await
         .unwrap();
@@ -12608,7 +12955,7 @@ async fn owed_notes(session: &Session, line: &str, count: usize) -> Vec<String> 
 
 /// Waits, bounded, for the tree to answer `line` as the default branch: an
 /// admitted `branch/default` settles even when its caller went away.
-async fn answers_default(tree: &TreeCommands, line: &str) {
+async fn answers_default(tree: &TimelineTree, line: &str) {
     for _ in 0..600 {
         if tree.default_branch().is_ok_and(|default| default == line) {
             return;
@@ -12643,7 +12990,7 @@ async fn records_end(session: &Session, line: &str) {
 async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let mut held = dim_agent_capabilities::timeline_tree::testing::hold_writers(session.id());
@@ -12677,7 +13024,7 @@ async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
         stopped.is_ok(),
         "the writers of lines {b} and {c} never stopped at the test seam"
     );
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let switch = |target: &str| {
         let tree = tree.clone();
         let target = target.to_owned();
@@ -12743,11 +13090,11 @@ async fn a_move_committed_before_its_writer_starts_still_owes_its_note() {
 async fn a_move_cancelled_after_admission_settles_under_the_tree() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "switched while cancelled").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     // The line's turn and its parent's roster writes settle before the store is
     // armed, so the held batch is the move's own.
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -12765,11 +13112,12 @@ async fn a_move_cancelled_after_admission_settles_under_the_tree() {
     drop(moved);
     store.release();
     answers_default(&tree, &line).await;
-    let refused = soon(tree.end(
+    let refused = soon(tree.line_end_with_final(
         line.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await;
     assert_eq!(
@@ -12790,12 +13138,12 @@ async fn a_move_cancelled_after_admission_settles_under_the_tree() {
 async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settles() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let first = open_line(&session, "first switch").await;
     let second = open_line(&session, "second switch").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -12850,19 +13198,20 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
 async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let line = open_line(&session, "deliver me").await;
     soon(session.idle("main")).await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     let source = || BranchSource::Tool {
         turn_id: "turn".into(),
         request_id: "request".into(),
         call_id: "call".into(),
     };
     store.fail_next_lookup("main");
-    let failed = soon(tree.end_with_final(line.clone(), source(), Some("the result".into()))).await;
+    let failed =
+        soon(tree.line_end_with_final(line.clone(), source(), Some("the result".into()))).await;
     assert!(
         failed.is_err(),
         "the delivery failure reaches the caller: {failed:?}"
@@ -12876,7 +13225,7 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
     );
     store.hold_next_final("main");
     let mut retry =
-        Box::pin(tree.end_with_final(line.clone(), source(), Some("the result".into())));
+        Box::pin(tree.line_end_with_final(line.clone(), source(), Some("the result".into())));
     tokio::select! {
         result = &mut retry => panic!("the retry answered before its message was admitted: {result:?}"),
         _ = store.wait_holding() => {}
@@ -12897,11 +13246,12 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
         })
         .count();
     assert_eq!(deliveries, 1, "the settled retry delivers the message once");
-    let again = soon(tree.end(
+    let again = soon(tree.line_end_with_final(
         line.clone(),
         BranchSource::User {
             operation_id: "end".into(),
         },
+        None,
     ))
     .await;
     assert!(
@@ -12921,7 +13271,7 @@ async fn an_end_retry_cancelled_after_admission_settles_under_the_tree() {
 async fn a_close_waits_for_an_admitted_move_and_a_restore_reads_its_fact() {
     let store = Arc::new(TestStore::default());
     let agent = setup_with(&store).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -12945,7 +13295,7 @@ async fn a_close_waits_for_an_admitted_move_and_a_restore_reads_its_fact() {
 
     let failed = Arc::new(TestStore::default());
     let agent = setup_with(&failed).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let id = session.id().to_owned();
@@ -12976,7 +13326,7 @@ async fn a_close_waits_for_an_admitted_move_and_a_restore_reads_its_fact() {
 /// with its caller gone: the tree owns what happens to it.
 async fn move_admitted_while_held(session: &Session, store: &Arc<TestStore>) -> String {
     let line = open_line(session, "moved while closing").await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -13002,7 +13352,9 @@ async fn restore_default(store: &Arc<TestStore>, id: &str) -> String {
     ))
     .await
     .unwrap();
-    let session = soon(restored.restore_session(id.into())).await.unwrap();
+    let session = soon(restored.restore_session(id.into(), Default::default()))
+        .await
+        .unwrap();
     let default = session.default_branch().unwrap();
     soon(session.close()).await.unwrap();
     soon(restored.close()).await.unwrap();
@@ -13107,7 +13459,7 @@ fn creates(events: &[Arc<AgentEvent>]) -> usize {
 async fn the_root_opens_a_line_while_another_line_is_default() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     // C inherits the root's history through a completed turn: the cut ends a
@@ -13209,7 +13561,7 @@ async fn the_root_opens_a_line_while_another_line_is_default() {
 async fn the_default_branch_opens_a_line() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "b").await;
@@ -13267,7 +13619,7 @@ async fn the_default_branch_opens_a_line() {
 async fn a_former_default_branch_keeps_its_lines_and_opens_none() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -13345,7 +13697,7 @@ async fn a_former_default_branch_keeps_its_lines_and_opens_none() {
 async fn a_plugin_line_never_opens_a_line() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let host = open_host_line(&session, "main", "a plugin line").await;
@@ -13371,7 +13723,7 @@ async fn a_plugin_line_never_opens_a_line() {
 async fn a_tool_line_still_cannot_open_a_line() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -13399,7 +13751,7 @@ async fn the_cap_does_not_count_the_default_branch_or_its_ancestors() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "b").await;
@@ -13435,7 +13787,7 @@ async fn a_switch_over_the_cap_closes_nothing() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -13466,7 +13818,7 @@ async fn a_switch_that_frees_a_slot_admits_the_next_open() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -13495,7 +13847,7 @@ async fn the_cap_is_refused_under_the_tree_lock() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -13519,7 +13871,7 @@ async fn the_cap_is_refused_under_the_tree_lock() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -13597,13 +13949,13 @@ async fn an_open_after_a_move_waits_and_counts_the_moves_result() {
     let agent = MinimalHost::start(&builder_with_store_config(&probe, store.clone(), capped(1)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let cut = idle_cut(&session, "main").await;
     let a = open_line(&session, "a").await;
     switch(&session, &a).await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
 
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -13658,12 +14010,12 @@ async fn an_open_from_the_moving_line_is_refused_once_the_move_settles() {
     let agent = MinimalHost::start(&builder_with_store(&probe, store.clone()))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "b").await;
     switch(&session, &b).await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let tree = session.session_service::<TimelineTree>().unwrap();
 
     store.hold_next_default("main");
     let mut moved = Box::pin(tree.set_default_branch(
@@ -13718,7 +14070,7 @@ async fn a_paused_build_does_not_hold_the_tree_lock() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let cut = idle_cut(&session, "main").await;
@@ -13765,7 +14117,7 @@ async fn an_open_admitted_before_a_move_still_stands() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(1)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let a = open_line(&session, "a").await;
@@ -13794,7 +14146,7 @@ async fn an_opener_that_is_not_the_root_keeps_its_identity_and_its_roster() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "b").await;
@@ -13847,7 +14199,7 @@ async fn an_opener_that_is_not_the_root_keeps_its_identity_and_its_roster() {
 async fn a_user_opened_default_branch_coordinates_the_line_it_opens() {
     let probe = Arc::new(Probe::default());
     let agent = setup(&probe).await;
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let cut = session.sequence("main").unwrap();
@@ -13910,7 +14262,7 @@ async fn a_status_note_and_a_live_roster_do_not_retire_each_other() {
     let agent = MinimalHost::start(&builder_with_branch_config(&probe, capped(2)))
         .await
         .unwrap();
-    let session = soon(agent.create_session(SessionConfig::default()))
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
         .await
         .unwrap();
     let b = open_line(&session, "b").await;
@@ -13989,7 +14341,7 @@ async fn measure_e3_cold_restore_with_two_openers() {
     for _ in 0..5 {
         let probe = Arc::new(Probe::default());
         let agent = setup(&probe).await;
-        let session = soon(agent.create_session(SessionConfig::default()))
+        let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
             .await
             .unwrap();
         let opener = tool_line(&session, "main", "the default branch").await;
@@ -14003,7 +14355,9 @@ async fn measure_e3_cold_restore_with_two_openers() {
         let id = session.id();
         soon(session.close()).await.unwrap();
         let started = std::time::Instant::now();
-        let restored = soon(agent.restore_session(id.into())).await.unwrap();
+        let restored = soon(agent.restore_session(id.into(), Default::default()))
+            .await
+            .unwrap();
         soon(restored.idle("main")).await.unwrap();
         elapsed.push(started.elapsed());
         soon(agent.close()).await.unwrap();

@@ -20,7 +20,7 @@ Recall 就像客户端里的会话视图，只是讲给模型而不是展示给�
 2. **一轮。** 按顺序讲这一轮：发生的每件事一行，各带时间和 id。
 3. **一件事。** 按 id 给出全文。
 
-检索（`about`、`tool`）从所有轮次中返回命中的第 2 层的行，id 相同。`about` 匹配每件事的全文（调用的完整输入和结果 `content`、回复的完整文本），而不是缩短后的那一行，所以抓取页面或子 agent 报告深处的词也能找到。每个结果最后都给出下一步的参数，所以第一次调用不需要任何先验知识。
+检索（`about`、`tool`）从所有轮次中返回命中的第 2 层的行，id 相同。`about` 匹配每件事的全文（调用的完整输入、结果 `content` 和声明的效果，回复的完整文本），而不是缩短后的那一行，所以抓取页面或子 agent 报告深处的词也能找到。每个结果最后都给出下一步的参数，所以第一次调用不需要任何先验知识。
 
 ```
  recall()                         recall(open="e41c07d2")              recall(open="3f9a2c1b")
@@ -40,7 +40,7 @@ Recall 就像客户端里的会话视图，只是讲给模型而不是展示给�
 
 ### 3.1 固定的读取
 
-每次调用开始时，工具读取 `head = branch.sequence()`（已发布序号）和 `events = branch.history(Some(head))`：对子分支，是父分支到 fork 点为止的事件（继承前缀）加上它自己的事件；对 fork 出的 Session 的 `main`，是复制来的事实、它的 `session/forked`，再加上它自己的事件。两者都是 fork 之前的历史，Recall 像读其他历史一样读取。其余一切都基于这一份固定的列表计算，所以一次调用不会混用两个 head。这与 `wait` 已有的做法一致（[wait.rs](../../../../crates/dim-agent-capabilities/src/wait.rs)）：一个 Session 工具从 `ToolExecutionContext.branch_id` 经 `TreeCommands` 找到调用方分支。Recall 不应用压缩，遍历的是整个列表。
+每次调用开始时，工具读取 `head = branch.sequence()`（已发布序号）和 `events = branch.history(Some(head))`：对子分支，是父分支到 fork 点为止的事件（继承前缀）加上它自己的事件；对 fork 出的 Session 的 `main`，是复制来的事实、它的 `session/forked`，再加上它自己的事件。两者都是 fork 之前的历史，Recall 像读其他历史一样读取。其余一切都基于这一份固定的列表计算，所以一次调用不会混用两个 head。这与 `wait` 已有的做法一致（[wait.rs](../../../../crates/dim-agent-capabilities/src/wait.rs)）：一个 Session 工具从 `ToolExecutionContext.branch_id` 经 `TimelineTree` 找到调用方分支。Recall 不应用压缩，遍历的是整个列表。
 
 在行结束的过程中，`branch/end` 不讲，`end` 调用像其他调用一样讲述。
 
@@ -86,7 +86,7 @@ Recall 就像客户端里的会话视图，只是讲给模型而不是展示给�
 
 | 事 | 行 |
 | --- | --- |
-| 输入 | 有用户内容时：`user: <文本>`（图片为 `[image]`），同时带块时后接 `+ <blocks>`；只有块时：`<blocks>: <第一个块正文的第一行>`。`<blocks>` 按顺序列出每个块的开头标签和属性（照写），文本不以标签开头的块写作 `block`；生效中的块加 `(current)`，让其 `key` 失效的块加 `(ended)` |
+| 输入 | 有用户内容时：`user: <文本>`（图片为 `[image]`），同时带块时后接 `+ <blocks>`；只有块时：`<blocks>: <第一个块的正文，压成一行>`，正文为空时只有 `<blocks>`。块的正文是它的开头标签与它自己的结束标签之间的文本，所以正文里的标签保留；文本不以标签开头的块，正文就是它的文本。正文压成一行：其中每一段连续空白（包括换行）变成一个空格，不加任何别的字，所以第一行只是引子的正文，行里仍能看到后面的内容。`<blocks>` 按顺序列出每个块的开头标签和属性（照写），文本不以标签开头的块写作 `block`；生效中的块加 `(current)`，让其 `key` 失效的块加 `(ended)` |
 | 你的回复 | `you: <文本>`，省略 thinking；未完成的输出为 `your reply was cut off (<原因>): <部分文本>`，带已提交的文本和其 `step/model-output-end` 的结果；head 停在其中的输出为 `you (still writing): <目前的文本>` |
 | 工具调用 | `you called <tool> <参数简述> → <结局>`；参数从未到达的调用为 `you started calling <tool> (arguments not received) → <结局>` |
 | 中断 | `the user interrupted the turn` |
@@ -126,9 +126,11 @@ Recall 按块文本的开头标签与属性，以及 `InputBlock::Raw` 的 `key`
 
 **参数简述**对所有工具通用：`input` 的标量字段写作 `key=value`，嵌套的值显示为 `{…}`。展开这次调用时给出完整参数。
 
-**每行都有固定的最大长度。** 一行就是一行：引用的文本取其第一行。行中每个可变部分超过 120 个字符时截断并加 `…`：引用的文本（用户文本、回复、块的正文、结果）、整个参数简述、`<blocks>`、工具名、一轮的工具汇总、原因、任务 id、agent 名、模式或父行。一行最多有四个可变部分（最多的是工具调用：工具名、参数简述、任务和结果文本），其时间、id 和固定文字最多占 120 个字符，所以**一行绝不超过 600 个字符**。因此一页 20 个条目，连同日期行和最后一行，不超过 13,000 个字符。每个部分的全文都可用 `open` 展开。这是行格式，不是可调的限制。
+**每行都有固定的最大长度。** 一行就是一行：引用的文本取其第一行，块的正文除外，它的空白合并后压成一行（§3.4）。行中每个可变部分超过 120 个字符时截断并加 `…`：引用的文本（用户文本、回复、块的正文、结果）、整个参数简述、`<blocks>`、工具名、一轮的工具汇总、原因、任务 id、agent 名、模式或父行。一行最多有四个可变部分（最多的是工具调用：工具名、参数简述、任务和结果文本），其时间、id 和固定文字最多占 120 个字符，所以**一行绝不超过 600 个字符**。因此一页 20 个条目，连同日期行和最后一行，不超过 13,000 个字符。每个部分的全文都可用 `open` 展开。这是行格式，不是可调的限制。
 
 **结果**是 `content` 的文本；blob 和图片为 `[file]` 与 `[image]`；工具带入的上下文消息为 `with <n> context messages`。展开这次调用时给出全部内容。结果比调用晚到不同的分钟时，结局带上结果的时间。
+
+**声明的效果**是工具在文本之外声明自己做过的事：写了一个文件，或运行了一条命令（[Session Boundary §5](../contracts/session-boundary.md#5-上下文映射)）。它们属于这次调用的记录，不属于结果文本：行里不出现；展开这次调用时，在结局下逐条给出，`wrote <path>` 或 `ran <command> (exit <code>)`、`(signal <name>)` 或不带状态，命令按摘要的规则截短。
 
 ### 3.5 不重复讲
 
@@ -140,7 +142,7 @@ Recall 按块文本的开头标签与属性，以及 `InputBlock::Raw` 的 `key`
 
 ### 3.6 轮次
 
-一轮是同一个 `turn_id` 从 `turn/start` 到 `turn/end` 的跨度；它消费的输入属于它。任何轮次之外的事（两轮之间的压缩、开通本行、Session fork）是轮次之间独立的行。索引中一轮的那一行给出它的第一段用户文本、调用过的工具及次数，以及 `turn/end` 中的结局（`completed`、`failed`、`cancelled`）。开启一轮的输入是它在第一次模型请求之前消费的那些；之后才读到的输入，例如它工作时到达的 steer，不开启这一轮。这一行给出开启它的输入中最先的一段用户文本；这些输入都没有用户文本时（Goal 续行、其他行发来的消息），给出其中第一个携带行写的输入（§3.4），否则给出驱动这一轮的输入的 `<blocks>`，即第一个不是 Append 的开启输入：Append 输入只加入请求，不开启这一轮。没有开启输入的轮次没有这些：它的索引行读作 `turn: no opening input`。
+一轮是同一个 `turn_id` 从 `turn/start` 到 `turn/end` 的跨度；它消费的输入属于它。任何轮次之外的事（两轮之间的压缩、开通本行、Session fork）是轮次之间独立的行。索引中一轮的那一行给出它的第一段用户文本、调用过的工具及次数，以及 `turn/end` 中的结局（`completed`、`failed`、`cancelled`）。开启一轮的输入是它在第一次模型请求之前消费的那些；之后才读到的输入，例如它工作时到达的 steer，不开启这一轮。这一行给出开启它的输入中最先的一段用户文本；这些输入都没有用户文本时（Goal 续行、其他行发来的消息），给出其中第一个携带行写的输入（§3.4），否则按驱动这一轮的输入那一行的样子给出 `<blocks>: <第一个块的正文，压成一行>`，驱动的输入即第一个不是 Append 的开启输入：Append 输入只加入请求，不开启这一轮。没有开启输入的轮次没有这些：它的索引行读作 `turn: no opening input`。
 
 固定历史中没有 `turn/end` 的一轮：若是发起调用的这一轮，结局为 `in progress`；若是子分支继承前缀截断的父分支那一轮，结局为 `continued on the parent line`。发起调用的这次 `recall` 本身也在这一轮中，结局为 `no result yet`。
 
@@ -156,6 +158,27 @@ Recall 按块文本的开头标签与属性，以及 `InputBlock::Raw` 的 `key`
 | 依赖（每次调用读取历史；不读其他事件） | `input/message`、`input/consumed`、`turn/start`、`turn/end`、`step/model-start`、`step/text`、`step/model-content`、`step/model-output-end`、`step/tool-use-start`、`step/tool-use`、`step/tool-result`、`approval/request`、`approval/respond`、`approval/cancelled`、`exec/started`、`exec/ended`、`collaboration/request`、`collaboration/message`、`collaboration/result`、`branch/create`、`branch/start`、`stop/interrupt`、`permission/changed`、`context/compaction`、`session/forked` |
 
 它们都是核心事件，这份列表就是 §3.2 的白名单。Recall 不据此做决定，只讲述它们。若这些事件的数据合同去掉了 §3.2 的某个关联 id，Recall 就会失效。
+
+### 3.8 人称与其他读者
+
+这个投影是一个组件，[narrative.rs](../../../../crates/dim-agent-capabilities/src/narrative.rs)：输入一个 Session 的树、一条线的 id、读者自己的那一轮（有的话）、一种人称和 §5.2 的查询，返回 §5.3 与 §6 的页面。它不读也不写别的。`recall` 是一个读者：读自己的线，有自己的那一轮，用第二人称。Collaboration 的 `agent read` 是另一个：读团队成员当前的线，没有自己的那一轮，用第三人称（[Collaboration](Collaboration.md#读取成员的线)）。
+
+第二人称就是 §3.4 与 §6 写的样子。第三人称讲同样的行，不增加任何信息，只去掉对读者的称呼：
+
+| 第二人称 | 第三人称 |
+| --- | --- |
+| `you called` / `you started calling` | `called` / `started calling` |
+| `you`、`you (still writing)`、`your reply was cut off (<reason>)` | `reply`、`reply (still writing)`、`the reply was cut off (<reason>)` |
+| `(while you were working)` | `(while working)` |
+| `(current version in your context)` | `(current version)` |
+| `… summarized (that summary is in your context)` | `… summarized` |
+| `… without a message to you` | `… without a message` |
+
+没有自己的那一轮时，所读的线上每个没有 `turn/end` 的轮次都是 `in progress`。
+
+每个读者都用同样的 schema 属性声明 §5.2 的查询，这些属性由组件持有（`narrative::query_properties`），所以读者的参数不会与投影实际接受的不一致。
+
+把手属于显示它的那条线（§4）。所读的线在两次调用之间可能变化的读者，比如成员的当前线会变，可能拿着新线上没有的把手；这个把手与任何未知 id 一样被拒绝（§6），拒绝消息告诉读者不带 `open` 或 `before` 再读一次，从它现在所读的线的最近几轮开始。
 
 ## 4. 把手：时间与事件 id
 
@@ -177,7 +200,7 @@ Recall 按块文本的开头标签与属性，以及 `InputBlock::Raw` 的 `key`
 | `name` | `recall` |
 | `risk` | `session` |
 | `source` | `extension` |
-| `description` | "Recall what happened earlier in this conversation, including what a compaction summarized: what the user said, what you did and what came back. With no arguments it lists past turns; open a turn or anything in it by its id, or search with about. A shortened input that ends in [input <id>] is read in full by opening that id." |
+| `description` | "Recall what happened earlier in this conversation, including what a compaction summarized: what the user said, what you did and what came back. With no arguments it lists past turns; open any line by its id, or search with about. A shortened input that ends in [input <id>] is read in full by opening that id." |
 
 工具声明是唯一的提示词。摘要、replacement 和系统提示词都不提这个工具（§7）。
 
@@ -191,8 +214,8 @@ Recall 按块文本的开头标签与属性，以及 `InputBlock::Raw` 的 `key`
                "description": "Words to look for; all must appear, in any order, ignoring case."},
     "tool":   {"type": "string", "minLength": 1,
                "description": "Only calls to this tool."},
-    "before": {"type": "string", "description": "An id; show what came before it."},
-    "open":   {"type": "string", "description": "An id; show that turn, or that thing in full."},
+    "before": {"type": "string", "description": "A line's id; show what came before it."},
+    "open":   {"type": "string", "description": "A line's id; show it in full."},
     "offset": {"type": "integer", "minimum": 0,
                "description": "With open: continue from here, a line of a turn or a character of one thing."}
   },
@@ -265,7 +288,7 @@ Earlier: before=a7730e5f-91c4-4d2b-b6e8-3f0a7c2d5e19. Open one: open=<id>.
 End of turn. Open one: open=<id>.
 ```
 
-**一件事（`open=3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36`）：** 一行标题 `14:04 3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36 you called web_fetch`，完整输入，然后完整结果；最后是 `Continue: open=3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36 offset=<next>.` 或 `End.`
+**一件事（`open=3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36`）：** 一行标题 `14:04 3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36 you called web_fetch`，完整输入，然后完整结果及其声明的效果（§3.4）；最后是 `Continue: open=3f9a2c1b-6e4d-4f80-b2a9-0c7e5d1f8b36 offset=<next>.` 或 `End.`
 
 | 结果 | 最后一行 |
 | --- | --- |
@@ -281,7 +304,7 @@ End of turn. Open one: open=<id>.
 | `open` 与 `about`、`tool` 或 `before` 同时出现 | `recall: open shows one turn or thing; drop about, tool and before.` |
 | 没有 `open` 却给了 `offset` | `recall: offset needs open.` |
 | 类型错误、空字符串或只有空白、`about` 超过 200 字符、未知字段 | `recall: <field> must be <what>.` |
-| `open` 或 `before` 不是某一行的 id | `No turn or line has id <id>.` |
+| `open` 或 `before` 不是某一行的 id | `No turn or line has id <id>. Read without open or before for the latest turns.` |
 | `offset` 超出一轮或一件事的末尾 | `Turn <id> has <n> lines.` / `<id> has <len> characters.` |
 
 宿主错误按 `wait` 的映射：Session 正在重载导致 Branch 门面读取失败时返回 `HostError::Cancelled(CAPABILITY_RELOADING)`，其他门面错误（未知或已关闭的分支）返回带其文本的 `HostError::failed`，被取消的调用返回 `HostError::Cancelled`。ToolExecutor 把它们各自变成该调用的终态结果。
@@ -335,7 +358,7 @@ End of turn. Open one: open=<id>.
 | 设计规则 §4 第 4 条（核心不带业务含义） | 不改核心。Recall 自己也不认识生产者：它按块文本的标签与属性以及 `key`/`retire` 讲述运行时块，Prompt、Goal 和后台通知的块都不需要专门处理。 |
 | 设计规则 §4 第 5 条（原子批次） | 不适用：它不写入；读取固定在一个已发布的 head 上。 |
 | 设计规则 §4 第 6 条（上下文只来自交接后的事件） | 它按上下文拼装的规则选取，只额外加入它点名的公开经历事件；其他类型都不讲。结果只以工具结果进入模型。 |
-| 设计规则 §4 第 7 条（公开事件与服务） | 使用 `TreeCommands`、Branch 门面，以及公开事件和它们的关联 id。不读任何插件的内部状态。 |
+| 设计规则 §4 第 7 条（公开事件与服务） | 使用 `TimelineTree`、Branch 门面，以及公开事件和它们的关联 id。不读任何插件的内部状态。 |
 | 设计规则 §4 第 8 条（基础设施不变） | Timeline、Dispatcher、信封、装配、门面和投影类型都不变。 |
 | 设计规则 §4 第 9 条（只有后续决定要用的事实进 Timeline） | 不新增事件。 |
 | 设计规则 §1（Capability 与 App Server 边界） | 是 `dim-agent-capabilities` 中的 Session Capability，装在 `defaults::install_local_execution` 中、与 `wait` 并列，所以 App Server 的产品 profile 和 `--models` profile 都有它。 |
@@ -380,7 +403,7 @@ End of turn. Open one: open=<id>.
 
 1. **轮次索引。** 无参数调用按最近在前列出各轮，带时间、id、第一段用户文本、工具及次数和结局；沿 `before=` 往前翻直到 `Nothing earlier.`。
 2. **一轮。** 展开一轮时按顺序讲出用户原文、回复、每次调用连同其结局的一行，以及一次中断，各带时间和 id。
-3. **一件事。** 展开一次调用的 id 显示其完整输入和结果，每页 8,000 字符，用 `offset` 分页直到 `End.`；CJK 文本从不被拆开。展开一个带用户内容和三个块的输入，先显示用户内容，再按顺序显示三个块，跨块按字符分页。
+3. **一件事。** 展开一次调用的 id 显示其完整输入、结果和声明的效果，每页 8,000 字符，用 `offset` 分页直到 `End.`；CJK 文本从不被拆开。展开一个带用户内容和三个块的输入，先显示用户内容，再按顺序显示三个块，跨块按字符分页。
 4. **选取。** 已撤回和已删除的输入和 thinking 从不出现，§3.2 未点名的任何类型的事件（如 `context/prepare` 或 `step/tool-start`）也从不出现；Prompt 规则、Prompt state 和后台通知块各按其标签和属性出现，key 仍生效的块标为 `(current)`，retire 块标为 `(ended)`。带用户内容和多个块的输入是一个条目，结束在它上面的检索页以 `before=<它的 id>` 从下一个更早的条目继续，不漏掉任何条目。`project_history` 放进上下文的每个事件都属于某件事，包括本行开通输入的身份块和其他行写来的输入。
 5. **压缩。** 两次压缩之后，Recall 仍能回到第一轮；每次压缩是一行；压缩前返回的 id 在压缩后仍展开同样的内容。
 6. **检索。** 顺序和大小写都不同的词作为 `about`，能找到第一次压缩之前的一条用户消息，长工具结果深处的一个词能找到那次调用；`tool` 只保留该工具的调用。
@@ -394,7 +417,7 @@ End of turn. Open one: open=<id>.
 
 ## 15. Ready
 
-以上每条规则和引用的合同都已在 main 的 `bf95eaf6` 上重新核对（事件、Branch 门面、`TreeCommands`、`wait`、ToolExecutor 的取消、块的生产者、`session/forked`、2026-10-20 的 ADR 001）。
+以上每条规则和引用的合同都已在 main 的 `bf95eaf6` 上重新核对（事件、Branch 门面、`TimelineTree`、`wait`、ToolExecutor 的取消、块的生产者、`session/forked`、2026-10-20 的 ADR 001）。
 
 维护者已于 2026-10-21 批准本文为 Ready，并作出以下决定：
 
@@ -416,7 +439,7 @@ pub fn feature() -> Feature {
     Feature::new("Recall").session("Recall", |names| Ok(Box::new(RecallPlugin::new(names)?)))
 }
 pub struct RecallPlugin {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     tools: Key<ToolRegistry>,
 }
 impl RecallPlugin {
@@ -426,7 +449,7 @@ impl DynPlugin for RecallPlugin {
     // injects: [tree.erase(), tools.erase()]
     // apply: tools.register(ctx, ToolContribution { definition, handler: RecallTool(tree) })
 }
-struct RecallTool(Arc<TreeCommands>);
+struct RecallTool(Arc<TimelineTree>);
 impl ToolHandler for RecallTool { /* §3–§6 */ }
 
 // dim-agent-capabilities/src/defaults.rs，install_local_execution，与 wait::install 并列

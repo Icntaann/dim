@@ -1,6 +1,6 @@
 use crate::{
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, params},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::*;
 use dim_agent_types::{ToolRead, ToolUseData};
@@ -20,7 +20,7 @@ struct Params {
 }
 
 pub struct ToolMethodsPlugin {
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     methods: Key<SessionMethods>,
 }
 impl ToolMethodsPlugin {
@@ -84,7 +84,7 @@ impl DynPlugin for ToolMethodsPlugin {
                         };
                         let reply = tokio::select! {
                             _=cancel.cancelled()=>return Err(RpcError::interrupted()),
-                            reply=tree.query(p.branch_id.clone(),query)=>reply?,
+                            reply=tree.read(p.branch_id.clone(),query)=>reply?,
                         };
                         let QueryOutput::Rows { rows } = reply.result else {
                             unreachable!("tool properties")

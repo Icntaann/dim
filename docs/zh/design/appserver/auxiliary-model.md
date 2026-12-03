@@ -154,7 +154,7 @@ Provider 通过 `ProviderService` 解析模型、通过 `ProductResolver` 解析
 
 | 代码 | 何时 | 重试 |
 | --- | --- | --- |
-| `invalid_request` | `messages` 为空、`maxOutputTokens = 0` | 否（调用方缺陷） |
+| `invalid_request` | `messages` 为空、`maxOutputTokens = 0`、所给图片超过模型的图片预算，或目的端无法发送该格式的像素 | 否（调用方缺陷） |
 | `model_unavailable` | 模型不可选，或其 Provider、目录缺失 | 用户修正使用者的设置或目录之后 |
 | `failed` | 共用策略处理之后仍失败的连接解析、传输、HTTP 或流错误；工具停止 | 由使用者决定 |
 | `cancelled` | 调用被丢弃、取消令牌触发，或 Provider 卸载（其停止令牌） | 由使用者决定 |

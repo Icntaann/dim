@@ -1,6 +1,20 @@
 use crate::*;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Whether the model id names `word` as a whole word: case-insensitively, on
+/// the `.`, `/`, `_` and `-` boundaries the Provider layer recognizes. The
+/// operation recognizer and the adapter router read the same word families
+/// through this one predicate, so an id the recognizer serves and an id the
+/// router refuses cannot disagree about what a family is: `seedancechat`
+/// names no family, and `doubao-seedance` names `seedance`.
+pub fn in_word_family(model_id: &str, word: &str) -> bool {
+    model_id
+        .to_ascii_lowercase()
+        .split(['.', '/', '_', '-'])
+        .any(|part| part == word)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelProtocol {
@@ -51,6 +65,23 @@ pub struct ModelStartup {
     pub connection: Option<StartupConnectionSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_window: Option<u64>,
+    /// The startup window was adopted from an explicit `--autocompact auto`:
+    /// it holds no value, yet it is a deliberate choice a persisted
+    /// compaction setting may not override (#2235 PR 1b). False for explicit
+    /// token and percentage values, which `auto_compact_window` already
+    /// carries, so their serialization stays unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_compact_window_explicit: bool,
+}
+
+/// Declared limits of one model request on the selected provider.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelInputLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_images: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_bytes: Option<std::num::NonZeroU32>,
 }
 
 /// The adopted capabilities of a model: an exact value a Session carries and
@@ -60,6 +91,8 @@ pub struct ModelStartup {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
     pub modalities: Vec<String>,
     pub tool_calling: bool,
     pub streaming: bool,
@@ -78,6 +111,7 @@ impl ModelCapabilities {
     /// because a model's window is a declared fact.
     pub fn with_limits(context_window: u64, max_output_tokens: u64) -> Self {
         Self {
+            input_limits: None,
             modalities: vec!["text".into()],
             tool_calling: true,
             streaming: true,
@@ -98,6 +132,8 @@ impl ModelCapabilities {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_limits: Option<ModelInputLimits>,
     pub modalities: Vec<String>,
     pub tool_calling: bool,
     pub streaming: bool,
@@ -116,6 +152,7 @@ pub struct CatalogCapabilities {
 impl Default for CatalogCapabilities {
     fn default() -> Self {
         Self {
+            input_limits: None,
             modalities: vec!["text".into()],
             tool_calling: true,
             streaming: true,
@@ -157,6 +194,7 @@ impl CatalogCapabilities {
     /// refuses a model with no declared window.
     pub fn declared(&self) -> Option<ModelCapabilities> {
         Some(ModelCapabilities {
+            input_limits: self.input_limits,
             modalities: self.modalities.clone(),
             tool_calling: self.tool_calling,
             streaming: self.streaming,
@@ -248,6 +286,46 @@ pub struct ModelServiceTier {
     pub options: Vec<String>,
 }
 
+impl ModelServiceTier {
+    /// A declaration that offers nothing: no tiers, and no default.
+    pub fn unavailable() -> Self {
+        Self {
+            supported: false,
+            default: None,
+            options: Vec::new(),
+        }
+    }
+
+    /// The capability this declaration states: `supported` means a usable set.
+    /// An option is a tier name, so surrounding space is dropped and an empty
+    /// one is no tier; a declaration left with none is unavailable. A default
+    /// the options do not offer is dropped, because it names no tier the model
+    /// offers and another value would be a choice nobody declared, and a
+    /// declaration that names no default keeps none.
+    pub fn usable(self) -> Self {
+        let Self {
+            supported,
+            default,
+            options,
+        } = self;
+        let mut seen = HashSet::new();
+        let options: Vec<String> = options
+            .into_iter()
+            .map(|option| option.trim().to_owned())
+            .filter(|option| !option.is_empty() && seen.insert(option.clone()))
+            .collect();
+        if !supported || options.is_empty() {
+            return Self::unavailable();
+        }
+        let default = default.map(|default| default.trim().to_owned());
+        Self {
+            supported: true,
+            default: default.filter(|default| options.contains(default)),
+            options,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelCapabilitySnapshot {
@@ -292,13 +370,16 @@ impl ModelCapabilitySnapshot {
 
 /// One model Provider would select for a non-conversational use, with the
 /// `<category>.<operation>` ids its catalog entry declares (Modality §9.2).
-/// It carries no limits: such a use does not run a chat request.
+/// It carries no limits: such a use does not run a chat request. `protocol`
+/// is the model's route: the adapter row a provider resolves to is read from
+/// it when its catalog id names no row (Modality A.2).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModalityModelSnapshot {
     pub target: ModelId,
     /// The declared operation ids, in the catalog's order.
     pub operations: Vec<String>,
+    pub protocol: ModelProtocol,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -962,9 +1043,26 @@ pub enum SystemPrompt {
     Parts(Vec<SystemPromptPart>),
 }
 
+/// The active turn's adopted operator input in the projected model request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnInput {
+    Background,
+    Operator(usize),
+}
+
+impl From<Option<usize>> for TurnInput {
+    fn from(index: Option<usize>) -> Self {
+        index.map_or(Self::Background, Self::Operator)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RequestMetadata {
+    /// Operator message position for this turn, or background when it has no operator input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_input: Option<TurnInput>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1044,6 +1142,22 @@ pub struct ModelRequest {
 }
 
 impl ModelRequest {
+    /// The active operator message. Requests predating turn provenance use their last user role.
+    pub fn operator_message(&self) -> Option<usize> {
+        match self
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.turn_input)
+        {
+            Some(TurnInput::Background) => None,
+            Some(TurnInput::Operator(index)) => Some(index),
+            None => self
+                .messages
+                .iter()
+                .rposition(|message| message.role == crate::Role::User),
+        }
+    }
+
     pub fn new(
         provider_id: impl Into<String>,
         model_id: impl Into<String>,

@@ -3,10 +3,11 @@
 //! the plugin's unload takes them out of every instance. A minimal host has
 //! a registry of its own; a plugin of the host hands it to the test, which
 //! mounts producers that register there.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, BranchOptions, Names, PartRegistry, PartScope, Session,
-    SessionConfig, SessionIdentity, TimelineIdentity,
+    AgentBuilder, AgentConfig, BranchLifecycle, BranchOptions, Names, PartRegistry, PartScope,
+    Session, SessionConfig, SessionScope,
 };
 use dim_agent_types::BranchSource;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberView, Key, TypeKey};
@@ -116,7 +117,7 @@ async fn produce(
 /// Records where it is mounted and when it unloads.
 struct Recorder {
     log: Log,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl Recorder {
     fn new(names: &Names<'_>, log: Log) -> rutis::Result<Self> {
@@ -136,7 +137,7 @@ impl DynPlugin for Recorder {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
-            let (log, id) = (self.log.clone(), identity.session_id.clone());
+            let (log, id) = (self.log.clone(), identity.session_id().clone());
             log.lock().unwrap().push(format!("mounted {id}"));
             ctx.effect(move || async move {
                 log.lock().unwrap().push(format!("unmounted {id}"));
@@ -158,7 +159,7 @@ fn recorder(log: &Log) -> dim_agent_runtime::Generator {
 /// A branch part that records its branch.
 struct BranchRecorder {
     log: Log,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl BranchRecorder {
     fn new(names: &Names<'_>, log: Log) -> rutis::Result<Self> {
@@ -180,7 +181,8 @@ impl DynPlugin for BranchRecorder {
             let identity = ctx.require_at(&self.identity)?;
             self.log.lock().unwrap().push(format!(
                 "branch {}/{}",
-                identity.session_id, identity.branch_id
+                identity.session_id(),
+                identity.branch_id()
             ));
             Ok(Effect::Done)
         })
@@ -239,7 +241,7 @@ async fn a_registered_part_reaches_open_and_later_sessions_and_leaves_with_its_p
     let (agent, registry) = placed(builder()).await;
     let root = agent.root().clone();
     let before = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let log = Log::default();
@@ -254,7 +256,7 @@ async fn a_registered_part_reaches_open_and_later_sessions_and_leaves_with_its_p
     let first = format!("mounted {}", before.id());
     eventually(|| log.lock().unwrap().contains(&first)).await;
     let after = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let second = format!("mounted {}", after.id());
@@ -271,7 +273,7 @@ async fn a_registered_part_reaches_open_and_later_sessions_and_leaves_with_its_p
         assert!(!mounted(session, "test.recorder"));
     }
     let later = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -305,14 +307,17 @@ async fn a_generator_may_mount_nothing_for_an_instance() {
     )
     .await;
     let off = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let on = agent
-        .create_session(SessionConfig {
-            system_prompt: "recorded".into(),
-            ..SessionConfig::default()
-        })
+        .create_session(
+            SessionConfig {
+                system_prompt: "recorded".into(),
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
         .await
         .unwrap();
     let mounted_on = format!("mounted {}", on.id());
@@ -336,7 +341,11 @@ async fn a_required_part_gates_publication_and_its_failure_fails_the_session() {
     let root = agent.root().clone();
     let creating = {
         let agent = agent.agent().clone();
-        tokio::spawn(async move { agent.create_session(SessionConfig::default()).await })
+        tokio::spawn(async move {
+            agent
+                .create_session(SessionConfig::default(), Default::default())
+                .await
+        })
     };
     let registry = registries.recv().await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -378,7 +387,7 @@ async fn a_required_part_gates_publication_and_its_failure_fails_the_session() {
     )
     .await;
     let error = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .err()
         .expect("a failed required part fails its Session");
@@ -414,7 +423,11 @@ async fn an_optional_part_settles_before_publication_and_its_failure_stays_local
     .await;
     let creating = {
         let agent = agent.agent().clone();
-        tokio::spawn(async move { agent.create_session(SessionConfig::default()).await })
+        tokio::spawn(async move {
+            agent
+                .create_session(SessionConfig::default(), Default::default())
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(
@@ -467,7 +480,7 @@ async fn a_branch_part_mounts_in_each_branch() {
     )
     .await;
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     let main = format!("branch {}/main", session.id());
@@ -497,8 +510,14 @@ async fn agents_of_one_builder_mount_only_their_own_plugins_parts() {
     let registry = registries.recv().await.unwrap();
     let two = MinimalHost::start(&builder).await.unwrap();
     let other = registries.recv().await.unwrap();
-    let first = one.create_session(SessionConfig::default()).await.unwrap();
-    let second = two.create_session(SessionConfig::default()).await.unwrap();
+    let first = one
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let second = two
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
     assert!(!Arc::ptr_eq(&registry, &other), "each host has its own");
     assert!(!Arc::ptr_eq(&registry, &builder.parts()));
     let log = Log::default();

@@ -23,11 +23,11 @@ storage, no replay, no `model/usage` event.
 
 | Service | Purpose |
 | --- | --- |
-| `S:SessionIdentity` | The Session's id: the broadcast channel, and the `sessionId` of the notices. |
-| `S:SessionConfig` | `interactive` and `collaboration_role`: only a root interactive Session offers. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionLifecycle` | `closing()` clears the offer before the channel ends. |
 | `S:SessionMethods` | Registers `session.suggestion` from `apply`, until this generation unloads. |
-| `S:TreeCommands` | The line the conversation is on: read once for the admission, the context gate and the completion's publication recheck, whose `ContextPreparation::usage` decides `compaction_due`. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `P:ModelHost` | Invokes the suggestion request. |
 
 `PromptSuggestionSettingsHost`, the `prompt-suggestion` source read at each
@@ -51,12 +51,3 @@ generation memory, never rebuilt.
 
 Logs carry the turn id, the reason code and counts, never the text or the
 conversation.
-
-<!-- generated:plugin PromptSuggestion — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | `P:ModelHost`、`S:SessionConfig`、`S:SessionIdentity`、`S:SessionLifecycle`、`S:SessionMethods`、`S:TreeCommands` |
-| 提供 | — |
-| 被注入于 | — |
-<!-- /generated -->

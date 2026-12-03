@@ -39,7 +39,8 @@ SessionStore，仓储操作通过其 [`store` 数据接口](resource-faces.md#52
 入口是 `session.create` 与非交互创建 `sessions.launch`：`cwd` 仍是源工作区，两者接受可选
 `worktree: { base?: string, branch?: string }`。该成员存在时必须是对象（包括空对象）；`null`、数组、
 非字符串的 base/branch 与未知字段在输入边界拒绝，不开始 Git 创建。回复在可选 `worktree` 对象内给出 `taskId`、`root`
-（管理根）、`cwd`（Session 工作区）、`repository`、`base`、`branch`；未请求时不返回该对象。
+（管理根）、`cwd`（Session 工作区）、`repository`、`base`、`branch` 与 `sourceCwd`（源工作区的规范目录，§4.1）；
+未请求时不返回该对象。
 成员分别由 `hello.features` 的 `session.create.worktree` 与 `sessions.launch.worktree` 宣告，
 两者都要求产品 home 与原生存储。客户端只在 daemon 宣告时发送；旧 daemon 不会收到该成员。
 两个入口共用下列创建、关联与失败清除路径。`sessions.launch` 在已接管的自持创建任务内才开始
@@ -49,17 +50,18 @@ Git 创建；调用方停止等待不会撤回该任务，Session 与 worktree �
    映射路径必须留在新根内。
 2. ManagedWorktrees 分配 `<task-id>` 并执行 `git worktree add -b <branch> <root> <base>`。`base` 先经
    `git rev-parse --verify` 解析为 commit，`branch` 由 `-b` 消费且只新建，因此以 `-` 开头的值不会变成
-   Git 选项；默认分支或目标路径已存在时换一个 `<task-id>` 重试（最多三次），显式 `branch` 冲突直接返回
-   `worktree_branch_exists`，不重试。add 失败只删除本次创建的空任务目录：路径与分支可能是并发赢家创建的，
-   本调用不碰它们。
+   Git 选项；默认分支或目标路径已存在、或目标路径与正在删除的路径重叠时换一个 `<task-id>` 重试（最多三次）；选中的目录
+   在锁内登记为“正在创建”，保留到目录记录与使用关联写入、或失败清除把它交接成“正在删除”为止（见 §5）。
+   显式 `branch` 冲突直接返回 `worktree_branch_exists`，不重试。add 失败只删除本次创建的空任务目录：路径与分支
+   可能是并发赢家创建的，本调用不碰它们。
 3. 以根下的映射子树作为新 Session 的 `cwd`（源工作区就是仓库根时即根本身），使
    [worktree-access §2.2](worktree-access.md#22-仓库身份与目录范围) 的范围映射成为实际工作区。映射前缀逐
    组件拒绝符号链接，解析后的路径必须仍在根内。目录记录与使用关联由 SessionStore 在新 Session 的同一事务
    里写入，记录的 subtree 等于这个 cwd；这一步失败即视为 Session 未创建。
 4. 第 2 步之后的任何失败，ManagedWorktrees 用未取消的清理路径删除本次创建的目录与分支；已准备目录的撤回
-   复用 SessionStore 的删除操作，在 ownership 排他区内重查关联与根/子树下的 Session cwd，持锁完成 Git 撤回
-   后才删除目录记录。其他 Session 已使用该根或子树、Git 拒绝删除或目录写入他人内容时保留它们（不带 `-f`）；
-   没有目录记录的残留由 `list` 列为未登记，入口始终返回原错误。
+   复用 SessionStore 的删除操作，在 ownership 排他区内重查关联与根/子树下的 Session cwd，并把创建自己的“正在创建”登记
+   在同一把锁内交接成“正在删除”，放锁后完成 Git 撤回，删除成功后才删目录记录。其他 Session 已使用该根或子树、Git 拒绝删除或目录写入他人内容时
+   保留它们（不带 `-f`）；没有目录记录的残留由 `list` 列为未登记，入口始终返回原错误。
 
 创建成功后不写 Timeline 事件：worktree 是进程级事实，不是分支状态。映射子树进入本 Session 的工作区范围，
 根的其余部分按 worktree-access §2.2 仍需审批；文件工具与显式 `exec` cwd 不再对映射子树逐文件审批
@@ -78,6 +80,42 @@ Git 创建；调用方停止等待不会撤回该任务，Session 与 worktree �
   之后删除，失败先保留供重试。
 - 一个 Session 只有一个托管 worktree；同一 Session 的第二个工作区属于 §1 排除的会话中切换。
 
+### 4.1 来源工作区（`sourceCwd`）
+
+创建入口在建立 worktree 前就把源工作区解析为规范路径：`cwd` 在输入边界规范化（符号链接被解析），
+`git rev-parse --show-toplevel` 给出源工作树根，二者的差是启动子目录。ManagedWorktrees 把这个规范源目录
+（工作树根接上该子目录）交给 Session 创建，SessionStore 在写入 Session 的同一事务里把它写进关联的
+`source_cwd` 列。记录的是规范目录，不是启动写法：符号链接、相对路径与别名在入口已经不存在。
+
+读侧只报告记录的值，不从 `repository` 推导。持久化的 Git 公共目录不能区分“工作树自己的 `.git`”与
+“独立 Git 目录恰好也命名为 `.git`”：`git init --separate-git-dir=/backup/proj/.git /work/proj` 的公共目录是
+`/backup/proj/.git`，按它的父目录推导会把 `/backup/proj` 当成源工作区。创建时判断没有这个问题，它知道源
+工作树根，所以 `sourceCwd` 是创建事实，不是读取侧的猜测。普通、子目录、符号链接、linked worktree 与独立
+Git 目录的源工作区都报告真实路径。
+
+`source_cwd` 只由托管创建写入；按需识别写入的关联记录被识别目录里的映射前缀，不记录源目录。四类读取
+因此共用同一个值：
+
+| 读取 | 来源 |
+| --- | --- |
+| `session.create` / `sessions.launch` 的 `worktree` 对象 | 本次创建记录的源目录，总是出现 |
+| `worktree.list` 行 | 该行自己的 repository 与 root 下、带 `source_cwd` 的创建关联；多个时取 session id 最小的 |
+| `session.catalog` / `session.summaries` 行 | 该 Session 在托管根下带 `source_cwd` 的创建关联 |
+
+字段不出现即表示该读取没有可命名的来源工作区：
+
+| 情形 | 读取 |
+| --- | --- |
+| 关联写在 v55 之前，没有记录源目录；升级不回填，因为它不可恢复 | 后三类 |
+| 目录没有关联的 Session（创建它的 Session 已删除），或只有按需识别写入的关联 | `worktree.list` 行 |
+| Session 没有托管根下的创建关联（不是在托管 worktree 里创建的） | 目录行 |
+| 托管根不可用或读取失败 | 目录行（`session.catalog`、`session.summaries`）省略字段，其余行照常返回；`worktree.list` 本身需要管理根，读取失败即报错 |
+
+`worktree.list` 行按自己的 repository 与 root 匹配创建关联：同一路径被另一个仓库复用时，那个仓库的行不会
+继承第一个仓库的源目录；只经识别写入的关联没有 `source_cwd`，也不会被当成创建。`sourceCwd` 是可选回复
+字段：旧客户端忽略它，因此不需要新的 `hello.features` 条目；旧守护进程不返回它。列的格式由
+[native storage format](appserver/native-storage-format.md#v55托管-worktree-的来源工作区) 决定。
+
 ## 5. 列出、删除与清理
 
 三个操作都是 host 管理方法，注册在 `managementMethods` 的 `worktree` 命名空间：它们是用户命令，不是
@@ -86,7 +124,7 @@ agent 工具，不经过 Permission 批准，也从不服务给配对设备的�
 路径），`list` 预先给出同一原因，客户端只展示，不自行判断。
 
 - **list**：读 Git 的 `rev-parse` 与 `status --porcelain --ignored` 和 SessionStore 的目录记录、使用关联，join 后给出
-  task-id、仓库、根、分支与 HEAD、所属 Session、最后使用时间、脏/未跟踪计数，以及目录缺失、Git 已不登记、
+  task-id、仓库、根、分支与 HEAD、所属 Session、最后使用时间、脏/未跟踪计数与来源工作区（§4.1；没有关联的 Session 时不出现），以及目录缺失、Git 已不登记、
   无法检查（unknown）或未登记。根下既无记录也无 Git 登记的目录列为未登记；管理根外的目录记录不进入本列表，也永不列为删除候选。
   `$DIMCODE_HOME/worktrees` 保留给托管 worktree：手工在其中创建的 worktree 同样按托管处理，不另设来源标记。
   记录的根必须是规范路径下的普通目录；任务目录被换成符号链接时按 `worktree_in_use` 拒绝，删除前再核验一次。
@@ -96,24 +134,44 @@ agent 工具，不经过 Permission 批准，也从不服务给配对设备的�
   同一次存储操作里完成，分支保留，已提交内容不随目录消失。根已核验缺失，或存在但 Git 已不再登记时，只删
   记录并 `git worktree prune`；后者在目录非空时需要 `--force`。未登记目录按 task-id 显式删除，要求内容干净、
   目录记录中没有根在其下的条目、没有 Session 的 cwd 在根下且要删除的整棵树不含 `.git` 条目（目录、gitdir 文件或
-  符号链接，含悬空链接）；带 `.git` 的残留由用户用 `git worktree remove` 处理，错误信息给出路径。
+  符号链接，含悬空链接）；非 Unix 平台上不带 `--force` 的未登记删除以 `worktree_in_use` 拒绝并要求 `--force`；
+  带 `.git` 的残留由用户用 `git worktree remove` 处理，错误信息给出路径。
   记录只有 repository 与 root，同一路径被手工重建的 worktree 视为同一条记录，这是已知限制。
 - **prune**：候选只包括根在 `$DIMCODE_HOME/worktrees` 下、没有剩余使用关联的目录记录，再按最后使用时间
   应用 `--older-than` 或 `--keep`；未知时间按 §4 处理，仍有关联、Session 的 cwd 在根下、无法检查、Git 已不再登记（除显式
   `--force`）或未登记的目录一律不选。删除前逐项复核 Git 登记、根未变与内容干净，先预览再按确认删除；apply
   携带预览的 task id，只删除用户看到的集合，单个候选失败时保留其记录并继续其余候选。保留项逐条给出原因。
   选择语义与交互沿用 [session cleanup](cli-commands.md#session-deletion-and-cleanup)，不新增第二套。
-- **排斥**：已登记的 remove 与 prune 经由 SessionStore 的 `store.removeWorktree` 操作完成：它持有会话存储
-  所有权锁，先复核关联与存储中的 Session cwd，再调用调用方传入的 Git 删除步骤，最后删除记录。未登记的 remove
-  经由 `store.removeUnregisteredDirectory`：它在同一把锁内复核目录记录中没有根在该目录或其下的条目、存储中没有
-  Session 的 cwd 在该目录或其下，再运行调用方传入的删除步骤；该步骤在删除前用文件系统检查复核目录仍是管理根下的
-  普通目录、它的直接子目录仍是管理根内的普通目录，以及删除范围内每个目录都没有 `.git` 条目（目录、gitdir 文件或
-  符号链接，含悬空链接；遍历不跟随符号链接，不起 Git 子进程），不满足就拒绝。
-  `Session` 创建与 `associate_worktree` 在同一把锁内重新核验 cwd 与根是否仍是目录，所以复核之后不会出现指向已删根的
-  新 Session 或关联；分叉、删除 Session 与关联移除也取同一把锁，会等这次删除结束。
-  锁跨越的步骤没有时间上限：一次 `git worktree remove`（30 秒超时）、Git 不再登记时的 `cleanup_unregistered_root`
-  递归删除，以及未登记目录删除前对整棵树 `.git` 条目的遍历和带 `--force` 的递归删除都在锁内；未登记目录的内容有多少，锁就持有多久。
-  这期间 `session.create`、`session.fork`、`session.delete` 以及 worktree 关联与删除都要等这把锁。
+- **排斥**：删除分两步。已登记的 remove 与 prune 经由 SessionStore 的 `store.removeWorktree` 操作：它在会话存储
+  所有权锁内复核关联与存储中的 Session cwd；未登记的 remove 经由 `store.removeUnregisteredDirectory`：它在同一把锁内
+  复核目录记录中没有根在该目录或其下的条目、存储中没有 Session 的 cwd 在该目录或其下。两个操作随后把要删的规范化路径
+  登记进内存的“正在删除”集合，放锁。调用方传入的删除步骤（`git worktree remove`、`cleanup_unregistered_root`、未登记目录
+  的检查与递归删除）在本次请求自己的任务里前台完成，失败照样返回给调用方，记录只在删除成功后删除。删除结束时同一个任务把路径
+  移出集合；外层请求被取消也不会提前移出，集合只在内存里，进程崩溃后半删的目录仍可按 task id 再删一次。
+- **正在删除**：集合只拦与登记路径相同、在其上或在其下的操作：`session.create` 与 `sessions.launch` 的 cwd、
+  `store.fork` 配置里的 cwd、`associate_worktree` 的根、同一路径的再次删除，以及同一目录的记录删除
+  （`store.removeWorktreeDirectory`）都被拒绝（`worktree.remove` 报 `worktree_in_use`）；`worktree.create` 在
+  同一把锁内拿选中的目录与集合比对，命中就换一个 `<task-id>`，所以登记期间不会在同一路径建出目录。
+  父路径方向也拒绝，因为它的内容正在被删（例如任务目录下的仓库），这期间不在其上新建 Session。删除结束后被删的目录
+  自然通不过创建与关联的目录检查。不相关路径的创建、分叉、删除与关联不再等删除；复核之后也不会出现指向已删根的
+  新 Session 或关联。
+- **正在创建**：`worktree.create` 选中目录之后、建目录之前，在同一把锁内把选中的规范化路径登记进“正在创建”集合，
+  与“正在删除”对称。登记由创建自己的任务持有，只随创建结束而释放（目录记录与使用关联写入之后，或失败清除把它交接成“正在删除”之后），
+  删除方移不掉它；集合同样只在内存里。`store.removeWorktree` 与 `store.removeUnregisteredDirectory` 在锁内
+  登记“正在删除”时与这个集合双向比对，命中（路径相同、在其上或在其下）即以 `worktree_in_use` 拒绝，所以创建通过
+  目录检查之后、把 worktree 交给 Session 之前落进来的删除不会删到正在创建的 worktree。创建自己的失败清除（撤回目录与分支）
+  在同一把锁内把这条登记直接交接成“正在删除”，中间没有空档，所以撤回既不会被自己的登记挡住，也不会被另一条在同一路径上
+  通过检查的创建插进去。创建成功时登记在目录记录写入后释放，同一路径随后可正常删除；两条创建撞上同一路径时
+  后一条换一个 `<task-id>`。
+- **未登记目录的复核**：由 ManagedWorktrees 提供的删除步骤在删除前用文件系统检查复核目录仍是管理根下的普通目录、
+  它的直接子目录仍是管理根内的普通目录，以及删除范围内每个目录都没有 `.git` 条目（目录、gitdir 文件或符号链接，含悬空链接；
+  遍历不跟随符号链接，不起 Git 子进程），不满足就拒绝。
+- **非 force 的删除**：只删检查记录下来的空直接子目录和任务目录本身，逐个按名字从已打开的目录句柄删除（Unix 的 `unlinkat`）；
+  任务目录或子目录在检查后被换成符号链接时删除以 `worktree_in_use` 失败，不会删到管理根外。Windows 没有既能只删空目录、
+  又能守住管理根边界的现成原语，所以非 Unix 平台上未登记目录的非 force 删除直接以 `worktree_in_use` 拒绝并提示 `--force`；
+  `--force` 用标准库的 `remove_dir_all`，它按目录句柄遍历、不跟随树内的 reparse point。
+- **时间上限**：锁只跨越复核与登记，没有慢步骤。删除本身没有时间上限：`git worktree remove` 有 30 秒超时，
+  递归删除按目录内容多少决定，这是已知限制。
   可证明的使用只有记录与存储中的 cwd；其余使用不可证明，由预览、确认和 worktree-access §4 的删除授权承担。
 - Session 删除和 `session cleanup` 不删除也不报告遗留的 worktree；`worktree list` 是查看它们的唯一入口。
 
@@ -121,13 +179,13 @@ agent 工具，不经过 Permission 批准，也从不服务给配对设备的�
 
 | Owner | 现有机制为何不够 | 需要的合同 | 顺序与失败 |
 | --- | --- | --- | --- |
-| SessionStore | `associate_worktree` 要求 Session 已存在，不能补写创建期记录；目录记录没有时间；删除目录记录会撞上未级联的关联外键 | 创建 Session 时同一事务写入目录记录、使用关联与最后使用时间；关联写入/解除更新时间；按根查询任何存储中 Session 的 cwd；Session 创建、分叉、删除、关联写入与移除共用所有权锁，创建与关联在锁内重新核验 cwd/根；`store.removeWorktree` 与 `store.removeUnregisteredDirectory` 操作在锁内复核并运行调用方传入的删除（前者还删除记录），锁一直持有到删除结束且没有时间上限；删除目录记录的类型化操作（含核验缺失/Git 不登记的记录清理）。列变更遵守 native-storage-format.md | 创建失败不留记录；删除成功才删记录，失败保留供重试 |
+| SessionStore | `associate_worktree` 要求 Session 已存在，不能补写创建期记录；目录记录没有时间；删除目录记录会撞上未级联的关联外键 | 创建 Session 时同一事务写入目录记录、使用关联、源工作区与最后使用时间；关联写入/解除更新时间；按根查询任何存储中 Session 的 cwd；Session 创建、分叉、删除、关联写入与移除共用所有权锁，创建与关联在锁内重新核验 cwd/根；`store.removeWorktree` 与 `store.removeUnregisteredDirectory` 在锁内复核并把正在删除的路径登记到内存集合，放锁后运行调用方传入的删除（前者还在删除成功后删记录），同一路径及其上下路径的创建、关联、分叉与再次删除在删除期间被拒，创建在锁内把选中的目录登记进对称的“正在创建”集合、删除遇到它同样拒绝；删除目录记录的类型化操作（含核验缺失/Git 不登记的记录清理）。列变更遵守 native-storage-format.md（v55 记录源工作区） | 创建失败不留记录；删除成功才删记录，失败保留供重试，且不留下删除登记 |
 | Agents | 现有 `cwd` 只能指向已存在目录，不能把创建目录和创建 Session 合成一次请求 | `session.create` 与 `sessions.launch` 共用可选 `worktree`、嵌套回复、创建关联与失败清除；launch 保持既有策略上限与非交互语义 | 入口只校验格式与权限；Git、失败清除由 ManagedWorktrees 执行，创建失败时入口调用它清除 |
-| App Server 协议 | 客户端各自 `git worktree add` 会重新引入路径分歧；新成员会被旧 daemon 当作未知字段拒绝 | `hello.features` 宣告 `session.create.worktree` 与 `sessions.launch.worktree`（仅在产品 home 与原生存储都存在时宣告）、`worktree.list`、`worktree.remove`、`worktree.prune`；`cwd` 声明为源工作区；三个操作注册为 `managementMethods` 的 `worktree` 命名空间，不服务配对设备 | 客户端只在宣告存在时发送；失败不留半成品，重试创建新的 `<task-id>` |
+| App Server 协议 | 客户端各自 `git worktree add` 会重新引入路径分歧；新成员会被旧 daemon 当作未知字段拒绝；客户端只能从 `repository` 去 `.git` 猜源项目 | `hello.features` 宣告 `session.create.worktree` 与 `sessions.launch.worktree`（仅在产品 home 与原生存储都存在时宣告）、`worktree.list`、`worktree.remove`、`worktree.prune`；`cwd` 声明为源工作区；三个操作注册为 `managementMethods` 的 `worktree` 命名空间，不服务配对设备；`sourceCwd`（§4.1）出现在 `worktree.list` 行与创建/启动回复的 `worktree` 对象上，`session.catalog` 与 `session.summaries` 的行也带它 | 客户端只在宣告存在时发送；失败不留半成品，重试创建新的 `<task-id>`；新增字段是可选的回复字段，旧客户端忽略 |
 | CLI 与 Desktop | 没有可调用的创建入口，只能让模型跑 Git | 各自的入口与展示（`--worktree`、`dimcode worktree ...`；TUI 的 `/worktree` 面板留待后续），只消费类型化结果与拒绝原因 | 由各自 owner 更新 cli-commands.md 与 clients.md；不拼路径、不读存储、不直接调用 Git |
 | ManagedWorktrees（本部件） | 现有 `Worktrees` 只做 Session 内识别，没有 Process 级根与创建/清理 | Process 部件：根与命名、Git 调用、创建与失败清除、list/remove/prune 的选择、复核与锁的编排 | 不持有 Session 或分支状态；只在用户命令或 Session 创建时动作 |
 
-这些需求不改变 Timeline、Dispatcher 与装配；新增的公开内容只有 `store.removeUnregisteredDirectory` 这一个门面操作，其余复用已有机制，因此不向基础设施提通用能力。
+这些需求不改变 Timeline、Dispatcher 与装配；新增的公开内容只有 `store.removeUnregisteredDirectory` 与 `store.worktreeOrigins` 两个门面操作，其余复用已有机制，因此不向基础设施提通用能力。
 
 ## 7. 规则检查
 
@@ -142,7 +200,7 @@ agent 工具，不经过 Permission 批准，也从不服务给配对设备的�
 | §4.4 核心机制 | 不适用：Timeline、Dispatcher 与门面不带 worktree 业务含义，也不为它加特例。 |
 | §4.5 批次 | 不适用：不新增 Timeline 批次；创建事务与记录删除由 SessionStore 自己提交。 |
 | §4.6 模型上下文 | 不适用：不向模型上下文加入新事实。 |
-| §4.7 公开事件与服务 | 新增的公开内容只有 `managementMethods` 的 `worktree` 命名空间与 `hello.features` 条目；两者都在 §6 说明消费者。 |
-| §4.8 基础设施 | 不修改 Timeline、Dispatcher 或装配；`store` 面新增 `removeUnregisteredDirectory` 操作，复用 SessionStore 已有的所有权锁和 Session cwd 查询，属于 SessionStore 自己的合同。 |
+| §4.7 公开事件与服务 | 新增的公开内容只有 `managementMethods` 的 `worktree` 命名空间、`hello.features` 条目与 `store.worktreeOrigins` 读操作；§6 说明它们的消费者。 |
+| §4.8 基础设施 | 不修改 Timeline、Dispatcher 或装配；`store` 面新增 `removeUnregisteredDirectory` 与 `worktreeOrigins` 操作，复用 SessionStore 已有的记录，属于 SessionStore 自己的合同；`session_worktrees.source_cwd` 的列变更由 native-storage-format.md 的 v55 决定。 |
 | §4.9 事实取舍 | 不新增 Timeline 事件；列表、计数、时间与路径是命令结果，不进 Timeline。 |
 | ADR 002 | 无接线模块、无第二套容器；管理方法归 Process owner，配对设备不服务；配置不参与装载行。 |

@@ -1,10 +1,11 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
     tool_registry::{ToolContribution, ToolRegistry, definition},
 };
-use dim_agent_runtime::{testing::branch_events, *};
+use dim_agent_runtime::{BranchLifecycle, testing::branch_events, *};
 use dim_agent_types::*;
 use dim_app_server::{RunningServer, ServerConfig, methods::ManagementMethods, serve};
 use futures_util::stream;
@@ -218,7 +219,7 @@ type Tools = Arc<Mutex<HashMap<String, Arc<ToolRegistry>>>>;
 type Histories = Arc<Mutex<HashMap<(String, String), Arc<Timeline>>>>;
 struct CaptureHistory {
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
     histories: Histories,
 }
 impl DynPlugin for CaptureHistory {
@@ -232,7 +233,7 @@ impl DynPlugin for CaptureHistory {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             self.histories.lock().unwrap().insert(
-                (identity.session_id.clone(), identity.branch_id.clone()),
+                (identity.session_id().clone(), identity.branch_id().clone()),
                 ctx.require_at(&self.timeline)?,
             );
             Ok(Effect::Done)
@@ -241,7 +242,7 @@ impl DynPlugin for CaptureHistory {
 }
 struct Probe {
     registry: Key<ToolRegistry>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     tools: Tools,
 }
 impl DynPlugin for Probe {
@@ -254,7 +255,7 @@ impl DynPlugin for Probe {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             self.tools.lock().unwrap().insert(
-                ctx.require_at(&self.identity)?.session_id.clone(),
+                ctx.require_at(&self.identity)?.session_id(),
                 ctx.require_at(&self.registry)?,
             );
             Ok(Effect::Done)
@@ -506,11 +507,14 @@ impl Fixture {
         self.server
             .agent()
             .unwrap()
-            .create_session(SessionConfig {
-                cwd: self.home.to_string_lossy().into_owned(),
-                tools: Some(vec!["read".into(), "image_understand".into()]),
-                ..Default::default()
-            })
+            .create_session(
+                SessionConfig {
+                    cwd: self.home.to_string_lossy().into_owned(),
+                    tools: Some(vec!["read".into(), "image_understand".into()]),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
             .await
             .unwrap()
     }
@@ -824,7 +828,7 @@ async fn image_questions_follow_current_defaults_and_reuse_only_completed_own_an
         .server
         .agent()
         .unwrap()
-        .restore_session(session.id().into())
+        .restore_session(session.id().into(), Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -1546,7 +1550,7 @@ async fn a_compacted_image_resolves_from_history_after_the_index_is_rebuilt() {
         .server
         .agent()
         .unwrap()
-        .restore_session(session.id().into())
+        .restore_session(session.id().into(), Default::default())
         .await
         .unwrap();
     assert_eq!(

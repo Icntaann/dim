@@ -10,9 +10,9 @@ contributions and request calibration under [ContextUsage](../../../design/plugi
 | --- | --- |
 | `B:Timeline` | Read source fields and cumulative numeric results; commit changed results. |
 | `B:Dispatcher` | Observe publication and report owned failures. |
-| `B:BranchLifecycle` | Start after activation and stop when closing. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `S:ContextModelHost` | Resolve the additive counter and algorithm. |
-| `S:ToolRegistry` | Read current declarations when configuration does not specify tools. |
+| `S:ToolRegistry` | Read the live projection as the fallback before the first request declares tools. |
 
 ## Events and lifetime
 
@@ -37,7 +37,7 @@ confirmed to retain that projection. A compaction adopted after that projection 
 Current reads use the in-memory totals. Earlier compression cuts seek cumulative
 numbers using epoch, branch ordinal and source sequence. A missing predecessor makes statistics unavailable until an actual request establishes a new total; no history recount fills that gap.
 
-Current dynamic tools use a small version/identity/fixed-number cache; no handler
+The fixed tool cost is the last model request's declarations; before the first request it falls back to the registry's live projection. Current dynamic tools use a small version/identity/fixed-number cache; no handler
 binding or extra Timeline event is required. New messages are counted once and
 fixed controls are reused. The first stable projection establishes the same existing request association before invocation, so its provider measurement can calibrate the next request. Settled-output projection is shared with history.
 Provider calibration uses one Weak reference to the actual numerically verified
@@ -54,12 +54,3 @@ receive the ordinary final full-request check.
 `persisted_usage_reads_and_restores_without_projecting_history`,
 `unconfigured_usage_does_not_project_legacy_messages`,
 `provider_usage_baseline_counts_new_history_and_ignores_unusable_measurements`.
-
-<!-- generated:plugin ContextUsage — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:BranchLifecycle`、`B:Dispatcher`、`B:Timeline`、`S:ContextModelHost`、`S:ToolRegistry` |
-| 提供 | `B:ContextUsage` |
-| 被注入于 | `ContextPreparation` |
-<!-- /generated -->

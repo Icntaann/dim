@@ -1,5 +1,101 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "완료",
+        "Account sharing changed." => "계정 공유 상태가 변경되었습니다.",
+        "Dim account remote access" => "Dim 계정 원격 액세스",
+        "Add device" => "기기 추가",
+        "Authorized devices" => "승인된 기기",
+        "Allow connections" => "연결 허용",
+        "Revoke all local pairings" => "모든 로컬 페어링 해제",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN 및 Tailscale 터미널 연결을 끊고 다시 페어링할까요?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "이 빌드에서는 계정 공유를 사용할 수 없습니다."
+        }
+        "Authorize and enable" => "승인하고 켜기",
+        "Enable a connection method first." => "먼저 연결 방식을 켜세요.",
+        "No authorized devices" => "승인된 기기 없음",
+        "Revoke access" => "접근 권한 취소",
+        "Device authorization" => "기기 승인",
+        "Revoke access?" => "접근 권한을 취소할까요?",
+        "Show QR code" => "QR 코드 표시",
+        "Account invitation" => "계정 초대",
+        "Generate a new code" => "새 코드 생성",
+        "Device authorized" => "기기 승인됨",
+        "Enlarge the terminal to show the QR code." => "QR 코드를 보려면 터미널을 확대하세요.",
+        "Space toggle · Enter open · Esc back" => "Space 전환 · Enter 열기 · Esc 뒤로",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 이동 · Enter 선택 · Esc 뒤로",
+        "Sharing helper stopped." => "공유 프로세스가 중지되었습니다.",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dim 요금제가 만료되어 Dim에서 호스팅하는 모델을 사용할 수 없습니다."
+        }
+        "Renew your Dim plan: {url}" => "Dim 요금제 갱신: {url}",
+        "Computers" => "컴퓨터",
+        "Reconnect {name}" => "{name}에 다시 연결",
+        "Resume this view" => "이 화면 복원",
+        "Current" => "현재",
+        "Ctrl+X forget pairing" => "Ctrl+X 페어링 삭제",
+        "Forget the saved pairing for {name}?" => "{name}의 저장된 페어링을 삭제할까요?",
+        "Remembered" => "저장됨",
+        "Pairing required" => "페어링 필요",
+        "New pairing code" => "새 페어링 코드",
+        "Pairing code" => "페어링 코드",
+        "Revoke all pairings" => "모든 페어링 해제",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "공유 터미널을 모두 연결 해제하고 다시 페어링할까요?"
+        }
+        "Valid for five minutes and one computer." => {
+            "5분 동안 컴퓨터 한 대에서 사용할 수 있습니다."
+        }
+        "Pairing code expired." => "페어링 코드가 만료되었습니다.",
+        "Enter the pairing code shown on the other computer" => {
+            "다른 컴퓨터에 표시된 페어링 코드를 입력하세요"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "코드가 잘못되었거나 만료되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "페어링이 초기화되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
+        "Add by address…" => "주소로 추가…",
+        "Connection method" => "연결 방식",
+        "Backend" => "백엔드",
+        "Allowed node or tag" => "허용할 노드 또는 태그",
+        "Backend (system or node hostname)" => "백엔드(system 또는 노드 호스트 이름)",
+        "Pairing" => "페어링",
+        "Terminal" => "터미널",
+        "Ready" => "사용 가능",
+        "Starting…" => "시작 중…",
+        "Tailscale is not running" => "Tailscale이 실행 중이지 않습니다",
+        "Sign in to Tailscale" => "Tailscale에 로그인하세요",
+        "Tailscale node key expired" => "Tailscale 노드 키가 만료되었습니다",
+        "Choose an allowed node or tag" => "허용할 노드 또는 태그를 선택하세요",
+        "LAN or Tailscale" => "LAN 또는 Tailscale",
+        "Connecting…" => "연결 중…",
+        "New session…" => "새 세션…",
+        "Choose a directory" => "디렉터리 선택",
+        "Drives" => "드라이브",
+        "Parent" => "상위 디렉터리",
+        "Start a session here" => "여기서 세션 시작",
+        "Enter a path…" => "경로 입력…",
+        "Computer address" => "컴퓨터 주소",
+        "Directory path" => "디렉터리 경로",
+        "Remember on this computer" => "이 컴퓨터에 저장",
+        "Enter confirm · Esc back" => "Enter 확인 · Esc 뒤로",
+        "choose a computer and session" => "컴퓨터와 세션 선택",
+        "Finding computers…" => "컴퓨터 찾는 중…",
+        "No computers" => "컴퓨터 없음",
+        "This computer" => "이 컴퓨터",
+        "Remote access" => "원격 접근",
+        "Allow connections to this computer" => "이 컴퓨터에 연결 허용",
+        "Computer name" => "컴퓨터 이름",
+        "Addresses" => "주소",
+        "y confirm · Esc cancel" => "y 확인 · Esc 취소",
+        "Enter save · Esc cancel" => "Enter 저장 · Esc 취소",
+        "Loading…" => "불러오는 중…",
+        "Beginning of conversation" => "대화의 시작입니다",
+        "Tab / Enter complete" => "Tab / Enter 완성",
         "Queue" => "대기열",
         "Export session" => "세션 내보내기",
         "Enter steer · x delete held · Esc close" => {
@@ -219,6 +315,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "링크 열림",
         "Link: {url}" => "링크: {url}",
         "Not available" => "사용 불가",
+        "Compaction window" => "압축 창",
+        "Enter edit · r reset" => "Enter 편집 · r 초기화",
+        "↑↓ move · Esc close" => "↑↓ 이동 · Esc 닫기",
+        "Compaction window: {error}" => "압축 창: {error}",
+        "Enter save the saved preference · Esc cancel" => "Enter 저장된 기본값 저장 · Esc 취소",
+        "set at startup" => "시작 시 설정됨",
+        "raised to the floor" => "하한으로 올림",
+        "over capacity" => "용량 초과",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 저장됨 {literal} ({reason})",
+        "Compaction settings are not available" => "압축 설정을 사용할 수 없습니다",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "현재 모델에서 압축 창 {configured}이(가) 셰이핑 하한 {tokens}(으)로 상향되었습니다"
+        }
         "files changed  {count}" => "변경된 파일  {count}",
         "active session" => "활성 세션",
         "new-session draft" => "새 세션 초안",
@@ -267,8 +376,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "파일",
         "Searching…" => "검색 중…",
-        "type filter · enter select · esc clear/close" => {
-            "필터 입력 · enter 선택 · esc 지우기/닫기"
+        "type filter · enter select · esc back · closes at /" => {
+            "필터 입력 · enter 선택 · esc 뒤로 · / 에서 닫기"
         }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 선택 · enter/tab 삽입 · esc 닫기",
         "not sent to the model" => "모델에 전송 안 됨",
@@ -292,7 +401,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Only in fullscreen (/tui)" => "전체 화면에서만 가능 (/tui)",
         "new session" => "새 세션",
         "resumed {id} · {count} messages" => "{id} 재개됨 · 메시지 {count}개",
-        " · earlier history: /timeline" => " · 이전 기록: /timeline",
+        "Earlier messages · {key}" => "이전 메시지 · {key}",
+        "Clears terminal output from before Dim started" => "Dim 시작 전의 터미널 출력을 지웁니다",
         "Error: {message}" => "오류: {message}",
         "working…  {elapsed}" => "작업 중…  {elapsed}",
         "thinking…  {elapsed}" => "생각 중…  {elapsed}",
@@ -394,7 +504,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thinking details" => "생각 상세",
         "expanded" => "펼침",
         "collapsed" => "접힘",
-        "Mouse (fullscreen)" => "마우스 (전체 화면)",
+        "Mouse" => "마우스",
         "Permissions" => "권한",
         "Tool approvals" => "도구 승인",
         "Execution" => "실행",
@@ -415,6 +525,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "세션",
+        "Recent sessions unavailable: {error}" => "최근 세션을 불러올 수 없습니다: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "첨부 파일을 준비하는 중입니다. 컴퓨터를 전환하기 전에 기다리거나 취소하세요."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "아직 초안이 두 개 있습니다. 명령 팔레트를 열기 전에 하나를 지우세요."
+        }
         "Sessions · This workspace" => "세션 · 이 워크스페이스",
         "Sessions · This repository" => "세션 · 이 저장소",
         "Sessions · All workspaces" => "세션 · 모든 워크스페이스",
@@ -903,6 +1020,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "{field}: {error}" => "{field}: {error}",
         "Prompts: {error}" => "프롬프트: {error}",
+        "Tools" => "도구",
+        "Tool mode" => "도구 모드",
+        "Normal" => "일반",
+        "Code Mode" => "코드 모드",
+        "Shell" => "셸",
         _ => return None,
     })
 }

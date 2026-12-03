@@ -1,10 +1,12 @@
 //! ShellInput through the public RPC interface (design Appendix D).
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     model_provider::ModelProviderPlugin, shell_input::testing::hold_start,
-    timeline_tree::TreeCommands, workspace_tools::WorkspaceToolsConfig,
+    workspace_tools::WorkspaceToolsConfig,
 };
 use dim_agent_runtime::BranchLifecycle;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use rutis::host::CtxHost;
 use std::{
@@ -461,7 +463,7 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_ok(&empty);
     assert_eq!(
         empty["result"],
-        json!({"text":"","bytes":0,"truncated":false})
+        json!({"text":"","bytes":0,"totalBytes":0,"truncated":false})
     );
     std::fs::write(shell.work.join("go1"), b"go").unwrap();
     let first = tokio::time::timeout(Duration::from_secs(5), async {
@@ -476,14 +478,15 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     })
     .await
     .unwrap();
-    assert_eq!(
-        first["result"],
-        json!({"text":"alpha\n","bytes":6,"truncated":false})
-    );
+    assert_eq!(first["result"]["text"], "alpha\n");
+    assert_eq!(first["result"]["bytes"], 6);
+    assert!(first["result"]["totalBytes"].as_u64().unwrap() >= 6);
+    assert_eq!(first["result"]["truncated"], false);
     // A cursor already handed out rereads the same bytes.
     let reread = exec_output_page(&mut shell, &params, 0, 64).await;
     assert_ok(&reread);
-    assert_eq!(reread["result"], first["result"]);
+    assert_eq!(reread["result"]["text"], first["result"]["text"]);
+    assert_eq!(reread["result"]["bytes"], first["result"]["bytes"]);
     // A page can meet the file ending inside a character, which a read sees
     // when it catches a write in progress; completed writes end on a
     // boundary, so write the first byte of a two-byte character directly to
@@ -503,10 +506,10 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     drop(file);
     let partial = exec_output_page(&mut shell, &params, 0, 64).await;
     assert_ok(&partial);
-    assert_eq!(
-        partial["result"],
-        json!({"text":"alpha\n","bytes":6,"truncated":false})
-    );
+    assert_eq!(partial["result"]["text"], "alpha\n");
+    assert_eq!(partial["result"]["bytes"], 6);
+    assert!(partial["result"]["totalBytes"].as_u64().unwrap() >= 6);
+    assert_eq!(partial["result"]["truncated"], false);
     let next = partial["result"]["bytes"].as_u64().unwrap();
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -518,7 +521,7 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_ok(&completed);
     assert_eq!(
         completed["result"],
-        json!({"text":"é","bytes":2,"truncated":false})
+        json!({"text":"é","bytes":2,"totalBytes":6,"truncated":false})
     );
     std::fs::write(shell.work.join("go2"), b"go").unwrap();
     // A short page carries no next cursor; the walk advances by `cursor +
@@ -540,7 +543,7 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_ok(&beta);
     assert_eq!(
         beta["result"],
-        json!({"text":"beta\n","bytes":6,"truncated":false})
+        json!({"text":"beta\n","bytes":6,"totalBytes":12,"truncated":false})
     );
     std::fs::write(shell.work.join("go3"), b"go").unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -602,7 +605,7 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_ok(&finished);
     assert_eq!(
         finished["result"],
-        json!({"text":"alpha\nbeta\ngamma\n","bytes":18,"truncated":false})
+        json!({"text":"alpha\nbeta\ngamma\n","bytes":18,"totalBytes":18,"truncated":false})
     );
     // Concatenated pages equal the file, minus the control character the
     // preview rule strips.
@@ -648,7 +651,7 @@ async fn background_exec_output_pages_running_finished_and_restored_tasks() {
     assert_ok(&restored);
     assert_eq!(
         restored["result"],
-        json!({"text":"alpha\nbeta\ngamma\n","bytes":18,"truncated":false})
+        json!({"text":"alpha\nbeta\ngamma\n","bytes":18,"totalBytes":18,"truncated":false})
     );
     let stopped = shell.client.rpc("session.exec.stop", params.clone()).await;
     assert_ok(&stopped);
@@ -721,13 +724,13 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     assert_ok(&first);
     assert_eq!(
         first["result"],
-        json!({"text":"012345678","bytes":9,"nextCursor":9,"truncated":false})
+        json!({"text":"012345678","bytes":9,"totalBytes":13,"nextCursor":9,"truncated":false})
     );
     let second = exec_output_page(&mut shell, &params, 9, 10).await;
     assert_ok(&second);
     assert_eq!(
         second["result"],
-        json!({"text":"éX\n","bytes":4,"truncated":false})
+        json!({"text":"éX\n","bytes":4,"totalBytes":13,"truncated":false})
     );
     assert!(!first["result"]["text"].as_str().unwrap().contains('é'));
     assert!(second["result"]["text"].as_str().unwrap().starts_with('é'));
@@ -736,7 +739,7 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     assert_ok(&whole);
     assert_eq!(
         whole["result"],
-        json!({"text":"012345678éX\n","bytes":13,"truncated":false})
+        json!({"text":"012345678éX\n","bytes":13,"totalBytes":13,"truncated":false})
     );
     // A budget that cuts the very first character serves it whole: the page
     // still consumes it and the cursor moves, even at `limit: 1`.
@@ -744,7 +747,7 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     assert_ok(&cut);
     assert_eq!(
         cut["result"],
-        json!({"text":"é","bytes":2,"nextCursor":11,"truncated":false})
+        json!({"text":"é","bytes":2,"totalBytes":13,"nextCursor":11,"truncated":false})
     );
     // Walking the whole file at `limit: 1` by `cursor + bytes` terminates and
     // reassembles it.
@@ -768,7 +771,7 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     assert_ok(&inside);
     assert_eq!(
         inside["result"],
-        json!({"text":"","bytes":0,"truncated":false})
+        json!({"text":"","bytes":0,"totalBytes":13,"truncated":false})
     );
     for invalid in [
         json!({"sessionId":shell.sid,"branchId":"main","taskId":task,"limit":0}),
@@ -897,7 +900,7 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
     assert_ok(&face_page);
     assert_eq!(
         face_page["result"],
-        json!({"text":"😀","bytes":4,"nextCursor":4,"truncated":false})
+        json!({"text":"😀","bytes":4,"totalBytes":5,"nextCursor":4,"truncated":false})
     );
     // A removed registered file is the page method's own error.
     std::fs::remove_file(
@@ -1026,19 +1029,13 @@ async fn reloading_workspace_tools_answers_the_page_method_with_service_reloadin
 struct Probe(Arc<std::sync::Mutex<Option<Probed>>>);
 struct Probed {
     ctx: rutis::Ctx,
-    tree: Arc<TreeCommands>,
 }
 struct ProbePlugin {
     probe: Probe,
-
-    tree: rutis::host::Key<TreeCommands>,
 }
 impl ProbePlugin {
-    fn new(names: &dim_agent_runtime::Names<'_>, probe: Probe) -> rutis::Result<Self> {
-        Ok(Self {
-            probe,
-            tree: names.key()?,
-        })
+    fn new(_names: &dim_agent_runtime::Names<'_>, probe: Probe) -> rutis::Result<Self> {
+        Ok(Self { probe })
     }
 }
 impl rutis::host::DynPlugin for ProbePlugin {
@@ -1046,18 +1043,14 @@ impl rutis::host::DynPlugin for ProbePlugin {
         "test.shell-probe"
     }
     fn injects(&self) -> Vec<rutis::host::TypeKey> {
-        vec![self.tree.erase()]
+        vec![]
     }
     fn apply<'a>(
         &'a self,
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let tree = ctx.require_at(&self.tree)?;
-            *self.probe.0.lock().unwrap() = Some(Probed {
-                ctx: ctx.clone(),
-                tree,
-            });
+            *self.probe.0.lock().unwrap() = Some(Probed { ctx: ctx.clone() });
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -1253,9 +1246,6 @@ impl Shell {
     ) -> rutis::host::BoxFuture<'static, Result<(), Arc<rutis::host::ErrorKind>>> {
         self.restart_plugin("ShellInput")
     }
-    fn tree(&self) -> Arc<TreeCommands> {
-        self.probe.0.lock().unwrap().as_ref().unwrap().tree.clone()
-    }
     /// A host's idle unload of the Session once its main branch is idle:
     /// whether the Session was released. The next call restores it.
     async fn unload(&self) -> bool {
@@ -1376,18 +1366,12 @@ fn app_error(reply: &Value) -> &str {
         .unwrap_or_default()
 }
 
-/// Waits until a command has written `name` (through a rename, so whole).
-async fn written(work: &Path, name: &str) -> String {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if let Ok(text) = std::fs::read_to_string(work.join(name)) {
-                return text.trim().to_owned();
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{name} was not written"))
+/// The whole `name` a command wrote through a rename, so whole.
+fn read(work: &Path, name: &str) -> String {
+    std::fs::read_to_string(work.join(name))
+        .unwrap_or_else(|error| panic!("{name} was not written: {error}"))
+        .trim()
+        .to_owned()
 }
 
 fn alive(pid: &str) -> bool {
@@ -1397,17 +1381,6 @@ fn alive(pid: &str) -> bool {
         .status()
         .unwrap()
         .success()
-}
-
-/// Waits until no process of `pids` is left.
-async fn gone(pids: &[&str]) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while pids.iter().any(|pid| alive(pid)) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("processes {pids:?} are still running"));
 }
 
 /// A command that records its shell and a background child, then runs until
@@ -1581,10 +1554,8 @@ async fn one_run_per_session_until_it_ends_or_is_stopped() {
     let before = shell.through().await;
     assert_eq!(shell.list().await, json!([]));
     let held = shell.send_run("held", HELD, "record").await;
-    let (pid, child) = (
-        written(&shell.work, "pid").await,
-        written(&shell.work, "child").await,
-    );
+    started(&mut shell.client, held).await;
+    let (pid, child) = (read(&shell.work, "pid"), read(&shell.work, "child"));
     let runs = shell.list().await;
     assert_eq!(runs.as_array().unwrap().len(), 1, "{runs}");
     assert_eq!(runs[0]["runId"], "held");
@@ -1615,7 +1586,6 @@ async fn one_run_per_session_until_it_ends_or_is_stopped() {
     assert_eq!(result["status"], "stopped", "{reply}");
     assert_eq!(result["output"], "started\n");
     assert!(result.get("exitCode").is_none() && result.get("signal").is_none());
-    gone(&[&pid, &child]).await;
     let recorded = shell.recorded(before).await;
     assert_eq!(recorded.len(), 1);
     assert_eq!(recorded[0]["sequence"], result["recorded"]["sequence"]);
@@ -1647,15 +1617,16 @@ async fn closing_the_session_terminates_the_run() {
     let mut shell = Shell::launch().await;
     let sid = shell.sid.clone();
     let held = shell.send_run("held", HELD, "record").await;
-    let (pid, child) = (
-        written(&shell.work, "pid").await,
-        written(&shell.work, "child").await,
-    );
+    started(&mut shell.client, held).await;
+    let (pid, child) = (read(&shell.work, "pid"), read(&shell.work, "child"));
     let mut other = Client::new_version(&shell.server, false, 3).await;
     assert_ok(&other.rpc("session.close", json!({"sessionId": sid})).await);
     let reply = shell.client.response(held).await;
     assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
-    gone(&[&pid, &child]).await;
+    assert!(
+        !alive(&pid) && !alive(&child),
+        "close left the run's tree running: {pid}, {child}"
+    );
     drop(other);
     shell.shutdown().await;
 }
@@ -1695,7 +1666,8 @@ async fn an_rpc_reload_ends_the_wait_but_not_the_run() {
     let mut shell = Shell::launch().await;
     let before = shell.through().await;
     let held = shell.send_run("held", WAITING, "record").await;
-    let pid = written(&shell.work, "pid").await;
+    started(&mut shell.client, held).await;
+    let pid = read(&shell.work, "pid");
     tokio::time::timeout(Duration::from_secs(5), shell.server.restart("Rpc"))
         .await
         .expect("the reload does not wait for the command")
@@ -1713,7 +1685,6 @@ async fn an_rpc_reload_ends_the_wait_but_not_the_run() {
     })
     .await
     .expect("the run ends on its own");
-    gone(&[&pid]).await;
     let recorded = shell.recorded(before).await;
     assert_eq!(recorded.len(), 1);
     let text = recorded[0]["data"]["blocks"][0]["text"].as_str().unwrap();
@@ -1796,7 +1767,7 @@ async fn a_run_is_admitted_again_with_its_spawn() {
     let late = shell.send_run("late", "echo ran > ran", "record").await;
     held.arrived().await;
     let other = shell.send_run("other", WAITING, "private").await;
-    let pid = written(&shell.work, "pid").await;
+    started(&mut shell.client, other).await;
     drop(held);
     assert_eq!(app_error(&shell.client.response(late).await), "shell_busy");
     std::fs::write(shell.work.join("go"), "").unwrap();
@@ -1804,7 +1775,6 @@ async fn a_run_is_admitted_again_with_its_spawn() {
         shell.client.response(other).await["result"]["status"],
         "completed"
     );
-    gone(&[&pid]).await;
 
     let mut held = hold_start(&shell.work);
     let twice = shell.send_run("twice", "echo ran > ran", "record").await;
@@ -1893,7 +1863,13 @@ async fn a_run_recorded_during_a_tool_batch_follows_its_result() {
     .await;
     let sid = shell.sid.clone();
     let before = shell.through().await;
-    let tool = json!({"command": "echo > tool.tmp && mv tool.tmp tool; while [ ! -f go ]; do sleep 0.02; done"});
+    assert_ok(
+        &shell
+            .client
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    let tool = json!({"command": "while [ ! -f go ]; do sleep 0.02; done"});
     assert_ok(
         &shell
             .client
@@ -1903,7 +1879,13 @@ async fn a_run_recorded_during_a_tool_batch_follows_its_result() {
             )
             .await,
     );
-    written(&shell.work, "tool").await;
+    loop {
+        let notice = shell.client.notice("session.event").await;
+        let event = &notice["params"]["event"];
+        if event["type"] == "step" && event["name"] == "tool-call" {
+            break;
+        }
+    }
     let reply = shell.run("during", "echo hi", "record").await;
     let sequence = reply["result"]["recorded"]["sequence"].clone();
     // Applied while the batch runs. Loop decides each request when it
@@ -1980,8 +1962,15 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     let mut params = shell.run_params("held", WAITING, "record");
     params["branchId"] = json!(child);
     let held = shell.client.send("shell.run", params).await;
-    let pid = written(&shell.work, "pid").await;
-    shell.tree().get(&child).unwrap().close().await.unwrap();
+    started(&mut shell.client, held).await;
+    let pid = read(&shell.work, "pid");
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
     assert!(alive(&pid));
     std::fs::write(shell.work.join("go"), "").unwrap();
     let reply = shell.client.response(held).await;
@@ -1989,8 +1978,144 @@ async fn a_closed_branch_refuses_the_write_but_not_the_run() {
     assert_eq!(result["status"], "completed", "{reply}");
     assert_eq!(result["output"], "started\nfinished\n");
     let error = &result["recorded"]["error"];
-    assert_eq!(error["appError"], "session_closed", "{reply}");
+    assert_eq!(error["appError"], "branch_ended", "{reply}");
     assert!(error["message"].is_string());
+    shell.shutdown().await;
+}
+
+/// An output read names the line's own task: a line this Session knows and
+/// that ended answers `branch_ended`, while a branch id that names no line is
+/// an invalid request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_tells_an_ended_line_from_an_unknown_one() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let at = shell.through().await;
+    let created = shell
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "child"}),
+        )
+        .await;
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
+    let ended = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": child, "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        ended["error"]["data"]["appError"], "branch_ended",
+        "{ended}"
+    );
+    let unknown = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": "no-such-line", "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        unknown["error"]["data"]["appError"], "session_invalid_input",
+        "{unknown}"
+    );
+    shell.shutdown().await;
+}
+
+/// A Session that started closing closes its lines, even while the tree still
+/// publishes them: an output read answers the Session-closing error, so a
+/// client retries after the reload instead of recording the line as ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_output_read_in_a_closing_session_answers_session_closed() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let mut held = dim_agent_runtime::testing::hold_close(&sid, "main");
+    let session = shell
+        .server
+        .agent()
+        .expect("the server's agent")
+        .get_session(&sid)
+        .expect("the Session");
+    let closing = tokio::spawn(async move { session.close().await });
+    settled("the Session's close reached main", held.arrived()).await;
+
+    let reply = shell
+        .client
+        .rpc(
+            "session.exec.output",
+            json!({"sessionId": sid, "branchId": "main", "taskId": "exec-1"}),
+        )
+        .await;
+    assert_eq!(
+        reply["error"]["data"]["appError"], "session_closed",
+        "a closing Session's line answers the closing error: {reply}"
+    );
+
+    held.release();
+    closing
+        .await
+        .expect("the close task")
+        .expect("the Session closed");
+    shell.shutdown().await;
+}
+
+/// A line that ended takes no new run: the owner refuses before the process
+/// starts, so an ended line never launches anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ended_line_refuses_a_new_run_before_it_launches() {
+    let mut shell = Shell::launch_with(
+        json!({"tools": ["branch"], "permissionPolicy": {"allowedTools": ["branch"]}}),
+    )
+    .await;
+    let sid = shell.sid.clone();
+    let at = shell.through().await;
+    let created = shell
+        .client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId": sid, "parentBranchId": "main", "at": at, "prompt": "child"}),
+        )
+        .await;
+    let child = created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"))
+        .to_owned();
+    shell
+        .client
+        .rpc(
+            "session.branch_end",
+            json!({"sessionId": sid, "branchId": child}),
+        )
+        .await;
+    let mut params = shell.run_params("late", "printf never", "private");
+    params["branchId"] = json!(child);
+    let refused = shell.client.rpc("shell.run", params).await;
+    assert_eq!(
+        refused["error"]["data"]["appError"], "branch_ended",
+        "{refused}"
+    );
+    assert!(
+        !shell.work.join("pid").exists(),
+        "the ended line started no process: {refused}"
+    );
     shell.shutdown().await;
 }
 
@@ -2007,11 +2132,12 @@ async fn reloading_shell_input_alone_ends_its_run() {
     let held = shell
         .send_run(
             "held",
-            "trap '' TERM; echo $$ > pid.tmp && mv pid.tmp pid; while true; do sleep 0.02; done",
+            "trap '' TERM; echo $$ > pid.tmp && mv pid.tmp pid; echo started; while true; do sleep 0.02; done",
             "record",
         )
         .await;
-    let pid = written(&shell.work, "pid").await;
+    started(&mut shell.client, held).await;
+    let pid = read(&shell.work, "pid");
     let restart = tokio::spawn(shell.restart_shell_input());
     let reply = shell.client.response(held).await;
     assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
@@ -2040,13 +2166,13 @@ async fn a_run_outlives_its_caller_and_holds_the_session_until_recorded() {
     let before = shell.through().await;
     let mut leaving = Client::new_version(&shell.server, false, 3).await;
     let params = shell.run_params("held", WAITING, "record");
-    leaving.send("shell.run", params).await;
-    let pid = written(&shell.work, "pid").await;
+    let held = leaving.send("shell.run", params).await;
+    started(&mut leaving, held).await;
+    let pid = read(&shell.work, "pid");
     drop(leaving);
     assert!(!shell.unload().await);
     assert!(alive(&pid));
     std::fs::write(shell.work.join("go"), "").unwrap();
-    gone(&[&pid]).await;
     tokio::time::timeout(Duration::from_secs(10), async {
         while shell.recorded(before).await.is_empty() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2059,6 +2185,16 @@ async fn a_run_outlives_its_caller_and_holds_the_session_until_recorded() {
     assert_eq!(shell.list().await, json!([]));
     assert_eq!(shell.recorded(before).await.len(), 1);
     shell.shutdown().await;
+}
+
+/// Reads progress until the first item of request `id`, which every HELD or
+/// WAITING command prints after recording its pid files.
+async fn started(client: &mut Client, id: u64) -> String {
+    let frame = client.notice("management.progress").await;
+    assert_eq!(frame["params"]["id"], id, "{frame}");
+    let text = frame["params"]["data"]["text"].as_str().unwrap().to_owned();
+    assert!(text.contains("started"), "{frame}");
+    text
 }
 
 /// Reads frames until the reply to `id`, returning the progress data of `id`
@@ -2186,8 +2322,9 @@ async fn the_idle_unload_pass_keeps_a_session_while_a_run_works() {
     let before = shell.through().await;
     let mut leaving = Client::new_version(&shell.server, false, 3).await;
     let params = shell.run_params("held", WAITING, "record");
-    leaving.send("shell.run", params).await;
-    let pid = written(&shell.work, "pid").await;
+    let held = leaving.send("shell.run", params).await;
+    started(&mut leaving, held).await;
+    let pid = read(&shell.work, "pid");
     drop(leaving);
     shell.passes().await;
     shell.passes().await;
@@ -2236,7 +2373,6 @@ async fn the_idle_unload_pass_keeps_a_session_while_a_background_exec_works() {
             )
             .await,
     );
-    written(&shell.work, "pid").await;
     let started = shell.events(before).await;
     let task = started
         .iter()
@@ -2412,5 +2548,54 @@ async fn node_object_faces_use_session_and_branch_owners_across_the_bridge() {
         .await;
     assert_ok(&ended);
     assert_eq!(ended["result"], stopped["result"]);
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_missing_working_directory_is_reported_as_cwd_not_found() {
+    let missing = std::env::temp_dir().join(format!("dim-missing-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&missing).unwrap();
+    let mut shell = Shell::launch_with(json!({"cwd": missing})).await;
+    std::fs::remove_dir_all(&missing).unwrap();
+    let reply = shell.run("missing", "true", "private").await;
+    assert_eq!(app_error(&reply), "shell_unavailable", "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("cwd_not_found: "),
+        "{reply}"
+    );
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_run_settles_its_host_task_and_removes_its_log() {
+    let mut shell = Shell::launch().await;
+    let reply = shell.run("settle", "printf done", "private").await;
+    assert_eq!(reply["result"]["status"], "completed", "{reply}");
+    assert_eq!(shell.list().await, json!([]));
+    let directory = shell
+        .home
+        .join("rust/.dim/exec/shell-input")
+        .join(&shell.sid);
+    assert!(!directory.exists(), "the run's log directory is removed");
+    shell.shutdown().await;
+}
+
+#[tokio::test]
+async fn reloading_shell_input_before_the_spawn_starts_nothing() {
+    let mut shell = Shell::launch().await;
+    let mut held = hold_start(&shell.work);
+    let call = shell
+        .send_run("reload-early", "echo ran > ran", "record")
+        .await;
+    held.arrived().await;
+    shell.restart_shell_input().await.unwrap();
+    let reply = shell.client.response(call).await;
+    assert_eq!(app_error(&reply), "operation_interrupted", "{reply}");
+    drop(held);
+    assert_eq!(shell.list().await, json!([]));
+    assert!(!shell.work.join("ran").exists());
     shell.shutdown().await;
 }

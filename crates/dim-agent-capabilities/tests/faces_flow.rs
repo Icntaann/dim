@@ -3,7 +3,7 @@ use dim_agent_capabilities::{
     approval::{AdmitCall, Approval},
     defaults,
     host::*,
-    input_queue::InputQueue,
+    input_queue::{InputQueue, PendingRequest},
     permission::Permission,
     wait::{Wait, WaitResult},
 };
@@ -107,13 +107,16 @@ async fn fixture(tools: Arc<dyn ToolDriver>) -> Fixture {
     }));
     let host = MinimalHost::start(&builder).await.unwrap();
     let session = host
-        .create_session(SessionConfig {
-            permission_policy: PermissionPolicy {
-                preset: PermissionPreset::WorkspaceWrite,
+        .create_session(
+            SessionConfig {
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::WorkspaceWrite,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     let session_instance = group_instance(&session.diagnostics().unwrap(), "SessionScope");
@@ -210,6 +213,20 @@ async fn approval_decide_answers_the_admission_the_typed_service_started() {
     .await;
     assert_eq!(typed, wire, "the face lists what the owner holds");
 
+    let summary = approval.pending_summary();
+    assert_eq!(summary.count, 1);
+    assert_eq!(
+        call(
+            &branch_ctx,
+            branch_instance,
+            "approval",
+            "pendingSummary",
+            Vec::new()
+        )
+        .await,
+        serde_json::to_value(summary).unwrap()
+    );
+
     let approval_id = pending[0].approval_id.clone();
     call(
         &branch_ctx,
@@ -269,7 +286,7 @@ async fn permission_check_returns_the_typed_decision() {
 }
 
 #[tokio::test]
-async fn input_queue_submits_and_withdraws_as_the_typed_service_does() {
+async fn input_queue_withdraws_as_the_typed_service_does() {
     let Fixture {
         host,
         session,
@@ -278,32 +295,6 @@ async fn input_queue_submits_and_withdraws_as_the_typed_service_does() {
         ..
     } = fixture(Arc::new(MockTools)).await;
     let queue = session.service::<InputQueue>("main").unwrap();
-    let mut input = InputMessageData::text("faces submit", Some(InputMode::Append));
-    input.submission_id = Some("faces-submit".into());
-    let typed = queue.submit(input.clone()).await.unwrap();
-    let wire = call(
-        &branch_ctx,
-        branch_instance,
-        "inputQueue",
-        "submit",
-        vec![json!(&input).into()],
-    )
-    .await;
-    assert_eq!(
-        serde_json::to_value(&typed).unwrap(),
-        wire,
-        "the same submission id is one committed input"
-    );
-    assert_eq!(
-        session
-            .lookup("main", "faces-submit")
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        typed.input_id
-    );
-
     let missing = InputWithdrawData {
         input_id: "not-held".into(),
         reason: None,
@@ -323,17 +314,25 @@ async fn input_queue_submits_and_withdraws_as_the_typed_service_does() {
         wire,
         "neither call writes for an input the queue does not hold"
     );
-    assert_eq!(wire, json!({"status": "notHeld"}));
-    for submission_id in ["faces-submit", "rejected-steer"] {
+    assert_eq!(
+        wire,
+        json!({"status": "notHeld"}),
+        "a withdrawal the queue does not hold answers its decision at the top level: {wire}"
+    );
+    for submission_id in ["faces-unknown", "rejected-steer"] {
         let mut replacement = InputMessageData::text("unchecked", Some(InputMode::Steer));
         replacement.submission_id = Some(submission_id.into());
         let command = InputWithdrawData {
             steer: Some(replacement),
             ..missing.clone()
         };
+        // A Steer candidate runs the Session's checks through the same
+        // entrance: with no check registered it proceeds, and an input the
+        // queue does not hold answers `notHeld`.
+        let accepted = queue.withdraw(command.clone()).await.unwrap();
         assert!(matches!(
-            queue.withdraw(command.clone()).await,
-            Err(AgentError::InvalidInput(_))
+            accepted.withdrawal,
+            dim_agent_capabilities::input_queue::Withdrawal::NotHeld
         ));
         let dispatch = branch_ctx
             .get_at::<dyn HostDispatch>(&host_key("inputQueue").instance(branch_instance))
@@ -341,10 +340,10 @@ async fn input_queue_submits_and_withdraws_as_the_typed_service_does() {
         let reply = dispatch
             .invoke("withdraw", BridgeValue::List(vec![json!(command).into()]))
             .unwrap();
-        assert!(
-            settle(reply).await.is_err(),
-            "unchecked Steer must be rejected by the wire face"
-        );
+        let wire: serde_json::Value =
+            decode_value(settle(reply).await.expect("the wire face answers"))
+                .expect("the reply is data");
+        assert_eq!(wire["status"], "notHeld", "{wire}");
     }
     assert!(
         session
@@ -353,6 +352,36 @@ async fn input_queue_submits_and_withdraws_as_the_typed_service_does() {
             .unwrap()
             .is_none()
     );
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn input_queue_pending_answers_as_the_typed_service_does() {
+    let Fixture {
+        host,
+        session,
+        branch_ctx,
+        branch_instance,
+        ..
+    } = fixture(Arc::new(MockTools)).await;
+    let queue = session.service::<InputQueue>("main").unwrap();
+    let typed = queue
+        .pending(PendingRequest {
+            input_id: "not-held".into(),
+            published_cutoff: None,
+        })
+        .await
+        .unwrap();
+    let wire = call(
+        &branch_ctx,
+        branch_instance,
+        "inputQueue",
+        "pending",
+        vec![json!({"inputId": "not-held"}).into()],
+    )
+    .await;
+    assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+    assert_eq!(wire, json!({"pending": false}));
     host.close().await.unwrap();
 }
 
@@ -419,6 +448,72 @@ async fn wait_returns_the_typed_result() {
             WaitResult::Timeout { .. }
         ),
         "dropping the native call must release the single-wait slot"
+    );
+    host.close().await.unwrap();
+}
+
+/// `timelineContext.inputIfHead` over the wire appends only while the last
+/// assigned sequence is still its `head`, and answers the committed event the
+/// native binding answers (principles §7.2; #1989).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_line_takes_input_only_while_its_head_stands() {
+    fn input(id: &str, text: &str) -> InputMessageData {
+        InputMessageData {
+            submission_id: Some(id.into()),
+            ..InputMessageData::text(text, Some(InputMode::Queue))
+        }
+    }
+    let Fixture { host, session, .. } = fixture(Arc::new(MockTools)).await;
+    let head = session.sequence("main").unwrap();
+
+    let written = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:head", "one"), head)
+        .await
+        .expect("the line's face takes inputIfHead");
+    let written = serde_json::to_value(&*written.expect("a standing head commits")).unwrap();
+    assert!(
+        written["sequence"].is_u64(),
+        "a standing head commits the input: {written}"
+    );
+    let sequence = written["sequence"].as_u64().unwrap();
+    assert!(
+        sequence > head,
+        "the input commits behind the head the caller named: head {head}, event {written}"
+    );
+    let native = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input(input("test:head", "one"))
+        .await
+        .unwrap()
+        .event;
+    assert_eq!(
+        written,
+        serde_json::to_value(&*native).unwrap(),
+        "the face answers the event the binding answers"
+    );
+
+    let moved = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:moved", "two"), head)
+        .await
+        .expect("the face answers");
+    assert!(
+        moved.is_none(),
+        "a fact behind the expected head writes nothing"
+    );
+    assert!(
+        session
+            .lookup("main", "test:moved")
+            .await
+            .unwrap()
+            .is_none()
     );
     host.close().await.unwrap();
 }

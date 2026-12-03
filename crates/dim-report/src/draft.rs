@@ -4,7 +4,7 @@ use crate::{
 };
 use dim_agent_capabilities::{
     methods::{Caller, Interruption, MethodCall, MethodDecl, MethodTable, RpcError, params, reply},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{SessionHold, SessionLifecycle};
 use dim_agent_types::ModelId;
@@ -29,10 +29,10 @@ const DRAFT_LIMIT: usize = 16;
 const INPUT_LIMIT: usize = 1024;
 
 pub(super) struct Session {
-    pub(super) identity: Arc<dim_agent_runtime::SessionIdentity>,
-    pub(super) home: std::path::PathBuf,
+    pub(super) id: String,
+    pub(super) home: String,
     pub(super) lifecycle: Arc<SessionLifecycle>,
-    pub(super) tree: Arc<TreeCommands>,
+    pub(super) tree: Arc<TimelineTree>,
 }
 
 pub(super) fn register(
@@ -136,8 +136,7 @@ struct PlanRequest {
     report_id: Uuid,
     generation: Generation,
     redact: bool,
-    #[serde(default)]
-    include_conversation: bool,
+    include_conversation: Option<bool>,
     instructions: Option<String>,
 }
 
@@ -319,7 +318,7 @@ impl Reports {
         let (evidence, status) = render::review(
             &draft.snapshot,
             request.redact,
-            request.include_conversation,
+            request.include_conversation.unwrap_or(!request.redact),
             instructions,
         );
         let plan = Plan::local(evidence, status)?;

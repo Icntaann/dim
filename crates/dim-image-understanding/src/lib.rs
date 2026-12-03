@@ -2,7 +2,7 @@
 //! References resolve only within the calling branch's published history.
 mod history;
 
-use dim_agent_capabilities::timeline_tree::TreeCommands;
+use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_capabilities::{
     auxiliary_model::require_sendable_image,
     host::{
@@ -13,7 +13,7 @@ use dim_agent_capabilities::{
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
     tool_registry::{ToolConcurrency, ToolContribution, ToolHandler, ToolRegistry, definition},
 };
-use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionIdentity};
+use dim_agent_runtime::{AgentBuilder, Feature, Names, SessionScope};
 use dim_agent_types::{
     Message, MessageContent, MessagePart, ModelId, ModelProtocol, Role, ToolCall, ToolResult,
 };
@@ -82,9 +82,9 @@ impl Drop for Flight {
 }
 
 struct ImageUnderstanding {
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
     files: Arc<SessionFiles>,
-    identity: Arc<SessionIdentity>,
+    identity: Arc<SessionScope>,
     targets: Arc<ModalityTargets>,
     auxiliary: Arc<AuxiliaryModel>,
     selection: Arc<ModelSelectionHost>,
@@ -354,9 +354,9 @@ impl ToolHandler for ImageUnderstanding {
 /// The Session part contributes `image_understand` and its reference guide.
 pub struct ImageUnderstandingPlugin {
     tools: Key<ToolRegistry>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     files: Key<SessionFiles>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
     targets: Key<ModalityTargets>,
     auxiliary: Key<AuxiliaryModel>,
     selection: Key<ModelSelectionHost>,

@@ -56,7 +56,7 @@ async fn source(
     cancel: &CancellationToken,
 ) -> Result<ImageSource, HostError> {
     if source.source_type == ImageSourceType::File {
-        session_files::image(&owner.files, &owner.identity.session_id, source, cancel).await
+        session_files::image(&owner.files, &owner.identity.session_id(), source, cancel).await
     } else {
         Ok(source.clone())
     }
@@ -71,7 +71,7 @@ impl Index {
     ) -> Result<u64, HostError> {
         let head = owner
             .tree
-            .query(
+            .read(
                 branch.into(),
                 query(TimelineQueryScope::Branch, None, None, QuerySelect::Count),
             )
@@ -105,7 +105,7 @@ impl Index {
         loop {
             let reply = owner
                 .tree
-                .query(branch.into(), request.clone())
+                .read(branch.into(), request.clone())
                 .await
                 .map_err(|e| HostError::failed(e.to_string()))?;
             let QueryOutput::Events { events } = reply.result else {
@@ -225,7 +225,7 @@ async fn event(
 ) -> Result<Arc<AgentEvent>, HostError> {
     let reply = owner
         .tree
-        .query(
+        .read(
             branch.into(),
             query(
                 TimelineQueryScope::Chain,

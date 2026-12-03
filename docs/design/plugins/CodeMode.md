@@ -357,7 +357,7 @@ The outer approval (when the outer call asks) has no `parent_call_id`.
 | `CodeModeRuns` | Process | `CodeModeSession`, `CodeModeBranch` | Resolve the calling Session and branch's runner; the process plugin provides it. |
 | `toolRegistry` | Session | `CodeModeSession` | Register the `codemode` tool. |
 | `ToolExecutor` | branch | `CodeModeBranch` | Read the pinned declarations, submit child `step/tool-call` batches, run child calls and join the parent gate. |
-| `TimelineIdentity` | branch | `CodeModeBranch` | The calling Session id and branch id. |
+| `B:BranchLifecycle` | branch | `CodeModeBranch` | The calling Session id and branch id, read Rust-only from the lifecycle. |
 | `rquickjs` | library | `CodeModeBranch` | The QuickJS runtime and the `tools` bridge. |
 
 The plugin does not depend on `ToolHost`, a handler registry, a second event bus, direct Session
@@ -452,7 +452,7 @@ CodeMode::apply(ctx):
   partRegistry.register(Branch,  "CodeModeBranch",  |names| CodeModeBranch::new(names, config))
 
 CodeModeSession::apply(ctx):
-  session_id = sessionIdentity.session_id
+  session_id = sessionScope.session_id
   tools.register(declaration = {
     name: "codemode",
     risk: "session",
@@ -486,3 +486,11 @@ parts required for a Session that must publish only after the tool is registered
 profile may install the plugin by default once the v4 protocol, TUI/web grouping and the
 `AgentLoop` rebuild filter in [child tool batches](../appserver/child-tool-batches.md) land. The
 Session gate keeps `codemode` out of v3 connections even when the plugin is installed.
+
+## Admission by origin
+
+A request declares only the mode's visible set. The outer `codemode` call is a
+top-level call and must be visible; its program's calls are child calls and may
+use only the delegated set. The request's `tools` and the gate's
+`tools.list` are the two allowlists; a name outside its own list is refused
+before it creates call state.

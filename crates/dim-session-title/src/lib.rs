@@ -2,12 +2,12 @@ use dim_agent_capabilities::{
     host::{AuxiliaryModel, AuxiliaryRequest},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, reply},
     session_broadcast::{SessionBroadcast, SessionBroadcastEvent, session_channel},
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
     AgentBuilder, CollaborationRole, Names, PartRegistry, PartScope, QueryFilter, QueryOperand,
-    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionConfig,
-    SessionIdentity, SessionLifecycle, TimelineQuery, TimelineQueryScope,
+    QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, SessionLifecycle,
+    SessionScope, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
     ContentBlock, EventKind, InputBlock, Message, ModelId, ROOT_BRANCH_ID, Role, UserInput,
@@ -138,11 +138,11 @@ impl DynPlugin for SessionTitlePlugin {
 
 struct SessionTitle {
     settings: Key<Settings>,
-    tree: Key<TreeCommands>,
+    tree: Key<TimelineTree>,
     store: Key<SessionMetadataService>,
     auxiliary: Key<AuxiliaryModel>,
-    identity: Key<SessionIdentity>,
-    config: Key<SessionConfig>,
+    identity: Key<SessionScope>,
+    config: Key<SessionScope>,
     lifecycle: Key<SessionLifecycle>,
     methods: Key<SessionMethods>,
 }
@@ -179,11 +179,18 @@ impl DynPlugin for SessionTitle {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let owner = Arc::new(Owner {
                 ctx: ctx.clone(),
-                id: identity.session_id.clone(),
+                id: identity.session_id().clone(),
                 settings: ctx.require_at(&self.settings)?,
                 tree: ctx.require_at(&self.tree)?,
                 store: ctx.require_at(&self.store)?,
@@ -286,7 +293,7 @@ struct Owner {
     ctx: Ctx,
     id: String,
     settings: Arc<Settings>,
-    tree: Arc<TreeCommands>,
+    tree: Arc<TimelineTree>,
     store: Arc<SessionMetadataService>,
     auxiliary: Arc<AuxiliaryModel>,
     state: Mutex<State>,
@@ -393,7 +400,7 @@ impl Owner {
             );
             let operator = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), operator_query)
+                .read(ROOT_BRANCH_ID.into(), operator_query)
                 .await
                 .map_err(|_| ())?;
             let through = operator.through;
@@ -435,7 +442,7 @@ impl Owner {
             );
             let first = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), first_query)
+                .read(ROOT_BRANCH_ID.into(), first_query)
                 .await
                 .map_err(|_| ())?;
             let QueryOutput::Rows { rows } = first.result else {
@@ -464,7 +471,7 @@ impl Owner {
             );
             let input = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), input_query)
+                .read(ROOT_BRANCH_ID.into(), input_query)
                 .await
                 .map_err(|_| ())?;
             let QueryOutput::Rows { rows } = input.result else {
@@ -508,7 +515,7 @@ impl Owner {
             );
             let configured = self
                 .tree
-                .query(ROOT_BRANCH_ID.into(), configured_query)
+                .read(ROOT_BRANCH_ID.into(), configured_query)
                 .await
                 .map_err(|_| ())?;
             let QueryOutput::Rows { rows } = configured.result else {

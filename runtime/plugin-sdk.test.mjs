@@ -53,6 +53,10 @@ test('packed plugin service types compile the author guide and enforce the publi
       .replace("'./part-row.ts'", "'./part-row.mjs'"));
     return file;
   });
+  const routed = path.join(directory, 'branch-calls.mts');
+  writeFileSync(routed, readFileSync(path.join(root, 'runtime/fixtures/branch-calls.ts'), 'utf8')
+    .replaceAll("'../../npm/branch-services.js'", "'dimcode/branch-services.js'")
+    .replaceAll("'../../npm/plugin.js'", "'dimcode/plugin'"));
   const calls = path.join(directory, 'calls.mts');
   writeFileSync(calls, `
 import type { Settings, SettingsResult, Sessions, WorkflowFiles, WorkflowFileEntry, WorkflowFilesErrorThrown, SessionPermissions, PermissionState, PermissionPolicy, SessionsErrorThrown, SessionMetadata, SessionMetadataResult, AuxiliaryModel, AuxiliaryReply, FileScope, FileResult, ToolRegistry, ToolExecute, ToolResult, SessionMethods, SessionMethodHandler, ManagementMethods, MethodHandler, MethodDeclaration, SessionConfig, SessionBroadcast, BranchEvent, Services, AgentErrorThrown, MethodReply, CallChannel, CallChannelError, EventHub, EventHubDeclaration, EventHubDelivery, EventHubErrorThrown, EventHubPublishReply } from 'dimcode/plugin';
@@ -133,7 +137,7 @@ const preset: 'read-only' | 'workspace-write' | 'full-access' = defaults.preset;
 const allowed: string[] = livePolicy.allowedTools;
 const disallowed: string[] = defaults.disallowedTools;
 declare const permissionError: SessionsErrorThrown;
-const permissionCode: 'rejected' | 'agent_unknown' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'future_sequence' | 'ambiguous' | 'publication_unknown' | 'failed' = permissionError.code;
+const permissionCode: 'rejected' | 'routed' | 'no_session' | 'session_closing' | 'session_reloading' | 'session_unavailable' | 'no_line' | 'no_service' | 'not_data_face' | 'method_not_routable' | 'wrong_scope' | 'agent_unknown' | 'session_closed' | 'branch_missing' | 'branch_ended' | 'reloading' | 'future_sequence' | 'ambiguous' | 'publication_unknown' | 'failed' = permissionError.code;
 void permissionVersion; void preset; void allowed; void disallowed; void permissionCode;
 // @ts-expect-error permission reads require a branch identity.
 void permissions.permission({ sessionId: 'session' });
@@ -165,12 +169,16 @@ void settings.update({ source: 'web', scope: 'user', document: {} });
 // @ts-expect-error Settings documents are JSON objects.
 void settings.update({ source: 'web', scope: 'user', expectedRevision: 'opaque', document: [] });
 void sessions.launch({ cwd: '/workspace', policy: { preset: 'read-only' } });
-void sessions.input({ ...at, submissionId: 'notebook:unique', mode: 'queue', rawBlocks: [{ text: 'notebook' }], content: [] });
-void sessions.lookup({ ...at, submissionId: 'notebook:unique' });
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'input',
+  args: [{ submission_id: 'notebook:unique', mode: 'queue', blocks: [{ type: 'raw', text: 'notebook' }] }] });
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'lookup',
+  args: ['notebook:unique'] });
 void sessions.history({ ...at, atLeast: 1, limit: 10 });
-void sessions.withdraw({ ...at, inputId: 'input' });
-void sessions.stop(at);
-void sessions.idle(at);
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'inputQueue', method: 'withdraw',
+  args: [{ input_id: 'input' }] });
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'stop',
+  args: ['Stopped by automation'] });
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'idle', args: [] });
 void sessions.delete({ sessionId: at.sessionId });
 const exists: Promise<{ ok: true; value: { exists: boolean } } | { ok: false; error: { code: string } }> = sessions.exists({ sessionId: at.sessionId });
 void exists;
@@ -225,10 +233,8 @@ const quiesced: null = files.quiesce();
 const closed: Promise<null> = files.close();
 const transaction: Promise<FileResult<FileResult<string | null>>> = files.withLock('notebook/state', file => file.read());
 void quiesced; void closed; void transaction;
-// @ts-expect-error branch identity is required.
-void sessions.idle({ sessionId: 'session' });
-// @ts-expect-error input mode is part of the wire contract.
-void sessions.input({ ...at, submissionId: 'id', mode: 'replace', rawBlocks: [], content: [] });
+// @ts-expect-error a line call names the line it reaches.
+void sessions.call({ sessionId: at.sessionId, service: 'timelineContext', method: 'idle', args: [] });
 // @ts-expect-error policy field spelling follows PermissionPolicy.
 void sessions.launch({ cwd: '/workspace', policy: { allowed_tools: [] } });
 // @ts-expect-error lease replacement accepts text, not a host storage envelope.
@@ -282,10 +288,10 @@ const wireFailure: MethodReply = { code: -32602, appError: 'invalid_params', mes
 // @ts-expect-error an event record names its branch.
 const unscopedRecord: SessionBroadcast = { kind: 'event', event: record.event };
 declare const branch: Services;
-const session = await branch.sessionIdentity.get();
+const session = await branch.sessionScope.describe();
 const sessionId: string = session.sessionId;
 const restored: boolean = session.restored;
-const config: SessionConfig = await branch.sessionConfig.get();
+const config: SessionConfig = session.config;
 const published: boolean = await branch.sessionLifecycle.activated();
 const held = await branch.sessionLifecycle.hold();
 const released: boolean = held === null ? false : await branch.sessionLifecycle.release(held);
@@ -317,13 +323,13 @@ const referencedEntry = await branch.timeline.query({
   page: { limit: 1 },
 });
 void referencedEntry;
-void branch.treeCommands.input('main', { blocks: [{ type: 'raw', text: 'source marker' }], mode: 'queue' });
-void branch.treeCommands.create('main', cutoff, { prompt: 'child', source: { kind: 'host', operation_id: 'create-id' } }, cancelled);
-const info = await branch.treeCommands.info('main');
-const parentCut: number | bigint | null | undefined = info.branch_point;
+void branch.timelineContext.input({ blocks: [{ type: 'raw', text: 'source marker' }], mode: 'queue' });
+void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
+const directoryRecord = await branch.timelineTree.line('main');
+const parentCut: number | bigint | null | undefined = directoryRecord.info.branch_point;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
-const identity: { sessionId: string; branchId: string } = await branch.timelineIdentity.get();
+const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();
 declare const failed: AgentErrorThrown;
 const code: string = failed.code;
 void own; void parentCut; void active; void closing; void identity; void code;
@@ -332,9 +338,9 @@ void branch.dispatcher.listen({}, 'counter', ['input/message'], () => {});
 // @ts-expect-error a handler returns void or a Promise of void.
 void branch.dispatcher.listen('counter', ['input/message'], () => 'ack');
 // @ts-expect-error native input uses blocks, not the sessions service's rawBlocks.
-void branch.treeCommands.input('main', { rawBlocks: [{ text: 'source marker' }] });
+void branch.timelineContext.input({ rawBlocks: [{ text: 'source marker' }] });
 // @ts-expect-error native source field spelling comes from Rust serde.
-void branch.treeCommands.create('main', 0, { prompt: 'child', source: { kind: 'host', operationId: 'id' } }, cancelled);
+void branch.timelineTree.create({ parent: 'main', at: 0, options: { prompt: 'child', source: { kind: 'host', operationId: 'id' } }, open: null }, cancelled);
 // @ts-expect-error sequence values must retain their number | bigint type.
 const lossyCut: number = cutoff;
 `);
@@ -370,6 +376,6 @@ void panel;
   assert.equal(declarations.status, 0, declarations.stdout + declarations.stderr);
   const checked = spawnSync(process.execPath, [compiler,
     '--strict', '--noEmit', '--target', 'ES2022', '--module', 'NodeNext', '--moduleResolution', 'NodeNext',
-    ...files, ...promptFixtures, calls, branchFixture, partRow, permissionsFixture, workflowFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
+    ...files, ...promptFixtures, routed, calls, branchFixture, partRow, permissionsFixture, workflowFixture, eventHubFixture, uiFixture], { encoding: 'utf8' });
   assert.equal(checked.status, 0, checked.stdout + checked.stderr);
 });

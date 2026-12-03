@@ -213,6 +213,88 @@ async fn jobs_are_saved_with_revisions_toggled_and_deleted_through_the_namespace
     server.join().await.unwrap();
 }
 
+/// The canonical display text beside the structured schedule for every form
+/// (A.1): the text is derived and one line, a cron expression's fields are
+/// joined with single spaces, and a save or an update never changes the
+/// structured value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_schedule_form_reports_its_canonical_text_beside_the_schedule() {
+    let home = home();
+    let (server, mut client) = start(home.path()).await;
+    ready(&mut client).await;
+
+    let forms = [
+        (
+            json!({"cron": "*/30 * * * *", "tz": "Asia/Shanghai"}),
+            json!({"cron": "*/30 * * * *", "tz": "Asia/Shanghai"}),
+            "cron */30 * * * * in Asia/Shanghai",
+        ),
+        (
+            json!({"cron": "0 9 * * 1-5"}),
+            json!({"cron": "0 9 * * 1-5"}),
+            "cron 0 9 * * 1-5",
+        ),
+        (
+            json!({"cron": "0 9 * * 1-5\n", "tz": "Asia/Shanghai"}),
+            json!({"cron": "0 9 * * 1-5\n", "tz": "Asia/Shanghai"}),
+            "cron 0 9 * * 1-5 in Asia/Shanghai",
+        ),
+        (
+            json!({"cron": "0 9 * *\n1-5"}),
+            json!({"cron": "0 9 * *\n1-5"}),
+            "cron 0 9 * * 1-5",
+        ),
+        (
+            json!({"cron": "0 9 * *\r1-5"}),
+            json!({"cron": "0 9 * *\r1-5"}),
+            "cron 0 9 * * 1-5",
+        ),
+        (
+            json!({"every_minutes": 30}),
+            json!({"every_minutes": 30}),
+            "every 30 minutes",
+        ),
+        (
+            json!({"every_minutes": 1}),
+            json!({"every_minutes": 1}),
+            "every 1 minute",
+        ),
+        (
+            json!({"at": "2030-01-01T08:00:00+08:00"}),
+            json!({"at": "2030-01-01T00:00:00Z"}),
+            "at 2030-01-01T00:00:00Z",
+        ),
+    ];
+    for (index, (schedule, stored, text)) in forms.iter().enumerate() {
+        let created: Value = client
+            .typed(
+                "schedule.save",
+                json!({"job": {
+                    "name": format!("job-{index}"),
+                    "schedule": schedule,
+                    "prompt": "Summarize the day.",
+                    "target": {"kind": "launch", "cwd": "/workspace"},
+                }}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["job"]["schedule"], *stored, "{created}");
+        assert_eq!(created["job"]["schedule_text"], *text, "{created}");
+    }
+
+    let listed: Value = client.typed("schedule.list", json!({})).await.unwrap();
+    let jobs = listed["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), forms.len(), "{listed}");
+    for (job, (_, stored, text)) in jobs.iter().zip(forms) {
+        assert_eq!(job["schedule"], stored, "{listed}");
+        assert_eq!(job["schedule_text"], text, "{listed}");
+    }
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn invalid_run_history_fails_the_scheduler_and_keeps_its_bytes() {
     let home = home();

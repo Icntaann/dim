@@ -199,6 +199,7 @@ fn parse(doc: &Doc, verify_digest: bool) -> Result<Parsed> {
             let identity = Identity {
                 issuer,
                 subject,
+                uid: label("uid")?,
                 email: label("email")?,
                 name: label("name")?,
             };
@@ -266,6 +267,7 @@ fn snapshot(doc: &Doc) -> Result<AccountSnapshot> {
         account: state.identity.map(|identity| AccountView {
             issuer: identity.issuer,
             subject: identity.subject,
+            uid: identity.uid,
             email: identity.email,
             name: identity.name,
             granted_scopes: tokens
@@ -921,6 +923,7 @@ mod tests {
         let identity = Identity {
             issuer: "https://accounts.example".into(),
             subject: "subject".into(),
+            uid: None,
             email: None,
             name: None,
         };

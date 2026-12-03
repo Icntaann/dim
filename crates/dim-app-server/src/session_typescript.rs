@@ -31,7 +31,7 @@ use tokio::sync::watch;
 
 /// The Session and branch services marked `#[rutis::service]`: provided in
 /// their instance, each is served by name there.
-fn crossing_instance_names() -> [(String, &'static str); 17] {
+fn crossing_instance_names() -> [(String, &'static str); 15] {
     [
         (
             name_of::<crate::ui_extensions::UiResources>(),
@@ -39,11 +39,7 @@ fn crossing_instance_names() -> [(String, &'static str); 17] {
         ),
         (name_of::<crate::mcp::McpSession>(), SESSION_GROUP),
         (
-            name_of::<dim_agent_capabilities::timeline_tree::TreeCommands>(),
-            SESSION_GROUP,
-        ),
-        (
-            name_of::<dim_agent_runtime::SessionIdentity>(),
+            name_of::<dim_agent_capabilities::timeline_tree::TimelineTree>(),
             SESSION_GROUP,
         ),
         (
@@ -51,7 +47,6 @@ fn crossing_instance_names() -> [(String, &'static str); 17] {
             SESSION_GROUP,
         ),
         (name_of::<dim_agent_runtime::SessionLoader>(), SESSION_GROUP),
-        (name_of::<dim_agent_runtime::SessionConfig>(), SESSION_GROUP),
         (name_of::<dim_agent_runtime::Dispatcher>(), BRANCH_GROUP),
         (
             name_of::<dim_agent_runtime::BranchLifecycle>(),
@@ -59,7 +54,7 @@ fn crossing_instance_names() -> [(String, &'static str); 17] {
         ),
         (name_of::<dim_agent_runtime::Timeline>(), BRANCH_GROUP),
         (
-            name_of::<dim_agent_runtime::TimelineIdentity>(),
+            name_of::<dim_agent_runtime::TimelineContext>(),
             BRANCH_GROUP,
         ),
         (
@@ -92,9 +87,10 @@ fn crossing_instance_names() -> [(String, &'static str); 17] {
 /// The names a host of foreign parts shares across languages beyond those
 /// the catalog already shares: the marked Session and branch services, the
 /// tool, method and guide-entry registries, with which a part of any
-/// language registers its contributions, and the part registry, with which a
-/// plugin registers its parts. The generated catalog (`xtask graph`) shares
-/// them the same way.
+/// language registers its contributions, the part registry, with which a
+/// plugin registers its parts, and the Session scope, which names a line and
+/// the Session's own faces by id ([`SessionScope`](dim_agent_runtime::SessionScope)).
+/// The generated catalog (`xtask graph`) shares them the same way.
 pub fn share_names(catalog: &mut ServiceCatalog) {
     for (name, group) in crossing_instance_names() {
         catalog.register_shared_instance(name, group);
@@ -104,6 +100,7 @@ pub fn share_names(catalog: &mut ServiceCatalog) {
         .register_shared_instance(name_of::<ToolRegistry>(), SESSION_GROUP)
         .register_shared_instance(name_of::<SessionMethods>(), SESSION_GROUP)
         .register_shared_instance(name_of::<GuideEntries>(), SESSION_GROUP)
+        .register_shared_instance(name_of::<dim_agent_runtime::SessionScope>(), SESSION_GROUP)
         .register_shared(name_of::<ManagementMethods>())
         .register_shared(name_of::<PartRegistry>());
 }

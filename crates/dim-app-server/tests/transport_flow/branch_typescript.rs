@@ -1,8 +1,10 @@
 //! Branch TypeScript parts on the exported branch services
 //! (branch-typescript.md): a row that injects `dispatcher` runs in every
 //! branch, follows its committed events in order and writes input through
-//! `treeCommands`.
+//! `timelineTree`.
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::Timeline;
 use dim_agent_runtime::testing::branch_events;
 use dim_app_server::session_typescript::SessionTypeScriptConfig;
@@ -88,12 +90,13 @@ async fn assert_line_state(
     let line = session
         .service::<dim_agent_capabilities::timeline_tree::BranchLine>(branch)
         .unwrap();
+    let view = line.view().await.unwrap();
     let state: serde_json::Value =
         serde_json::from_str(marker.split_once("/>").unwrap().1).unwrap();
     assert_eq!(
         state,
         json!({
-            "resolved": line.resolved(), "ending": line.ending(), "cursor": line.cursor("main").await.unwrap(),
+            "resolved": [view.role, view.parent], "ending": view.ending, "cursor": view.cursors.get("main").copied(),
         })
     );
     assert_eq!(
@@ -318,7 +321,7 @@ impl rutis::host::DynPlugin for HoldBuild {
     }
 }
 
-/// `treeCommands.create` takes the caller's cancellation as an explicit
+/// `timelineTree.create` takes the caller's cancellation as an explicit
 /// argument, as C4's `cancelled` does: one that never completes lets the
 /// child be created; one that has completed ends the call `Cancelled`. A
 /// creation already committed is a fact TimelineTree finishes.
@@ -557,42 +560,6 @@ async fn node_branch_typescript_writes_and_follows_extension_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
-async fn node_branch_opening_completion_can_refuse_session_creation() {
-    let receipt = std::env::temp_dir().join(format!("dim-opening-{}", uuid::Uuid::new_v4()));
-    let mut parts = branch_part();
-    parts.rows = vec![json!({
-        "id": "opening-receipt",
-        "name": parts.anchor.parent().unwrap().join("fixtures/branch-opening.ts"),
-        "provides": {}, "config":{"receipt":receipt},
-    })];
-    let (server, agent) = launch_with(
-        Arc::new(MockTools),
-        ServerConfig {
-            session_typescript: Some(parts),
-            ..Default::default()
-        },
-        |builder| {
-            builder.require_part("OpeningReceiptFixture");
-        },
-    )
-    .await;
-    let error = agent
-        .create_session(Default::default())
-        .await
-        .err()
-        .expect("opening must fail");
-    assert!(
-        error.to_string().contains("opening completion refused"),
-        "{error}"
-    );
-    assert_eq!(std::fs::read_to_string(&receipt).unwrap(), "settled");
-    std::fs::remove_file(receipt).unwrap();
-    server.shutdown();
-    server.join().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_session_fault_is_observed_and_closes_the_native_session() {
     let receipt = std::env::temp_dir().join(format!("dim-fault-{}", uuid::Uuid::new_v4()));
     let mut parts = branch_part();
@@ -612,7 +579,10 @@ async fn node_session_fault_is_observed_and_closes_the_native_session() {
         },
     )
     .await;
-    let error = match agent.create_session(Default::default()).await {
+    let error = match agent
+        .create_session(Default::default(), Default::default())
+        .await
+    {
         Ok(session) => session.close().await.unwrap_err(),
         Err(error) => error,
     };

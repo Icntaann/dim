@@ -1,5 +1,5 @@
-pub use dim_agent_types::ModelId;
 use dim_agent_types::ModelSelection;
+pub use dim_agent_types::{ModelId, ToolMode};
 use rutis::service;
 use serde::{Deserialize, Serialize};
 use std::sync::{
@@ -24,14 +24,6 @@ impl Default for AgentConfig {
                 model_id: "deterministic".into(),
             },
         }
-    }
-}
-#[service]
-impl AgentConfig {
-    /// The Agent's identity and default model as data, for parts in other
-    /// languages.
-    pub fn get(&self) -> AgentConfig {
-        self.clone()
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +67,14 @@ pub struct SessionConfig {
     /// member in place while the Session runs; a fork copies it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<ReplyLanguage>,
+    /// The tool surface the Session runs ([agent tool modes] §2). `normal` is
+    /// omitted, so a record written before this field reads as `normal`; the
+    /// native store updates it in place while the Session runs, and a fork
+    /// copies it.
+    ///
+    /// [agent tool modes]: ../../../docs/design/agent-tool-modes.md
+    #[serde(default, skip_serializing_if = "ToolMode::is_normal")]
+    pub tool_mode: ToolMode,
     /// The title the creating caller already knew for the Session, fixed at
     /// creation. Only `sessions.launch` sets it (#1421); SessionTitle applies
     /// its text rules and writes it as the first manual title. It stays in the
@@ -175,14 +175,6 @@ pub enum CollaborationRole {
     Leader,
     Member,
 }
-#[service]
-impl SessionConfig {
-    /// The creation-time configuration as data, for parts in other
-    /// languages.
-    pub fn get(&self) -> SessionConfig {
-        self.clone()
-    }
-}
 impl SessionConfig {
     /// Removes tools a connection below protocol 4 cannot project. The
     /// App Server calls this on every creation, fork and restore path; the
@@ -197,6 +189,7 @@ impl Default for SessionConfig {
     fn default() -> Self {
         let model = AgentConfig::default().model;
         Self {
+            tool_mode: ToolMode::Normal,
             permission_policy: crate::PermissionPolicy::default(),
             cwd: ".".into(),
             model: ModelSelection {
@@ -222,30 +215,16 @@ pub struct TimelineIdentity {
     pub session_id: String,
     pub branch_id: String,
 }
-#[service]
-impl TimelineIdentity {
-    /// The identity as data, for parts in other languages.
-    pub fn get(&self) -> TimelineIdentity {
-        self.clone()
-    }
-}
+/// One Session as its own scope describes it: its identity, whether it was
+/// restored, the configuration it was created with, and the Agent that owns it.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SessionIdentity {
-    /// Set only for idle instance release, never for business close.
-    #[serde(skip)]
-    pub unloading: tokio_util::sync::CancellationToken,
+pub struct SessionDescription {
     pub session_id: String,
     /// True when this Session was loaded from storage rather than newly created.
     pub restored: bool,
-}
-#[service]
-impl SessionIdentity {
-    /// The identity as data, `{sessionId, restored}`, for parts in other
-    /// languages.
-    pub fn get(&self) -> SessionIdentity {
-        self.clone()
-    }
+    pub config: SessionConfig,
+    pub agent: AgentConfig,
 }
 
 /// Phase of one branch's lifecycle.
@@ -303,37 +282,138 @@ impl<P: Copy + Ord + Default + Send + Sync + 'static> Phases<P> {
     }
 }
 
+/// How a line's owner opened it, as the fact it wrote: the structural part of
+/// the opening a receipt decides from, without reading the line's Timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpeningKind {
+    /// The root line's `branch/start`.
+    Root,
+    /// A child line's `branch/start`, which names the parent it was cut from.
+    Child,
+    /// A stored line's `branch/resume`.
+    Resume,
+}
+
 /// Lifecycle of one branch: provided by its scope, advanced only by the
 /// branch's [`crate::TimelineContext`]. Capabilities that spawn background
 /// work in `apply` wait for [`Self::activated`] before doing it.
 #[derive(Clone)]
 pub struct BranchLifecycle {
     phases: Phases<BranchPhase>,
-    opening: Arc<Mutex<Option<Vec<OpeningReceipt>>>>,
+    session_id: String,
+    branch_id: String,
+    /// This line's committed `branch/end`, shared with the runtime that
+    /// records it: a part reads the end without taking any lock.
+    ended: Arc<std::sync::atomic::AtomicU64>,
 }
-type OpeningReceipt = rutis::host::BoxFuture<'static, crate::Result<()>>;
+
+/// One branch opening's receipt collection and budget, a private key of the
+/// branch instance: assembly provides it and only in-process Rust parts
+/// register completions with it, so it is not a service name. The branch's
+/// [`crate::TimelineContext`] seals it once the opening event is in place and
+/// hands every receipt the [`OpeningKind`] the branch's owner wrote.
+#[derive(Clone)]
+pub struct BranchOpening {
+    opening: Arc<Mutex<Option<Vec<OpeningCompletion>>>>,
+    /// The inactivity budget this branch's opening is given.
+    opening_budget: std::time::Duration,
+}
+/// A receipt the opening waits for, answering with the typed failure.
+pub type OpeningReceipt = rutis::host::BoxFuture<'static, crate::Result<()>>;
+/// A registered receipt, which the opening calls with the kind its owner wrote
+/// once the opening event is in place.
+pub type OpeningCompletion = Box<dyn FnOnce(OpeningKind) -> OpeningReceipt + Send>;
+
+impl BranchOpening {
+    pub(crate) fn new(opening_budget: std::time::Duration) -> Self {
+        Self {
+            opening: Arc::new(Mutex::new(Some(Vec::new()))),
+            opening_budget,
+        }
+    }
+    /// The inactivity budget of this branch's opening: a receipt that waits
+    /// for an outside source bounds that wait inside it, so the wait cannot
+    /// outlast the opening.
+    pub fn budget(&self) -> std::time::Duration {
+        self.opening_budget
+    }
+    /// Registers a receipt that [`OpeningKind`] is handed to, so it decides
+    /// from the kind the branch's owner wrote rather than from a read of the
+    /// line's Timeline. Once opening seals, registration fails. A failed
+    /// receipt fails the opening.
+    pub fn admit_with(&self, completion: OpeningCompletion) -> crate::Result<()> {
+        let mut receipts = self.opening.lock().unwrap();
+        receipts
+            .as_mut()
+            .ok_or_else(|| crate::AgentError::Closed("branch opening".into()))?
+            .push(completion);
+        Ok(())
+    }
+    /// [`Self::admit_with`] for a receipt that does not decide from the kind.
+    pub fn admit(&self, receipt: OpeningReceipt) -> crate::Result<()> {
+        self.admit_with(Box::new(|_| receipt))
+    }
+    pub(crate) async fn finish(
+        &self,
+        ctx: &rutis::Ctx,
+        scope: rutis::host::PluginId,
+        opening: OpeningKind,
+    ) -> crate::Result<()> {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        let receipts = self.opening.lock().unwrap().take().unwrap_or_default();
+        let mut pending: FuturesUnordered<_> = receipts
+            .into_iter()
+            .map(|receipt| receipt(opening))
+            .collect();
+        while let Some(result) = pending.next().await {
+            result?;
+            ctx.emit(crate::assembly::OpeningAdvanced::Plugin(scope))?;
+        }
+        Ok(())
+    }
+}
 
 #[service]
 impl BranchLifecycle {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(
+        session_id: String,
+        branch_id: String,
+        ended: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         Self {
             phases: Phases::new(),
-            opening: Arc::new(Mutex::new(Some(Vec::new()))),
+            session_id,
+            branch_id,
+            ended,
         }
     }
-    /// Registers a completion for the current branch opening. Once opening seals,
-    /// registration fails. A failed completion fails the opening.
-    pub fn register_opening(
-        &self,
-        completion: Arc<
-            dyn Fn() -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>
-                + Send
-                + Sync,
-        >,
-    ) -> std::result::Result<(), crate::AgentError> {
-        self.admit_opening(Box::pin(async move { Ok(completion().await?) }))
+    /// The committed `branch/end` sequence, `None` before it.
+    pub fn ended_committed(&self) -> Option<u64> {
+        match self.ended.load(std::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            sequence => Some(sequence),
+        }
     }
-
+    /// Whether `branch/end` committed.
+    pub fn is_ended(&self) -> bool {
+        self.ended_committed().is_some()
+    }
+    /// The counter this lifecycle and the branch's runtime share.
+    pub(crate) fn ended_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.ended.clone()
+    }
+    /// The Session this branch belongs to. Rust-only: a part that needs the
+    /// ids reads them here instead of taking a `TimelineContext`, which the
+    /// branch's own timeline row provides only after the parts are assembled.
+    #[service(skip)]
+    pub fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+    /// This branch's id, which is its line id.
+    #[service(skip)]
+    pub fn branch_id(&self) -> String {
+        self.branch_id.clone()
+    }
     #[service(skip)]
     pub fn phase(&self) -> BranchPhase {
         self.phases.get()
@@ -362,31 +442,6 @@ impl BranchLifecycle {
     }
 }
 
-impl BranchLifecycle {
-    pub fn admit_opening(&self, receipt: OpeningReceipt) -> crate::Result<()> {
-        let mut receipts = self.opening.lock().unwrap();
-        receipts
-            .as_mut()
-            .ok_or_else(|| crate::AgentError::Closed("branch opening".into()))?
-            .push(receipt);
-        Ok(())
-    }
-    pub(crate) async fn finish_opening(
-        &self,
-        ctx: &rutis::Ctx,
-        scope: rutis::host::PluginId,
-    ) -> crate::Result<()> {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
-        let receipts = self.opening.lock().unwrap().take().unwrap_or_default();
-        let mut pending: FuturesUnordered<_> = receipts.into_iter().collect();
-        while let Some(result) = pending.next().await {
-            result?;
-            ctx.emit(crate::assembly::OpeningAdvanced::Plugin(scope))?;
-        }
-        Ok(())
-    }
-}
-
 /// Lifecycle of one Session, provided by its scope. Session capabilities that
 /// spawn background work in `apply`, such as replacing Session-owned instances
 /// or contacting external services, wait for [`Self::activated`] and end that
@@ -407,6 +462,7 @@ pub struct SessionLifecycle {
     pub(crate) faults: crate::FaultReporter,
     phases: Phases<SessionPhase>,
     closing: tokio_util::sync::CancellationToken,
+    unloading: tokio_util::sync::CancellationToken,
     /// Live holds, with [`RELEASING`] set once an idle release is decided.
     holds: Arc<AtomicUsize>,
     foreign: Arc<Mutex<ForeignResources>>,
@@ -428,14 +484,23 @@ type FaultListener = Arc<
 const RELEASING: usize = 1 << (usize::BITS - 1);
 #[service]
 impl SessionLifecycle {
-    pub(crate) fn new(closing: tokio_util::sync::CancellationToken) -> Self {
+    pub(crate) fn new(
+        closing: tokio_util::sync::CancellationToken,
+        unloading: tokio_util::sync::CancellationToken,
+    ) -> Self {
         Self {
             phases: Phases::new(),
             faults: crate::FaultReporter::default(),
             closing,
+            unloading,
             holds: Arc::default(),
             foreign: Arc::default(),
         }
+    }
+    /// Whether this Session is leaving by idle instance release rather than by
+    /// a business close. A part reads it instead of a flag on the identity.
+    pub fn unloading(&self) -> bool {
+        self.unloading.is_cancelled()
     }
     pub fn report_fault(&self, error: crate::SessionFault) {
         self.faults.report(error.into());

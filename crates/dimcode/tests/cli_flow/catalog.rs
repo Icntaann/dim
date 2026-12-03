@@ -60,13 +60,13 @@ fn tui_resume_catalog_pages_searches_and_closes_without_waiting_for_a_read() {
     terminal.until("topic0000");
     terminal.write(b"\x12");
     waiting.recv_timeout(PATIENCE).unwrap();
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/usage\r");
     terminal.until("This daemon does not track context usage");
     terminal.write(b"/resume\r");
     terminal.until("fresh opening");
     assert!(!terminal.transcript.contains("STALE CATALOG ROW"));
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -140,17 +140,17 @@ fn tui_resume_labels_origins_and_shows_acp_sessions_when_asked() {
     terminal.write(b"\x1b[B\x1b[B\r");
     terminal.until("This session is closed and cannot be resumed.");
     terminal.until("dimcode export closed-editor");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/settings\r");
     terminal.until("Show ACP sessions");
     terminal.write(b"\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B\x1b[B ");
     terminal.until_row("Show ACP sessions", "off");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     let off_start = terminal.transcript.len();
     terminal.write(b"/resume\r");
     terminal.until("[Chat] Update cache");
     assert!(!terminal.transcript[off_start..].contains("[ACP ]"));
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -210,7 +210,7 @@ fn tui_resume_ctrl_s_widens_to_every_workspace_and_names_the_workspace_of_a_row(
     terminal.until("Sessions · All workspaces");
     terminal.until("Other project session");
     terminal.until("/elsewhere/project");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -244,7 +244,7 @@ fn tui_resume_says_when_the_workspace_has_no_saved_sessions() {
     terminal.until("test / model");
     terminal.write(b"/resume\r");
     terminal.until("No saved sessions in this workspace. Ctrl+S shows more.");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -294,7 +294,7 @@ fn tui_resume_hides_other_workspaces_on_the_summaries_fallback() {
     );
     terminal.write(b"\x13");
     terminal.until("Other workspace session");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -714,7 +714,7 @@ fn tui_resume_toggles_between_the_repository_and_all_workspaces() {
     terminal.until("Sessions · All workspaces");
     terminal.write(b"\x13");
     terminal.until("Sessions · This repository");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -777,7 +777,7 @@ fn tui_resume_keeps_the_repository_rows_on_the_summaries_fallback() {
         "the local scope listed another workspace: {}",
         terminal.transcript
     );
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -829,7 +829,7 @@ fn tui_resume_names_a_one_worktree_repository() {
     terminal.until("Sessions · All workspaces");
     terminal.write(b"\x13");
     terminal.until("Sessions · This repository");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -896,7 +896,7 @@ fn tui_resume_draws_the_workspace_while_a_slow_git_runs() {
     terminal.until("mine preview");
     terminal.write(b"\x13");
     terminal.until("Sessions · All workspaces");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -905,6 +905,15 @@ fn tui_resume_draws_the_workspace_while_a_slow_git_runs() {
 
 #[test]
 fn tui_resume_skips_the_repository_scope_a_daemon_cannot_read() {
+    resume_without_repository_scope(false);
+}
+
+#[test]
+fn tui_resume_never_uses_keyboard_git_for_an_older_remote_daemon() {
+    resume_without_repository_scope(true);
+}
+
+fn resume_without_repository_scope(remote: bool) {
     let home = Home::new();
     let (repo, linked) = scratch_repository(&home.0, true);
     let workspace = std::fs::canonicalize(repo.join("sub")).unwrap();
@@ -912,7 +921,11 @@ fn tui_resume_skips_the_repository_scope_a_daemon_cannot_read() {
     let mine = workspace.clone();
     assert!(linked.is_some(), "the worktree exists");
     let daemon = home.daemon(move |wire| {
-        wire.hello(&["session.catalog"]);
+        if remote {
+            wire.hello(&["session.catalog", "session.catalog.workspaces"]);
+        } else {
+            wire.hello(&["session.catalog"]);
+        }
         let attach = wire.read("session.attach");
         wire.reply(&attach, attach_record(&attach));
         let history = wire.read("session.history");
@@ -929,12 +942,17 @@ fn tui_resume_skips_the_repository_scope_a_daemon_cannot_read() {
         let all = wire.read("session.catalog");
         assert!(
             all["params"].get("cwd").is_none(),
-            "a daemon without the set is asked for every workspace: {all}"
+            "Ctrl+S must request all workspaces: {all}"
         );
         wire.reply(&all, json!({"sessions":[]}));
         no_catalog(wire);
     });
     let mut command = home.command();
+    let marker = home.0.join("worktree-read");
+    if remote {
+        command.env("DIMCODE_TERMINAL_PROXY", home.0.join("rust/daemon.sock"));
+        command.env("PATH", gated_git(&home.0, &marker));
+    }
     command.args(["--cwd", &workspace]);
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
@@ -942,11 +960,15 @@ fn tui_resume_skips_the_repository_scope_a_daemon_cannot_read() {
     terminal.until("No saved sessions in this workspace. Ctrl+S shows more.");
     terminal.write(b"\x13");
     terminal.until("Sessions · All workspaces");
-    terminal.write(b"\x1b[27u");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
     daemon.join().unwrap();
+    assert!(
+        !marker.exists(),
+        "the keyboard computer read its worktree list"
+    );
 }
 /// Two stored Sessions the picker lists, and the launch workspace.
 fn two_sessions() -> Value {
@@ -1005,8 +1027,7 @@ fn tui_resume_ctrl_x_deletes_the_selected_row_and_keeps_the_shown_session() {
     // The picker stays open, the other row remains, and no detach was sent.
     terminal.until("Shown session");
     assert!(!terminal.transcript.contains("session.detach"));
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1062,6 +1083,7 @@ fn tui_resume_esc_leaves_the_picker_while_the_delete_is_in_flight() {
     release.send(()).unwrap();
     // Closed before the reply: the outcome still reaches the transcript.
     terminal.until("Deleted Other session.");
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1192,8 +1214,7 @@ fn tui_resume_delete_keeps_the_row_when_the_daemon_cannot_delete() {
     terminal.write(b"\r");
     terminal.until("This daemon does not support deleting Sessions");
     terminal.until("Shown session");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());
@@ -1242,8 +1263,7 @@ fn tui_resume_delete_keeps_the_row_on_a_failure_and_refreshes_when_nothing_remov
     terminal.until("\"Shown session\"? Enter confirm");
     terminal.write(b"\r");
     terminal.until("Nothing was removed: no stored Session Shown session.");
-    terminal.raw(b"\x1b");
-    thread::sleep(Duration::from_millis(200));
+    terminal.leave_command_bar();
     terminal.write(b"/exit\r");
     terminal.until("Bye!");
     assert!(terminal.wait().success());

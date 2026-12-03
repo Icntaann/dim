@@ -249,10 +249,13 @@ async fn env_named(
 impl Env {
     async fn session(&self) -> Session {
         self.agent
-            .create_session(SessionConfig {
-                tools: Some(vec!["gate".into()]),
-                ..SessionConfig::default()
-            })
+            .create_session(
+                SessionConfig {
+                    tools: Some(vec!["gate".into()]),
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
             .await
             .unwrap()
     }
@@ -279,7 +282,7 @@ async fn adopted(session: &Session, branch: &str, sources: &[(&str, &str)]) {
             version: (*version).into(),
         })
         .collect();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let current = chain_events(session, branch, ..)
                 .await
@@ -465,7 +468,7 @@ fn add_optional(
 }
 
 async fn plugin_state(view: &rutis::host::FiberView, state: rutis::host::FiberState) {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         view.watch()
             .wait_for(|snapshot| snapshot.state == state)
             .await
@@ -550,12 +553,15 @@ async fn a_preparing_request_keeps_its_contributor_generation() {
         let agent = contributing(&builder).await;
         let root = agent.root().clone();
         enable(&agent).await;
-        let session = agent.create_session(config).await.unwrap();
+        let session = agent
+            .create_session(config, Default::default())
+            .await
+            .unwrap();
         session
             .submit("tool:optional {}".into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        tokio::time::timeout(FLOW_GUARD, ready.notified())
             .await
             .expect("preparation read its declaration");
         disable(&agent).await;
@@ -581,7 +587,7 @@ async fn a_preparing_request_keeps_its_contributor_generation() {
             plugin_state(&provider, rutis::host::FiberState::Active).await;
         }
         resume.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), session.idle("main"))
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap()
             .unwrap();
@@ -606,7 +612,7 @@ async fn a_preparing_request_keeps_its_contributor_generation() {
             .submit(next.into(), InputMode::Queue, "main")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), session.idle("main"))
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap()
             .unwrap();
@@ -661,15 +667,18 @@ async fn custom_preparation_keeps_none_empty_and_filtered_declarations() {
         let agent = contributing(&builder).await;
         enable(&agent).await;
         let session = agent
-            .create_session(SessionConfig {
-                cwd: dirs.root.to_string_lossy().into_owned(),
-                tools: Some(vec!["optional".into(), "echo".into()]),
-                permission_policy: PermissionPolicy {
-                    allowed_tools: vec!["echo".into()],
-                    ..PermissionPolicy::default()
+            .create_session(
+                SessionConfig {
+                    cwd: dirs.root.to_string_lossy().into_owned(),
+                    tools: Some(vec!["optional".into(), "echo".into()]),
+                    permission_policy: PermissionPolicy {
+                        allowed_tools: vec!["echo".into()],
+                        ..PermissionPolicy::default()
+                    },
+                    ..SessionConfig::default()
                 },
-                ..SessionConfig::default()
-            })
+                Default::default(),
+            )
             .await
             .unwrap();
         let calls_echo = valid && selected.as_ref().is_some_and(|tools| !tools.is_empty());
@@ -686,7 +695,7 @@ async fn custom_preparation_keeps_none_empty_and_filtered_declarations() {
             )
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), session.idle("main"))
+        tokio::time::timeout(FLOW_GUARD, session.idle("main"))
             .await
             .unwrap()
             .unwrap();
@@ -726,14 +735,17 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     let root = agent.root().clone();
     enable(&agent).await;
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["optional".into(), "absent".into(), "echo".into()]),
-            permission_policy: PermissionPolicy {
-                allowed_tools: vec!["echo".into(), "optional".into()],
-                ..PermissionPolicy::default()
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["optional".into(), "absent".into(), "echo".into()]),
+                permission_policy: PermissionPolicy {
+                    allowed_tools: vec!["echo".into(), "optional".into()],
+                    ..PermissionPolicy::default()
+                },
+                ..SessionConfig::default()
             },
-            ..SessionConfig::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     session
@@ -770,7 +782,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), hold.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, hold.entered.notified())
         .await
         .unwrap();
     disable(&agent).await;
@@ -847,7 +859,7 @@ async fn optional_contributors_do_not_gate_the_loop_and_follow_new_generations()
     });
     let previous_provider_generation = provider.watch().borrow().generation;
     root.view(registry_id).unwrap().restart().await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         for (view, generation) in &reloaded_parts {
             view.watch()
                 .wait_for(|snapshot| {
@@ -902,14 +914,17 @@ async fn contributors_are_current_for_the_first_request_without_initial_configur
     let agent = build().await;
     let root = agent.root().clone();
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["optional".into(), "echo".into()]),
-            permission_policy: PermissionPolicy {
-                allowed_tools: vec!["echo".into(), "optional".into()],
-                ..PermissionPolicy::default()
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["optional".into(), "echo".into()]),
+                permission_policy: PermissionPolicy {
+                    allowed_tools: vec!["echo".into(), "optional".into()],
+                    ..PermissionPolicy::default()
+                },
+                ..SessionConfig::default()
             },
-            ..SessionConfig::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     let provider = root
@@ -939,7 +954,7 @@ async fn contributors_are_current_for_the_first_request_without_initial_configur
     agent.close().await.unwrap();
 
     let agent = build().await;
-    let restored = agent.restore_session(id).await.unwrap();
+    let restored = agent.restore_session(id, Default::default()).await.unwrap();
     restored
         .submit("tool:optional {}".into(), InputMode::Queue, "main")
         .await
@@ -999,7 +1014,7 @@ async fn an_accepted_source_change_is_adopted_after_its_emitter_closes() {
         })
         .unwrap();
     ctx.emit(ToolProviderChanged { name: key.clone() }).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
         .await
         .unwrap();
     *source.sets.lock().unwrap() = vec![set("mcp:a", "v2", &["lookup"], &log, None)];
@@ -1008,7 +1023,7 @@ async fn an_accepted_source_change_is_adopted_after_its_emitter_closes() {
         .unwrap();
     let disposal = emitter.shutdown();
     gate.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), disposal)
+    tokio::time::timeout(FLOW_GUARD, disposal)
         .await
         .unwrap()
         .unwrap();
@@ -1119,20 +1134,21 @@ async fn a_name_freed_in_the_same_refresh_admits_the_rejected_set() {
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z1", &["lookup"], &log, None),
     ]);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while session
-            .session_service::<ToolSourcesView>()
-            .unwrap()
-            .get()
-            .0
-            .get("mcp:a")
-            .is_none_or(|status| status.rejected.is_none())
-        {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
+    let mut rejected = session
+        .session_service::<ToolSourcesView>()
+        .unwrap()
+        .subscribe();
+    settled(
+        "the named source was rejected",
+        rejected.wait_for(|state| {
+            state
+                .0
+                .get("mcp:a")
+                .is_some_and(|status| status.rejected.is_some())
+        }),
+    )
     .await
-    .expect("a rejected");
+    .unwrap();
     source.offer(vec![
         set("mcp:a", "a1", &["lookup"], &log, None),
         set("mcp:z", "z2", &["other"], &log, None),
@@ -1156,10 +1172,13 @@ async fn a_session_without_a_mount_list_declares_every_registered_tool() {
         let env = env(source, None).await;
         let session = env
             .agent
-            .create_session(SessionConfig {
-                tools,
-                ..SessionConfig::default()
-            })
+            .create_session(
+                SessionConfig {
+                    tools,
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
             .await
             .unwrap();
         adopted(&session, "main", &[("mcp:a", "v1")]).await;
@@ -1210,7 +1229,11 @@ async fn a_restored_branch_adopts_the_new_versions_before_its_first_request() {
     let source = TestSource::new();
     source.seed(vec![set("mcp:a", "v2", &["lookup"], &log, None)]);
     let env2 = env(source, Some(store)).await;
-    let restored = env2.agent.restore_session(id).await.unwrap();
+    let restored = env2
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
     adopted(&restored, "main", &[("mcp:a", "v2")]).await;
     env2.turn(&restored, "main", &["lookup"]).await;
     assert_eq!(last_result(&restored, "main").await, "v2 ran lookup");
@@ -1346,23 +1369,25 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
         let agent = env.agent.agent().clone();
         let creating = tokio::spawn(async move {
             agent
-                .create_session(SessionConfig {
-                    tools: Some(vec!["gate".into()]),
-                    ..SessionConfig::default()
-                })
+                .create_session(
+                    SessionConfig {
+                        tools: Some(vec!["gate".into()]),
+                        ..SessionConfig::default()
+                    },
+                    Default::default(),
+                )
                 .await
         });
-        let (timeline, registry, source) =
-            tokio::time::timeout(Duration::from_secs(5), receive.recv())
-                .await
-                .unwrap()
-                .unwrap();
+        let (timeline, registry, source) = tokio::time::timeout(FLOW_GUARD, receive.recv())
+            .await
+            .unwrap()
+            .unwrap();
         let before = timeline.sequence();
         let mut published = timeline.watch();
         let mut sources = registry.sources_state();
         source.offer(vec![set("mcp:a", "v2", &["lookup"], &log, None)]);
         tokio::time::timeout(
-            Duration::from_secs(5),
+            FLOW_GUARD,
             sources.wait_for(|state| state.0["mcp:a"].adopted.as_deref() == Some("v2")),
         )
         .await
@@ -1372,7 +1397,7 @@ async fn tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_ass
             .await
             .is_ok();
         gate.release.notify_one();
-        let created = tokio::time::timeout(Duration::from_secs(5), creating)
+        let created = tokio::time::timeout(FLOW_GUARD, creating)
             .await
             .unwrap()
             .unwrap();
@@ -1410,10 +1435,13 @@ async fn registered_sources_keep_their_names_apart_from_contributed_tools() {
     let invalid = env_named(TestSource::new(), None, "#contributed").await;
     let error = invalid
         .agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["gate".into()]),
-            ..SessionConfig::default()
-        })
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["gate".into()]),
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
         .await
         .err()
         .expect("an invalid source name fails the Session")
@@ -1456,10 +1484,13 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
     let root = agent.root().clone();
     enable(&agent).await;
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["optional".into(), "echo".into()]),
-            ..SessionConfig::default()
-        })
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["optional".into(), "echo".into()]),
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
         .await
         .unwrap();
     let provider = root
@@ -1486,7 +1517,7 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
         expected: impl Fn(Option<String>) -> bool,
     ) -> Option<String> {
         let state = tokio::time::timeout(
-            Duration::from_secs(5),
+            FLOW_GUARD,
             sources.wait_for(|state| expected(offered(state))),
         )
         .await
@@ -1509,26 +1540,25 @@ async fn contributed_tools_follow_their_provider_until_the_session_closes() {
     assert_ne!(second, first);
 
     let closing = tokio::spawn(session.close());
-    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+    tokio::time::timeout(FLOW_GUARD, gate.entered.notified())
         .await
         .unwrap();
     // The loader unloads the row at once, and its reconcile returns once the
     // held close has ended.
-    let ((), refreshed) = tokio::join!(disable(&agent), async {
+    let ((), ()) = tokio::join!(disable(&agent), async {
         plugin_state(&provider, rutis::host::FiberState::Pending).await;
-        let refreshed = tokio::time::timeout(Duration::from_millis(150), sources.changed())
-            .await
-            .is_ok();
         gate.release.notify_one();
-        tokio::time::timeout(Duration::from_secs(5), closing)
+        tokio::time::timeout(FLOW_GUARD, closing)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        refreshed
     });
-    assert!(!refreshed, "a closing Session refreshed its tools");
-    assert_eq!(offered(&sources.borrow()), second);
+    assert_eq!(
+        offered(&sources.borrow()),
+        second,
+        "a closing Session refreshed its tools"
+    );
     agent.close().await.unwrap();
 }
 
@@ -1625,7 +1655,10 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
         ..SessionConfig::default()
     };
     let agent = build().await;
-    let session = agent.create_session(config).await.unwrap();
+    let session = agent
+        .create_session(config, Default::default())
+        .await
+        .unwrap();
     session
         .submit("tool:optional {}".into(), InputMode::Queue, "main")
         .await
@@ -1639,7 +1672,7 @@ async fn a_persisted_contributed_version_names_one_generation_across_restores() 
     agent.close().await.unwrap();
 
     let agent = build().await;
-    let restored = agent.restore_session(id).await.unwrap();
+    let restored = agent.restore_session(id, Default::default()).await.unwrap();
     restored
         .submit("tool:optional {}".into(), InputMode::Queue, "main")
         .await

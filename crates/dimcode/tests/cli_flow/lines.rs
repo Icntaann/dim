@@ -199,7 +199,7 @@ fn tui_lines_panel_marks_the_default_branch_and_p_moves_it() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("⑂ main ▸ line-1 work");
     terminal.write(b"hello\r");
     home.kill(&terminal);
@@ -655,7 +655,7 @@ fn tui_p_shows_the_moved_lines_own_model_permission_and_usage() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("⑂ main ▸ line-1 work");
     terminal.until_anywhere("test / replacement · high");
     terminal.until_anywhere("⏵⏵ Full access");
@@ -757,7 +757,7 @@ fn tui_a_line_without_a_readable_configuration_carries_no_model_and_the_root_res
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         move_seen.recv_timeout(PATIENCE).unwrap();
-        terminal.write(b"\x1b");
+        terminal.leave_command_bar();
         terminal.until("line window");
         terminal.write(b"probe");
         terminal.until("probe");
@@ -797,10 +797,10 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
             "session.branch.get",
             "session.catalog",
         ]);
-        fn page(through: u64, before: u64, events: Vec<Value>) -> Value {
-            json!({"events":events,"through":through,"nextAfter":through,
-                "nextBefore":before,"done":true})
-        }
+        let events = [
+            said(1, "older page"), applied(2, "input-1"), consumed(3, "input-1"),
+            said(4, "resumed line"), applied(5, "input-4"), consumed(6, "input-4"),
+        ];
         // Answers the inventory reads that follow a window, through the line's
         // turn read that finishes it.
         fn inventory(wire: &mut Wire) {
@@ -865,42 +865,21 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
                 "session.history" if branch != "line-1" => {
                     wire.reply(&request, history(8, vec![]));
                 }
+                "session.history" if request["params"].get("before").is_some() => {
+                    assert_eq!(request["params"], json!({"sessionId":"on-the-line","branchId":"line-1","before":4,"through":6,"limit":256}));
+                    wire.reply(&request, json!({"events":events[..3],"through":6,"nextAfter":3,"nextBefore":1,"done":true}));
+                    asked.send(()).unwrap();
+                    break;
+                }
                 "session.history" => {
-                    let before = request["params"]
-                        .get("before")
-                        .and_then(serde_json::Value::as_u64);
-                    match before {
-                        // The resumed window, and later the line opened for
-                        // view: one page that leaves older content unread.
-                        None => {
-                            wire.reply(
-                                &request,
-                                page(
-                                    6,
-                                    3,
-                                    vec![
-                                        said(4, "resumed line"),
-                                        applied(5, "input-4"),
-                                        consumed(6, "input-4"),
-                                    ],
-                                ),
-                            );
-                            inventory(wire);
-                            windows += 1;
-                            if windows == 1 {
-                                window.send(()).unwrap();
-                            }
-                        }
-                        // `/earlier`: the page that reaches the branch start.
-                        Some(3) => {
-                            wire.reply(
-                                &request,
-                                page(6, 1, vec![said(1, "older page"), applied(2, "input-1")]),
-                            );
-                            asked.send(()).unwrap();
-                            break;
-                        }
-                        other => panic!("unexpected earlier cursor {other:?}: {request}"),
+                    assert!(request["params"].get("after").is_none(), "{request}");
+                    let mut window_page = history(6, events[3..].to_vec());
+                    window_page["nextBefore"] = json!(4);
+                    wire.reply(&request, window_page);
+                    inventory(wire);
+                    windows += 1;
+                    if windows == 1 {
+                        window.send(()).unwrap();
                     }
                 }
                 "session.catalog" => wire.reply(
@@ -928,7 +907,7 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
     terminal.until("on the line");
     terminal.write(b"\r");
     switch_seen.recv_timeout(PATIENCE).unwrap();
-    terminal.until("Earlier content not loaded");
+    terminal.until("Earlier messages · /earlier");
     // A composer echo proves the interface applied what the reply queued
     // before it, the limitation notice among it.
     terminal.write(b"probe");
@@ -968,8 +947,11 @@ fn tui_a_resumed_line_without_a_configuration_read_reports_it_once() {
         assert!(attempts < 25, "the earlier read never started");
         terminal.write(b"/earlier\r");
     }
+    terminal.until("older page");
+    terminal.until("resumed line");
     terminal.write(b"/timeline\r");
-    terminal.until("#1  older page");
+    terminal.until("#2  resumed line");
+    terminal.until_anywhere("#1  older page");
     assert_eq!(
         reported(&terminal),
         1,
@@ -1043,7 +1025,7 @@ fn tui_continuing_on_a_line_without_a_configuration_read_reports_it_once() {
     terminal.write(b"\x1b[B");
     terminal.write(b"p");
     move_seen.recv_timeout(PATIENCE).unwrap();
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("line window");
     terminal.write(b"probe");
     terminal.until("probe");
@@ -1265,7 +1247,7 @@ fn tui_a_moved_line_with_a_refused_policy_read_shows_no_outgoing_preset() {
     move_seen.recv_timeout(PATIENCE).unwrap();
     // The panel keeps its selection across the move; Esc returns the keyboard
     // to the composer.
-    terminal.write(b"\x1b");
+    terminal.leave_command_bar();
     terminal.until("permission: unavailable");
     // A keystroke repaints every row from the state the failed read left.
     terminal.write(b"probe");
@@ -1407,7 +1389,7 @@ fn tui_send_now_keeps_its_draft_when_a_queued_move_reaches_the_centre_first() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel can close before the move replies: Esc returns the keys to
         // the composer while the move is still in flight.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"carry on");
         terminal.until("carry on");
         terminal.write(b"\x1b[13;5u");
@@ -1540,7 +1522,7 @@ fn tui_a_draft_typed_before_a_queued_move_does_not_go_to_the_new_centre() {
         terminal.write(b"\x1b[B");
         terminal.write(b"p");
         moved.recv_timeout(PATIENCE).unwrap();
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"hello");
         terminal.until("hello");
         terminal.write(b"\r");
@@ -1648,8 +1630,11 @@ fn tui_resuming_into_a_refused_policy_read_shows_no_outgoing_preset() {
         !panel.contains("(*)"),
         "the panel marks no outgoing preset as current: {panel}"
     );
-    terminal.write(b"\x1b[27u");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
     terminal.write(b"/settings\r");
+    for _ in 0..13 {
+        terminal.raw(b"\x1b[B");
+    }
     terminal.until_row("Permission", "Unavailable");
     home.kill(&terminal);
     terminal.wait();
@@ -1751,7 +1736,7 @@ fn tui_compact_typed_before_a_queued_move_compacts_nothing() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel closes while the move is still in flight, so the command
         // is typed and submitted before the centre changes.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/compact");
         terminal.until("/compact");
         terminal.write(b"\r");
@@ -1862,7 +1847,7 @@ fn tui_usage_typed_before_a_queued_move_reads_no_new_centre() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel closes while the move is still in flight, so the command
         // is typed and submitted before the centre changes.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/usage");
         terminal.until("/usage");
         terminal.write(b"\r");
@@ -1944,7 +1929,9 @@ fn tui_earlier_typed_before_a_queued_move_loads_no_new_centre() {
                     "session.branch.get" => wire.reply(&request, entry("line-1", "main")),
                     "session.history" => {
                         let through = if branch == "line-1" { 3 } else { 8 };
-                        if request["params"].get("before").is_some() {
+                        if request["params"].get("before").is_some()
+                            || request["params"].get("after").is_some()
+                        {
                             earlier.send(request["params"].clone()).unwrap();
                         }
                         wire.reply(&request, history(through, vec![]));
@@ -1970,7 +1957,7 @@ fn tui_earlier_typed_before_a_queued_move_loads_no_new_centre() {
         moved.recv_timeout(PATIENCE).unwrap();
         // The panel closes while the move is still in flight, so the command
         // is typed and submitted before the centre changes.
-        terminal.write(b"\x1b[27u");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
         terminal.write(b"/earlier");
         terminal.until("/earlier");
         terminal.write(b"\r");
@@ -2082,7 +2069,8 @@ fn tui_a_permission_change_typed_before_a_queued_move_changes_nothing() {
     moved.recv_timeout(PATIENCE).unwrap();
     // The panel closes before the move replies, so the keys that follow act on
     // the view that still shows the outgoing default line.
-    terminal.write(b"\x1b[27u");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    thread::sleep(Duration::from_millis(200));
     terminal.write(b"\x1b[Z");
     release_move.send(()).unwrap();
     terminal.until("The session or line moved before the permission change ran");

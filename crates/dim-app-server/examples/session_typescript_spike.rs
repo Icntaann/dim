@@ -1,8 +1,9 @@
 //! C4 transport probe. This example installs no product bridge or protocol.
 use dim_agent_capabilities::{defaults, session_broadcast::*};
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{
     AGENT_GROUP, AgentBuilder, AgentConfig, Feature, Modules, Names, SESSION_GROUP, SessionConfig,
-    SessionIdentity, register_part,
+    SessionScope, register_part,
 };
 use dim_agent_types::{InputMode, ToolCall, ToolDefinition, ToolResult};
 use futures_util::FutureExt;
@@ -103,7 +104,7 @@ struct Loaded {
 struct SessionProbe(
     InstanceId,
     mpsc::UnboundedSender<Loaded>,
-    rutis::host::Key<SessionIdentity>,
+    rutis::host::Key<SessionScope>,
 );
 struct SessionHost(String, Arc<AtomicUsize>);
 impl HostDispatch for SessionHost {
@@ -174,19 +175,19 @@ impl rutis::host::DynPlugin for SessionProbe {
             let closed = Arc::new(AtomicUsize::new(0));
             ctx.provide_at::<dyn HostDispatch>(
                 host_key_in("c4Session", self.0),
-                Arc::new(SessionHost(identity.session_id.clone(), closed.clone())),
+                Arc::new(SessionHost(identity.session_id().clone(), closed.clone())),
             )?;
             let session = self.0;
             let probe = Arc::new(BroadcastProbe(session));
             ctx.listen::<SessionBroadcast>()
-                .name(session_channel(&identity.session_id))
+                .name(session_channel(&identity.session_id()))
                 .on(move |event, call| {
                     let probe = probe.clone();
                     async move { probe.on_record(call.ctx(), &event.record).await }
                 })?;
             self.1
                 .send(Loaded {
-                    session_id: identity.session_id.clone(),
+                    session_id: identity.session_id().clone(),
                     session,
                     ctx: ctx.clone(),
                     closed,
@@ -376,10 +377,14 @@ async fn run(root: &Ctx) -> Result<Json, Box<dyn std::error::Error>> {
     let anchor = anchors.recv().await.expect("Agent anchor");
     let agent = builder.build(loader.clone(), &anchor);
     let started = Instant::now();
-    let one = agent.create_session(SessionConfig::default()).await?;
+    let one = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await?;
     let session_ms = started.elapsed().as_secs_f64() * 1_000.0;
     let first = loaded.recv().await.expect("first Session probe");
-    let two = agent.create_session(SessionConfig::default()).await?;
+    let two = agent
+        .create_session(SessionConfig::default(), Default::default())
+        .await?;
     let second = loaded.recv().await.expect("second Session probe");
     assert_eq!(first.session_id, one.id());
     assert_eq!(second.session_id, two.id());

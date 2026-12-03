@@ -21,6 +21,17 @@ fn user_root(home: &Path) -> PathBuf {
     home.join("user/.agents/skills")
 }
 
+fn saved_skills(home: &Path) -> (i64, String) {
+    let database = rusqlite::Connection::open(home.join("rust/dimcode.sqlite")).unwrap();
+    database
+        .query_row(
+            "SELECT version, document FROM settings_documents WHERE source='user/skills'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
 fn app_error(reply: &Value) -> &str {
     reply["error"]["data"]["appError"]
         .as_str()
@@ -113,6 +124,9 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     assert_ok(&installed);
     let installation = &installed["result"]["installation"];
     assert_eq!(installation["id"], "acme-skills");
+    let instance = installation["instanceId"].as_str().unwrap();
+    assert!(!instance.is_empty());
+    let condition = json!({"id": "acme-skills", "expectedInstanceId": instance});
     assert_eq!(installation["source"]["git"], json!(url));
     assert!(installed["result"].get("previous").is_none(), "{installed}");
     assert!(
@@ -127,6 +141,7 @@ async fn skills_preview_install_update_and_remove_a_repository() {
         "{catalog}"
     );
     let installations = when_served(&mut client, "skills.installations", json!({})).await;
+    assert_eq!(&installations["result"]["installations"][0], installation);
     assert_eq!(
         installations["result"]["installations"][0]["skills"],
         json!([{"path": "writing/review", "id": "user:acme-skills/writing/review"}])
@@ -139,10 +154,11 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     .unwrap();
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "two"]);
-    let updated = when_served(&mut client, "skills.update", json!({"id": "acme-skills"})).await;
+    let updated = when_served(&mut client, "skills.update", condition.clone()).await;
     assert_ok(&updated);
     let previous = &updated["result"]["previous"];
-    assert_eq!(previous["revision"], installation["revision"]);
+    assert_eq!(previous, installation);
+    assert_eq!(updated["result"]["installation"]["instanceId"], instance);
     assert_eq!(
         previous["source"]["commit"],
         installation["source"]["commit"]
@@ -161,7 +177,26 @@ async fn skills_preview_install_update_and_remove_a_repository() {
             .contains("REVIEW-2")
     );
 
-    let removed = when_served(&mut client, "skills.remove", json!({"id": "acme-skills"})).await;
+    let manual = when_served(&mut client, "skills.update", json!({"id": "acme-skills"})).await;
+    assert_eq!(
+        manual["result"]["installation"],
+        updated["result"]["installation"]
+    );
+    let skill_id = &installation["skills"][0]["id"];
+    for enabled in [false, true, false] {
+        let toggled = when_served(
+            &mut client,
+            "skills.set_enabled",
+            json!({"id": skill_id, "enabled": enabled, "expectedInstanceId": instance}),
+        )
+        .await;
+        assert_ok(&toggled);
+        let catalog = when_served(&mut client, "skills.catalog", json!({})).await;
+        assert_eq!(toggled["result"]["version"], catalog["result"]["version"]);
+        assert_eq!(catalog["result"]["entries"][0]["id"], *skill_id);
+        assert_eq!(catalog["result"]["entries"][0]["enabled"], enabled);
+    }
+    let removed = when_served(&mut client, "skills.remove", condition.clone()).await;
     assert_ok(&removed);
     assert!(removed["result"]["version"].is_u64(), "{removed}");
     assert!(!user_root(&home).join("acme-skills").exists());
@@ -170,6 +205,21 @@ async fn skills_preview_install_update_and_remove_a_repository() {
         !catalog_ids(&catalog).contains(&"user:acme-skills/writing/review".to_owned()),
         "{catalog}"
     );
+    let after_removal = saved_skills(&home);
+    let stale = when_served(
+        &mut client,
+        "skills.set_enabled",
+        json!({"id": skill_id, "enabled": true, "expectedInstanceId": instance}),
+    )
+    .await;
+    assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
+    assert_eq!(saved_skills(&home), after_removal);
+    assert!(!user_root(&home).join("acme-skills").exists());
+    for method in ["skills.update", "skills.remove"] {
+        let stale = when_served(&mut client, method, condition.clone()).await;
+        assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
+        assert!(!user_root(&home).join("acme-skills").exists());
+    }
     let unknown = when_served(&mut client, "skills.update", json!({"id": "acme-skills"})).await;
     assert_eq!(app_error(&unknown), "skills_install_unknown", "{unknown}");
 
@@ -182,6 +232,88 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     )
     .await;
     assert_ok(&reinstalled);
+    let second = &reinstalled["result"]["installation"];
+    assert_eq!(
+        second["source"],
+        updated["result"]["installation"]["source"]
+    );
+    assert_eq!(
+        second["revision"],
+        updated["result"]["installation"]["revision"]
+    );
+    assert_ne!(second["instanceId"], instance);
+    let overwritten = when_served(
+        &mut client,
+        "skills.install",
+        json!({"source": source, "overwrite": true,
+            "skills": [selected(&preview, "writing/review")]}),
+    )
+    .await;
+    assert_ok(&overwritten);
+    let third = &overwritten["result"]["installation"];
+    assert_eq!(&overwritten["result"]["previous"], second);
+    assert_eq!(third["source"], second["source"]);
+    assert_eq!(third["revision"], second["revision"]);
+    assert_ne!(third["instanceId"], second["instanceId"]);
+
+    // A locally added sibling is visible in the catalog but absent from the installation receipt.
+    let extra = user_root(&home).join("acme-skills/extra");
+    std::fs::create_dir(&extra).unwrap();
+    std::fs::write(extra.join("SKILL.md"), skill_doc("extra", "local", "EXTRA")).unwrap();
+    assert_ok(&when_served(&mut client, "skills.refresh", json!({})).await);
+    let manual = when_served(
+        &mut client,
+        "skills.set_enabled",
+        json!({"id": skill_id, "enabled": true}),
+    )
+    .await;
+    assert_ok(&manual);
+    let before = when_served(&mut client, "skills.catalog", json!({})).await;
+    let extra_id = "user:acme-skills/extra";
+    assert!(catalog_ids(&before).iter().any(|id| id == extra_id));
+    let saved = saved_skills(&home);
+    let unowned = when_served(
+        &mut client,
+        "skills.set_enabled",
+        json!({"id": extra_id, "enabled": false, "expectedInstanceId": third["instanceId"]}),
+    )
+    .await;
+    assert_eq!(app_error(&unowned), "skills_install_stale", "{unowned}");
+    let installed_file = user_root(&home).join("acme-skills/writing/review/checklist.md");
+    std::fs::write(&installed_file, "operator edit").unwrap();
+    // A stale update must also be recognizable when the source is offline.
+    let offline = repo.with_extension("offline");
+    std::fs::rename(&repo, &offline).unwrap();
+    for method in ["skills.update", "skills.remove"] {
+        for old in [&installation["instanceId"], &second["instanceId"]] {
+            let stale = when_served(
+                &mut client,
+                method,
+                json!({"id": "acme-skills", "expectedInstanceId": old}),
+            )
+            .await;
+            assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
+        }
+    }
+    for old in [&installation["instanceId"], &second["instanceId"]] {
+        let stale = when_served(
+            &mut client,
+            "skills.set_enabled",
+            json!({"id": skill_id, "enabled": false, "expectedInstanceId": old}),
+        )
+        .await;
+        assert_eq!(app_error(&stale), "skills_install_stale", "{stale}");
+    }
+    std::fs::rename(offline, &repo).unwrap();
+    assert_eq!(saved_skills(&home), saved);
+    assert_eq!(
+        std::fs::read_to_string(&installed_file).unwrap(),
+        "operator edit"
+    );
+    let after = when_served(&mut client, "skills.catalog", json!({})).await;
+    assert_eq!(after["result"], before["result"]);
+    let listed = when_served(&mut client, "skills.installations", json!({})).await;
+    assert_eq!(&listed["result"]["installations"][0], third);
     let conflict = when_served(
         &mut client,
         "skills.install",
@@ -232,7 +364,7 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     let mut client = Client::new_version(&server, false, 3).await;
     let installations = when_served(&mut client, "skills.installations", json!({})).await;
     assert_eq!(
-        installations["result"]["installations"][0]["id"], "acme-skills",
+        &installations["result"]["installations"][0], third,
         "{installations}"
     );
     let catalog = when_served(&mut client, "skills.catalog", json!({})).await;
@@ -243,6 +375,42 @@ async fn skills_preview_install_update_and_remove_a_repository() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_installations_persist_their_identity_before_listing() {
+    let home = home();
+    let config = skills_config(&home);
+    let legacy = json!({"disabledSkillIds": ["user:notes/review"], "future": 7,
+        "installations": {"notes": {"source": {"path": home.join("source")},
+            "revision": "legacy", "skills": ["review"], "extra": [42]}}});
+    std::fs::write(home.join("skills.json"), legacy.to_string()).unwrap();
+    let mut prior = None;
+    for _ in 0..2 {
+        let (server, _, _) = start(config.clone()).await;
+        let mut client = Client::new_version(&server, false, 3).await;
+        let listed = when_served(&mut client, "skills.installations", json!({})).await;
+        assert_ok(&listed);
+        let instance = listed["result"]["installations"][0]["instanceId"]
+            .as_str()
+            .unwrap();
+        assert!(!instance.is_empty());
+        let saved = saved_skills(&home);
+        let mut expected = legacy.clone();
+        expected["installations"]["notes"]["instanceId"] = json!(instance);
+        assert_eq!(serde_json::from_str::<Value>(&saved.1).unwrap(), expected);
+        if let Some(previous) = &prior {
+            assert_eq!(
+                &saved, previous,
+                "restart must reuse the committed identity and revision"
+            );
+        }
+        prior = Some(saved);
+        drop(client);
+        server.shutdown();
+        server.join().await.unwrap();
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 

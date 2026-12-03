@@ -4,12 +4,12 @@ use crate::{
     approval::{AdmitCall, Approval},
     host::*,
     tool_binding::ToolBinding,
-    tool_registry::{ToolClaim, ToolConcurrency, ToolContribution},
+    tool_registry::{ToolCallPublication, ToolClaim, ToolConcurrency, ToolContribution},
 };
 use dim_agent_runtime::{
-    AgentError, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison, QueryFilter,
-    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline,
-    TimelineIdentity, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, Names, QueryComparison,
+    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
+    QueryValue, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -165,14 +165,17 @@ async fn run_child(
     let outcome = AssertUnwindSafe(dim_agent_runtime::core::with_parent_call_id(
         child_call_id,
         async {
-            execute(
+            let admitted = admit(
                 &executor.binding,
                 &executor.approval,
                 call.clone(),
-                context.clone(),
-                cancel,
+                &context,
+                cancel.clone(),
             )
-            .await
+            .await?;
+            let publication = ToolCallPublication::default();
+            publication.assign(&executor.timeline, batch.sequence);
+            run(admitted, context.clone(), cancel, Some(publication)).await
         },
     ))
     .catch_unwind()
@@ -203,10 +206,9 @@ async fn run_child(
     Ok(result)
 }
 impl ToolExecutor {
-    /// The declarations the request pinned, for a program that may only see
-    /// the tools its own request declared.
+    /// The declarations the request delegated to a Code Mode program.
     pub fn definitions(&self, request_id: &str) -> Result<Vec<ToolDefinition>, String> {
-        self.binding.definitions(request_id)
+        self.binding.delegated_definitions(request_id)
     }
     /// Opens the child-call gate for the current top-level batch. A gate
     /// exists only while its context matches the current batch; a closed or
@@ -251,7 +253,7 @@ pub struct ToolExecutorPlugin {
     dispatcher: Key<Dispatcher>,
     binding: Key<ToolBinding>,
     approval: Key<Approval>,
-    identity: Key<TimelineIdentity>,
+    lifecycle: Key<BranchLifecycle>,
 }
 impl ToolExecutorPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -262,7 +264,7 @@ impl ToolExecutorPlugin {
             dispatcher: names.key()?,
             binding: names.key()?,
             approval: names.key()?,
-            identity: names.key()?,
+            lifecycle: names.key()?,
         })
     }
 }
@@ -272,11 +274,11 @@ impl DynPlugin for ToolExecutorPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![
+            self.lifecycle.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
             self.binding.erase(),
             self.approval.erase(),
-            self.identity.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -285,7 +287,7 @@ impl DynPlugin for ToolExecutorPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let binding = ctx.require_at(&self.binding)?;
             let approval = ctx.require_at(&self.approval)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let branch = ctx.require_at(&self.lifecycle)?;
             let emit_progress = self.emit_progress;
             let service = Arc::new(ToolExecutor {
                 state: Mutex::new(ToolState::default()),
@@ -337,9 +339,10 @@ impl DynPlugin for ToolExecutorPlugin {
                     let timeline = timeline.clone();
                     let faults = faults.clone();
                     let lifecycle = lifecycle.clone();
+                    let branch = branch.clone();
                     let binding = binding.clone();
                     let approval = approval.clone();
-                    let identity = identity.clone();
+                    let lifecycle = lifecycle.clone();
                     Box::pin(async move {
                     (|| {
                         let mut state = owner.state.lock().unwrap();
@@ -394,7 +397,7 @@ impl DynPlugin for ToolExecutorPlugin {
                         state.current_context = Some(ToolExecutionContext {
                             turn_id: batch.turn_id.clone(),
                             request_id: batch.request_id.clone(),
-                            branch_id: identity.branch_id.clone(),
+                            branch_id: branch.branch_id(),
                         });
                         let batch = batch.clone();
                         let call_event_id = event.id.clone();
@@ -403,7 +406,7 @@ impl DynPlugin for ToolExecutorPlugin {
                         let faults = faults.clone();
                         let binding = binding.clone();
                         let approval = approval.clone();
-                        let identity = identity.clone();
+                        let _lifecycle = lifecycle.clone();
                         owner.tasks.spawn(async move {
                             let outcome = AssertUnwindSafe(async {
                                 if cancel.is_cancelled() {
@@ -428,7 +431,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                     let timeline = timeline.clone();
                                     let cancel = cancel.clone();
                                     let event_id = call_event_id.clone();
-                                    let session_id = identity.session_id.clone();
+                                    let session_id = branch.session_id();
                                     let segment = segment_of[index];
                                     let turn = turn.clone();
                                     let mut barrier = std::mem::replace(
@@ -438,7 +441,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                     let context = ToolExecutionContext {
                                         turn_id: batch.turn_id.clone(),
                                         request_id: batch.request_id.clone(),
-                                        branch_id: identity.branch_id.clone(),
+                                        branch_id: branch.branch_id(),
                                     };
                                     async move {
                                         // Releases this call's step on every exit:
@@ -517,6 +520,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                                                 admitted,
                                                                 context.clone(),
                                                                 cancel.clone(),
+                                                                None,
                                                             ))
                                                             .catch_unwind()
                                                             .await;
@@ -527,6 +531,7 @@ impl DynPlugin for ToolExecutorPlugin {
                                                             admitted,
                                                             context.clone(),
                                                             cancel.clone(),
+                                                            None,
                                                         ))
                                                         .catch_unwind()
                                                         .await;
@@ -691,6 +696,10 @@ async fn admit(
     context: &ToolExecutionContext,
     cancel: CancellationToken,
 ) -> Result<Admitted, HostError> {
+    let child = dim_agent_runtime::core::current_parent_call_id().is_some();
+    binding
+        .admit(&context.request_id, &call.name, child)
+        .map_err(HostError::failed)?;
     let tool = match binding.handler(&context.request_id, &call.name) {
         Ok(tool) => tool,
         // An unknown tool is denied here, without an approval question.
@@ -728,6 +737,7 @@ async fn run(
     admitted: Admitted,
     context: ToolExecutionContext,
     cancel: CancellationToken,
+    publication: Option<ToolCallPublication>,
 ) -> Result<ToolResult, HostError> {
     match admitted.claim {
         Some(claim) => claim.dispatch(admitted.call, context, cancel).await,
@@ -735,22 +745,10 @@ async fn run(
             admitted
                 .tool
                 .handler
-                .execute(admitted.call, context, cancel)
+                .execute_in_batch(admitted.call, context, cancel, publication)
                 .await
         }
     }
-}
-
-/// Admits one call through Approval, then runs its handler.
-async fn execute(
-    binding: &ToolBinding,
-    approval: &Approval,
-    call: ToolCall,
-    context: ToolExecutionContext,
-    cancel: CancellationToken,
-) -> Result<ToolResult, HostError> {
-    let admitted = admit(binding, approval, call, &context, cancel.clone()).await?;
-    run(admitted, context, cancel).await
 }
 
 /// The steps of one batch and the barrier between them.

@@ -3,17 +3,22 @@
 //! unclosed tail and the composer box live at the bottom and repaint by row
 //! diff (2.3). The terminal layer (2.2) guarantees the exit contract.
 
+use super::device_panel::DevicePanel;
+use crate::devices::{Devices, Target};
 use dim_agent_types::ROOT_BRANCH_ID;
+use ratatui::layout::Rect;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::management::{self, editor};
+use crate::model::session::submission::{Delivery, PreparedDraft, SubmissionKey};
 use crate::model::session::{
-    Area, Command, CompactReply, ContextReading, DIM_OAUTH_ID, DeleteOutcome, DeleteReply,
-    DraftPart, ManagementAction, ManagementRefusal, ManagementRequest, ManagementResult, Origin,
-    PromptField, PromptSetting, RenameReply, SessionPort, SubmitMode, SuggestionSetting,
-    SwitchKind, Update,
+    Area, Command, CompactReply, CompactionSetting, ContextReading, DIM_OAUTH_ID, DeleteOutcome,
+    DeleteReply, DraftPart, ManagementAction, ManagementRefusal, ManagementRequest,
+    ManagementResult, Origin, PromptField, PromptSetting, RenameReply, SessionPort, SubmitMode,
+    SuggestionSetting, SwitchKind, Update,
 };
 #[cfg(test)]
 use crate::model::shell::Outcome as ShellOutcome;
@@ -26,7 +31,7 @@ use crate::ui::Env;
 use crate::ui::Initial;
 use crate::ui::approvals_panel::{ApprovalsPanel, preset_label};
 use crate::ui::commands::{COMMANDS, Context as CommandContext, Needs};
-use crate::ui::composer::{Composer, Outcome as ComposerOutcome, Shell, history};
+use crate::ui::composer::{Composer, Outcome as ComposerOutcome, SavedDraft, Shell, history};
 use crate::ui::i18n::{self, t, tf};
 use crate::ui::language_panel::LanguagePanel;
 use crate::ui::lines_panel::{LinesPanel, short_id};
@@ -127,7 +132,7 @@ enum Placement {
     },
 }
 
-/// `config.json` key of the fullscreen mouse switch (`"on"` / `"off"`).
+/// `config.json` key of the mouse switch (`"on"` / `"off"`).
 const MOUSE_KEY: &str = "tuiMouseMode";
 
 /// Where a palette action or a sent message moves the fullscreen view.
@@ -139,8 +144,8 @@ enum Jump {
     Pick,
     /// Pick the user message drawn as this block id (`/timeline`).
     Block(usize),
-    /// Scroll so this block id is at the top (after a page loads above it).
-    Show(usize),
+    /// Show the preceding screenful with this block still visible at the join.
+    Before(usize),
     /// Scroll to the top of this block id when it is taller than the viewport,
     /// so a long report opens at its heading instead of scrolled past it
     /// (`/keys`).
@@ -156,7 +161,7 @@ fn apply_jump(full: &mut FullScreen, app: &App, jump: Jump) {
         Jump::Top => full.scroll_to_top(),
         Jump::Pick => full.focus_older(app),
         Jump::Block(id) => full.pick_block(id, app),
-        Jump::Show(id) => full.show_block(id, app),
+        Jump::Before(id) => full.show_before_block(id, app),
         Jump::ShowTall(id) => full.show_tall_block(id, app),
     }
 }
@@ -188,8 +193,10 @@ pub fn run(
     host: Box<dyn SessionPort>,
     surroundings: Env,
     update: tokio::sync::oneshot::Sender<UpdateRequest>,
+    devices: Devices,
+    target: Arc<Target>,
 ) -> i32 {
-    let code = run_terminal(host, surroundings, update);
+    let code = run_terminal(host, surroundings, update, devices, target);
     history::flush();
     code
 }
@@ -244,6 +251,8 @@ fn run_terminal(
     host: Box<dyn SessionPort>,
     surroundings: Env,
     update: tokio::sync::oneshot::Sender<UpdateRequest>,
+    devices: Devices,
+    target: Arc<Target>,
 ) -> i32 {
     let mut terminal = match Terminal::enter() {
         Ok(terminal) => terminal,
@@ -292,7 +301,8 @@ fn run_terminal(
         None => detected.clone(),
     };
     let cwd_key = surroundings.workspace.clone();
-    let mut app = App::new(
+    let mut app = App::at_target(
+        Some(target),
         host,
         MarkdownRenderer::new(&theme),
         theme.palette.clone(),
@@ -303,7 +313,7 @@ fn run_terminal(
     app.initial = surroundings.initial;
     app.awaiting_window = surroundings.resume.is_some();
     if surroundings.resume.is_some() {
-        app.begin_switch(SwitchKind::Resumed);
+        app.switches.begin(SwitchKind::Resumed);
     }
     app.startup_session = surroundings.resume;
     app.terminal_clipboard =
@@ -315,6 +325,13 @@ fn run_terminal(
         background,
         active: saved.unwrap_or_else(|| default_id.to_owned()),
     });
+    app.devices = Some(devices);
+    let mut drafts = HashMap::<_, DeviceDraft>::new();
+    if std::env::var_os("DIMCODE_TERMINAL_PICK").is_some()
+        && app.target.as_ref().is_some_and(|t| t.address.is_some())
+    {
+        app.open_devices(true);
+    }
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
     let mut resize: Option<PendingResize> = None;
@@ -322,6 +339,131 @@ fn run_terminal(
         for update in app.host.drain() {
             app.apply(update);
             dirty = true;
+        }
+        let switch_blocked = app.switch_would_strand_drafts();
+        if let Some(Prompt::Devices(panel)) = &mut app.prompt {
+            dirty |= panel.poll();
+            if let Some(view) = panel.take_open() {
+                if switch_blocked {
+                    view.host.shutdown();
+                    panel.refuse(
+                        t("An attachment is still being prepared; wait or cancel it before switching computers.")
+                            .to_owned(),
+                    );
+                    dirty = true;
+                    continue;
+                }
+                let old_target = app.target.as_ref().expect("selected target");
+                let previous = (
+                    old_target.id.clone(),
+                    app.session_id.clone(),
+                    if app.session_id.is_empty() {
+                        app.cwd_key.clone()
+                    } else {
+                        String::new()
+                    },
+                );
+                let key = (
+                    view.target.id.clone(),
+                    view.session.clone().unwrap_or_default(),
+                    if view.session.is_none() {
+                        view.cwd.clone()
+                    } else {
+                        String::new()
+                    },
+                );
+                let wanted_line = if previous == key {
+                    app.snapshot.as_ref().map(|s| s.focus.as_str())
+                } else {
+                    drafts.get(&key).and_then(|draft| draft.line.as_deref())
+                };
+                if let Some(line) = wanted_line
+                    && view.snapshot().is_some_and(|shown| shown.focus != line)
+                {
+                    panel.focus(view, line.to_owned());
+                    continue;
+                }
+                let local_return = if old_target.address.is_none() {
+                    Some((
+                        app.cwd_key.clone(),
+                        (!app.session_id.is_empty()).then(|| app.session_id.clone()),
+                    ))
+                } else {
+                    app.local_return.take()
+                };
+                let mut next = App::at_target(
+                    Some(view.target),
+                    Box::new(view.host),
+                    MarkdownRenderer::new(&theme),
+                    app.palette.clone(),
+                    app.home.clone(),
+                    view.cwd,
+                );
+                next.devices = app.devices.take();
+                next.local_return = local_return;
+                next.fullscreen = app.fullscreen;
+                next.terminal_clipboard = app.terminal_clipboard;
+                next.theme_context = app.theme_context.take();
+                std::mem::swap(&mut next.markdown, &mut app.markdown);
+                next.awaiting_window = view.session.is_some();
+                if view.session.is_some() {
+                    next.switches.begin(SwitchKind::Resumed);
+                }
+                next.startup_session = view.session;
+                for update in view.updates {
+                    next.apply(update);
+                }
+                let mut old = std::mem::replace(&mut app, next);
+                old.retain_preparing_draft();
+                let saved = DeviceDraft {
+                    line: old.snapshot.as_ref().map(|s| s.focus.clone()),
+                    opening: old.line_draft.take(),
+                    // The palette's command input is not the target's draft:
+                    // when it replaced one, that draft is what returns.
+                    composer: old
+                        .palette_stash
+                        .take()
+                        .or_else(|| old.composer.take_draft()),
+                    question: old.question_stash.take(),
+                };
+                if saved.composer.is_some() || saved.opening.is_some() || saved.question.is_some() {
+                    drafts.insert(previous, saved);
+                }
+                if let Some(saved) = drafts.remove(&key) {
+                    if let Some(mut opening) = saved.opening
+                        && let Some(snapshot) = &app.snapshot
+                    {
+                        opening.projection_id = snapshot.projection_id;
+                        app.line_draft = Some(opening);
+                    }
+                    if let Some(draft) = saved.composer {
+                        app.composer.put_draft(draft);
+                    }
+                    if let Some(Prompt::Ask(current)) = &mut app.prompt
+                        && let Some(saved) = saved.question
+                        && current.call == saved.call
+                    {
+                        *current = saved;
+                    }
+                }
+                app.deliveries = std::mem::take(&mut old.deliveries);
+                for pending in app.deliveries.values_mut() {
+                    pending.in_flight = false;
+                }
+                app.retained_uploads = std::mem::take(&mut old.retained_uploads);
+                app.restore_retained_upload();
+                old.host.shutdown();
+                app.host.send(Command::LoginStatus(DIM_OAUTH_ID.into()));
+                app.reflow_requested = true;
+                leader_full = None;
+                if full.is_some() {
+                    full = Some(FullScreen::new(terminal.size(), synchronized));
+                }
+                status.forget();
+                progress.forget();
+                title.forget();
+                dirty = true;
+            }
         }
         if full.is_some() && app.shows_member() != leader_full.is_some() {
             if app.shows_member() {
@@ -399,11 +541,11 @@ fn run_terminal(
             app.host.shutdown();
             return code;
         }
-        let mouse = app.mouse && !app.native_selection();
+        let mouse = app.mouse && full.is_some() && !app.native_selection();
         if !mouse && let Some(full) = &mut full {
             full.cancel_click();
         }
-        if full.is_some() && terminal.mouse() != mouse && terminal.set_mouse(mouse).is_err() {
+        if terminal.set_mouse(mouse).is_err() {
             let code = terminal.lost();
             app.host.shutdown();
             return code;
@@ -570,11 +712,19 @@ fn run_terminal(
                 }
             }
             Wait::Event(InputEvent::Mouse(event)) => {
-                let Some(full) = &mut full else { continue };
+                let Some(full) = &mut full else {
+                    continue;
+                };
                 dirty |= full.resize(terminal.size());
                 match full.mouse(event, &app) {
                     MouseOutcome::Ignored => {}
                     MouseOutcome::Redraw => dirty = true,
+                    MouseOutcome::Earlier => {
+                        if app.keyboard_free() && !app.shows_member() {
+                            app.show_earlier(false);
+                        }
+                        dirty = true;
+                    }
                     MouseOutcome::Overlay(rows) => {
                         app.scroll_overlay(rows * 3);
                         dirty = true;
@@ -602,6 +752,13 @@ fn run_terminal(
                     MouseOutcome::Models => {
                         app.run_command("models", "");
                         dirty = true;
+                    }
+                    MouseOutcome::Composer { cell, area } => {
+                        if mouse && app.prompt.is_none() && !app.composer.palette_open() {
+                            full.clear_focus();
+                            app.composer.click(cell, area);
+                            dirty = true;
+                        }
                     }
                     MouseOutcome::Thought { key, body } => {
                         dirty |= app.click_panel_thought(&key, body);
@@ -739,7 +896,7 @@ fn run_terminal(
             {
                 if let Some(full) = &mut full {
                     if key.code == KeyCode::PageUp && full.at_top() && !app.shows_member() {
-                        app.show_earlier();
+                        app.show_earlier(false);
                     } else {
                         match key.code {
                             KeyCode::Home => full.scroll_to_top(),
@@ -1131,9 +1288,16 @@ impl PendingSwitches {
 }
 
 struct App {
+    devices: Option<Devices>,
+    target: Option<Arc<Target>>,
+    local_return: Option<(String, Option<String>)>,
+    preparing_draft: Option<PreparingDraft>,
+    deliveries: HashMap<(String, String, String), PendingDelivery>,
+    retained_uploads: HashMap<(String, String, String), Vec<DraftPart>>,
     host: Box<dyn SessionPort>,
     composer: Composer,
     cwd_key: String,
+    history_key: String,
     /// The workspace shown in the composer's label, with the home written
     /// `~`: the workspace the attached Session reports, or [`Self::cwd_key`]
     /// at Home. Never read from the process's directory, which a frame would
@@ -1153,6 +1317,7 @@ struct App {
     tail_groups: Vec<(usize, ToolGroup)>,
     tail_thoughts: Vec<(std::ops::Range<usize>, String)>,
     notices: Vec<String>,
+    expired_dim_plan_url: Option<String>,
     reports: Vec<Block>,
     report_error: Option<crate::report::Captured>,
     report_sequence: u64,
@@ -1234,6 +1399,9 @@ struct App {
     /// it back into the draft.
     unsent: Option<Initial>,
     permission_policy: Option<dim_agent_types::PermissionPolicy>,
+    tool_mode: String,
+    tool_mode_effective: String,
+    tool_mode_available: Vec<String>,
     /// The main branch's context use.
     context: Option<ContextReading>,
     /// The first attempt tag of the next `/login` panel, so a closed panel's
@@ -1262,20 +1430,18 @@ struct App {
     startup_session: Option<String>,
     /// A session was just switched; the next snapshot decides the window.
     awaiting_window: bool,
-    /// A Session switch the user asked for whose outcome has not arrived
-    /// yet: a resume, a fork, a delete of the shown Session, or `/new`. The
-    /// view still shows the old Session, so what it reports says nothing
-    /// about where the interface is about to be.
-    switch_pending: bool,
-    /// The switches behind `switch_pending`, one entry per request, so an
-    /// ending update cannot release a switch it does not belong to.
+    /// The Session switches the user asked for whose outcome has not arrived
+    /// yet: a resume, a fork, a delete of the shown Session, or `/new`, one
+    /// entry per request, so an ending update cannot release a switch it does
+    /// not belong to. A pending switch blocks `Update now`: the view still
+    /// shows the old Session, so what it reports says nothing about where the
+    /// interface is about to be.
     switches: PendingSwitches,
     /// What to write once the switched-to history is out.
     pending_boundary: Option<SwitchKind>,
     /// The line the transcript switched to, until its boundary row is out.
     pending_line: Option<String>,
-    /// `(messages in the window, messages before it)` of the last switch.
-    window_info: (usize, usize),
+    window_messages: usize,
     /// Rows `[start, end)` queued to be drawn as an earlier-history page.
     history_request: Option<(usize, usize)>,
     /// The fullscreen interface is on screen.
@@ -1290,14 +1456,14 @@ struct App {
     /// The `/settings` row a picker was opened from: closing the picker
     /// goes back to it.
     settings_return: Option<Setting>,
+    remote_login_return: bool,
     /// A surface was opened from the Permissions page: closing it goes back
     /// to the page, as Process isolation and Command rules do.
     permissions_return: Option<ApprovalsPanel>,
     /// The `/models` picker a Provider's management area was opened from:
     /// closing the area goes back to the picker, as it was left.
     models_return: Option<ModelsPanel>,
-    /// Fullscreen reads the mouse (`tuiMouseMode`); off leaves selection
-    /// and the wheel to the terminal.
+    /// Mouse input in fullscreen (`tuiMouseMode`); off leaves selection and scrolling native. Scrollback never takes the mouse.
     pub mouse: bool,
     /// Ask the terminal to notify when the run needs the user
     /// (`tuiNotifyOnComplete`).
@@ -1317,11 +1483,12 @@ struct App {
     runs: Runs,
     /// The draft set aside while Ctrl+O/Ctrl+P has the palette open; it
     /// comes back when command entry ends.
-    palette_stash: Option<String>,
-    /// Command entry over a pending question: the composer has the keys
-    /// from the palette through the command's argument until it runs
-    /// ([`Self::command_entry_open`]).
-    command_entry: bool,
+    palette_stash: Option<SavedDraft>,
+    /// The command list a panel opened from the palette returns to: its
+    /// query and selected row.
+    palette_return: Option<(String, usize)>,
+    /// The command list an asynchronous update offers to return to.
+    pending_menu_return: Option<(String, usize)>,
     /// The workspace's git branch for the banner and composer.
     branch: Option<String>,
     git_head: Option<PathBuf>,
@@ -1378,6 +1545,13 @@ struct App {
     /// A flip asked for before the switch was known: the read that answers
     /// it sends the flip.
     suggestion_flip: bool,
+    /// The `compaction` source as last read or written, and the model the
+    /// `/settings` compaction row writes its exact key for (#2235 PR 1b).
+    compaction_setting: Option<CompactionSetting>,
+    /// The adopted configuration as `Update::Ready` last reported it: the
+    /// compaction row reads the startup compaction choice out of it to tell
+    /// the window in force from the saved preference (#2235 PR 1b r4).
+    compaction_adopted: Option<crate::wire::Configuration>,
     /// The `prompts` source as last read or written.
     prompt_setting: Option<PromptSetting>,
     /// A draft a refused prompt write kept, for the next edit of its field.
@@ -1511,6 +1685,25 @@ impl ForkAsk {
     }
 }
 
+struct PendingDelivery {
+    draft: Arc<PreparedDraft>,
+    in_flight: bool,
+}
+
+struct PreparingDraft {
+    original: Vec<DraftPart>,
+    session: Origin,
+    line: String,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+struct DeviceDraft {
+    line: Option<String>,
+    opening: Option<LineDraft>,
+    composer: Option<SavedDraft>,
+    question: Option<AskUserPrompt>,
+}
+
 struct LineDraft {
     session_id: String,
     projection_id: u64,
@@ -1582,6 +1775,7 @@ struct ImageRead {
 }
 
 enum Prompt {
+    Devices(Box<DevicePanel>),
     Sessions(SessionsPanel),
     Tasks(TasksPanel),
     Lines(Box<LinesPanel>),
@@ -1599,7 +1793,8 @@ enum Prompt {
     Approvals(ApprovalsPanel),
     Theme(ThemePanel),
     Language(LanguagePanel),
-    Settings(SettingsPanel),
+    Settings(Box<SettingsPanel>),
+    RemoteAccess(Box<super::remote_access::RemoteAccess>),
     Isolation(Box<crate::ui::isolation_panel::IsolationPanel>),
     Exit(ExitConfirm),
     Upgrade(UpgradeDialog),
@@ -1609,6 +1804,7 @@ enum Prompt {
 }
 
 impl App {
+    #[cfg(test)]
     fn new(
         host: Box<dyn SessionPort>,
         markdown: MarkdownRenderer,
@@ -1616,7 +1812,23 @@ impl App {
         home: PathBuf,
         cwd_key: String,
     ) -> Self {
-        let past = history::load(&home, &cwd_key);
+        Self::at_target(None, host, markdown, palette, home, cwd_key)
+    }
+
+    fn at_target(
+        target: Option<Arc<Target>>,
+        host: Box<dyn SessionPort>,
+        markdown: MarkdownRenderer,
+        palette: Palette,
+        home: PathBuf,
+        cwd_key: String,
+    ) -> Self {
+        let remote = target.as_ref().filter(|target| target.address.is_some());
+        let history_key = remote.map_or_else(
+            || cwd_key.clone(),
+            |target| format!("{}:{cwd_key}", target.id),
+        );
+        let past = history::load(&home, &history_key);
         let mouse = crate::ui::config::read(&home, MOUSE_KEY).is_none_or(|v| v != "off");
         let notify = crate::ui::config::read(&home, crate::ui::notify::NOTIFY_KEY)
             .is_none_or(|v| v != false);
@@ -1624,8 +1836,19 @@ impl App {
         // the local `--cwd` (cli-attachment-input), which an attach does not
         // change; the border's workspace label is the Session's and does.
         let mut composer = Composer::new(past);
-        composer.set_root(PathBuf::from(&cwd_key));
+        if let Some(target) = remote {
+            composer.set_remote(target.clone(), cwd_key.clone());
+        } else {
+            composer.set_root(PathBuf::from(&cwd_key));
+        }
         let mut app = Self {
+            devices: None,
+            target,
+            history_key,
+            local_return: None,
+            preparing_draft: None,
+            deliveries: HashMap::new(),
+            retained_uploads: HashMap::new(),
             host,
             composer,
             workspace: String::new(),
@@ -1647,6 +1870,7 @@ impl App {
             tail_thoughts: Vec::new(),
             home,
             notices: Vec::new(),
+            expired_dim_plan_url: None,
             reports: Vec::new(),
             report_error: None,
             report_sequence: 0,
@@ -1691,6 +1915,9 @@ impl App {
             initial: None,
             unsent: None,
             send_now: None,
+            tool_mode: "normal".into(),
+            tool_mode_effective: "normal".into(),
+            tool_mode_available: vec!["normal".into()],
             permission_policy: Some(dim_agent_types::PermissionPolicy {
                 preset: dim_agent_types::PermissionPreset::WorkspaceWrite,
                 ..Default::default()
@@ -1706,17 +1933,17 @@ impl App {
             landing: None,
             startup_session: None,
             awaiting_window: false,
-            switch_pending: false,
             switches: PendingSwitches::default(),
             pending_boundary: None,
             pending_line: None,
-            window_info: (0, 0),
+            window_messages: 0,
             history_request: None,
             fullscreen: false,
             signed_in: false,
             service_tiers: false,
             jump: None,
             settings_return: None,
+            remote_login_return: false,
             permissions_return: None,
             models_return: None,
             mouse,
@@ -1727,7 +1954,8 @@ impl App {
             notified_tasks: HashSet::new(),
             runs: Runs::default(),
             palette_stash: None,
-            command_entry: false,
+            palette_return: None,
+            pending_menu_return: None,
             branch: None,
             git_head: None,
             git_checked: Instant::now(),
@@ -1751,6 +1979,8 @@ impl App {
             suggestion_setting: None,
             suggestion_methods: false,
             suggestion_flip: false,
+            compaction_setting: None,
+            compaction_adopted: None,
             prompt_setting: None,
             prompt_draft: None,
             pending_prompt: None,
@@ -1818,28 +2048,101 @@ impl App {
         }
     }
 
-    /// Command entry is open over a pending question that is not being
-    /// edited: the composer owns the keys and takes the panel's place until
-    /// the command runs, Esc, or a draft that stops being a command. It
-    /// starts with `/`, Ctrl+O or Ctrl+P, or with a command draft the
-    /// question arrived under, and lasts past the palette through the
-    /// command's argument.
     fn command_entry_open(&self) -> bool {
-        (self.command_entry || self.composer.palette_open())
-            && matches!(&self.prompt, Some(Prompt::Ask(prompt)) if !prompt.typing)
+        (self.composer.skill_draft
+            || (self.composer.shell().is_none() && self.composer.text().starts_with('/')))
+            && self.decision_allows_commands()
+    }
+
+    fn decision_allows_commands(&self) -> bool {
+        matches!(self.prompt, Some(Prompt::Permission(_)))
+            || matches!(&self.prompt, Some(Prompt::Ask(prompt)) if !prompt.typing)
     }
 
     /// Opens the command palette on the draft it replaces; the draft comes
     /// back when command entry ends ([`Self::handle`]).
     fn open_palette(&mut self) {
-        if !self.composer.is_empty() {
-            self.palette_stash = Some(self.composer.text().to_owned());
+        if self.palette_stash.is_some() && self.composer.has_draft() {
+            self.set_notice(t(
+                "Two drafts are still here; clear one before opening the command palette.",
+            ));
+            return;
+        }
+        self.palette_return = None;
+        self.pending_menu_return = None;
+        if let Some(draft) = self.composer.take_draft() {
+            self.palette_stash = Some(draft);
         }
         self.set_draft("/");
     }
 
-    /// Shows `prompt` in the prompt slot, keeping a pending question aside
-    /// so the panel gives the question back with its answers when it closes.
+    /// Whether a prompt is a panel the command list can open, rather than a
+    /// decision or an update the list did not open.
+    fn command_panel(prompt: &Prompt) -> bool {
+        matches!(
+            prompt,
+            Prompt::Devices(_)
+                | Prompt::Sessions(_)
+                | Prompt::Tasks(_)
+                | Prompt::Lines(_)
+                | Prompt::Timeline(_)
+                | Prompt::Queue(_)
+                | Prompt::Export(_)
+                | Prompt::Report(_)
+                | Prompt::Fork(_)
+                | Prompt::Models(_)
+                | Prompt::Providers(_)
+                | Prompt::Plugins(_)
+                | Prompt::Runtime(_)
+                | Prompt::Management(_)
+                | Prompt::Login(_)
+                | Prompt::Approvals(_)
+                | Prompt::Theme(_)
+                | Prompt::Language(_)
+                | Prompt::Settings(_)
+                | Prompt::RemoteAccess(_)
+                | Prompt::Isolation(_)
+                | Prompt::Effort(_)
+        )
+    }
+
+    /// Puts the command list back as the closed panel found it, unless the
+    /// composer holds a draft the panel restored; that draft wins over the
+    /// query, and the palette stash remains available.
+    fn restore_command_menu(&mut self) {
+        if self.composer.has_draft() {
+            self.palette_return = None;
+            return;
+        }
+        if let Some((query, selected)) = self.palette_return.take() {
+            self.composer.restore_palette(&query, selected);
+        }
+    }
+
+    /// Opens the target picker, optionally starting at the current computer's sessions.
+    fn open_devices(&mut self, current_sessions: bool) {
+        let (Some(runtime), Some(target)) = (self.devices.clone(), self.target.clone()) else {
+            return;
+        };
+        let reconnect = target.address.as_ref().map(|_| {
+            (
+                self.cwd_key.clone(),
+                (!self.session_id.is_empty()).then(|| self.session_id.clone()),
+            )
+        });
+        let mut panel = DevicePanel::new(
+            runtime,
+            target,
+            self.local_return.clone(),
+            reconnect,
+            self.failure.is_some(),
+        );
+        if current_sessions {
+            panel.current_sessions();
+        }
+        self.open_prompt(Prompt::Devices(Box::new(panel)));
+    }
+
     fn open_prompt(&mut self, prompt: Prompt) {
         if matches!(self.prompt, Some(Prompt::Sessions(_))) {
             self.host.send(Command::CloseSessions);
@@ -2163,6 +2466,9 @@ impl App {
             panel.set_policy(None);
         }
         self.permission_policy = None;
+        self.tool_mode = "normal".into();
+        self.tool_mode_effective = "normal".into();
+        self.tool_mode_available = vec!["normal".into()];
         if let Some(Prompt::Settings(panel)) = &self.prompt {
             self.open_settings(panel.selected());
         }
@@ -2203,7 +2509,7 @@ impl App {
         if self.shell.is_some() || self.busy_reason().is_some() {
             return Some(Blocked::Busy);
         }
-        if self.switch_pending {
+        if self.switches.any() {
             return Some(Blocked::Switch);
         }
         let waiting = !self.session_id.is_empty()
@@ -2217,26 +2523,6 @@ impl App {
                     })
             });
         waiting.then_some(Blocked::Session)
-    }
-
-    fn begin_switch(&mut self, kind: SwitchKind) {
-        self.switches.begin(kind);
-        self.switch_pending = true;
-    }
-
-    fn begin_delete(&mut self, session_id: &str) {
-        self.switches.begin_delete(session_id);
-        self.switch_pending = true;
-    }
-
-    fn end_switch(&mut self, kind: SwitchKind) {
-        self.switches.end(kind);
-        self.switch_pending = self.switches.any();
-    }
-
-    fn end_delete(&mut self, session_id: &str) {
-        self.switches.end_delete(session_id);
-        self.switch_pending = self.switches.any();
     }
 
     /// Opens the prompt for the first pending approval or question, and
@@ -2263,6 +2549,8 @@ impl App {
             | Some(Prompt::Approvals(_))
             | Some(Prompt::Theme(_))
             | Some(Prompt::Language(_))
+            | Some(Prompt::RemoteAccess(_))
+            | Some(Prompt::Devices(_))
             | Some(Prompt::Settings(_))
             | Some(Prompt::Isolation(_))
             | Some(Prompt::Lines(_))
@@ -2330,6 +2618,9 @@ impl App {
         self.sync_sessions();
         self.sync_task_details();
         let mut changed = false;
+        if let Some(Prompt::RemoteAccess(panel)) = &mut self.prompt {
+            changed = panel.tick();
+        }
         for excerpt in self.excerpts.values_mut() {
             if excerpt.next != excerpt.text
                 && now.duration_since(excerpt.at) >= Duration::from_millis(500)
@@ -2430,6 +2721,7 @@ impl App {
                 Ok(Err(reason)) => self.set_notice(reason),
                 Err(()) => self.set_notice(t("The image could not be read")),
             }
+            self.settle_pending_attachment();
             changed = true;
         }
         if self.running() && self.prompt.is_none() {
@@ -2478,6 +2770,53 @@ impl App {
             .unwrap_or_default()
     }
 
+    fn upload_scope(&self, session: &str, line: &str) -> (String, String, String) {
+        (
+            self.target
+                .as_ref()
+                .map(|t| t.id.clone())
+                .unwrap_or_default(),
+            session.into(),
+            line.into(),
+        )
+    }
+
+    fn retain_upload(&mut self, session: String, line: String, parts: Vec<DraftPart>) {
+        self.retained_uploads
+            .insert(self.upload_scope(&session, &line), parts);
+    }
+
+    fn restore_retained_upload(&mut self) {
+        if self.retained_uploads.is_empty() {
+            return;
+        }
+        let key = self.upload_scope(&self.session_id, &self.target_line());
+        if let Some(parts) = self.retained_uploads.remove(&key) {
+            self.composer.restore_draft(parts);
+        }
+    }
+
+    /// A palette-stashed draft plus a composer draft, or a preparation that
+    /// would restore into it, would collide in the single composer the switch
+    /// restores; keep both by refusing the switch until one is settled.
+    fn switch_would_strand_drafts(&self) -> bool {
+        self.palette_stash.is_some()
+            && (self.composer.has_draft() || self.preparing_draft.is_some())
+    }
+
+    fn retain_preparing_draft(&mut self) {
+        if let Some(pending) = self.preparing_draft.take() {
+            pending.cancel.cancel();
+            if let Origin::Session(sid) = pending.session
+                && (sid != self.session_id || pending.line != self.target_line())
+            {
+                self.retain_upload(sid, pending.line, pending.original);
+            } else {
+                self.composer.restore_draft(pending.original);
+            }
+        }
+    }
+
     fn report_reply(
         &mut self,
         panel: u64,
@@ -2507,6 +2846,17 @@ impl App {
     }
 
     fn apply(&mut self, update: Update) {
+        let menu_panel = self.prompt.as_ref().is_some_and(Self::command_panel);
+        self.apply_update(update);
+        if menu_panel
+            && self.palette_return.is_some()
+            && !self.prompt.as_ref().is_some_and(Self::command_panel)
+        {
+            self.palette_return = None;
+        }
+    }
+
+    fn apply_update(&mut self, update: Update) {
         match update {
             Update::Withdrawn(input) => {
                 self.dismiss_suggestion();
@@ -2570,9 +2920,59 @@ impl App {
                 ],
             )),
             Update::Ready(configuration) => {
+                // Every configuration event re-resolves the open row, not
+                // only a model switch: a same-model adoption still replaces
+                // the startup compaction choice and the capacity snapshot
+                // the row reasons with — another client resuming this
+                // Session with `--autocompact` arrives exactly this way
+                // (#2235 PR 1b). The editor's draft is bound to the model it
+                // opened on: a switch discards it because saving it would
+                // write one model's entry into another's key, while the
+                // same model keeps it because the key the editor writes is
+                // unchanged (E3). The row re-reads whenever the panel is
+                // open: the snapshot the capacity resolved against may have
+                // been replaced with the model itself, and a read the source
+                // once failed recovers here.
+                let switched = self.compaction_adopted.as_ref().is_some_and(|shown| {
+                    configuration.provider_id != shown.provider_id
+                        || configuration.model_id != shown.model_id
+                });
+                self.compaction_adopted = Some(configuration.clone());
                 self.label = Some(ModelLabel::new(&configuration));
+                let open = matches!(&self.prompt, Some(Prompt::Settings(_)));
+                if switched {
+                    // The cache resolves against the old model's capacity:
+                    // a switch retires it whether or not the panel is open,
+                    // or reopening the panel would shape the row with the
+                    // outgoing model's window (#2235 PR 1b).
+                    self.compaction_setting = None;
+                }
+                if open {
+                    self.host.send(Command::ReadCompactionSetting);
+                }
+                let row = self.compaction_row();
+                if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    if switched {
+                        panel.cancel_compaction_edit();
+                    }
+                    if let Some(row) = row {
+                        panel.set_compaction(row);
+                    } else {
+                        panel.set_compaction_unavailable();
+                    }
+                }
             }
-            Update::NoModel => self.label = None,
+            Update::NoModel => {
+                if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    panel.cancel_compaction_edit();
+                    panel.set_compaction_unavailable();
+                }
+                // Without a model the capacity snapshot is gone with it:
+                // the cache is the old model's reading of the source.
+                self.compaction_setting = None;
+                self.compaction_adopted = None;
+                self.label = None;
+            }
             Update::ModelFeatures {
                 images,
                 service_tiers,
@@ -2640,9 +3040,18 @@ impl App {
                     }
                 }
                 self.runs.observe(&snapshot);
+                let earlier = snapshot.earlier;
                 let previous = self.snapshot.replace(*snapshot);
+                self.restore_retained_upload();
                 self.follow_floors(previous.as_ref());
-                self.apply_earlier(previous.as_ref());
+                if self.reveal_pending {
+                    self.reveal_pending = !self.reveal_earlier()
+                        && (earlier == Earlier::Reading
+                            || earlier == Earlier::Unread
+                                && previous
+                                    .as_ref()
+                                    .is_some_and(|s| s.earlier == Earlier::Unread));
+                }
                 self.refresh_compactions();
                 self.refresh_cards();
                 self.refresh_tool_origins();
@@ -2729,15 +3138,7 @@ impl App {
                 self.composer.set_skills(
                     entries
                         .into_iter()
-                        .filter(|entry| {
-                            // A Skill the operator may not invoke is not
-                            // offered, and neither is a name the
-                            // `/skill:<name>` token cannot carry (Skills §9).
-                            entry.enabled
-                                && entry.shadowed_by.is_none()
-                                && entry.user_invocable
-                                && dim_agent_types::skill_token::names_a_token(&entry.name)
-                        })
+                        .filter(|entry| entry.can_use())
                         .map(|entry| crate::ui::composer::palette::Skill {
                             name: entry.name,
                             description: entry.description,
@@ -2752,9 +3153,11 @@ impl App {
                     panel.page(&id, paged, result);
                 }
             }
-            Update::RepositoryWorkspaces(workspaces) => {
-                if let Some(Prompt::Sessions(panel)) = &mut self.prompt {
-                    panel.repository(workspaces);
+            Update::RepositoryWorkspaces { picker, workspaces } => {
+                if let Some(Prompt::Sessions(panel)) = &mut self.prompt
+                    && panel.id == picker
+                {
+                    panel.repository(&self.cwd_key, workspaces);
                 }
             }
             Update::Toast(text) => self.set_notice(text),
@@ -2819,6 +3222,29 @@ impl App {
                 }
             },
             Update::PermissionsUnknown => self.show_permission_unknown(),
+            Update::ToolMode {
+                mode,
+                effective,
+                available,
+                saved,
+            } => {
+                self.tool_mode = mode.clone();
+                self.tool_mode_effective = effective.clone();
+                self.tool_mode_available = available;
+                if saved
+                    && let Some(error) =
+                        crate::ui::config::write(&self.home, "tool_mode", mode.clone().into())
+                {
+                    self.notices.push(error);
+                }
+                if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                    panel.set_tool_mode(&tool_mode_row(
+                        &mode,
+                        &effective,
+                        &self.tool_mode_available,
+                    ));
+                }
+            }
             Update::PermissionSelected(preset) => {
                 let label = format!("Permission: {}", crate::permission::name(preset));
                 let message = crate::ui::config::write(
@@ -3108,7 +3534,7 @@ impl App {
                 } = reply;
                 // A shown Session whose removal failed stays attached, so
                 // this reply is the delete's only ending.
-                self.end_delete(&session_id);
+                self.switches.end_delete(&session_id);
                 let (text, tone) = match &outcome {
                     DeleteOutcome::Deleted => {
                         (tf("Deleted {name}.", &[("name", &name)]), Tone::Muted)
@@ -3135,8 +3561,8 @@ impl App {
                 }
                 self.reports.push(Block::Status { text, tone });
             }
-            Update::ForkFailed => self.end_switch(SwitchKind::Forked),
-            Update::NewSessionDone => self.end_switch(SwitchKind::New),
+            Update::ForkFailed => self.switches.end(SwitchKind::Forked),
+            Update::NewSessionDone => self.switches.end(SwitchKind::New),
             Update::ChatGptProfiles(result) => {
                 if let Some(Prompt::Providers(panel)) = &mut self.prompt {
                     let effect = panel.set_chatgpt_profiles(result);
@@ -3205,6 +3631,54 @@ impl App {
                         panel.set_prompt_suggestion_unavailable();
                     }
                     self.set_notice(tf("Prompt suggestion: {error}", &[("error", &error)]));
+                }
+            },
+            Update::CompactionRead(result) => match result {
+                Ok(setting) => {
+                    self.compaction_setting = Some(setting);
+                    let row = self.compaction_row();
+                    if let Some(Prompt::Settings(panel)) = &mut self.prompt
+                        && let Some(row) = row
+                    {
+                        panel.set_compaction(row);
+                    }
+                }
+                Err(error) => {
+                    // A failed read retires the cached document: the row
+                    // must not keep editing against a value the source no
+                    // longer confirms, and it reads fresh — never the stale
+                    // cache — the next time it can (#2235 PR 1b).
+                    self.compaction_setting = None;
+                    if let Some(Prompt::Settings(panel)) = &mut self.prompt {
+                        panel.set_compaction_unavailable();
+                    }
+                    self.set_notice(tf("Compaction window: {error}", &[("error", &error)]));
+                }
+            },
+            Update::CompactionWrite { result, raised } => match result {
+                Ok(setting) => {
+                    self.compaction_setting = Some(setting);
+                    let row = self.compaction_row();
+                    if let Some(Prompt::Settings(panel)) = &mut self.prompt
+                        && let Some(row) = row
+                    {
+                        panel.set_compaction(row);
+                    }
+                    if let Some((configured, tokens)) = raised {
+                        self.set_notice(tf(
+                                "Compaction window {configured} raised to the shaping floor {tokens} for the current model",
+                                &[
+                                    ("configured", &configured.to_string()),
+                                    ("tokens", &tokens.to_string()),
+                                ],
+                            ));
+                    }
+                }
+                Err(error) => {
+                    // A refused write says the write was declined, not that
+                    // the source is unreadable: the row keeps the value it
+                    // last read and stays editable (#2235 PR 1b).
+                    self.set_notice(tf("Compaction window: {error}", &[("error", &error)]));
                 }
             },
             Update::PromptSettings {
@@ -3320,6 +3794,9 @@ impl App {
             Update::Notice(text) => {
                 self.notices.push(t(&text).to_owned());
             }
+            Update::DimSubscriptionExpired(url) => {
+                self.expired_dim_plan_url = url;
+            }
             Update::Upgrade(offer) => {
                 self.upgrade = Some(UpgradeDialog::new(offer));
                 self.reopen_upgrade();
@@ -3334,20 +3811,47 @@ impl App {
                 }
                 match checked {
                     Ok(Some(offer)) => {
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.palette_return = self.pending_menu_return.take();
+                            }
+                        }
                         self.upgrade = Some(UpgradeDialog::new(offer));
                         self.reopen_upgrade();
                     }
-                    Ok(None) => self.reports.push(Block::Status {
-                        text: tf(
-                            "DimCode {version} is up to date.",
-                            &[("version", env!("CARGO_PKG_VERSION"))],
-                        ),
-                        tone: Tone::Muted,
-                    }),
-                    Err(reason) => self.reports.push(Block::Status {
-                        text: reason,
-                        tone: Tone::Warning,
-                    }),
+                    Ok(None) => {
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.pending_menu_return = None;
+                                self.restore_stashed_draft();
+                            }
+                        }
+                        self.reports.push(Block::Status {
+                            text: tf(
+                                "DimCode {version} is up to date.",
+                                &[("version", env!("CARGO_PKG_VERSION"))],
+                            ),
+                            tone: Tone::Muted,
+                        });
+                    }
+                    Err(reason) => {
+                        if self.pending_menu_return.is_some() {
+                            if self.draft_started_during_update() {
+                                self.abandon_pending_menu_return();
+                            } else if !self.attachment_read_pending() {
+                                self.pending_menu_return = None;
+                                self.restore_stashed_draft();
+                            }
+                        }
+                        self.reports.push(Block::Status {
+                            text: reason,
+                            tone: Tone::Warning,
+                        });
+                    }
                 }
             }
             Update::ApprovalPending {
@@ -3358,26 +3862,123 @@ impl App {
                     .remove(&(branch_id.clone(), request_id.clone()));
             }
             Update::Failed(message) => {
+                for pending in self.deliveries.values_mut() {
+                    pending.in_flight = false;
+                }
+                self.retain_preparing_draft();
                 if let Some(Prompt::Report(report)) = &mut self.prompt {
                     report.disconnected(&message);
                 }
-                self.switch_pending = false;
                 self.switches.clear();
                 self.restore_unsent();
                 self.failure = Some(message);
                 self.run_started = None;
+                if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
+                    if let Some(Prompt::Devices(panel)) = &mut self.prompt {
+                        panel.disconnected();
+                    } else {
+                        self.open_devices(false);
+                    }
+                }
+            }
+            Update::RemoteDraftPrepared {
+                session,
+                line,
+                mode,
+                parts,
+                error,
+            } => {
+                let Some(pending) = self.preparing_draft.take() else {
+                    return;
+                };
+                if self.target_session() != Origin::Session(session.clone())
+                    || self.target_line() != line
+                {
+                    self.retain_upload(session, line, parts);
+                    self.set_notice(t(
+                        "The session or line changed during upload; the draft was kept",
+                    ));
+                } else if pending.cancel.is_cancelled() {
+                    self.composer.restore_draft(parts);
+                    self.set_notice(tf(
+                        "{reason}; draft retained",
+                        &[("reason", t("Attachment preparation cancelled"))],
+                    ));
+                } else if let Some(message) = error {
+                    self.composer.restore_draft(parts);
+                    self.set_notice(tf("{reason}; draft retained", &[("reason", t(&message))]));
+                } else {
+                    let text: String = parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            DraftPart::Text(text)
+                            | DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => {
+                                Some(text.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !text.trim().is_empty() {
+                        history::append(&self.home, &self.history_key, text.trim());
+                        self.composer.push_history(text.trim());
+                    }
+                    let scope = self.upload_scope(&session, &line);
+                    let draft = Arc::new(PreparedDraft {
+                        key: SubmissionKey::new(&session, &line),
+                        parts,
+                        mode,
+                    });
+                    self.deliveries.insert(
+                        scope,
+                        PendingDelivery {
+                            draft: draft.clone(),
+                            in_flight: true,
+                        },
+                    );
+                    self.host.send(Command::DeliverDraft {
+                        draft,
+                        reconcile: false,
+                    });
+                }
+            }
+            Update::DraftDelivery { id, result } => {
+                let Some((scope, pending)) = self
+                    .deliveries
+                    .iter_mut()
+                    .find(|(_, pending)| pending.draft.key.submission_id == id)
+                else {
+                    return;
+                };
+                if let Delivery::Unconfirmed(message) = result {
+                    pending.in_flight = false;
+                    self.set_notice(tf(
+                        "Delivery unconfirmed: {reason}",
+                        &[("reason", t(&message))],
+                    ));
+                } else {
+                    let scope = scope.clone();
+                    if let Some(pending) = self.deliveries.remove(&scope)
+                        && let Delivery::Refused(message) = result
+                    {
+                        self.retained_uploads
+                            .insert(scope, Arc::unwrap_or_clone(pending.draft).parts);
+                        self.restore_retained_upload();
+                        self.set_notice(tf("{reason}; draft retained", &[("reason", t(&message))]));
+                    }
+                }
             }
             Update::DraftNotSent { parts, message } => {
+                self.preparing_draft = None;
                 self.notices.push(message);
                 self.composer.restore_draft(parts);
             }
             Update::SubmitNotSent(message) => {
+                self.retain_preparing_draft();
                 self.notices.push(message);
                 self.restore_unsent();
             }
             Update::StartupFailed { message, resumable } => {
                 self.prompt = None;
-                self.switch_pending = false;
                 self.switches.clear();
                 self.failure = Some(message);
                 self.failure_resumable = resumable;
@@ -3387,7 +3988,9 @@ impl App {
                 // A first message the invocation supplied has no Session
                 // to take it: keep it in the draft and stay, rather than
                 // exiting nonzero with nothing sent.
-                if self.initial.is_some() || self.unsent.is_some() {
+                if self.initial.is_some() || self.unsent.is_some() || self.preparing_draft.is_some()
+                {
+                    self.retain_preparing_draft();
                     self.restore_unsent();
                 } else {
                     self.exit_code = Some(1);
@@ -3404,16 +4007,74 @@ impl App {
     }
 
     fn handle(&mut self, event: InputEvent) -> Outcome {
+        let escape = matches!(&event, InputEvent::Key(key) if key.code == KeyCode::Esc);
         let outcome = self.handle_input(event);
         self.restore_question();
-        self.command_entry = self.command_entry_open() && self.composer.text().starts_with('/');
-        if !self.command_entry
+        if self.pending_menu_return.is_some()
+            && self.composer.palette_open()
+            && self.composer.text() == "/"
+        {
+            self.pending_menu_return = None;
+        } else if self.pending_menu_return.is_some() && self.draft_started_during_update() {
+            self.abandon_pending_menu_return();
+        }
+        if self.palette_return.is_some() {
+            let back_to_menu = escape
+                && self
+                    .prompt
+                    .as_ref()
+                    .is_none_or(|prompt| matches!(prompt, Prompt::Ask(_) | Prompt::Upgrade(_)));
+            if back_to_menu {
+                self.restore_command_menu();
+            } else if !self.prompt.as_ref().is_some_and(Self::command_panel) {
+                self.palette_return = None;
+            }
+        }
+        self.restore_stashed_draft();
+        outcome
+    }
+
+    /// Gives back the draft Ctrl+O replaced once command entry has ended.
+    fn restore_stashed_draft(&mut self) {
+        if self.prompt.is_none()
+            && !self.composer.palette_open()
+            && self.palette_return.is_none()
+            && self.pending_menu_return.is_none()
             && self.composer.is_empty()
             && let Some(draft) = self.palette_stash.take()
         {
-            self.set_draft(&draft);
+            self.composer.put_draft(draft);
         }
-        outcome
+    }
+
+    /// The operator started a draft while an update check waited: the old
+    /// list return no longer applies and the replaced draft is superseded.
+    fn abandon_pending_menu_return(&mut self) {
+        self.pending_menu_return = None;
+        self.palette_stash = None;
+    }
+
+    fn draft_started_during_update(&self) -> bool {
+        !self.composer.is_empty()
+    }
+
+    fn attachment_read_pending(&self) -> bool {
+        self.clipboard.is_some() || self.image_read.is_some()
+    }
+
+    /// Resolves an update return once a clipboard or image read has settled:
+    /// inserted content supersedes the old draft, and a failed or empty read
+    /// gives that draft back.
+    fn settle_pending_attachment(&mut self) {
+        if self.pending_menu_return.is_none() {
+            return;
+        }
+        if !self.composer.is_empty() {
+            self.abandon_pending_menu_return();
+        } else if !self.attachment_read_pending() {
+            self.pending_menu_return = None;
+            self.restore_stashed_draft();
+        }
     }
 
     fn handle_input(&mut self, event: InputEvent) -> Outcome {
@@ -3428,6 +4089,7 @@ impl App {
                     None => self.paste(text),
                     Some(Prompt::Providers(panel)) => panel.paste(&text),
                     Some(Prompt::Login(view)) => view.paste(&text),
+                    Some(Prompt::Devices(panel)) => panel.paste(&text),
                     Some(Prompt::Sessions(panel)) => panel.paste(&text),
                     Some(Prompt::Tasks(panel)) => panel.paste(&text),
                     Some(Prompt::Lines(panel)) => panel.paste(&text),
@@ -3437,6 +4099,7 @@ impl App {
                     }
                     Some(Prompt::Theme(panel)) => panel.paste(&text),
                     Some(Prompt::Language(panel)) => panel.paste(&text),
+                    Some(Prompt::RemoteAccess(panel)) => panel.paste(&text),
                     Some(Prompt::Settings(panel)) => panel.paste(&text),
                     Some(Prompt::Isolation(panel)) => panel.paste(&text),
                     Some(Prompt::Management(panel)) => panel.paste(&text),
@@ -3492,7 +4155,25 @@ impl App {
             }
             return Outcome::Continue;
         }
+        if let Some(Prompt::Devices(panel)) = &mut self.prompt {
+            if ctrl && self.failure.is_some() && matches!(key.code, KeyCode::Char('c' | 'd')) {
+                return Outcome::Exit(0);
+            }
+            if ctrl && key.code == KeyCode::Char('c') {
+                return self.ctrl_c();
+            }
+            if matches!(panel.key(key), Effect::Close) {
+                self.prompt = None;
+                self.sync_prompt();
+            }
+            return Outcome::Continue;
+        }
         if self.failure.is_some() {
+            if key.code == KeyCode::Enter && self.composer.text().trim() == "/devices" {
+                self.composer.clear();
+                self.open_devices(false);
+                return Outcome::Continue;
+            }
             if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd')))
                 || (key.code == KeyCode::Enter && self.composer.text().trim() == "/exit")
             {
@@ -3514,12 +4195,8 @@ impl App {
         if ctrl && key.code == KeyCode::Char('c') {
             return self.ctrl_c();
         }
-        // A question keeps the keys, but a command entered over it keeps
-        // them from `/`, Ctrl+O or Ctrl+P through its argument: only Enter,
-        // Esc or a draft that stops being a command gives them back.
-        if matches!(&self.prompt, Some(Prompt::Ask(prompt)) if !prompt.typing) {
+        if self.decision_allows_commands() {
             if self.command_entry_open() {
-                self.command_entry = true;
                 if key.code == KeyCode::Esc
                     && !self.composer.palette_open()
                     && !self.composer.mention_open()
@@ -3533,12 +4210,12 @@ impl App {
                 || (ctrl && matches!(key.code, KeyCode::Char('o' | 'p')))
             {
                 self.open_palette();
-                self.command_entry = true;
                 return Outcome::Continue;
             }
         }
         if let Some(prompt) = &mut self.prompt {
             let effect = match prompt {
+                Prompt::Devices(p) => p.key(key),
                 Prompt::Sessions(p) => p.handle_key(key),
                 Prompt::Tasks(p) => p.handle_key(key),
                 Prompt::Lines(p) => p.handle_key(key),
@@ -3571,6 +4248,7 @@ impl App {
                 Prompt::Approvals(p) => p.handle_key(key),
                 Prompt::Theme(p) => p.handle_key(key),
                 Prompt::Language(p) => p.handle_key(key),
+                Prompt::RemoteAccess(p) => p.handle_key(key),
                 Prompt::Settings(p) => p.handle_key(key),
                 Prompt::Isolation(p) => p.handle_key(key),
                 Prompt::Exit(p) => p.handle_key(key),
@@ -3737,6 +4415,22 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Enter
+                if key.mods.0 == 0
+                    && self.composer.is_empty()
+                    && let Some(pending) = self
+                        .deliveries
+                        .get_mut(&self.upload_scope(&self.session_id, &self.target_line())) =>
+            {
+                if !pending.in_flight {
+                    pending.in_flight = true;
+                    self.host.send(Command::DeliverDraft {
+                        draft: pending.draft.clone(),
+                        reconcile: true,
+                    });
+                }
+                return Outcome::Continue;
+            }
+            KeyCode::Enter
                 if key.mods.0 == 0 && self.composer.is_empty() && !self.queued().is_empty() =>
             {
                 self.steer();
@@ -3759,7 +4453,16 @@ impl App {
             _ => {}
         }
         match self.composer.handle_key(key) {
-            ComposerOutcome::Command { name, args } => return self.run_command(&name, &args),
+            ComposerOutcome::Command { name, args } => {
+                let menu = self.composer.take_palette_return();
+                let outcome = self.run_command(&name, &args);
+                if self.prompt.as_ref().is_some_and(Self::command_panel) {
+                    self.palette_return = menu;
+                } else if name == "update" {
+                    self.pending_menu_return = menu;
+                }
+                return outcome;
+            }
             outcome => {
                 self.dispatch_composer(outcome, mode, self.target_line(), self.target_session());
             }
@@ -3779,15 +4482,10 @@ impl App {
             ComposerOutcome::Submit(text) => {
                 vec![dim_agent_types::ContentBlock::Text { text }]
             }
-            ComposerOutcome::SubmitDraft { parts, .. } => parts
-                .into_iter()
-                .map(|part| match part {
-                    DraftPart::Text(text) | DraftPart::Paste(text) => {
-                        dim_agent_types::ContentBlock::Text { text }
-                    }
-                    DraftPart::Block(block) => block,
-                })
-                .collect(),
+            ComposerOutcome::SubmitDraft { parts, .. } => {
+                self.composer.restore_draft(parts);
+                return;
+            }
             _ => return,
         };
         self.composer
@@ -3808,6 +4506,21 @@ impl App {
         // cannot arrive here while a gesture settles. If one ever does, the
         // draft is put back rather than dropped: a refused submit must never
         // cost the operator their text or attachments.
+        if (self.preparing_draft.is_some()
+            || self
+                .deliveries
+                .contains_key(&self.upload_scope(&self.session_id, &line)))
+            && matches!(
+                outcome,
+                ComposerOutcome::Submit(_) | ComposerOutcome::SubmitDraft { .. }
+            )
+        {
+            self.restore_outcome(outcome);
+            self.set_notice(t(
+                "The previous attachment submission is pending; draft retained",
+            ));
+            return Outcome::Continue;
+        }
         if self.send_now.is_some()
             && self.line_draft.is_none()
             && matches!(
@@ -3828,6 +4541,16 @@ impl App {
                 self.open_line(&text);
             }
             ComposerOutcome::SubmitDraft { text, parts } if self.line_draft.is_some() => {
+                if parts
+                    .iter()
+                    .any(|part| matches!(part, DraftPart::File { .. }))
+                {
+                    self.composer.restore_draft(parts);
+                    self.set_notice(t(
+                        "A line opens from text; images and files were not included",
+                    ));
+                    return Outcome::Continue;
+                }
                 if parts.iter().any(|part| matches!(part, DraftPart::Block(_))) {
                     self.set_notice(t(
                         "A line opens from text; images and files were not included",
@@ -3837,7 +4560,7 @@ impl App {
             }
             ComposerOutcome::Submit(text) => {
                 let text = text.trim().to_owned();
-                history::append(&self.home, &self.cwd_key, &text);
+                history::append(&self.home, &self.history_key, &text);
                 self.composer.push_history(&text);
                 self.jump = Some(Jump::Bottom);
                 if mode == SubmitMode::Queue && self.running() {
@@ -3846,14 +4569,26 @@ impl App {
                 self.host.submit(text, mode, line, session);
             }
             ComposerOutcome::SubmitDraft { text, parts } => {
-                let text = text.trim().to_owned();
-                history::append(&self.home, &self.cwd_key, &text);
-                self.composer.push_history(&text);
+                if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
+                    self.preparing_draft = Some(PreparingDraft {
+                        original: parts.clone(),
+                        cancel: tokio_util::sync::CancellationToken::new(),
+                        session: session.clone(),
+                        line: line.clone(),
+                    });
+                } else {
+                    history::append(&self.home, &self.history_key, text.trim());
+                    self.composer.push_history(text.trim());
+                }
                 self.jump = Some(Jump::Bottom);
                 if mode == SubmitMode::Queue && self.running() {
                     self.set_notice(t("Message queued"));
                 }
                 self.host.send(Command::SubmitDraft {
+                    preparation: self
+                        .preparing_draft
+                        .as_ref()
+                        .map(|pending| pending.cancel.clone()),
                     parts,
                     mode,
                     line,
@@ -3862,7 +4597,7 @@ impl App {
             }
             ComposerOutcome::Shell { command, shell } => {
                 let entry = format!("{}{command}", shell.prefix());
-                history::append(&self.home, &self.cwd_key, &entry);
+                history::append(&self.home, &self.history_key, &entry);
                 self.composer.push_history(&entry);
                 self.jump = Some(Jump::Bottom);
                 let running = crate::ui::shell::Running::new(command, shell == Shell::Private);
@@ -3947,7 +4682,13 @@ impl App {
     /// as `[name]` tokens, except into a shell command.
     fn paste(&mut self, text: String) {
         self.dismiss_suggestion();
-        let base = std::path::Path::new(&self.cwd_key);
+        let base = self
+            .target
+            .as_ref()
+            .filter(|target| target.address.is_some())
+            .map_or(std::path::Path::new(&self.cwd_key), |target| {
+                target.keyboard_dir()
+            });
         let paths = match self.composer.shell() {
             Some(_) => None,
             None => crate::attachments::pasted_entries(&text, base),
@@ -4072,6 +4813,7 @@ impl App {
                 self.set_notice(tf("Clipboard: {reason}", &[("reason", &error.to_string())]))
             }
         }
+        self.settle_pending_attachment();
     }
 
     /// Asks the running shell command to end, once.
@@ -4114,6 +4856,10 @@ impl App {
     /// session in fullscreen (where Esc interrupts), clears the draft, then
     /// warns, then exits — through the confirmation while busy.
     fn ctrl_c(&mut self) -> Outcome {
+        if let Some(pending) = &self.preparing_draft {
+            pending.cancel.cancel();
+            return Outcome::Continue;
+        }
         if self.shell.is_some() && !matches!(self.prompt, Some(Prompt::Ask(_))) {
             self.stop_shell();
             return Outcome::Continue;
@@ -4182,6 +4928,18 @@ impl App {
     /// `cells`, so a shown line is never displaced by a shortened path;
     /// [`workspace_label`] never returns one, so the form only appears here.
     fn place_label(&self, cells: usize) -> String {
+        let prefix = self
+            .target
+            .as_ref()
+            .filter(|target| target.address.is_some())
+            .map(|target| format!("{}:", target.name))
+            .unwrap_or_default();
+        let width = cells.saturating_sub(width_of(&prefix));
+        let place = self.workspace_place(width);
+        format!("{}{place}", truncate_cells(&prefix, cells))
+    }
+
+    fn workspace_place(&self, cells: usize) -> String {
         if let Some(draft) = &self.line_draft {
             let lines = self.snapshot.as_ref().map_or(&[][..], |s| &s.lines[..]);
             return tf(
@@ -4217,7 +4975,7 @@ impl App {
             return;
         };
         let text = text.trim().to_owned();
-        history::append(&self.home, &self.cwd_key, &text);
+        history::append(&self.home, &self.history_key, &text);
         self.composer.push_history(&text);
         self.host.send(Command::OpenLine {
             session_id: draft.session_id,
@@ -4296,7 +5054,7 @@ impl App {
             projection_id: snapshot.projection_id,
             at,
         });
-        self.begin_switch(SwitchKind::Forked);
+        self.switches.begin(SwitchKind::Forked);
         self.fork_draft = Some(text);
     }
 
@@ -4312,6 +5070,10 @@ impl App {
     fn apply_effect(&mut self, effect: Effect) -> Outcome {
         match effect {
             Effect::None => {}
+            Effect::UseSkill(name) => {
+                self.prompt = None;
+                self.composer.prepend_skill(&format!("/skill:{name}"));
+            }
             Effect::Close => {
                 if matches!(self.prompt, Some(Prompt::Sessions(_))) {
                     self.host.send(Command::CloseSessions);
@@ -4445,7 +5207,7 @@ impl App {
                 });
             }
             Effect::Resume(id) => {
-                self.begin_switch(SwitchKind::Resumed);
+                self.switches.begin(SwitchKind::Resumed);
                 self.host.send(Command::CloseSessions);
                 self.prompt = None;
                 self.composer.clear();
@@ -4453,7 +5215,7 @@ impl App {
             }
             Effect::DeleteSession { session_id, name } => {
                 if session_id == self.session_id {
-                    self.begin_delete(&session_id);
+                    self.switches.begin_delete(&session_id);
                 }
                 self.host.send(Command::DeleteSession { session_id, name });
             }
@@ -4612,6 +5374,81 @@ impl App {
                     request,
                 });
             }
+            Effect::SaveCompaction(text) => {
+                let Some(model) = self
+                    .compaction_adopted
+                    .as_ref()
+                    .map(|adopted| (adopted.provider_id.clone(), adopted.model_id.clone()))
+                else {
+                    self.set_notice(t("Compaction settings are not available"));
+                    return Outcome::Continue;
+                };
+                let Some(setting) = self.compaction_setting.clone() else {
+                    self.set_notice(t("Compaction settings are not available"));
+                    return Outcome::Continue;
+                };
+                let trimmed = text.trim();
+                let exact = format!("{}/{}", model.0, model.1);
+                let entry = if trimmed.is_empty() {
+                    // An empty submission removes the exact key when it
+                    // exists; the outer layers' entries always stay (#2235
+                    // PR 1b B1).
+                    if !setting.document.models.contains_key(&exact) {
+                        return Outcome::Continue;
+                    }
+                    None
+                } else {
+                    match dim_agent_types::compaction_settings::CompactionWindowSpec::parse(trimmed)
+                    {
+                        Ok(spec) => Some(spec),
+                        Err(error) => {
+                            self.set_notice(error.to_string());
+                            return Outcome::Continue;
+                        }
+                    }
+                };
+                let mut document = setting.document;
+                match entry {
+                    Some(spec) => {
+                        document.models.insert(exact, spec);
+                    }
+                    None => {
+                        document.models.remove(&exact);
+                    }
+                }
+                self.host.send(Command::SaveCompactionSetting {
+                    expected_revision: setting.revision,
+                    document,
+                    provider_id: model.0,
+                    model_id: model.1,
+                    entry,
+                });
+            }
+            Effect::ResetCompaction => {
+                let Some(model) = self
+                    .compaction_adopted
+                    .as_ref()
+                    .map(|adopted| (adopted.provider_id.clone(), adopted.model_id.clone()))
+                else {
+                    return Outcome::Continue;
+                };
+                let Some(setting) = self.compaction_setting.clone() else {
+                    return Outcome::Continue;
+                };
+                let exact = format!("{}/{}", model.0, model.1);
+                if !setting.document.models.contains_key(&exact) {
+                    return Outcome::Continue;
+                }
+                let mut document = setting.document;
+                document.models.remove(&exact);
+                self.host.send(Command::SaveCompactionSetting {
+                    expected_revision: setting.revision,
+                    document,
+                    provider_id: model.0,
+                    model_id: model.1,
+                    entry: None,
+                });
+            }
             Effect::ThemePreview(id) => self.paint_theme(&id),
             Effect::ThemeRestore(id) => {
                 self.prompt = None;
@@ -4654,6 +5491,10 @@ impl App {
                     seed,
                 };
             }
+            Effect::RemoteAccessLogin => {
+                self.remote_login_return = true;
+                self.run_command("login", "");
+            }
             Effect::OauthStart(start) => self.host.send(Command::OauthStart(start)),
             Effect::OauthCancel => self.host.send(Command::OauthCancel),
             Effect::OauthBack => {}
@@ -4670,14 +5511,20 @@ impl App {
                 if provider_id == DIM_OAUTH_ID {
                     self.signed_in = true;
                 }
-                let mut models = ModelsPanel::new();
-                if provider_id == crate::login::CHATGPT_PROVIDER_ID {
-                    let effect = models.paste("OpenAI ChatGPT");
-                    self.prompt = Some(Prompt::Models(Box::new(models)));
-                    self.apply_effect(effect);
+                if std::mem::take(&mut self.remote_login_return) {
+                    self.open_prompt(Prompt::RemoteAccess(Box::new(
+                        super::remote_access::RemoteAccess::after_login(self.home.clone()),
+                    )));
                 } else {
-                    self.prompt = Some(Prompt::Models(Box::new(models)));
-                    self.host.send(Command::ListModels);
+                    let mut models = ModelsPanel::new();
+                    if provider_id == crate::login::CHATGPT_PROVIDER_ID {
+                        let effect = models.paste("OpenAI ChatGPT");
+                        self.prompt = Some(Prompt::Models(Box::new(models)));
+                        self.apply_effect(effect);
+                    } else {
+                        self.prompt = Some(Prompt::Models(Box::new(models)));
+                        self.host.send(Command::ListModels);
+                    }
                 }
             }
             Effect::OpenModels => {
@@ -4778,6 +5625,11 @@ impl App {
         {
             panel.set_policy(self.permission_policy.as_ref());
             self.open_prompt(Prompt::Approvals(panel));
+        }
+        if self.prompt.is_none() && std::mem::take(&mut self.remote_login_return) {
+            self.open_prompt(Prompt::RemoteAccess(Box::new(
+                super::remote_access::RemoteAccess::account_details(self.home.clone()),
+            )));
         }
         if self.prompt.is_none()
             && let Some(setting) = self.settings_return.take()
@@ -5162,7 +6014,9 @@ impl App {
                 if self.suggestion_methods {
                     self.host.send(Command::ReadSuggestionSetting);
                 }
+                self.host.send(Command::ReadCompactionSetting);
                 self.host.send(Command::ReadPromptSettings);
+                self.host.send(Command::ReadToolMode);
                 self.open_settings(Setting::Theme);
             }
             (Some("recording"), None, None) => {
@@ -5204,13 +6058,48 @@ impl App {
                 .suggestion_setting
                 .as_ref()
                 .map(|setting| setting.document.enabled),
+            compaction: self.compaction_row(),
             prompts: self.prompt_origins(),
+            tool_mode: tool_mode_row(
+                &self.tool_mode,
+                &self.tool_mode_effective,
+                &self.tool_mode_available,
+            ),
             permission: self.permission_policy.as_ref().map_or_else(
                 || "Unavailable".to_owned(),
                 |policy| crate::permission::name(policy.preset).to_owned(),
             ),
         };
-        self.open_prompt(Prompt::Settings(SettingsPanel::new(&values, select)));
+        self.open_prompt(Prompt::Settings(Box::new(SettingsPanel::new(
+            &values, select,
+        ))));
+    }
+
+    /// The compaction row's state for the current model: the window in
+    /// force at the document's own resolution order — the exact
+    /// `<provider>/<model>` key, the bare `<model>` key, then `default` —
+    /// while editing still writes only the exact key (#2235 PR 1b).
+    fn compaction_row(&self) -> Option<crate::ui::settings_panel::CompactionRow> {
+        let setting = self.compaction_setting.as_ref()?;
+        let adopted = self.compaction_adopted.as_ref()?;
+        let (provider_id, model_id) = (&adopted.provider_id, &adopted.model_id);
+        let effective = setting.document.spec_for(provider_id, model_id);
+        let entry = setting
+            .document
+            .models
+            .get(&format!("{provider_id}/{model_id}"))
+            .copied();
+        // The startup compaction choice belongs to the adopted session,
+        // not the document: an explicit startup window exempts the model
+        // from it, and the row says so rather than dressing the document
+        // up as the window in force (#2235 PR 1b E7).
+        Some(crate::ui::settings_panel::CompactionRow {
+            effective,
+            entry,
+            capacity: setting.capacity,
+            startup_window: adopted.auto_compact_window,
+            startup_window_explicit: adopted.auto_compact_window_explicit,
+        })
     }
 
     /// Each prompt text's origin, as the last read or write reported it.
@@ -5226,6 +6115,9 @@ impl App {
     fn setting(&mut self, setting: Setting) {
         self.settings_return = Some(setting);
         match setting {
+            Setting::RemoteAccess => self.open_prompt(Prompt::RemoteAccess(Box::new(
+                super::remote_access::RemoteAccess::new(self.home.clone()),
+            ))),
             Setting::Theme => {
                 self.settings_return = None;
                 self.run_command("theme", "");
@@ -5242,6 +6134,17 @@ impl App {
             Setting::Permission => {
                 let panel = ApprovalsPanel::new(self.permission_policy.as_ref());
                 self.open_prompt(Prompt::Approvals(panel));
+            }
+            Setting::ToolMode => {
+                if !self.session_id.is_empty() {
+                    let next = next_tool_mode(&self.tool_mode);
+                    self.tool_mode = next.to_owned();
+                    self.host.send(Command::SetToolMode {
+                        mode: next.to_owned(),
+                    });
+                }
+                self.settings_return = None;
+                self.open_settings(setting);
             }
             Setting::Isolation => {
                 let panel = crate::ui::isolation_panel::IsolationPanel::new();
@@ -5340,6 +6243,11 @@ impl App {
                     self.host.send(Command::ReadSuggestionSetting);
                 }
                 self.open_settings(setting);
+            }
+            // The compaction row edits inline; its Enter never reaches this
+            // picker branch while the row is editable (#2235 PR 1b).
+            Setting::Compaction => {
+                self.settings_return = None;
             }
         }
     }
@@ -5712,6 +6620,7 @@ impl App {
     }
 
     fn run_command(&mut self, name: &str, args: &str) -> Outcome {
+        self.pending_menu_return = None;
         if let Some(command) = COMMANDS.iter().find(|c| c.name == name)
             && !command.available(self.context())
         {
@@ -5763,14 +6672,7 @@ impl App {
                 Outcome::Continue
             }
             "earlier" => {
-                if self.fullscreen {
-                    self.show_earlier();
-                } else {
-                    self.host.send(Command::Earlier {
-                        line: self.target_line(),
-                        session: self.target_session(),
-                    });
-                }
+                self.show_earlier(true);
                 Outcome::Continue
             }
             "export" => {
@@ -5893,16 +6795,20 @@ impl App {
             "new" => {
                 // Every `/new` is one command, Home or not: the host answers
                 // each with its own `NewSessionDone`, and only that ends it.
-                self.begin_switch(SwitchKind::New);
+                self.switches.begin(SwitchKind::New);
                 self.host.send(Command::NewSession);
+                Outcome::Continue
+            }
+            "devices" => {
+                self.open_devices(false);
                 Outcome::Continue
             }
             "web" => Outcome::Web,
             "resume" => {
-                self.open_prompt(Prompt::Sessions(SessionsPanel::new(
-                    crate::ui::config::saved_show_acp(&self.home),
-                )));
-                self.host.send(Command::FindRepository);
+                let panel = SessionsPanel::new(crate::ui::config::saved_show_acp(&self.home));
+                let picker = panel.id;
+                self.open_prompt(Prompt::Sessions(panel));
+                self.host.send(Command::FindRepository { picker });
                 self.sync_sessions();
                 Outcome::Continue
             }
@@ -6128,6 +7034,7 @@ impl App {
             let text = banner(
                 cols,
                 &self.palette,
+                &self.workspace,
                 self.branch.as_deref().unwrap_or(t("Not available")),
             );
             self.record(Block::Banner);
@@ -6146,14 +7053,14 @@ impl App {
             self.record(Block::Boundary(label));
             frame.commits.push(text);
         }
-        if ready && std::mem::take(&mut self.load_more) && self.fullscreen {
-            let hidden = self.snapshot.as_ref().map_or(0, |snapshot| {
-                snapshot.rows[..self.window_floor.min(snapshot.rows.len())]
-                    .iter()
-                    .filter(|row| row.kind.is_message())
-                    .count()
-            });
-            if hidden > 0 {
+        if ready && std::mem::take(&mut self.load_more) {
+            let hidden = self.hidden_messages();
+            if hidden > 0
+                || self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.earlier != Earlier::AtStart)
+            {
                 let block = Block::LoadMore(hidden);
                 let text = chunk(&render_block(
                     &block,
@@ -6218,20 +7125,15 @@ impl App {
                     let sid = self.session_id.get(..8).unwrap_or(&self.session_id);
                     tf(
                         "forked {id} · {count} messages",
-                        &[("id", sid), ("count", &self.window_info.0.to_string())],
+                        &[("id", sid), ("count", &self.window_messages.to_string())],
                     )
                 }
                 SwitchKind::Resumed => {
-                    let (count, hidden) = self.window_info;
                     let sid = self.session_id.get(..8).unwrap_or(&self.session_id);
-                    let mut label = tf(
+                    tf(
                         "resumed {id} · {count} messages",
-                        &[("id", sid), ("count", &count.to_string())],
-                    );
-                    if hidden > 0 {
-                        label.push_str(t(" · earlier history: /timeline"));
-                    }
-                    label
+                        &[("id", sid), ("count", &self.window_messages.to_string())],
+                    )
                 }
             };
             let line = boundary_line(&label, width);
@@ -6248,7 +7150,7 @@ impl App {
                 self.jump = Some(if pick {
                     Jump::Block(id)
                 } else {
-                    Jump::Show(id)
+                    Jump::Before(id)
                 });
             }
         }
@@ -6330,6 +7232,23 @@ impl App {
         }
 
         let mut live = tail;
+        if self.session_id.is_empty()
+            && self.prompt.is_none()
+            && let Some(url) = &self.expired_dim_plan_url
+        {
+            live.extend(gutter_text(
+                STATUS_MARK,
+                t("Your Dim plan has expired; Dim-hosted models are unavailable"),
+                width,
+                &self.palette.warning,
+            ));
+            live.extend(gutter_text(
+                STATUS_MARK,
+                &tf("Renew your Dim plan: {url}", &[("url", url)]),
+                width,
+                &self.palette.muted,
+            ));
+        }
         if let Some(running) = self.shell.as_ref().filter(|_| self.prompt.is_none()) {
             let (output, total) = running.tail(SHELL_PREVIEW_LINES);
             let status = if self.failure.is_some() {
@@ -6468,10 +7387,11 @@ impl App {
         {
             let tasks = shown_tasks(&snapshot.tasks, now);
             if !(self.fullscreen && self.composer.palette_open()) {
+                let first_task_row = live.len() + 1;
                 frame.task_rows = tasks
                     .iter()
                     .enumerate()
-                    .map(|(row, (task, _))| (live.len() + row, task.id.clone()))
+                    .map(|(row, (task, _))| (first_task_row + row, task.id.clone()))
                     .collect();
             }
             live.extend(
@@ -6491,10 +7411,11 @@ impl App {
             },
         );
         let status_rows = 1;
+        let task_rows = task_strip.saturating_sub(1);
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + task_strip
+                    + task_rows
                     + if !self.fullscreen && self.composer.palette_open() {
                         3
                     } else {
@@ -6630,13 +7551,21 @@ impl App {
             }
             (cursor.1 as usize, prompt_width + cursor.0 as usize)
         };
+        let box_top = live.len();
+        if self.prompt.is_none() && !palette_overlay {
+            frame.composer = Some(Rect::new(
+                (MARGIN + 2 + prompt_width) as u16,
+                (box_top + 1 - frame.dock) as u16,
+                text_width as u16,
+                rows.len() as u16,
+            ));
+        }
         if self.fullscreen {
             let minimum = FULLSCREEN_COMPOSER_ROWS.min((size.1 as usize).saturating_sub(7).max(1));
             if rows.len() < minimum {
                 rows.resize(minimum, String::new());
             }
         }
-        let box_top = live.len();
         let shell_title = shell.map(|shell| match shell {
             Shell::Recorded => t("! shell mode"),
             Shell::Private => t("!! shell mode · not sent to the model"),
@@ -6754,7 +7683,8 @@ impl App {
             Some(Prompt::Models(prompt)) => Some(prompt.cursor(width)),
             Some(Prompt::Providers(prompt)) => Some(prompt.cursor(width, height)),
             Some(Prompt::Login(prompt)) => Some(prompt.cursor(width, height)),
-            Some(Prompt::Ask(_)) if command_entry => None,
+            Some(Prompt::Settings(prompt)) => Some(prompt.cursor(width)),
+            _ if command_entry => None,
             Some(Prompt::Ask(prompt)) => Some(prompt.cursor(width, panel_rows)),
             Some(_) => Some(None),
             None => None,
@@ -6782,6 +7712,7 @@ impl App {
                 }
                 prompt => {
                     let rows = match prompt {
+                        Some(Prompt::Devices(panel)) => Some(panel.render(list_width, budget, p)),
                         Some(Prompt::Sessions(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
@@ -6798,7 +7729,9 @@ impl App {
                         Some(Prompt::Export(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::Report(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::Fork(prompt)) => Some(prompt.render(list_width, budget, p)),
-                        Some(Prompt::Models(prompt)) => Some(prompt.render(list_width, budget, p)),
+                        Some(Prompt::Models(prompt)) => {
+                            Some(prompt.render(list_width, budget, p, true))
+                        }
                         Some(Prompt::Providers(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
@@ -6813,6 +7746,9 @@ impl App {
                         }
                         Some(Prompt::Theme(prompt)) => Some(prompt.render(list_width, budget, p)),
                         Some(Prompt::Language(prompt)) => {
+                            Some(prompt.render(list_width, budget, p))
+                        }
+                        Some(Prompt::RemoteAccess(prompt)) => {
                             Some(prompt.render(list_width, budget, p))
                         }
                         Some(Prompt::Settings(prompt)) => {
@@ -6835,9 +7771,8 @@ impl App {
         let panel = match &self.prompt {
             _ if self.shows_member() => None,
             _ if frame.overlay.is_some() => None,
-            Some(Prompt::Ask(_)) if command_entry => {
-                self.composer.palette_panel(outer, panel_rows, p)
-            }
+            _ if command_entry => self.composer.palette_panel(outer, panel_rows, p),
+            Some(Prompt::Devices(panel)) => Some(panel.render(outer, panel_rows, p)),
             Some(Prompt::Sessions(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Tasks(prompt)) => {
                 Some(prompt.render(outer, panel_rows, p, &self.markdown))
@@ -6850,7 +7785,7 @@ impl App {
             Some(Prompt::Export(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Report(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Fork(prompt)) => Some(prompt.render(outer, panel_rows, p)),
-            Some(Prompt::Models(prompt)) => Some(prompt.render(outer, panel_rows, p)),
+            Some(Prompt::Models(prompt)) => Some(prompt.render(outer, panel_rows, p, false)),
             Some(Prompt::Providers(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Plugins(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Runtime(prompt)) => Some(prompt.render(outer, panel_rows, p)),
@@ -6859,6 +7794,7 @@ impl App {
             Some(Prompt::Approvals(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Theme(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Language(prompt)) => Some(prompt.render(outer, panel_rows, p)),
+            Some(Prompt::RemoteAccess(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Settings(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Isolation(prompt)) => Some(prompt.render(outer, panel_rows, p)),
             Some(Prompt::Exit(prompt)) => Some(prompt.render(outer, p)),
@@ -7122,7 +8058,7 @@ impl App {
         self.window_floor = if hidden > 0 { messages[hidden] } else { 0 };
         self.history_floor = self.window_floor;
         self.load_more = true;
-        self.window_info = (messages.len() - hidden, hidden);
+        self.window_messages = messages.len() - hidden;
         true
     }
 
@@ -7612,7 +8548,7 @@ impl App {
         self.window_floor = 0;
         self.history_floor = 0;
         self.load_more = false;
-        self.window_info = (0, 0);
+        self.window_messages = 0;
         self.history_request = None;
         self.awaiting_window = true;
     }
@@ -7629,7 +8565,7 @@ impl App {
         self.load_more = false;
         self.reveal_pending = false;
         self.landing = None;
-        self.window_info = (0, 0);
+        self.window_messages = 0;
         self.history_request = None;
         self.awaiting_window = true;
         self.pending_line = Some(line);
@@ -7661,6 +8597,13 @@ impl App {
     /// screen still says which files a mention reads.
     fn show_workspace(&mut self, cwd: Option<&str>) {
         let cwd = cwd.unwrap_or(&self.cwd_key);
+        if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
+            self.composer.set_remote_cwd(cwd);
+            self.workspace = crate::sanitize::safe_line(cwd);
+            self.git_head = None;
+            self.branch = None;
+            return;
+        }
         self.workspace = crate::ui::tilde(cwd);
         // Paths compare by component, so `A/` is `A`; not canonicalized: I/O
         // per switch, and a resolved symlink is a display question.
@@ -7674,7 +8617,7 @@ impl App {
         // `/new` ends when the host reports the command done, not when a Home
         // switch happens to pass by: a delete's Home switch is not its ending.
         if kind != SwitchKind::New {
-            self.end_switch(kind);
+            self.switches.end(kind);
         }
         self.report_error = None;
         self.release_compaction_details();
@@ -7722,7 +8665,7 @@ impl App {
         self.load_more = false;
         self.reveal_pending = false;
         self.landing = None;
-        self.window_info = (0, 0);
+        self.window_messages = 0;
         self.history_request = None;
         // Home has no window to wait for.
         self.awaiting_window = !self.session_id.is_empty();
@@ -7802,41 +8745,46 @@ impl App {
         } else if index < self.history_floor {
             self.history_request = Some((index, self.history_floor));
             self.history_floor = index;
+            self.load_more = true;
         } else {
             self.set_notice(t("Already on screen above; /tui jumps to it"));
         }
     }
 
-    /// Fullscreen's load-more row: draws the previous page above the drawn
-    /// messages and keeps the oldest drawn message at the top of the view.
-    fn load_earlier(&mut self) {
+    fn reveal_earlier(&mut self) -> bool {
         let Some(snapshot) = &self.snapshot else {
-            return;
+            return false;
         };
-        let floor = self.window_floor.min(snapshot.rows.len());
-        let messages: Vec<usize> = snapshot.rows[..floor]
+        let floor = self.history_floor.min(snapshot.rows.len());
+        if floor == 0 {
+            return false;
+        }
+        let start = snapshot.rows[..floor]
             .iter()
             .enumerate()
+            .rev()
             .filter(|(_, row)| row.kind.is_message())
-            .map(|(i, _)| i)
-            .collect();
-        if messages.is_empty() {
-            return;
+            .nth(HISTORY_WINDOW - 1)
+            .map_or(0, |(i, _)| i);
+        if !self.fullscreen {
+            self.rebuild_window(start);
+            self.banner_committed = false;
+            self.request_reflow();
+            return true;
         }
-        let start = messages[messages.len().saturating_sub(HISTORY_WINDOW)];
         self.landing = snapshot.rows[floor..]
             .iter()
             .find(|row| row.kind == RowKind::UserMessage && row.line.is_none())
             .map(|row| (row.row_id.clone(), false));
+        if self.landing.is_none() {
+            self.jump = Some(Jump::Top);
+        }
         self.rebuild_window(start);
+        true
     }
 
-    /// Shows what comes before the drawn top, for PageUp at that top, the
-    /// load-more row and fullscreen `/earlier`: loaded rows first, a read from
-    /// the daemon when none are loaded, and nothing at the branch start.
-    fn show_earlier(&mut self) {
-        if self.hidden_messages() > 0 {
-            self.load_earlier();
+    fn show_earlier(&mut self, report_start: bool) {
+        if self.history_request.is_some() || self.reveal_earlier() {
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -7847,61 +8795,27 @@ impl App {
                 self.host.send(Command::Earlier {
                     line: self.target_line(),
                     session: self.target_session(),
+                    report_start,
                 });
                 self.reveal_pending = true;
             }
             Earlier::Reading => self.reveal_pending = true,
-            Earlier::AtStart => {}
+            Earlier::AtStart => {
+                if report_start {
+                    self.set_notice(t("Beginning of conversation"));
+                }
+            }
         }
     }
 
-    /// Message rows loaded above `window_floor`, which the drawn window hides.
     fn hidden_messages(&self) -> usize {
         let Some(snapshot) = &self.snapshot else {
             return 0;
         };
-        snapshot.rows[..self.window_floor.min(snapshot.rows.len())]
+        snapshot.rows[..self.history_floor.min(snapshot.rows.len())]
             .iter()
             .filter(|row| row.kind.is_message())
             .count()
-    }
-
-    /// Reveals the page an earlier read just prepended, keeping the oldest
-    /// drawn message at the top of the view.
-    fn reveal_prepended(&mut self) {
-        if self.hidden_messages() > 0 {
-            self.load_earlier();
-        }
-        self.reveal_pending = false;
-    }
-
-    /// The pending reveal, once a snapshot arrived. A prepended page is shown;
-    /// a read that ended without one drops the request, so a later unrelated
-    /// prepend is not revealed by it. A live-turn snapshot during the read
-    /// changes nothing, which is why `Earlier::Reading` keeps it.
-    fn apply_earlier(&mut self, previous: Option<&ViewSnapshot>) {
-        if !self.reveal_pending {
-            return;
-        }
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        // Rows were prepended when the old first row now sits below the top: a
-        // front trim changes the first row too and must not count.
-        let prepended = previous.is_some_and(|previous| {
-            previous.rows.first().is_some_and(|first| {
-                snapshot
-                    .rows
-                    .iter()
-                    .position(|row| row.row_id == first.row_id)
-                    .is_some_and(|index| index > 0)
-            })
-        });
-        if prepended {
-            self.reveal_prepended();
-        } else if snapshot.earlier != Earlier::Reading {
-            self.reveal_pending = false;
-        }
     }
 
     /// Entering fullscreen: the shown line is drawn again from its window,
@@ -7914,8 +8828,7 @@ impl App {
         }
     }
 
-    /// Draws the fullscreen transcript again from row `floor`, the way a
-    /// line switch draws a line's.
+    /// Draws the shown line's transcript again from row `floor`.
     fn rebuild_window(&mut self, floor: usize) {
         self.planner.reset();
         self.thoughts.clear();
@@ -7951,7 +8864,12 @@ impl App {
         let (Some(previous), Some(snapshot)) = (previous, &self.snapshot) else {
             return;
         };
-        let index_of = |id: &str| snapshot.rows.iter().position(|row| row.row_id == id);
+        let index_of = |id: &str| {
+            snapshot
+                .rows
+                .iter()
+                .position(|row| row.row_id == id || row.provisional_id.as_deref() == Some(id))
+        };
         let moved = |floor: usize| -> usize {
             let Some(rows) = previous.rows.get(floor..).filter(|rows| !rows.is_empty()) else {
                 return floor.min(snapshot.rows.len());
@@ -7962,7 +8880,9 @@ impl App {
             let present: std::collections::HashSet<&str> = snapshot
                 .rows
                 .iter()
-                .map(|row| row.row_id.as_str())
+                .flat_map(|row| {
+                    std::iter::once(row.row_id.as_str()).chain(row.provisional_id.as_deref())
+                })
                 .collect();
             rows.iter()
                 .find(|row| present.contains(row.row_id.as_str()))
@@ -8316,6 +9236,7 @@ impl App {
     }
 
     fn set_fullscreen(&mut self, on: bool) {
+        self.reveal_pending = false;
         self.fullscreen = on;
         if on {
             self.redraw_window();
@@ -8518,7 +9439,7 @@ impl App {
     /// member, or the line a marker opened.
     fn open_card(&mut self, request_event_id: &str) {
         if request_event_id == LOAD_MORE {
-            self.show_earlier();
+            self.show_earlier(true);
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -8568,6 +9489,7 @@ impl App {
             Block::Banner => banner(
                 cols,
                 &self.palette,
+                &self.workspace,
                 self.branch.as_deref().unwrap_or(t("Not available")),
             ),
             Block::ToolGroup(group) if self.fullscreen => chunk(&render_group(
@@ -8636,6 +9558,22 @@ impl App {
             None => match &self.snapshot {
                 Some(s) if !s.questions.is_empty() => Some(t("answer required").to_owned()),
                 Some(s) if !s.approvals.is_empty() => Some(t("permission required").to_owned()),
+                _ if let Some(pending) = self
+                    .deliveries
+                    .get(&self.upload_scope(&self.session_id, &self.target_line())) =>
+                {
+                    Some(
+                        t(if pending.in_flight {
+                            "Submitting attachments"
+                        } else {
+                            "Delivery unconfirmed · Enter on an empty draft to check and retry"
+                        })
+                        .to_owned(),
+                    )
+                }
+                _ if self.preparing_draft.is_some() => {
+                    Some(t("Preparing attachments · Ctrl+C to cancel").to_owned())
+                }
                 Some(s) if s.running => Some(t("esc interrupt").to_owned()),
                 _ => None,
             },
@@ -8891,6 +9829,24 @@ impl Document for App {
                         .copied()
                         .unwrap_or(self.thinking_detail == Detail::Expanded))
         })
+    }
+
+    fn has_detail_rail(&self, block: Option<usize>, row: usize) -> bool {
+        match block {
+            Some(id) => {
+                row >= 2
+                    && id.checked_sub(self.dropped()).is_some_and(|index| {
+                        matches!(
+                            self.active_history().get(index),
+                            Some(
+                                Block::Thinking { expanded: true, .. }
+                                    | Block::Compaction { expanded: true, .. }
+                            )
+                        )
+                    })
+            }
+            None => self.live_thought(row).is_some_and(|(_, start)| row > start),
+        }
     }
 
     fn collapsible_body(
@@ -9149,7 +10105,29 @@ fn task_lines(
     p: &Palette,
 ) -> Vec<String> {
     use crate::ui::text::truncate_cells;
-    let mut rows = Vec::new();
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let bg = p.surface.as_deref().or(p.tool_hover.as_deref());
+    let styled = |text: &str, fg| {
+        paint(
+            text,
+            Paint {
+                fg,
+                bg,
+                ..Paint::default()
+            },
+        )
+    };
+    let rail = styled("│ ", Some(&p.muted));
+    let width = width.saturating_sub(3);
+    let title = truncate_cells(t("Background tasks"), width);
+    let title_pad = " ".repeat(width.saturating_sub(display_width(&title)) + 1);
+    let mut rows = vec![format!(
+        "{rail}{}{}",
+        styled(&title, Some(&p.text)),
+        styled(&title_pad, None),
+    )];
     for (task, end) in tasks {
         let started = task.started_at / 1000;
         let at = end.unwrap_or(now).max(started);
@@ -9174,6 +10152,11 @@ fn task_lines(
             }
             None => ("◐ ", &p.activity),
         };
+        let elapsed = if width >= display_width(mark) + elapsed.len() + 2 {
+            elapsed.as_str()
+        } else {
+            ""
+        };
         let room = width.saturating_sub(display_width(mark) + elapsed.len() + 2);
         let agent = task.agent.as_deref().map_or(String::new(), |name| {
             let name = crate::sanitize::safe(name);
@@ -9190,12 +10173,12 @@ fn task_lines(
             display_width(mark) + display_width(&label) + display_width(&agent) + elapsed.len(),
         );
         rows.push(format!(
-            "{}{}{}{}{}",
-            fg(mark, color),
-            fg(&label, &p.text),
-            fg(&agent, &p.muted),
-            " ".repeat(padding),
-            fg(&elapsed, &p.muted),
+            "{rail}{}{}{}{}{}",
+            styled(mark, Some(color)),
+            styled(&label, Some(&p.text)),
+            styled(&agent, Some(&p.muted)),
+            styled(&" ".repeat(padding), None),
+            styled(&format!("{elapsed} "), Some(&p.muted)),
         ));
     }
     rows
@@ -9409,12 +10392,8 @@ fn fullscreen_home(cols: usize, p: &Palette) -> Vec<String> {
     )
 }
 
-fn banner(cols: usize, p: &Palette, branch: &str) -> String {
+fn banner(cols: usize, p: &Palette, cwd: &str, branch: &str) -> String {
     let version = dim_agent_capabilities::build::current();
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| t("Not available").into());
-    let branch = branch.to_owned();
     let body_width = cols.saturating_sub(2 + MARGIN).max(4) - 4;
     let greeting = [
         tf(
@@ -9426,7 +10405,7 @@ fn banner(cols: usize, p: &Palette, branch: &str) -> String {
     let header = startup_header(&greeting, body_width);
     let mut info = vec![String::new()];
     info.extend(labeled_rows(
-        &[(t("Workspace"), &cwd), (t("Git branch"), &branch)],
+        &[(t("Workspace"), cwd), (t("Git branch"), branch)],
         body_width,
     ));
     let rows: Vec<String> = header.iter().chain(info.iter()).cloned().collect();
@@ -9823,6 +10802,34 @@ fn saved_tool_detail(home: &std::path::Path) -> Detail {
 /// keyboard; it uses the ordinary frame path instead of rewriting scrollback.
 fn termux_height_only(previous_columns: u16, size: (u16, u16), termux: bool) -> bool {
     termux && size.0 == previous_columns
+}
+
+fn next_tool_mode(mode: &str) -> &'static str {
+    match mode {
+        "normal" => "codemode",
+        "codemode" => "shell",
+        _ => "normal",
+    }
+}
+
+fn tool_mode_row(chosen: &str, effective: &str, available: &[String]) -> String {
+    let unavailable = effective != chosen && !available.iter().any(|mode| mode.as_str() == chosen);
+    let chosen = tool_mode_label(chosen);
+    let effective = tool_mode_label(effective);
+    match (unavailable, chosen == effective) {
+        (true, _) => format!("{chosen} (unavailable) → {effective}"),
+        (false, true) => chosen,
+        (false, false) => format!("{chosen} → {effective}"),
+    }
+}
+
+fn tool_mode_label(mode: &str) -> String {
+    t(match mode {
+        "codemode" => "Code Mode",
+        "shell" => "Shell",
+        _ => "Normal",
+    })
+    .to_owned()
 }
 
 #[cfg(test)]
@@ -10854,11 +11861,11 @@ mod tests {
         }
     }
 
-    /// `--resume` starts the update check before the Session is attached, so
-    /// the offer can arrive while the startup resume is unresolved. Real Home
-    /// still leaves at once; the pending resume may not.
+    /// A resume is a Session switch the interface waits for: it holds `Update
+    /// now` from `--resume` at startup and from a row picked in the Session
+    /// list, and releases it when the switch resolves, refused or not.
     #[test]
-    fn update_now_waits_for_a_pending_startup_resume() {
+    fn update_now_waits_for_a_resume_in_flight() {
         for fullscreen in [false, true] {
             let mut home = Drawn::new((80, 24), None, true);
             home.app.fullscreen = fullscreen;
@@ -10869,33 +11876,56 @@ mod tests {
             );
             assert!(home.app.update_requested);
 
-            let mut drawn = Drawn::new((80, 24), None, true);
-            drawn.app.fullscreen = fullscreen;
-            drawn.app.switch_pending = true;
-            drawn.app.apply(Update::Upgrade(update_offer()));
+            let mut startup = Drawn::new((80, 24), None, true);
+            startup.app.fullscreen = fullscreen;
+            startup.app.switches.begin(SwitchKind::Resumed);
+            startup.app.apply(Update::Upgrade(update_offer()));
             assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
+                matches!(enter(&mut startup), Outcome::Continue),
                 "fullscreen={fullscreen}: Update now left before the resume resolved"
             );
-            assert!(!drawn.app.update_requested);
-            let screen = drawn.app.frame((80, 24)).live.join("\n");
+            assert!(!startup.app.update_requested);
+            let screen = startup.app.frame((80, 24)).live.join("\n");
             assert!(
                 screen.contains(t("Waiting for the Session switch to finish.")),
                 "fullscreen={fullscreen}: {screen}"
             );
-
-            drawn.app.apply(Update::Switched {
+            startup.app.apply(Update::Switched {
                 session_id: "s2".into(),
                 kind: SwitchKind::Resumed,
                 cwd: None,
             });
-            drawn.app.apply(Update::Snapshot(Box::new(session_snapshot(
-                "main",
-                vec![line_view("main", LineState::Main, Some(false))],
-            ))));
+            startup
+                .app
+                .apply(Update::Snapshot(Box::new(session_snapshot(
+                    "main",
+                    vec![line_view("main", LineState::Main, Some(false))],
+                ))));
+            assert!(
+                matches!(enter(&mut startup), Outcome::Exit(0)),
+                "fullscreen={fullscreen}: the resolved resume did not let Update now leave"
+            );
+            assert!(startup.app.update_requested);
+
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut drawn = Drawn::new((100, 30), None, true);
+            drawn.app.fullscreen = fullscreen;
+            drawn.app.host = Box::new(Recorder(sent.clone()));
+            shown_at_rest(&mut drawn);
+            pick_a_session_from_the_list(&mut drawn, &sent);
+            assert!(
+                matches!(enter(&mut drawn), Outcome::Continue),
+                "fullscreen={fullscreen}: Update now left while the picked resume was in flight"
+            );
+            drawn.app.apply(Update::Switched {
+                session_id: String::new(),
+                kind: SwitchKind::Resumed,
+                cwd: None,
+            });
+            assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
             assert!(
                 matches!(enter(&mut drawn), Outcome::Exit(0)),
-                "fullscreen={fullscreen}: the resolved resume did not let Update now leave"
+                "fullscreen={fullscreen}: the refused resume did not let Update now leave on Home"
             );
             assert!(drawn.app.update_requested);
         }
@@ -11090,266 +12120,6 @@ mod tests {
         );
     }
 
-    /// The offer can also arrive while the Session list is open: choosing a
-    /// row closes the list and reopens the dialog, and the switch that follows
-    /// must keep it. Until the picked Session's state is known, Home's own
-    /// readiness may not let `Update now` leave.
-    #[test]
-    fn a_session_picked_from_the_list_keeps_the_update_offer() {
-        for fullscreen in [false, true] {
-            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let mut drawn = Drawn::new((100, 30), None, true);
-            drawn.app.fullscreen = fullscreen;
-            drawn.app.host = Box::new(Recorder(sent.clone()));
-            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-                session_id: "s1".into(),
-                ..ViewSnapshot::default()
-            })));
-            pick_a_session_from_the_list(&mut drawn, &sent);
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
-                "fullscreen={fullscreen}: Update now left while the resume was in flight"
-            );
-            assert!(!drawn.app.update_requested);
-            let screen = drawn.app.frame((100, 30)).live.join("\n");
-            assert!(
-                screen.contains(t("Waiting for the Session switch to finish.")),
-                "fullscreen={fullscreen}: {screen}"
-            );
-            drawn.app.apply(Update::Switched {
-                session_id: "s2".into(),
-                kind: SwitchKind::Resumed,
-                cwd: None,
-            });
-            assert!(
-                matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))),
-                "the switch after the resume cleared the offer"
-            );
-            let screen = drawn.app.frame((100, 30)).live.join("\n");
-            assert!(screen.contains(t("Update available")), "{screen}");
-        }
-    }
-
-    /// A resume the daemon refuses comes back to Home. That ends the pending
-    /// switch, and `Update now` follows the view it came back to.
-    #[test]
-    fn a_refused_resume_ends_the_pending_switch() {
-        for fullscreen in [false, true] {
-            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let mut drawn = Drawn::new((100, 30), None, true);
-            drawn.app.fullscreen = fullscreen;
-            drawn.app.host = Box::new(Recorder(sent.clone()));
-            drawn.app.session_id = "s1".into();
-            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-                session_id: "s1".into(),
-                lines: vec![line_view("main", LineState::Main, Some(false))],
-                ..ViewSnapshot::default()
-            })));
-            pick_a_session_from_the_list(&mut drawn, &sent);
-            assert!(drawn.app.switch_pending);
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
-                "fullscreen={fullscreen}: Update now left while the resume was in flight"
-            );
-            drawn.app.apply(Update::Switched {
-                session_id: String::new(),
-                kind: SwitchKind::Resumed,
-                cwd: None,
-            });
-            assert!(!drawn.app.switch_pending);
-            assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Exit(0)),
-                "fullscreen={fullscreen}: Home did not let Update now leave after the refusal"
-            );
-            assert!(drawn.app.update_requested);
-        }
-    }
-
-    /// A resume can be waiting for its attach reply while the previous
-    /// Session is still shown. `/new` queued then marks its own switch; when
-    /// the resume is refused, only the resume ends with the Home report, and
-    /// the queued `/new` must end with its own completion so `Update now` can
-    /// leave on Home.
-    #[test]
-    fn update_now_leaves_home_after_a_refused_resume_with_new_queued() {
-        for fullscreen in [false, true] {
-            use crate::model::session::SessionItem;
-
-            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let mut drawn = Drawn::new((100, 30), None, true);
-            drawn.app.fullscreen = fullscreen;
-            drawn.app.host = Box::new(Recorder(sent.clone()));
-            shown_at_rest(&mut drawn);
-
-            typed(&mut drawn.app, "/resume");
-            drawn.key(KeyCode::Enter);
-            let id = sent
-                .borrow()
-                .iter()
-                .find_map(|command| match command {
-                    Command::ListSessions { id, .. } => Some(id.clone()),
-                    _ => None,
-                })
-                .expect("opening the list asks for its first page");
-            drawn.app.apply(Update::Sessions {
-                id,
-                paged: true,
-                result: Ok((
-                    vec![SessionItem {
-                        id: "s2".into(),
-                        title: Some("old session".into()),
-                        preview: None,
-                        cwd: "/work".into(),
-                        updated_at: u64::MAX,
-                        model: "p/m".into(),
-                        origin: None,
-                        closed: false,
-                    }],
-                    None,
-                )),
-            });
-            drawn.key(KeyCode::Enter);
-            assert!(matches!(sent.borrow().last(), Some(Command::Resume(id)) if id == "s2"));
-            assert!(drawn.app.switch_pending);
-
-            drawn.app.run_command("new", "");
-            assert!(matches!(sent.borrow().last(), Some(Command::NewSession)));
-            assert!(
-                drawn.app.switch_pending,
-                "fullscreen={fullscreen}: the new Session did not mark its wait"
-            );
-
-            drawn.app.apply(Update::Upgrade(update_offer()));
-            drawn.app.apply(Update::Switched {
-                session_id: String::new(),
-                kind: SwitchKind::Resumed,
-                cwd: None,
-            });
-            assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
-            assert!(
-                drawn.app.switch_pending,
-                "fullscreen={fullscreen}: the refused resume ended the queued /new"
-            );
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
-                "fullscreen={fullscreen}: Update now left before /new ended"
-            );
-
-            drawn.app.apply(Update::NewSessionDone);
-            assert!(!drawn.app.switch_pending);
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Exit(0)),
-                "fullscreen={fullscreen}: Home did not let Update now leave"
-            );
-            assert!(drawn.app.update_requested);
-        }
-    }
-
-    /// A `/new` sent while Home is shown is still one command: the resume
-    /// attaching behind it may bring a Session on screen, but `Update now`
-    /// must wait for that `/new`'s own completion and then restart on Home.
-    #[test]
-    fn update_now_waits_for_new_sent_from_home_until_its_completion() {
-        for fullscreen in [false, true] {
-            use crate::model::session::SessionItem;
-
-            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let mut drawn = Drawn::new((100, 30), None, true);
-            drawn.app.fullscreen = fullscreen;
-            drawn.app.host = Box::new(Recorder(sent.clone()));
-
-            typed(&mut drawn.app, "/resume");
-            drawn.key(KeyCode::Enter);
-            let id = sent
-                .borrow()
-                .iter()
-                .find_map(|command| match command {
-                    Command::ListSessions { id, .. } => Some(id.clone()),
-                    _ => None,
-                })
-                .expect("opening the list asks for its first page");
-            drawn.app.apply(Update::Sessions {
-                id,
-                paged: true,
-                result: Ok((
-                    vec![SessionItem {
-                        id: "s2".into(),
-                        title: Some("resumed session".into()),
-                        preview: None,
-                        cwd: "/work".into(),
-                        updated_at: u64::MAX,
-                        model: "p/m".into(),
-                        origin: None,
-                        closed: false,
-                    }],
-                    None,
-                )),
-            });
-            drawn.key(KeyCode::Enter);
-            assert!(matches!(sent.borrow().last(), Some(Command::Resume(id)) if id == "s2"));
-            assert!(drawn.app.session_id.is_empty(), "Home is still shown");
-
-            drawn.app.run_command("new", "");
-            assert!(matches!(sent.borrow().last(), Some(Command::NewSession)));
-
-            drawn.app.apply(Update::Switched {
-                session_id: "s2".into(),
-                kind: SwitchKind::Resumed,
-                cwd: None,
-            });
-            assert!(
-                drawn.app.switch_pending,
-                "fullscreen={fullscreen}: the resume ended the queued /new"
-            );
-            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-                session_id: "s2".into(),
-                focus: "main".into(),
-                lines: vec![line_view("main", LineState::Main, Some(false))],
-                ..ViewSnapshot::default()
-            })));
-
-            drawn.app.apply(Update::Upgrade(update_offer()));
-            assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
-                "fullscreen={fullscreen}: Update now left before /new ended"
-            );
-            assert!(!drawn.app.update_requested);
-
-            drawn.app.apply(Update::Switched {
-                session_id: String::new(),
-                kind: SwitchKind::New,
-                cwd: None,
-            });
-            assert!(
-                drawn.app.session_id.is_empty(),
-                "the /new came back to Home"
-            );
-            assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
-            assert!(
-                drawn.app.switch_pending,
-                "fullscreen={fullscreen}: the Home switch ended /new before its completion"
-            );
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
-                "fullscreen={fullscreen}: Update now left before NewSessionDone"
-            );
-
-            drawn.app.apply(Update::NewSessionDone);
-            assert!(!drawn.app.switch_pending);
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Exit(0)),
-                "fullscreen={fullscreen}: Home did not let Update now leave"
-            );
-            assert!(drawn.app.update_requested);
-            assert!(
-                drawn.app.session_id.is_empty(),
-                "fullscreen={fullscreen}: the restart target is not Home"
-            );
-        }
-    }
-
     /// Session `s1`, shown and idle, with one finished turn a fork can cut
     /// at.
     fn shown_at_rest(drawn: &mut Drawn) {
@@ -11483,64 +12253,6 @@ mod tests {
         }
     }
 
-    /// A delete of the shown Session and a fork sent while it is out end on
-    /// their own updates. The delete's failure clears only the delete, so the
-    /// fork still holds `Update now` until it attaches.
-    #[test]
-    fn update_now_waits_for_a_fork_after_a_delete_fails() {
-        for fullscreen in [false, true] {
-            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let mut drawn = Drawn::new((100, 30), None, true);
-            drawn.app.fullscreen = fullscreen;
-            drawn.app.host = Box::new(Recorder(sent.clone()));
-            shown_at_rest(&mut drawn);
-            drawn.app.apply_effect(Effect::DeleteSession {
-                session_id: "s1".into(),
-                name: "s1".into(),
-            });
-            assert!(
-                matches!(
-                    sent.borrow().last(),
-                    Some(Command::DeleteSession { session_id, .. }) if session_id == "s1"
-                ),
-                "fullscreen={fullscreen}: the shown Session's delete is sent"
-            );
-            drawn.app.run_command("fork", "");
-            drawn.key(KeyCode::Char('y'));
-
-            drawn.app.apply(Update::Upgrade(update_offer()));
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
-                "fullscreen={fullscreen}: Update now left while the delete and fork were in flight"
-            );
-            drawn.app.apply(Update::Deleted(DeleteReply {
-                session_id: "s1".into(),
-                name: "s1".into(),
-                outcome: DeleteOutcome::Failed("the store is locked".into()),
-            }));
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Continue),
-                "fullscreen={fullscreen}: the failed delete released the fork"
-            );
-            assert!(!drawn.app.update_requested);
-
-            drawn.app.apply(Update::Switched {
-                session_id: "s2".into(),
-                kind: SwitchKind::Forked,
-                cwd: None,
-            });
-            drawn.app.apply(Update::Snapshot(Box::new(session_snapshot(
-                "main",
-                vec![line_view("main", LineState::Main, Some(false))],
-            ))));
-            assert!(
-                matches!(enter(&mut drawn), Outcome::Exit(0)),
-                "fullscreen={fullscreen}: the forked Session reported idle"
-            );
-            assert!(drawn.app.update_requested);
-        }
-    }
-
     /// Deleting the shown Session switches to Home: until the host answers,
     /// `Update now` waits, and a delete that leaves the Session attached
     /// ends the wait. Deleting another Session switches nothing.
@@ -11649,6 +12361,110 @@ mod tests {
         }
     }
 
+    /// A `/new` sent while Home is shown is still one command: the resume
+    /// attaching behind it may bring a Session on screen, but `Update now`
+    /// must wait for that `/new`'s own completion and then restart on Home.
+    #[test]
+    fn update_now_waits_for_new_sent_from_home_until_its_completion() {
+        for fullscreen in [false, true] {
+            use crate::model::session::SessionItem;
+
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut drawn = Drawn::new((100, 30), None, true);
+            drawn.app.fullscreen = fullscreen;
+            drawn.app.host = Box::new(Recorder(sent.clone()));
+
+            typed(&mut drawn.app, "/resume");
+            drawn.key(KeyCode::Enter);
+            let id = sent
+                .borrow()
+                .iter()
+                .find_map(|command| match command {
+                    Command::ListSessions { id, .. } => Some(id.clone()),
+                    _ => None,
+                })
+                .expect("opening the list asks for its first page");
+            drawn.app.apply(Update::Sessions {
+                id,
+                paged: true,
+                result: Ok((
+                    vec![SessionItem {
+                        id: "s2".into(),
+                        title: Some("resumed session".into()),
+                        preview: None,
+                        cwd: "/work".into(),
+                        updated_at: u64::MAX,
+                        model: "p/m".into(),
+                        origin: None,
+                        closed: false,
+                    }],
+                    None,
+                )),
+            });
+            drawn.key(KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::Resume(id)) if id == "s2"));
+            assert!(drawn.app.session_id.is_empty(), "Home is still shown");
+
+            drawn.app.run_command("new", "");
+            assert!(matches!(sent.borrow().last(), Some(Command::NewSession)));
+
+            drawn.app.apply(Update::Switched {
+                session_id: "s2".into(),
+                kind: SwitchKind::Resumed,
+                cwd: None,
+            });
+            assert!(
+                drawn.app.switches.any(),
+                "fullscreen={fullscreen}: the resume ended the queued /new"
+            );
+            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s2".into(),
+                focus: "main".into(),
+                lines: vec![line_view("main", LineState::Main, Some(false))],
+                ..ViewSnapshot::default()
+            })));
+
+            drawn.app.apply(Update::Upgrade(update_offer()));
+            assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
+            assert!(
+                matches!(enter(&mut drawn), Outcome::Continue),
+                "fullscreen={fullscreen}: Update now left before /new ended"
+            );
+            assert!(!drawn.app.update_requested);
+
+            drawn.app.apply(Update::Switched {
+                session_id: String::new(),
+                kind: SwitchKind::New,
+                cwd: None,
+            });
+            assert!(
+                drawn.app.session_id.is_empty(),
+                "the /new came back to Home"
+            );
+            assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
+            assert!(
+                drawn.app.switches.any(),
+                "fullscreen={fullscreen}: the Home switch ended /new before its completion"
+            );
+            assert!(
+                matches!(enter(&mut drawn), Outcome::Continue),
+                "fullscreen={fullscreen}: Update now left before NewSessionDone"
+            );
+
+            drawn.app.apply(Update::NewSessionDone);
+            assert!(!drawn.app.switches.any());
+            assert!(
+                matches!(enter(&mut drawn), Outcome::Exit(0)),
+                "fullscreen={fullscreen}: Home did not let Update now leave"
+            );
+            assert!(drawn.app.update_requested);
+            assert!(
+                drawn.app.session_id.is_empty(),
+                "fullscreen={fullscreen}: the restart target is not Home"
+            );
+        }
+    }
+
     /// `/new` leaves the shown Session for Home, and on Home it changes
     /// nothing. Either way the host ends the command with `NewSessionDone`,
     /// and `Update now` waits for that.
@@ -11677,11 +12493,11 @@ mod tests {
             });
             assert!(matches!(drawn.app.prompt, Some(Prompt::Upgrade(_))));
             assert!(
-                drawn.app.switch_pending,
+                matches!(enter(&mut drawn), Outcome::Continue),
                 "fullscreen={fullscreen}: the Home switch ended /new before the host did"
             );
+            assert!(!drawn.app.update_requested);
             drawn.app.apply(Update::NewSessionDone);
-            assert!(!drawn.app.switch_pending);
             assert!(
                 matches!(enter(&mut drawn), Outcome::Exit(0)),
                 "fullscreen={fullscreen}: Home did not let Update now leave"
@@ -12965,6 +13781,7 @@ mod tests {
                 .iter()
                 .position(|row| row.contains('╭'))
                 .expect("the composer's top border");
+            assert_eq!(rows[line - 1].trim(), "│ Background tasks");
             assert!(line < composer, "{fullscreen}: the line sits above it");
         }
 
@@ -13018,7 +13835,11 @@ mod tests {
                         ..ViewSnapshot::default()
                     })));
                     let frame = app.frame(size);
-                    let rows: Vec<_> = frame.live[frame.dock..frame.anchor]
+                    assert_eq!(
+                        strip_escapes(&frame.live[frame.dock]).trim(),
+                        "│ Background tasks"
+                    );
+                    let rows: Vec<_> = frame.live[frame.dock + 1..frame.anchor]
                         .iter()
                         .map(|row| strip_escapes(row))
                         .collect();
@@ -13207,7 +14028,7 @@ mod tests {
             let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
             assert!(overlay.contains("Loading output..."), "{overlay}");
             assert!(overlay.contains("x stop command · Esc close"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 6, "the tasks prompt keeps the strip");
+            assert_eq!(strip(&frame).len(), 7, "the tasks prompt keeps the strip");
             assert!(sent.borrow().iter().any(|command| matches!(command, Command::WatchTaskOutput { target: Some(target), .. } if target.task_id == "t1")));
             let mut screen = FullScreen::new(size, true);
             let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
@@ -13262,7 +14083,7 @@ mod tests {
             let frame = app.frame(size);
             let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
             assert!(overlay.contains("cargo test"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 6);
+            assert_eq!(strip(&frame).len(), 7);
 
             let mut approval = app.snapshot.clone().unwrap();
             approval.approvals = vec![crate::model::view::ApprovalView {
@@ -13319,7 +14140,7 @@ mod tests {
         );
         assert_eq!(
             frame.live[frame.dock..frame.anchor].len(),
-            6,
+            7,
             "the scrollback strip stays above the detail: {rows:?}"
         );
     }
@@ -13383,8 +14204,8 @@ mod tests {
         }
         let rows = drawn(&mut app);
         assert!(
-            !rows.contains("cargo "),
-            "the erasing frame draws no task row: {rows}"
+            !rows.contains("cargo ") && !rows.contains("Background tasks"),
+            "the erasing frame removes the entire task strip: {rows}"
         );
         assert!(!app.tick(), "and then it stops asking");
     }
@@ -13691,6 +14512,8 @@ mod tests {
                 ..Default::default()
             }),
             capability_snapshot: None,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
         }));
         (app, home)
     }
@@ -14295,6 +15118,8 @@ mod tests {
                         ..Default::default()
                     }),
                     capability_snapshot: None,
+                    auto_compact_window: None,
+                    auto_compact_window_explicit: false,
                 }));
                 app.composer.set_draft("keep draft");
                 let frame = app.frame(size);
@@ -14418,6 +15243,9 @@ mod tests {
             let settings = screen(&mut drawn);
             assert!(settings.contains("Process isolation"), "{settings}");
             assert!(settings.contains("Permission"), "{settings}");
+            drawn.key(KeyCode::Esc);
+            // The panel, its filter and the bar: one Esc per level.
+            drawn.key(KeyCode::Esc);
             drawn.key(KeyCode::Esc);
             typed(&mut drawn.app, "/model");
             drawn.key(KeyCode::Enter);
@@ -14595,6 +15423,849 @@ mod tests {
         assert!(row(&mut app).starts_with("on"));
     }
 
+    /// The compaction row reads the current model's effective window,
+    /// edits the exact `<provider>/<model>` key inline, removes it on an
+    /// empty submission or `r`, degrades without a model or a read, keeps
+    /// the panel open on the editor's Esc, and reports the floor raise the
+    /// write answered once (#2235 PR 1b B1, B3).
+    mod compaction_row {
+        use super::*;
+        use crate::model::session::CompactionSetting;
+        use dim_agent_types::compaction_settings::{CompactionSettings, CompactionWindowSpec};
+
+        fn fixture() -> (
+            App,
+            tempfile::TempDir,
+            std::rc::Rc<std::cell::RefCell<Vec<Command>>>,
+        ) {
+            let home = tempfile::tempdir().unwrap();
+            let theme = test_theme();
+            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut app = App::new(
+                Box::new(Recorder(sent.clone())),
+                MarkdownRenderer::new(&theme),
+                theme.palette.clone(),
+                home.path().to_path_buf(),
+                "/work".into(),
+            );
+            app.apply(Update::Ready(Configuration {
+                catalog_provider_id: None,
+                provider_id: "prov".into(),
+                model_id: "mod".into(),
+                model_preferences: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
+                capability_snapshot: None,
+            }));
+            app.open_settings(Setting::Compaction);
+            (app, home, sent)
+        }
+
+        fn key(code: KeyCode) -> InputEvent {
+            InputEvent::Key(crate::ui::terminal::KeyEvent::new(code, Modifiers::NONE))
+        }
+
+        fn document(entries: &[(&str, CompactionWindowSpec)]) -> CompactionSettings {
+            CompactionSettings {
+                default: CompactionWindowSpec::Auto,
+                models: entries
+                    .iter()
+                    .map(|(key, spec)| (key.to_string(), *spec))
+                    .collect(),
+            }
+        }
+
+        fn read_update(entries: &[(&str, CompactionWindowSpec)]) -> Update {
+            Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(entries),
+                capacity: None,
+            }))
+        }
+
+        fn panel_text(app: &mut App) -> String {
+            let frame = app.frame((100, 40));
+            let rows = frame
+                .overlay
+                .as_ref()
+                .map_or(&frame.live, |overlay| &overlay.rows);
+            crate::ui::render::panel::strip_escapes(&rows.join("\n"))
+        }
+
+        fn row(app: &mut App) -> String {
+            let frame = app.frame((100, 40));
+            let rows = frame
+                .overlay
+                .as_ref()
+                .map_or(&frame.live, |overlay| &overlay.rows);
+            let live = crate::ui::render::panel::strip_escapes(&rows.join("\n"));
+            let line = live
+                .lines()
+                .find(|line| line.contains("Compaction window "))
+                .expect("the compaction row");
+            line.split("Compaction window")
+                .nth(1)
+                .expect("the row's value")
+                .trim_start()
+                .to_owned()
+        }
+
+        #[test]
+        fn the_row_shows_the_exact_key_and_the_fallback() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read_update(&[]));
+            assert!(
+                row(&mut app).starts_with("auto"),
+                "no exact key: auto, {}",
+                row(&mut app)
+            );
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Percent(15.0),
+            )]));
+            assert!(
+                row(&mut app).starts_with("15%"),
+                "the exact key's literal, {}",
+                row(&mut app)
+            );
+        }
+
+        /// Without an exact key the row shows the window in force, not
+        /// `auto`: the bare `<model>` key first, then `default` (#2235 PR
+        /// 1b F1).
+        #[test]
+        fn the_row_shows_the_bare_key_and_the_default_in_force() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read_update(&[("mod", CompactionWindowSpec::Percent(15.0))]));
+            assert!(
+                row(&mut app).starts_with("15%"),
+                "the bare model key is the window in force: {}",
+                row(&mut app)
+            );
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: CompactionSettings {
+                    default: CompactionWindowSpec::Tokens(400_000),
+                    models: std::collections::BTreeMap::new(),
+                },
+                capacity: None,
+            })));
+            assert!(
+                row(&mut app).starts_with("400000"),
+                "the default is the window in force: {}",
+                row(&mut app)
+            );
+        }
+
+        #[test]
+        fn enter_edits_the_exact_key_inline() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[]));
+            app.handle_input(key(KeyCode::Enter));
+            for c in "50%".chars() {
+                app.handle_input(key(KeyCode::Char(c)));
+            }
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting {
+                        expected_revision,
+                        provider_id,
+                        model_id,
+                        entry: Some(CompactionWindowSpec::Percent(percent)),
+                        document,
+                        ..
+                    }) if expected_revision == "r1"
+                        && provider_id == "prov"
+                        && model_id == "mod"
+                        && *percent == 50.0
+                        && document.models.get("prov/mod")
+                            == Some(&CompactionWindowSpec::Percent(50.0))
+                ),
+                "the exact-key write was not sent"
+            );
+        }
+
+        #[test]
+        fn an_empty_submission_and_r_remove_an_existing_exact_key_only() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Percent(15.0),
+            )]));
+            // r removes the exact key; default and other keys stay.
+            app.handle_input(key(KeyCode::Char('r')));
+            assert!(
+                matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting {
+                        entry: None,
+                        document,
+                        ..
+                    }) if !document.models.contains_key("prov/mod")
+                ),
+                "the removal write was not sent"
+            );
+            // No exact key: r writes nothing, and an empty editor submits nothing.
+            sent.borrow_mut().clear();
+            app.apply(Update::CompactionWrite {
+                result: Ok(CompactionSetting {
+                    revision: "r2".into(),
+                    document: document(&[]),
+                    capacity: None,
+                }),
+                raised: None,
+            });
+            assert!(
+                row(&mut app).starts_with("auto"),
+                "the removal repaints the row to the fallback: {}",
+                row(&mut app)
+            );
+            app.handle_input(key(KeyCode::Char('r')));
+            assert!(
+                !matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting { .. })
+                ),
+                "r without a key writes nothing"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                !matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting { .. })
+                ),
+                "an empty submission without a key writes nothing"
+            );
+        }
+
+        #[test]
+        fn the_row_is_unavailable_without_a_model_or_a_read() {
+            let (mut app, _home, sent) = fixture();
+            // No model in force: even a successful read stays uneditable.
+            app.apply(Update::NoModel);
+            app.apply(read_update(&[]));
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "no model: {}",
+                row(&mut app)
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                !matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting { .. })
+                ),
+                "editing is refused"
+            );
+            // A model in force but the read failed.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(Update::CompactionRead(Err("fixture".into())));
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "read failed: {}",
+                row(&mut app)
+            );
+        }
+
+        #[test]
+        fn esc_leaves_the_editor_for_the_list_not_the_panel() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[]));
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                matches!(app.prompt, Some(Prompt::Settings(_))),
+                "the panel opened the editor"
+            );
+            app.handle_input(key(KeyCode::Char('x')));
+            assert!(
+                row(&mut app).starts_with('x'),
+                "the editor mirrors the draft: {}",
+                row(&mut app)
+            );
+            app.handle_input(key(KeyCode::Esc));
+            assert!(
+                matches!(app.prompt, Some(Prompt::Settings(_))),
+                "Esc leaves the panel open"
+            );
+            assert!(
+                row(&mut app).starts_with("auto"),
+                "Esc restores the row's read value: {}",
+                row(&mut app)
+            );
+            assert!(
+                !matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting { .. })
+                ),
+                "Esc writes nothing"
+            );
+        }
+
+        #[test]
+        fn a_floor_raise_the_write_answered_reports_once() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(Update::CompactionWrite {
+                result: Ok(CompactionSetting {
+                    revision: "r2".into(),
+                    document: document(&[("prov/mod", CompactionWindowSpec::Tokens(1_000))]),
+                    capacity: None,
+                }),
+                raised: Some((1_000, 32_000)),
+            });
+            let live =
+                crate::ui::render::panel::strip_escapes(&app.frame((100, 40)).live.join("\n"));
+            assert!(
+                live.contains("raised to the shaping floor 32000"),
+                "the one-time report: {live}"
+            );
+            assert!(row(&mut app).starts_with("1000"), "{}", row(&mut app));
+        }
+
+        /// The read carries the model's capacity: floor raises and
+        /// over-capacity fallbacks shape the row's window in force, and the
+        /// saved literal appears beside it with the reason it is not what
+        /// runs; a startup override wins over the document and says so
+        /// (#2235 PR 1b E4). What the saved preference already is shows
+        /// once, without a suffix.
+        #[test]
+        fn the_row_names_why_the_saved_preference_is_not_what_runs() {
+            let read = |entries: &[(&str, CompactionWindowSpec)], capacity: Option<u64>| {
+                Update::CompactionRead(Ok(CompactionSetting {
+                    revision: "r1".into(),
+                    document: document(entries),
+                    capacity,
+                }))
+            };
+            // Raised to the floor: 4% of 64000 is 2560, under the 6400 floor.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Percent(4.0))],
+                Some(64_000),
+            ));
+            assert!(
+                row(&mut app).starts_with("6400 · saved 4% (raised to the floor)"),
+                "{}",
+                row(&mut app)
+            );
+            // Over capacity the token window falls back to the model's own.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(200_000))],
+                Some(128_000),
+            ));
+            assert!(
+                row(&mut app).starts_with("auto · saved 200000 (over capacity)"),
+                "{}",
+                row(&mut app)
+            );
+            // An unmodified percentage resolves to one value: nothing is
+            // saved-but-not-running, so nothing is suffixed.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Percent(50.0))],
+                Some(128_000),
+            ));
+            assert!(row(&mut app).starts_with("64000"), "{}", row(&mut app));
+
+            // A startup window overrides the document, and the row keeps
+            // the saved literal in sight with its reason.
+            let startup_ready = |window: Option<u64>, explicit: bool| {
+                Update::Ready(Configuration {
+                    catalog_provider_id: None,
+                    provider_id: "prov".into(),
+                    model_id: "mod".into(),
+                    model_preferences: None,
+                    capability_snapshot: None,
+                    auto_compact_window: window,
+                    auto_compact_window_explicit: explicit,
+                })
+            };
+            let (mut app, _home, _sent) = fixture();
+            app.apply(startup_ready(Some(100_000), false));
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(50_000))],
+                None,
+            ));
+            assert!(
+                row(&mut app).starts_with("100000 · saved 50000 (set at startup)"),
+                "{}",
+                row(&mut app)
+            );
+            // An explicit `auto` carries no number yet stays a deliberate
+            // choice the document does not override.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(startup_ready(None, true));
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(50_000))],
+                None,
+            ));
+            assert!(
+                row(&mut app).starts_with("auto · saved 50000 (set at startup)"),
+                "{}",
+                row(&mut app)
+            );
+            // The startup window equal to the saved one is one value.
+            let (mut app, _home, _sent) = fixture();
+            app.apply(startup_ready(Some(50_000), false));
+            app.apply(read(
+                &[("prov/mod", CompactionWindowSpec::Tokens(50_000))],
+                None,
+            ));
+            assert!(row(&mut app).starts_with("50000"), "{}", row(&mut app));
+        }
+
+        /// The inline editor draws a terminal caret in the draft's own
+        /// column, edits in the middle of the text after cursor movement,
+        /// and validates on Enter: an invalid value keeps the draft where
+        /// it is, shows the error, and writes nothing; a valid one saves
+        /// (#2235 PR 1b E1).
+        #[test]
+        fn the_inline_edit_draws_a_caret_and_validates_before_saving() {
+            for fullscreen in [false, true] {
+                let (mut app, _home, sent) = fixture();
+                app.fullscreen = fullscreen;
+                app.apply(read_update(&[(
+                    "prov/mod",
+                    CompactionWindowSpec::Tokens(123_456),
+                )]));
+                let caret_of = |app: &mut App| {
+                    let frame = app.frame((100, 40));
+                    if fullscreen {
+                        frame.overlay.as_ref().and_then(|overlay| overlay.cursor)
+                    } else {
+                        frame.cursor
+                    }
+                };
+                // No edit: no caret.
+                assert_eq!(caret_of(&mut app), None, "fullscreen {fullscreen}");
+                app.handle_input(key(KeyCode::Enter));
+                let Some((row_at, base_col)) = caret_of(&mut app) else {
+                    panic!("the editor opens with a caret, fullscreen {fullscreen}");
+                };
+                // The caret sits on the compaction row itself.
+                let live =
+                    crate::ui::render::panel::strip_escapes(&app.frame((100, 40)).live.join("\n"));
+                let panel_row = live
+                    .lines()
+                    .nth(row_at as usize)
+                    .unwrap_or_default()
+                    .to_owned();
+                if !fullscreen {
+                    assert!(
+                        panel_row.contains("Compaction window"),
+                        "the caret is on the compaction row: {live}"
+                    );
+                }
+                // The pre-filled draft is the exact key's literal.
+                assert!(
+                    row(&mut app).starts_with("123456"),
+                    "the draft: {}",
+                    row(&mut app)
+                );
+                // Home moves the caret to the start of the draft; typing
+                // there inserts in the middle of the text, not at the end.
+                app.handle_input(key(KeyCode::Home));
+                let (_, home_col) = caret_of(&mut app).expect("the caret follows Home");
+                assert!(home_col < base_col, "Home moves the caret left");
+                app.handle_input(key(KeyCode::Char('9')));
+                let (_, after_type) = caret_of(&mut app).expect("the caret follows typing");
+                assert_eq!(after_type, home_col + 1, "typing advances the caret");
+                assert!(
+                    row(&mut app).starts_with("9123456"),
+                    "the insert landed at the cursor: {}",
+                    row(&mut app)
+                );
+                // Enter on an invalid value writes nothing, keeps the
+                // draft and the caret, and shows the error under the list.
+                app.handle_input(key(KeyCode::Home));
+                for _ in 0..7 {
+                    app.handle_input(key(KeyCode::Delete));
+                }
+                for c in "junk".chars() {
+                    app.handle_input(key(KeyCode::Char(c)));
+                }
+                app.handle_input(key(KeyCode::Enter));
+                assert!(
+                    !matches!(
+                        sent.borrow().last(),
+                        Some(Command::SaveCompactionSetting { .. })
+                    ),
+                    "an invalid value never reaches the save, fullscreen {fullscreen}"
+                );
+                assert!(
+                    caret_of(&mut app).is_some(),
+                    "the editor stays open on the mistake, fullscreen {fullscreen}"
+                );
+                assert!(
+                    row(&mut app).starts_with("junk"),
+                    "the draft survives Enter: {}",
+                    row(&mut app)
+                );
+                let text = panel_text(&mut app);
+                assert!(
+                    text.contains("Compaction window:"),
+                    "the error shows under the list: {text}"
+                );
+                // Editing the draft clears the error; a valid value saves.
+                app.handle_input(key(KeyCode::Home));
+                for _ in 0..4 {
+                    app.handle_input(key(KeyCode::Delete));
+                }
+                for c in "80%".chars() {
+                    app.handle_input(key(KeyCode::Char(c)));
+                }
+                assert!(
+                    !panel_text(&mut app).contains("Compaction window:"),
+                    "editing clears the answered error"
+                );
+                app.handle_input(key(KeyCode::Enter));
+                assert!(
+                    matches!(
+                        sent.borrow().last(),
+                        Some(Command::SaveCompactionSetting {
+                            entry: Some(CompactionWindowSpec::Percent(percent)),
+                            ..
+                        }) if *percent == 80.0
+                    ),
+                    "the corrected draft saves"
+                );
+                assert_eq!(
+                    caret_of(&mut app),
+                    None,
+                    "the caret closes with the editor, fullscreen {fullscreen}"
+                );
+                // The edit hint says what Enter writes: the saved
+                // preference, not the window in force.
+                app.handle_input(key(KeyCode::Enter));
+                let text = panel_text(&mut app);
+                assert!(
+                    text.contains("Enter save the saved preference · Esc cancel"),
+                    "the editing hint: {text}"
+                );
+                app.handle_input(key(KeyCode::Esc));
+            }
+        }
+
+        /// Esc leaves the editor for the list, the caret goes with the
+        /// draft, and nothing writes.
+        #[test]
+        fn esc_closes_the_caret_with_the_draft() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[]));
+            app.handle_input(key(KeyCode::Enter));
+            app.handle_input(key(KeyCode::Char('5')));
+            assert!(app.frame((100, 40)).cursor.is_some(), "editing has a caret");
+            app.handle_input(key(KeyCode::Esc));
+            assert!(
+                app.frame((100, 40)).cursor.is_none(),
+                "Esc closes the caret"
+            );
+            assert!(
+                matches!(app.prompt, Some(Prompt::Settings(_))),
+                "the panel stays open"
+            );
+            assert!(
+                !matches!(
+                    sent.borrow().last(),
+                    Some(Command::SaveCompactionSetting { .. })
+                ),
+                "Esc writes nothing"
+            );
+        }
+
+        /// A model switch discards the draft: it was bound to the model it
+        /// opened on, and saving it into the new model's key would write
+        /// one model's entry under another's (#2235 PR 1b E3).
+        #[test]
+        fn a_model_switch_discards_the_draft_and_reverts_the_row() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(123_456),
+            )]));
+            app.handle_input(key(KeyCode::Enter));
+            for c in "999".chars() {
+                app.handle_input(key(KeyCode::Char(c)));
+            }
+            app.apply(Update::Ready(Configuration {
+                catalog_provider_id: None,
+                provider_id: "prov".into(),
+                model_id: "other".into(),
+                model_preferences: None,
+                capability_snapshot: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
+            }));
+            assert!(
+                app.frame((100, 40)).cursor.is_none(),
+                "the caret closes with the discarded draft"
+            );
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "the new model reads fresh rather than showing the draft: {}",
+                row(&mut app)
+            );
+            app.handle_input(key(KeyCode::Esc));
+            // Enter after the switch cannot save the old draft: nothing
+            // the user typed leaves under any key.
+            assert!(
+                !sent
+                    .borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::SaveCompactionSetting { .. })),
+                "no save carried the discarded draft"
+            );
+        }
+
+        /// A switch retires the cache even while the panel is closed: the
+        /// cache is the outgoing model's reading of the source, so a
+        /// reopened panel reads fresh rather than shaping the new model's
+        /// row with the old capacity (#2235 PR 1b).
+        #[test]
+        fn a_closed_panel_switch_retires_the_cache_for_the_reopen() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: Some(64_000),
+            })));
+            assert!(row(&mut app).starts_with("50000"), "{}", row(&mut app));
+            app.prompt = None;
+            app.apply(Update::Ready(Configuration {
+                catalog_provider_id: None,
+                provider_id: "prov".into(),
+                model_id: "other".into(),
+                model_preferences: None,
+                capability_snapshot: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
+            }));
+            app.run_command("settings", "");
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "the reopened row reads fresh for the new model: {}",
+                row(&mut app)
+            );
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r2".into(),
+                document: document(&[("prov/other", CompactionWindowSpec::Tokens(30_000))]),
+                capacity: Some(100_000),
+            })));
+            assert!(
+                row(&mut app).starts_with("30000"),
+                "the new model's own read paints its value: {}",
+                row(&mut app)
+            );
+        }
+
+        /// The configuration of the same model still re-resolves the open
+        /// row: another client resuming this Session with a different
+        /// explicit startup window arrives exactly as this `Ready`, and the
+        /// row repaints its window in force and its reason without a close
+        /// or a model switch (#2235 PR 1b). The draft survives because the
+        /// exact key it saves into is the same model's.
+        #[test]
+        fn a_same_model_ready_recomputes_the_row_and_keeps_the_draft() {
+            let ready = |window: Option<u64>, explicit: bool| {
+                Update::Ready(Configuration {
+                    catalog_provider_id: None,
+                    provider_id: "prov".into(),
+                    model_id: "mod".into(),
+                    model_preferences: None,
+                    capability_snapshot: None,
+                    auto_compact_window: window,
+                    auto_compact_window_explicit: explicit,
+                })
+            };
+            // Without a draft: the row moves with the adoption at once.
+            let (mut app, _home, sent) = fixture();
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            assert!(row(&mut app).starts_with("50000"), "{}", row(&mut app));
+            sent.borrow_mut().clear();
+            app.apply(ready(Some(64_000), false));
+            assert!(
+                row(&mut app).starts_with("64000 · saved 50000 (set at startup)"),
+                "the adoption repaints the open row: {}",
+                row(&mut app)
+            );
+            assert!(
+                matches!(sent.borrow().last(), Some(Command::ReadCompactionSetting)),
+                "the row re-reads: the capacity snapshot may have moved with the model"
+            );
+            // An explicit auto is a replacement in the other direction, and
+            // the draft typed meanwhile stays because its key is unchanged.
+            let (mut app, _home, sent) = fixture();
+            app.apply(ready(Some(64_000), false));
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r1".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            app.handle_input(key(KeyCode::Enter));
+            for c in "9".chars() {
+                app.handle_input(key(KeyCode::Char(c)));
+            }
+            assert!(app.frame((100, 40)).cursor.is_some(), "editing has a caret");
+            sent.borrow_mut().clear();
+            app.apply(ready(None, true));
+            assert!(
+                app.frame((100, 40)).cursor.is_some(),
+                "the same model keeps the draft"
+            );
+            assert!(
+                matches!(sent.borrow().last(), Some(Command::ReadCompactionSetting)),
+                "the row re-reads on the adoption"
+            );
+            // The read the adoption asked for answers with the document as
+            // the daemon now serves it: the row moves to the fresh facts.
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r2".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            app.handle_input(key(KeyCode::Esc));
+            assert!(
+                row(&mut app).starts_with("auto · saved 50000 (set at startup)"),
+                "the explicit auto reaches the row: {}",
+                row(&mut app)
+            );
+        }
+
+        /// A read that fails after a successful one retires the row: the
+        /// cached value no longer edits and the row shows what every
+        /// unreadable row in the panel shows, until a successful read
+        /// restores it (#2235 PR 1b). A refused write is not a failed read:
+        /// the row keeps its value and stays editable.
+        #[test]
+        fn a_failed_read_disables_editing_until_a_read_recovers() {
+            let (mut app, _home, sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(50_000),
+            )]));
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the read value: {}",
+                row(&mut app)
+            );
+            app.apply(Update::CompactionRead(Err("daemon gone".into())));
+            assert!(
+                row(&mut app).starts_with("Not available"),
+                "the failure reads like every unreadable row: {}",
+                row(&mut app)
+            );
+            let text = panel_text(&mut app);
+            assert!(
+                text.contains("↑↓ move · Esc close"),
+                "the hint stops offering the edit: {text}"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                app.frame((100, 40)).cursor.is_none(),
+                "editing is refused: no caret"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                !sent
+                    .borrow()
+                    .iter()
+                    .any(|command| matches!(command, Command::SaveCompactionSetting { .. })),
+                "editing is refused: nothing saves"
+            );
+            app.apply(Update::CompactionRead(Ok(CompactionSetting {
+                revision: "r3".into(),
+                document: document(&[("prov/mod", CompactionWindowSpec::Tokens(50_000))]),
+                capacity: None,
+            })));
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the recovery reads fresh: {}",
+                row(&mut app)
+            );
+            let text = panel_text(&mut app);
+            assert!(
+                text.contains("Enter edit · r reset"),
+                "the hint offers the edit again: {text}"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                app.frame((100, 40)).cursor.is_some(),
+                "editing is restored: the caret is back"
+            );
+        }
+
+        /// A narrow terminal shrinks the detail column, and the draft
+        /// scrolls inside it with the caret still inside the frame (#2235
+        /// PR 1b).
+        #[test]
+        fn a_narrow_terminal_scrolls_the_draft_with_a_visible_caret() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(400_000),
+            )]));
+            app.handle_input(key(KeyCode::Enter));
+            for c in "abcdef".chars() {
+                app.handle_input(key(KeyCode::Char(c)));
+            }
+            let frame = app.frame((40, 40));
+            let Some((row_at, column)) = frame.cursor else {
+                panic!("the caret still shows in a narrow frame");
+            };
+            assert!(column < 40, "the caret stays inside the frame: {column}");
+            let live = crate::ui::render::panel::strip_escapes(&frame.live.join("\n"));
+            let line = live.lines().nth(row_at as usize).unwrap_or_default();
+            assert!(
+                line.contains("Compaction") && line.contains("def"),
+                "the caret is on the compaction row whose narrow draft scrolls: {live}"
+            );
+        }
+
+        /// A refused write keeps the row editable on the value it last
+        /// read: the write was declined, not the source unreadable (#2235
+        /// PR 1b).
+        #[test]
+        fn a_refused_write_keeps_the_row_editable_on_its_read_value() {
+            let (mut app, _home, _sent) = fixture();
+            app.apply(read_update(&[(
+                "prov/mod",
+                CompactionWindowSpec::Tokens(50_000),
+            )]));
+            app.apply(Update::CompactionWrite {
+                result: Err("revision conflict".into()),
+                raised: None,
+            });
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the refusal changes no display: {}",
+                row(&mut app)
+            );
+            let live =
+                crate::ui::render::panel::strip_escapes(&app.frame((100, 40)).live.join("\n"));
+            assert!(
+                live.contains("Compaction window: revision conflict"),
+                "the refusal is reported: {live}"
+            );
+            app.handle_input(key(KeyCode::Enter));
+            assert!(
+                app.frame((100, 40)).cursor.is_some(),
+                "editing stays open to the value the row read"
+            );
+            assert!(
+                row(&mut app).starts_with("50000"),
+                "the editor drafts from the read value: {}",
+                row(&mut app)
+            );
+        }
+    }
+
     /// The prompt rows show each text's origin, and Enter and `r` reach the
     /// editor and the reset without a new slash command.
     #[test]
@@ -14626,7 +16297,7 @@ mod tests {
             assert!(live.contains(row), "{row} is missing: {live}");
         }
         assert!(live.contains("custom"), "{live}");
-        for _ in 0..9 {
+        for _ in 0..10 {
             app.handle_input(key(KeyCode::Down));
         }
         assert!(matches!(
@@ -14742,7 +16413,7 @@ mod tests {
             request: None,
         });
         drawn.app.run_command("settings", "");
-        for _ in 0..11 {
+        for _ in 0..12 {
             drawn.app.handle_input(key(KeyCode::Down));
         }
         let live = strip_escapes(&drawn.app.frame((100, 40)).live.join("\n"));
@@ -14802,6 +16473,7 @@ mod tests {
             app.run_command(command, "");
             if command == "settings" {
                 app.handle_input(key(KeyCode::End));
+                app.handle_input(key(KeyCode::Up));
                 if via_permissions {
                     app.handle_input(key(KeyCode::Up));
                 }
@@ -16187,9 +17859,8 @@ mod tests {
             "the retried page starts at the same floor"
         );
         assert_eq!(
-            drawn.app.window_info,
-            (HISTORY_WINDOW, 30),
-            "the window names the older messages it hides"
+            drawn.app.window_messages, HISTORY_WINDOW,
+            "the window counts its visible messages"
         );
         assert!(
             drawn
@@ -16569,7 +18240,7 @@ mod tests {
             },
         ]));
         typed(&mut app, "/comm");
-        assert!(matches!(app.handle(key(KeyCode::Enter)), Outcome::Continue));
+        assert!(matches!(app.handle(key(KeyCode::Tab)), Outcome::Continue));
         assert_eq!(app.composer.text(), "/skill:commit ");
         assert!(
             sent.borrow().is_empty(),
@@ -16669,10 +18340,8 @@ mod tests {
         );
     }
 
-    /// Both TUI modes draw a filled Skill by its name, and the message the same
-    /// draft sends still carries the canonical `/skill:<name>` token.
     #[test]
-    fn a_filled_skill_draws_its_name_in_both_modes() {
+    fn a_filled_skill_draws_its_reference_in_both_modes() {
         use crate::management::skills::Entry;
         for fullscreen in [false, true] {
             let mut drawn = Drawn::new((100, 30), None, false);
@@ -16695,12 +18364,8 @@ mod tests {
 
             let screen = drawn.emu.rows_text().join("\n");
             assert!(
-                screen.contains("/status"),
-                "the input draws the Skill's name in fullscreen={fullscreen}: {screen}"
-            );
-            assert!(
-                !screen.contains("skill:status"),
-                "the parser's namespace is not drawn in fullscreen={fullscreen}: {screen}"
+                screen.contains("/skill:status"),
+                "the input draws the reference in fullscreen={fullscreen}: {screen}"
             );
             assert_eq!(
                 drawn.app.composer.text(),
@@ -18380,8 +20045,15 @@ mod tests {
             let body = |transcript: String| {
                 transcript
                     .lines()
-                    .filter_map(|row| row.trim_start().strip_prefix('▎'))
-                    .filter(|row| !row.contains('◆'))
+                    .map(str::trim_start)
+                    .skip_while(|row| {
+                        !row.strip_prefix('◆').is_some_and(|title| {
+                            let title = title.trim_start();
+                            title.starts_with("Thinking") || title.starts_with("Thought")
+                        })
+                    })
+                    .skip(1)
+                    .map_while(|row| row.strip_prefix('│'))
                     .flat_map(str::chars)
                     .filter(|c| !c.is_whitespace() && *c != '\0')
                     .collect::<String>()
@@ -18391,7 +20063,8 @@ mod tests {
                 .chars()
                 .filter(|c| !c.is_whitespace())
                 .collect();
-            assert_eq!(body(drawn.transcript()), expected);
+            let transcript = drawn.transcript();
+            assert_eq!(body(transcript.clone()), expected, "{transcript}");
             for expanded in [false, true] {
                 drawn.app.thinking_detail = if expanded {
                     Detail::Expanded
@@ -18954,7 +20627,10 @@ mod tests {
             !text.contains("ask 19\n") && text.contains("ask 20"),
             "{text}"
         );
-        assert!(text.contains("earlier history: /timeline"), "{text}");
+        assert!(
+            text.find("/earlier").unwrap() < text.find("ask 20").unwrap(),
+            "{text}"
+        );
         drawn.app.run_command("timeline", "");
         assert!(matches!(drawn.app.prompt, Some(Prompt::Timeline(_))));
         drawn.key(KeyCode::Home);
@@ -19022,7 +20698,7 @@ mod tests {
             .iter()
             .position(|block| matches!(block, Block::User { text, .. } if text == "ask 130"))
             .expect("the old top is drawn again");
-        assert_eq!(drawn.app.jump, Some(Jump::Show(drawn.app.dropped + kept)));
+        assert_eq!(drawn.app.jump, Some(Jump::Before(drawn.app.dropped + kept)));
         drawn.app.jump = None;
         drawn.app.open_card(LOAD_MORE);
         drawn.draw();
@@ -19458,7 +21134,7 @@ mod tests {
             session_id: None,
         };
         for cols in [120, 31, 30, 29, 24, 15] {
-            let welcome = banner(cols, &theme.palette, "main");
+            let welcome = banner(cols, &theme.palette, "/work", "main");
             let web = web_panel(cols, &theme.palette, &opened);
             for panel in [&welcome, &web] {
                 for row in panel.lines() {
@@ -19549,6 +21225,8 @@ mod tests {
                 provider_id: "relay".into(),
                 model_id: "reasoner".into(),
                 model_preferences: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
                 capability_snapshot: None,
             }));
             press(&mut app, KeyCode::Char(' '));
@@ -19580,6 +21258,9 @@ mod tests {
                 press(&mut app, KeyCode::Enter);
                 assert!(app.frame((36, 16)).live.join("\n").contains(message));
                 assert_eq!(sent.borrow().len(), before + 1);
+                // The picker, its filter and the bar: one Esc per level.
+                press(&mut app, KeyCode::Esc);
+                press(&mut app, KeyCode::Esc);
                 press(&mut app, KeyCode::Esc);
                 assert_eq!(selection(&app), answer);
             }
@@ -19605,6 +21286,8 @@ mod tests {
                         provider_id: "relay".into(),
                         model_id: "other".into(),
                         model_preferences: None,
+                        auto_compact_window: None,
+                        auto_compact_window_explicit: false,
                         capability_snapshot: None,
                     }));
                 }
@@ -21111,6 +22794,181 @@ mod tests {
     }
 
     #[test]
+    fn a_preparing_draft_and_a_palette_draft_block_a_switch() {
+        let (mut app, _sent, _home) = session_with_queue(false, &[]);
+        app.session_id = "s1".into();
+        app.composer.set_draft("second draft");
+        app.palette_stash = app.composer.take_draft();
+        assert!(!app.switch_would_strand_drafts());
+        app.preparing_draft = Some(PreparingDraft {
+            original: vec![DraftPart::Text("first draft".into())],
+            line: app.target_line(),
+            session: Origin::Session(app.session_id.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        });
+        assert!(app.switch_would_strand_drafts());
+        let session = app.session_id.clone();
+        let line = app.target_line();
+        let parts = vec![DraftPart::Text("first draft".into())];
+        app.preparing_draft.as_mut().unwrap().cancel.cancel();
+        app.apply(Update::RemoteDraftPrepared {
+            session,
+            line,
+            mode: SubmitMode::Queue,
+            parts: parts.clone(),
+            error: None,
+        });
+        assert!(app.preparing_draft.is_none());
+        assert!(
+            app.composer.text().contains("first draft"),
+            "composer after settle: {:?}, retained: {:?}, notices: {:?}",
+            app.composer.text(),
+            app.retained_uploads.len(),
+            app.notices
+        );
+        assert!(app.palette_stash.is_some());
+        assert!(app.switch_would_strand_drafts());
+    }
+
+    #[test]
+    fn dismissing_a_picker_keeps_a_restored_draft() {
+        let (mut app, _sent, _home) = session_with_queue(false, &[]);
+        app.session_id = "s1".into();
+        app.composer.set_draft("second draft");
+        app.palette_stash = app.composer.take_draft();
+        app.composer.set_draft("first draft");
+        app.palette_return = Some(("devices".into(), 0));
+        app.restore_command_menu();
+        assert_eq!(app.composer.text(), "first draft");
+        assert!(app.palette_stash.is_some());
+        assert!(app.palette_return.is_none());
+        app.open_palette();
+        assert_eq!(app.composer.text(), "first draft");
+        assert!(app.palette_stash.is_some());
+        assert!(
+            app.notice
+                .as_ref()
+                .is_some_and(|(text, _)| text.contains("Two drafts"))
+        );
+    }
+
+    #[test]
+    fn an_upload_finished_after_a_handoff_or_cancel_cannot_submit() {
+        for moved in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(true, &[]);
+            app.session_id = "s1".into();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let original = vec![DraftPart::Text("original input".into())];
+            let line = app.target_line();
+            let session = if moved {
+                "previous session".to_owned()
+            } else {
+                cancel.cancel();
+                app.session_id.clone()
+            };
+            app.preparing_draft = Some(PreparingDraft {
+                original,
+                cancel,
+                session: Origin::Session(session.clone()),
+                line: line.clone(),
+            });
+            let committed = "confirmed file on the original target";
+            app.apply(Update::RemoteDraftPrepared {
+                session: session.clone(),
+                line,
+                mode: SubmitMode::Queue,
+                parts: vec![DraftPart::Text(committed.into())],
+                error: None,
+            });
+            assert!(sent.borrow().is_empty());
+            if moved {
+                assert!(app.composer.is_empty());
+                app.session_id = session;
+                let snapshot = app.snapshot.clone().unwrap();
+                app.apply(Update::Snapshot(Box::new(snapshot)));
+            }
+            assert_eq!(app.composer.text(), committed);
+        }
+    }
+
+    #[test]
+    fn a_final_refusal_keeps_the_confirmed_attachment_on_its_original_line() {
+        let (mut app, sent, _home) = session_with_queue(false, &[]);
+        app.session_id = "s1".into();
+        let line = app.target_line();
+        let session = app.session_id.clone();
+        let parts = vec![
+            DraftPart::Text("before ".into()),
+            DraftPart::Block(dim_agent_types::ContentBlock::Text {
+                text: "[note](/stored/note)".into(),
+            }),
+            DraftPart::Block(dim_agent_types::ContentBlock::Image {
+                source: dim_agent_types::ImageSource {
+                    file_id: Some("s1-image".into()),
+                    source_type: dim_agent_types::ImageSourceType::File,
+                    media_type: "image/png".into(),
+                    data: None,
+                    url: None,
+                },
+            }),
+            DraftPart::Text(" after".into()),
+        ];
+        app.preparing_draft = Some(PreparingDraft {
+            original: parts.clone(),
+            line: line.clone(),
+            session: Origin::Session(session.clone()),
+            cancel: tokio_util::sync::CancellationToken::new(),
+        });
+        app.apply(Update::RemoteDraftPrepared {
+            session,
+            line: line.clone(),
+            parts: parts.clone(),
+            mode: SubmitMode::Queue,
+            error: None,
+        });
+        let Some(Command::DeliverDraft {
+            draft,
+            reconcile: false,
+        }) = sent.borrow_mut().pop()
+        else {
+            panic!("the prepared attachment should be sent once");
+        };
+        let mut snapshot = app.snapshot.clone().unwrap();
+        app.apply(Update::Switched {
+            session_id: "s2".into(),
+            kind: SwitchKind::Resumed,
+            cwd: None,
+        });
+        snapshot.session_id = "s2".into();
+        app.apply(Update::Snapshot(Box::new(snapshot.clone())));
+        app.apply(Update::DraftDelivery {
+            id: draft.key.submission_id.clone(),
+            result: Delivery::Refused("unreadable line".into()),
+        });
+        assert!(app.composer.is_empty());
+        app.apply(Update::Switched {
+            session_id: "s1".into(),
+            kind: SwitchKind::Resumed,
+            cwd: None,
+        });
+        snapshot.session_id = "s1".into();
+        snapshot.focus = "other".into();
+        app.apply(Update::Snapshot(Box::new(snapshot.clone())));
+        assert!(app.composer.is_empty());
+        snapshot.focus = line;
+        app.apply(Update::Snapshot(Box::new(snapshot)));
+        assert_eq!(
+            app.composer.expanded_text(),
+            "before [note](/stored/note) after"
+        );
+        app.composer.set_accepts_images(true);
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(sent.borrow().last(), Some(Command::SubmitDraft { parts: retry, .. }) if retry == &parts)
+        );
+    }
+
+    #[test]
     fn failed_attachment_import_restores_a_retryable_draft() {
         use dim_agent_types::{ContentBlock, ImageSource, ImageSourceType};
         let (mut app, sent, _home) = session_with_queue(true, &[]);
@@ -21495,6 +23353,411 @@ mod tests {
             Some(&["option 0".to_owned()][..]),
             "the question came back with its selection"
         );
+    }
+
+    /// The draft Ctrl+O replaced—text and token—comes back only when the
+    /// command bar itself closes, not when a panel takes the screen.
+    #[test]
+    fn a_panel_round_trip_keeps_the_replaced_draft_and_its_token() {
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "remote draft");
+            let draft = app.composer.text().to_owned();
+            assert_eq!(draft, "/skill:review remote draft");
+
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "models");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/models");
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "the last Esc restores the draft and its token"
+            );
+        }
+    }
+
+    /// `/update` answers asynchronously. Its dialog returns to the command
+    /// list it was run from; a background offer keeps dismissing as before.
+    #[test]
+    fn escape_from_an_async_update_returns_to_its_command_list() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "keep");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+            assert!(app.prompt.is_none());
+
+            app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+            assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none());
+            assert!(app.composer.palette_open());
+            assert_eq!(app.composer.text(), "/upd");
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/");
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                "keep",
+                "the replaced draft comes back last"
+            );
+
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            assert_eq!(
+                app.composer.text(),
+                "keep",
+                "an up-to-date check gives the draft back without a dialog"
+            );
+        }
+    }
+
+    /// A draft entered while an explicit update check waits is not replaced
+    /// when the offer arrives; its text and token stay in the composer.
+    #[test]
+    fn a_draft_typed_while_an_update_check_waits_survives_the_offer() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "new draft");
+            let draft = app.composer.text().to_owned();
+
+            app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+            assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none());
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "the draft and token typed while waiting stay put"
+            );
+        }
+    }
+
+    /// A clipboard attachment that lands while an update check waits is kept,
+    /// and deleting it does not bring back the old Ctrl+O draft.
+    #[test]
+    fn a_clipboard_attachment_during_an_update_check_is_kept() {
+        for fullscreen in [false, true] {
+            for offer_first in [false, true] {
+                for delete in [false, true] {
+                    if offer_first && delete {
+                        continue;
+                    }
+                    let (mut app, sent, _home) = session_with_queue(false, &[]);
+                    app.fullscreen = fullscreen;
+                    typed(&mut app, "old");
+                    let ctrl_o =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_o));
+                    typed(&mut app, "upd");
+                    press(&mut app, KeyCode::Enter);
+                    assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                    let (send, receive) = std::sync::mpsc::channel();
+                    app.clipboard = Some(ClipboardRead::Native(receive));
+                    if offer_first {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                    }
+                    send.send(Ok(crate::clipboard::Source::Text("attached".into())))
+                        .unwrap();
+                    app.tick();
+                    assert_eq!(app.composer.text(), "attached");
+                    if delete {
+                        for _ in 0.."attached".len() {
+                            press(&mut app, KeyCode::Backspace);
+                        }
+                        assert!(app.composer.is_empty());
+                    }
+
+                    if !offer_first {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                    }
+                    press(&mut app, KeyCode::Esc);
+                    assert!(app.prompt.is_none());
+                    assert!(!app.composer.palette_open());
+                    assert_eq!(
+                        app.composer.text(),
+                        if delete { "" } else { "attached" },
+                        "the clipboard attachment survives; a deleted one does not reveal the old draft"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A deleted clipboard attachment does not reveal the old draft when the
+    /// explicit check reports that DimCode is already up to date.
+    #[test]
+    fn a_deleted_clipboard_attachment_does_not_reveal_the_old_draft() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            let (send, receive) = std::sync::mpsc::channel();
+            app.clipboard = Some(ClipboardRead::Native(receive));
+            send.send(Ok(crate::clipboard::Source::Text("attached".into())))
+                .unwrap();
+            app.tick();
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            for _ in 0.."attached".len() {
+                press(&mut app, KeyCode::Backspace);
+            }
+            assert!(app.composer.is_empty());
+            assert!(
+                !app.composer.palette_open(),
+                "the old draft does not come back after the attachment is deleted"
+            );
+        }
+    }
+
+    /// A failed clipboard read during an update check leaves the old Ctrl+O
+    /// draft recoverable; a successful read still supersedes it.
+    #[test]
+    fn a_failed_clipboard_read_during_an_update_check_keeps_the_old_draft() {
+        for fullscreen in [false, true] {
+            for offer in [false, true] {
+                let (mut app, sent, _home) = session_with_queue(false, &[]);
+                app.fullscreen = fullscreen;
+                typed(&mut app, "old");
+                let ctrl_o =
+                    crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                app.handle(InputEvent::Key(ctrl_o));
+                typed(&mut app, "upd");
+                press(&mut app, KeyCode::Enter);
+                assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                let (send, receive) = std::sync::mpsc::channel();
+                app.clipboard = Some(ClipboardRead::Native(receive));
+                if offer {
+                    app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                    assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                } else {
+                    app.apply(Update::UpgradeChecked(Ok(None)));
+                }
+                send.send(Err("no clipboard".into())).unwrap();
+                app.tick();
+                if offer {
+                    press(&mut app, KeyCode::Esc);
+                }
+                assert!(app.prompt.is_none());
+                assert!(!app.composer.palette_open());
+                assert_eq!(
+                    app.composer.text(),
+                    "old",
+                    "a failed read leaves the replaced draft recoverable"
+                );
+            }
+        }
+    }
+
+    /// A new Ctrl+O menu opened while an old check runs keeps its draft when
+    /// that older result arrives.
+    #[test]
+    fn an_old_update_result_does_not_clear_a_new_command_menu() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "old");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "upd");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+            typed(&mut app, "new");
+            app.handle(InputEvent::Key(ctrl_o));
+            assert!(app.composer.palette_open());
+            app.apply(Update::UpgradeChecked(Ok(None)));
+            assert!(app.composer.palette_open(), "the new menu stays open");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                "new",
+                "the old result does not replace the new menu's draft"
+            );
+        }
+    }
+
+    /// Reopening an empty command bar during an update check keeps the draft
+    /// and token the first bar replaced.
+    #[test]
+    fn an_empty_command_bar_during_an_update_check_keeps_the_old_draft() {
+        for fullscreen in [false, true] {
+            for gesture in ["ctrl_o", "slash"] {
+                for offer in [false, true] {
+                    let (mut app, sent, _home) = session_with_queue(false, &[]);
+                    app.fullscreen = fullscreen;
+                    app.composer.prepend_skill("/skill:review");
+                    typed(&mut app, "keep");
+                    let draft = app.composer.text().to_owned();
+                    let ctrl_o =
+                        crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+                    app.handle(InputEvent::Key(ctrl_o));
+                    typed(&mut app, "upd");
+                    press(&mut app, KeyCode::Enter);
+                    assert!(matches!(sent.borrow().last(), Some(Command::CheckUpdate)));
+
+                    if gesture == "ctrl_o" {
+                        app.handle(InputEvent::Key(ctrl_o));
+                    } else {
+                        typed(&mut app, "/");
+                    }
+                    assert!(app.composer.palette_open());
+                    press(&mut app, KeyCode::Esc);
+                    assert!(!app.composer.palette_open());
+                    assert_eq!(app.composer.text(), draft, "the saved draft returns");
+
+                    if offer {
+                        app.apply(Update::UpgradeChecked(Ok(Some(update_offer()))));
+                        assert!(matches!(app.prompt, Some(Prompt::Upgrade(_))));
+                        press(&mut app, KeyCode::Esc);
+                    } else {
+                        app.apply(Update::UpgradeChecked(Ok(None)));
+                    }
+                    assert_eq!(
+                        app.composer.text(),
+                        draft,
+                        "the later result does not clear the restored draft"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Esc clears the command filter before it closes the bar; only the
+    /// unfiltered list closes it and gives the replaced draft back.
+    #[test]
+    fn escape_clears_the_command_filter_then_closes_at_the_root() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "keep");
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            typed(&mut app, "mod");
+            assert_eq!(app.composer.text(), "/mod");
+
+            press(&mut app, KeyCode::Esc);
+            assert_eq!(app.composer.text(), "/", "the filter is cleared");
+            assert!(app.composer.palette_open(), "the command list stays open");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open(), "the root closes the bar");
+            assert_eq!(app.composer.text(), "keep", "the replaced draft returns");
+            assert!(sent.borrow().is_empty(), "Esc sent nothing");
+        }
+    }
+
+    /// A panel opened from the command list returns to that list, with the
+    /// query and selected row it had, before its root Esc closes anything.
+    #[test]
+    fn escape_returns_from_a_panel_root_to_the_command_list() {
+        for fullscreen in [false, true] {
+            let (mut app, sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "/");
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+            assert!(matches!(sent.borrow().last(), Some(Command::ListModels)));
+
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none(), "the panel root closes at Esc");
+            assert!(
+                app.composer.palette_open(),
+                "the command list stays open at the panel's root"
+            );
+            assert_eq!(app.composer.text(), "/", "the list query is restored");
+
+            let before = sent.borrow().len();
+            press(&mut app, KeyCode::Enter);
+            assert!(
+                matches!(app.prompt, Some(Prompt::Models(_))),
+                "the selected row is restored"
+            );
+            assert_eq!(
+                sent.borrow().len(),
+                before + 1,
+                "the restored row runs the command it names"
+            );
+        }
+    }
+
+    /// A child page returns to its panel root first; the next Esc returns to
+    /// the command list, so one Esc never unwinds two levels.
+    #[test]
+    fn escape_steps_back_from_a_panel_child_to_its_root_before_the_list() {
+        use crate::model::session::{ModelPolicyUpdate, SubagentModelPolicy};
+
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = session_with_queue(false, &[]);
+            app.fullscreen = fullscreen;
+            typed(&mut app, "/models");
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+            app.apply(Update::ModelPolicy(ModelPolicyUpdate::Read {
+                revision: "1".into(),
+                policy: SubagentModelPolicy::Inherit,
+                saved: false,
+            }));
+
+            press(&mut app, KeyCode::Tab);
+            press(&mut app, KeyCode::Enter);
+            press(&mut app, KeyCode::Esc);
+            assert!(
+                matches!(app.prompt, Some(Prompt::Models(_))),
+                "the child page returns to the panel root"
+            );
+            assert!(
+                !app.composer.palette_open(),
+                "the command list does not open from the panel root's parent"
+            );
+
+            press(&mut app, KeyCode::Esc);
+            assert!(app.prompt.is_none(), "the panel root closes at Esc");
+            assert!(app.composer.palette_open());
+            assert_eq!(app.composer.text(), "/models");
+        }
     }
 
     fn open_test_report(app: &mut App) -> u64 {
@@ -23698,10 +25961,26 @@ mod tests {
             picked.expect("Enter resumes the selected row")
         };
 
-        let mut sequence: Vec<(&str, Vec<&'static str>)> = Vec::new();
-        for open in 1..=2 {
+        let open_picker = |drawn: &mut Drawn| {
+            sent.borrow_mut().clear();
             typed(&mut drawn.app, "/resume");
             drawn.key(KeyCode::Enter);
+            sent.borrow()
+                .iter()
+                .find_map(|command| match command {
+                    Command::FindRepository { picker } => Some(*picker),
+                    _ => None,
+                })
+                .expect("opening /resume starts repository discovery")
+        };
+        let closed = open_picker(&mut drawn);
+        // The picker, its filter and the bar: one Esc per level.
+        drawn.key(KeyCode::Esc);
+        drawn.key(KeyCode::Esc);
+        drawn.key(KeyCode::Esc);
+        let mut sequence: Vec<(&str, Vec<&'static str>)> = Vec::new();
+        for open in 1..=2 {
+            let picker = open_picker(&mut drawn);
             sequence.push(("opened", states(&mut drawn)));
 
             let asked = reads(&sent);
@@ -23714,6 +25993,21 @@ mod tests {
                 matches!(asked[0].1, SessionsScope::Local(None)),
                 "open {open}: the opening read lists the exact launch workspace: {asked:?}"
             );
+            if open == 1 {
+                drawn.app.apply(Update::RepositoryWorkspaces {
+                    picker: closed,
+                    workspaces: set.clone(),
+                });
+                drawn.app.tick();
+                assert_eq!(
+                    states(&mut drawn),
+                    ["Sessions · This workspace", "Loading sessions..."]
+                );
+                assert!(
+                    reads(&sent).is_empty(),
+                    "late Git results must not replace the reopened picker's page"
+                );
+            }
             drawn.app.apply(Update::Sessions {
                 id: asked[0].0.clone(),
                 paged: true,
@@ -23725,7 +26019,10 @@ mod tests {
             // wider page lists that row third: the selection must stay on it,
             // not on the same index.
             drawn.key(KeyCode::Down);
-            drawn.app.apply(Update::RepositoryWorkspaces(set.clone()));
+            drawn.app.apply(Update::RepositoryWorkspaces {
+                picker,
+                workspaces: set.clone(),
+            });
             let answered = states(&mut drawn);
             assert!(
                 !answered.contains(&"Loading sessions..."),
@@ -23992,7 +26289,7 @@ mod tests {
 
     /// `/earlier` at the drawn top asks for the page and draws it when it lands.
     #[test]
-    fn show_earlier_requests_unread_history_and_does_nothing_at_the_start() {
+    fn show_earlier_requests_unread_history_and_reports_the_start() {
         let mut drawn = Drawn::new((80, 40), None, true);
         drawn.app.fullscreen = true;
         let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -24008,11 +26305,27 @@ mod tests {
         drawn.draw();
         assert_eq!(drawn.app.hidden_messages(), 0);
         let before = drawn.transcript();
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1, "an unread prefix is requested");
-        assert!(matches!(sent.borrow()[0], Command::Earlier { .. }));
+        assert!(matches!(
+            sent.borrow()[0],
+            Command::Earlier {
+                report_start: false,
+                ..
+            }
+        ));
+        drawn.app.show_earlier(true);
+        assert!(matches!(
+            sent.borrow()[1],
+            Command::Earlier {
+                report_start: true,
+                ..
+            }
+        ));
         drawn.draw();
         assert_eq!(drawn.transcript(), before, "the request draws nothing");
+        let queued = drawn.app.snapshot.as_ref().unwrap().clone();
+        drawn.app.apply(Update::Snapshot(Box::new(queued)));
         let mut rows = window_rows(HISTORY_WINDOW);
         let mut live = (*window_rows(1)[0]).clone();
         live.row_id = "live".into();
@@ -24055,65 +26368,34 @@ mod tests {
             "the page is drawn, nothing left hidden"
         );
         assert_eq!(drawn_top(&drawn.app), "older 0");
+        let join = drawn.app.block_of(&window_rows(1)[0]).unwrap();
+        assert_eq!(drawn.app.jump, Some(Jump::Before(join)));
         sent.borrow_mut().clear();
         drawn.app.snapshot.as_mut().unwrap().earlier = Earlier::Reading;
-        drawn.app.show_earlier();
+        drawn.app.show_earlier(false);
         assert!(sent.borrow().is_empty(), "a read in flight is not repeated");
 
-        // At the start nothing earlier exists and no read is in flight: a
-        // window opened on a short Session whose page it has not drawn yet.
-        // The call's frame is the window's first, so a floor it moved still
-        // changes the page; the twin draws without the call.
-        let at_start = || {
-            let mut drawn = Drawn::new((80, 40), None, true);
-            drawn.app.fullscreen = true;
-            let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            drawn.app.host = Box::new(Recorder(sent.clone()));
-            drawn.app.snapshot = Some(ViewSnapshot {
-                session_id: "s1".into(),
-                rows: window_rows(HISTORY_WINDOW),
-                focus: "main".into(),
-                history_complete: true,
-                earlier: Earlier::AtStart,
-                ..ViewSnapshot::default()
-            });
-            (drawn, sent)
-        };
-        let (mut untouched, _) = at_start();
-        untouched.draw();
-        let page = untouched.transcript();
-        assert!(page.contains("ask 0"), "the window draws its page: {page}");
-        let (mut no_op, sent) = at_start();
-        no_op.app.show_earlier();
+        let mut drawn = Drawn::new((80, 40), None, true);
+        let (app, sent) = fullscreen_app();
+        drawn.app = app;
+        drawn.app.show_earlier(false);
         assert!(sent.borrow().is_empty(), "AtStart sends nothing");
-        no_op.draw();
-        assert_eq!(no_op.transcript(), page, "AtStart draws nothing");
+        drawn.draw();
+        assert!(!drawn.transcript().contains("Beginning of conversation"));
+        drawn.app.show_earlier(true);
+        drawn.draw();
+        assert!(drawn.transcript().contains("Beginning of conversation"));
 
         // A page that lands afterwards draws what it draws without the call:
         // the no-op armed no reveal.
         let mut rows = older_rows(HISTORY_WINDOW);
         rows.extend(window_rows(HISTORY_WINDOW));
-        let later = |drawn: &mut Drawn| {
-            drawn.app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-                session_id: "s1".into(),
-                rows: rows.clone(),
-                focus: "main".into(),
-                history_complete: true,
-                earlier: Earlier::AtStart,
-                ..ViewSnapshot::default()
-            })));
-            drawn.draw();
-            drawn.transcript()
-        };
-        let text = later(&mut no_op);
+        show_window(&mut drawn, rows);
+        drawn.draw();
+        let text = drawn.transcript();
         assert!(
             !text.contains("older ") && text.contains("ask 0"),
             "the no-op armed no reveal: {text}"
-        );
-        assert_eq!(
-            text,
-            later(&mut untouched),
-            "a page landing after the no-op draws what it draws without it"
         );
     }
 
@@ -24121,7 +26403,7 @@ mod tests {
     fn a_page_longer_than_one_window_leaves_the_rest_behind_the_load_more_row() {
         let (mut app, sent) = fullscreen_app();
         app.snapshot.as_mut().unwrap().earlier = Earlier::Unread;
-        app.show_earlier();
+        app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1);
         // A page of one window plus ten messages lands.
         let mut rows = older_rows(HISTORY_WINDOW + 10);
@@ -24149,7 +26431,7 @@ mod tests {
             matches!(&app.history[at + 1], Block::User { text, .. } if text == "older 10"),
             "the page is drawn from the first row the window does not hide"
         );
-        app.show_earlier();
+        app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1, "no second read is requested");
         assert_eq!(app.hidden_messages(), 0, "the rest of the page is drawn");
     }

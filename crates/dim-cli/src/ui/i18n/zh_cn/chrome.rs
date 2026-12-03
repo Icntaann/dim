@@ -1,5 +1,91 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完成",
+        "Account sharing changed." => "账号共享状态已更改。",
+        "Dim account remote access" => "Dim 账号远程访问",
+        "Add device" => "添加设备",
+        "Authorized devices" => "已授权设备",
+        "Allow connections" => "允许连接",
+        "Revoke all local pairings" => "撤销所有本地配对",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "断开局域网和 Tailscale 终端并要求重新配对？"
+        }
+        "Account sharing is unavailable in this build." => "此版本未配置账号远程访问。",
+        "Authorize and enable" => "授权并开启",
+        "Enable a connection method first." => "请先开启一种连接方式。",
+        "No authorized devices" => "暂无已授权设备",
+        "Revoke access" => "撤销授权",
+        "Device authorization" => "设备授权",
+        "Revoke access?" => "撤销授权？",
+        "Show QR code" => "显示二维码",
+        "Account invitation" => "账号邀请",
+        "Generate a new code" => "重新生成",
+        "Device authorized" => "设备已授权",
+        "Enlarge the terminal to show the QR code." => "放大终端以显示二维码。",
+        "Space toggle · Enter open · Esc back" => "空格 开关 · Enter 详情 · Esc 返回",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 选择 · Enter 确定 · Esc 返回",
+        "Sharing helper stopped." => "共享进程已停止。",
+        "Computers" => "电脑",
+        "Reconnect {name}" => "重新连接 {name}",
+        "Resume this view" => "恢复当前会话界面",
+        "Current" => "当前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘记配对",
+        "Forget the saved pairing for {name}?" => "忘记与 {name} 的本机配对记录？",
+        "Remembered" => "已记住",
+        "Pairing required" => "需要配对",
+        "New pairing code" => "生成配对码",
+        "Pairing code" => "配对码",
+        "Revoke all pairings" => "撤销所有配对",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "断开所有共享终端并要求重新配对？"
+        }
+        "Valid for five minutes and one computer." => "五分钟内有效，仅供一台电脑使用。",
+        "Pairing code expired." => "配对码已过期。",
+        "Enter the pairing code shown on the other computer" => "请输入另一台电脑上显示的配对码",
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "配对码无效或已过期，请在另一台电脑上生成新码。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "配对已重置，请在另一台电脑上生成新码。"
+        }
+        "Add by address…" => "按地址添加…",
+        "Connection method" => "连接方式",
+        "Backend" => "后端",
+        "Allowed node or tag" => "允许的节点或标签",
+        "Backend (system or node hostname)" => "后端（system 或节点主机名）",
+        "Pairing" => "配对",
+        "Terminal" => "终端",
+        "Ready" => "可用",
+        "Starting…" => "正在启动…",
+        "Tailscale is not running" => "Tailscale 未运行",
+        "Sign in to Tailscale" => "请登录 Tailscale",
+        "Tailscale node key expired" => "Tailscale 节点密钥已过期",
+        "Choose an allowed node or tag" => "请选择允许的节点或标签",
+        "LAN or Tailscale" => "局域网或 Tailscale",
+        "Connecting…" => "正在连接…",
+        "New session…" => "新建会话…",
+        "Choose a directory" => "选择目录",
+        "Drives" => "驱动器",
+        "Parent" => "上一级",
+        "Start a session here" => "在此目录新建会话",
+        "Enter a path…" => "输入路径…",
+        "Computer address" => "电脑地址",
+        "Directory path" => "目录路径",
+        "Remember on this computer" => "在本机记住 Token",
+        "Enter confirm · Esc back" => "Enter 确认 · Esc 返回",
+        "choose a computer and session" => "选择电脑和会话",
+        "Finding computers…" => "正在查找电脑…",
+        "No computers" => "没有可用电脑",
+        "Loading…" => "正在加载…",
+        "This computer" => "本机",
+        "Remote access" => "远程访问",
+        "Allow connections to this computer" => "允许其他电脑连接本机",
+        "Computer name" => "电脑名称",
+        "Addresses" => "地址",
+        "y confirm · Esc cancel" => "y 确认 · Esc 取消",
+        "Enter save · Esc cancel" => "Enter 保存 · Esc 取消",
+        "Beginning of conversation" => "已到对话开头",
+        "Tab / Enter complete" => "Tab / Enter 补全",
         "Queue" => "队列",
         "Export session" => "导出会话",
         "Enter steer · x delete held · Esc close" => "Enter steer · x 删除暂存消息 · Esc 关闭",
@@ -231,6 +317,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "已打开链接",
         "Link: {url}" => "链接：{url}",
         "Not available" => "不可用",
+        "Compaction window" => "压缩窗口",
+        "Enter edit · r reset" => "Enter 编辑 · r 重置",
+        "↑↓ move · Esc close" => "↑↓ 移动 · Esc 关闭",
+        "Compaction window: {error}" => "压缩窗口：{error}",
+        "Enter save the saved preference · Esc cancel" => "Enter 保存已存偏好 · Esc 取消",
+        "set at startup" => "启动时设置",
+        "raised to the floor" => "已抬升至下限",
+        "over capacity" => "超出容量",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 已存 {literal}（{reason}）",
+        "Compaction settings are not available" => "压缩设置不可用",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "压缩窗口 {configured} 已被抬升至当前模型的塑形下限 {tokens}"
+        }
         "files changed  {count}" => "文件已修改  {count}",
         "active session" => "活动会话",
         "new-session draft" => "新会话草稿",
@@ -279,7 +378,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "文件",
         "Searching…" => "正在搜索…",
-        "type filter · enter select · esc clear/close" => "输入筛选 · Enter 选择 · Esc 清除/关闭",
+        "type filter · enter select · esc back · closes at /" => {
+            "输入筛选 · Enter 选择 · Esc 返回 · 在 / 关闭"
+        }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 选择 · enter/tab 插入 · esc 关闭",
         "not sent to the model" => "未发送给模型",
         "… {count} more lines" => "… 还有 {count} 行",
@@ -300,7 +401,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Only in fullscreen (/tui)" => "仅在全屏界面可用（/tui）",
         "new session" => "新会话",
         "resumed {id} · {count} messages" => "已恢复 {id} · {count} 条消息",
-        " · earlier history: /timeline" => " · 更早历史：/timeline",
+        "Earlier messages · {key}" => "还有更早的消息 · {key}",
+        "Clears terminal output from before Dim started" => "会清除启动 Dim 前的终端输出",
         "Error: {message}" => "错误：{message}",
         "working…  {elapsed}" => "处理中…  {elapsed}",
         "thinking…  {elapsed}" => "思考中…  {elapsed}",
@@ -477,6 +579,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         "Default for new sessions in {folder}: {model}" => "新会话在 {folder} 的默认模型：{model}",
         "Default for new sessions: {model}" => "新会话的默认模型：{model}",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "套餐已到期，Dim 托管模型暂不可用"
+        }
+        "Renew your Dim plan: {url}" => "续订 Dim 套餐：{url}",
         "Enter select · Esc clear/close" => "Enter 选择 · Esc 清除/关闭",
         "esc close" => "Esc 关闭",
         "Suggestions" => "建议",
@@ -508,7 +614,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thinking details" => "思考详情",
         "expanded" => "展开",
         "collapsed" => "折叠",
-        "Mouse (fullscreen)" => "鼠标（全屏）",
+        "Mouse" => "鼠标",
         "Permissions" => "权限",
         "Tool approvals" => "工具审批",
         "Execution" => "执行",
@@ -526,6 +632,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not save the theme: {error}" => "无法保存主题：{error}",
 
         "Sessions" => "会话",
+        "Recent sessions unavailable: {error}" => "无法读取最近会话：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在准备中；请等待或取消后再切换电脑。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有两份草稿；请先清空一份再打开命令面板。"
+        }
         "Sessions · This workspace" => "会话 · 当前工作区",
         "Sessions · This repository" => "会话 · 当前仓库",
         "Sessions · All workspaces" => "会话 · 所有工作区",
@@ -848,6 +961,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "{field}: {error}" => "{field}：{error}",
         "Prompts: {error}" => "提示词：{error}",
+        "Tools" => "工具",
+        "Tool mode" => "工具模式",
+        "Normal" => "普通",
+        "Code Mode" => "代码模式",
+        "Shell" => "Shell",
         _ => return None,
     })
 }

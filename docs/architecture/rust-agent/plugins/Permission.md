@@ -58,9 +58,8 @@ rules are unchanged. A client updating the preset sends the tool lists it read, 
 
 | Service | Purpose |
 | --- | --- |
-| `S:SessionConfig` | Seed the initial permission policy. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent. |
 | `S:CommandRules` | Read the user's command rules when deciding a command call. |
-| `S:SessionIdentity` | Name the Session in the facts query. |
 | `B:Dispatcher` | Replay local policies, apply committed policy changes and settle update waiters. |
 | `B:Timeline` | Write changes and read ancestor policies. |
 
@@ -309,15 +308,6 @@ unresolvable targets and the unchanged read-only/full-access presets.
 non-interactive run answers an outside-read approval with the ordinary denial
 and exits 3.
 
-<!-- generated:plugin Permission — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:Dispatcher`、`B:Timeline`、`S:CommandRules`、`S:SessionConfig`、`S:SessionIdentity` |
-| 提供 | `B:Permission`、`B:StateCell<PermissionState>`、`B:dyn HostDispatch#permission` |
-| 被注入于 | `Approval`、`HooksBranch` |
-<!-- /generated -->
-
 ## Approval
 
 Owner: [approval.rs](../../../../crates/dim-agent-capabilities/src/approval.rs).
@@ -333,6 +323,7 @@ re-evaluate every waiting call on that branch, without a new client response.
 | `B:StateCell<PermissionState>` | Observe the policy after Permission dispatches a change. |
 | `B:Dispatcher` | Recover abandoned requests, then receive approval responses. |
 | `B:Timeline` | Commit requests/cancellations. |
+| `B:BranchLifecycle` | Identify the Session whose live approval count changed. |
 
 ### Approval data face
 
@@ -341,12 +332,16 @@ re-evaluate every waiting call on that branch, without a new client response.
 
 ```text
 approval.pending() -> ApprovalRequestData[]
+approval.pendingSummary() -> {count, oldestAt?}
 approval.decide(requestId: string, decision: "allow" | "deny") -> {}
   -> error {code: "Unknown" | "Cancelled" | "Closed", message}
 ```
 
 `pending` lists the committed requests no answer or cancellation ended, in
-request order, as their `approval/request` payloads. `decide` is
+request order, as their `approval/request` payloads. `pendingSummary` counts requests once their
+batch is published and gives the earliest creation time among those still
+awaiting a decision, in Unix milliseconds. When the set changes, Approval signals its Session ID for the
+[control connection attention watch](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches). `decide` is
 [`Approval::respond`](../../../../crates/dim-agent-capabilities/src/approval.rs):
 it commits `approval/respond` and answers once the branch dispatched it, so an
 `Unknown` refusal means the request is absent or already resolved. `admit`
@@ -438,12 +433,3 @@ fails with `invalid_params`, which ends the prompt.
 `a_policy_change_ends_pending_questions_for_every_attached_client`,
 `automatic_permission_settlement_cannot_overtake_a_committed_denial` and
 `automatic_admission_waits_for_its_terminal_to_be_stored`.
-
-<!-- generated:plugin Approval — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:Dispatcher`、`B:Permission`、`B:StateCell<PermissionState>`、`B:Timeline` |
-| 提供 | `B:Approval`、`B:dyn HostDispatch#approval` |
-| 被注入于 | `HooksBranch`、`ToolExecutor` |
-<!-- /generated -->

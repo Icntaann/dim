@@ -1,6 +1,8 @@
 mod support;
 
+mod agent_options_flow;
 mod branch_flow;
+mod compaction_settings_flow;
 #[path = "context_flow.rs"]
 mod context_flow;
 mod dispatch_flow;
@@ -22,9 +24,11 @@ mod interrupt_flow;
 mod legacy_port_faces;
 mod legacy_session_faces;
 mod method_declarations;
+mod model_stream_recovery_flow;
 #[path = "permission_flow.rs"]
 mod permission_flow;
 mod recall_flow;
 mod review_flows;
+mod routing_flow;
 mod session_extension;
 mod workspace_files;

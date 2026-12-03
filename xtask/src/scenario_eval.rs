@@ -63,7 +63,10 @@
 //!
 //! The judge's window is read from the judge's selection snapshot or from the
 //! `--model-config` file, and an evaluation whose judge declares no window
-//! fails before its first call. A run's view is judged in one call, and a
+//! fails before its first call. The view keeps every event in order, gives
+//! each request against the previous request of its line, and renders a
+//! request's consecutive thinking deltas as one line with their text joined.
+//! A run's view is judged in one call, and a
 //! view that does not fit the window less the reply's `maxTokens` leaves the
 //! run unjudged without a call: there is no judging in parts, because a probe
 //! that counts, orders or holds over a whole run cannot be answered from one
@@ -168,7 +171,20 @@
 //!   after it is created and before the message. The runner resolves the
 //!   Session id into `params.sessionId`; a branch defaults to `main` the
 //!   way the methods treat it. A call that fails fails the run, and the
-//!   error names the method.
+//!   error names the method. Such a run stopped at `setup_failed`: it ran
+//!   before the message, so no request of it saw the configured text. It is
+//!   a failed run, enters no probe rate, and the report lists it apart from a
+//!   run that failed later.
+//! - `afterIdle` is the step a scenario runs after its first idle: every one
+//!   of the scenario's lines — `main` and the line a `calls` step opened —
+//!   with no `completed` compaction of this run is compacted with
+//!   `session.context.compact`, then each line is asked `request`. A
+//!   compaction that does not complete fails the run there, so the requests
+//!   after it are only judged when a compaction happened. A run the turn cap
+//!   stops before that step, or before a submitted request ran on its line,
+//!   is an incomplete fixture: it is neither failed nor judged and enters no
+//!   probe rate. A run its wall clock stops is failed, and a run that ends
+//!   idle is scored for what its export holds.
 //! - `sources` declares the event producers a scenario runs with and the
 //!   Session's subscription to them. One producer row is installed, only
 //!   when `sources` is present, and it declares every source through the
@@ -263,7 +279,24 @@
 //! part afresh; a run that failed before judging is kept as it is. The source
 //! is never written to, and an `--out` inside it is refused before anything
 //! is created. Repeated `--run` selects runs, each at most once; without one,
-//! every saved run is judged again.
+//! every saved run is judged again. The judge reads one representation
+//! whichever era wrote the view: a view written before the header's
+//! `viewFormat` marker existed — every repetition an inline
+//! `{"unchanged": true}` object inside a request object — is upgraded into
+//! the roster form as it is read, while a marker-shaped value anywhere
+//! else — another event's payload, a branch's first request, or a field
+//! that first appears with this value — is data the writer meant literally,
+//! because the writer wrote a marker only inside a request object, only
+//! where the same branch's previous request carried the field. A view that
+//! fits neither format is refused with the view file and line rather than
+//! judged under a guessed reading. A re-judged record that
+//! was judged names the fingerprint of the instructions its verdicts were
+//! judged with, and `--pool` refuses to merge verdicts whose instructions
+//! do not line up, naming the runs that disagree: two recorded fingerprints
+//! are two instruction texts, and a record written before the runner
+//! recorded the fact cannot say which instructions judged its verdicts —
+//! pool evaluations judged with one instruction text, or report them
+//! separately.
 //!
 //! Several finished evaluations are reported together under the same rule and
 //! format, with no model turn and no judge call, one `--pool` per source — a
@@ -295,10 +328,10 @@ use dim_agent_capabilities::{
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry, definition},
     workspace_tools::FileToolBoundary,
 };
-use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope};
+use dim_agent_runtime::{AgentBuilder, BranchLifecycle, Names, PartRegistry, PartScope, Timeline};
 use dim_agent_types::{
-    InputMode, Message, ModelConfig, ModelId, ModelRequest, ModelSelection, Role, SystemPrompt,
-    ToolCall, ToolDefinition, ToolResult, ToolSource,
+    EventKind, ExtensionEvent, InputMode, Message, ModelConfig, ModelId, ModelRequest,
+    ModelSelection, Role, SystemPrompt, ToolCall, ToolDefinition, ToolResult, ToolSource,
 };
 use dim_app_server::RunningServer;
 use dim_client::{Client, ConnectionConfig, Message as WireMessage, Server as WireServer};
@@ -315,7 +348,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -396,7 +429,22 @@ fn judge_phase_budget(given_ms: Option<u64>) -> Duration {
     given_ms.map_or(JUDGE_PHASE_BUDGET, Duration::from_millis)
 }
 
-const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. A context/prepare or model/call event carries its request: addedMessages are the messages added since that line's previous request, with messageCount the whole request's count, and messages is the whole list when the history changed; every other field of the request appears in full only when it changed, and otherwise reads {\"unchanged\": true}. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+const JUDGE_SYSTEM: &str = "You check statements against the exported Timeline of a coding session. The Timeline is JSONL: a header line, one branch line per line of the Session, one event line per event, and an end line. The header's viewFormat names the view's folding format and reads as a name, not as session data. Any request event carrying data.request carries its request: in a view whose header names folded-3 a foldedMessages object is the writer's message fold, addedMessages are the messages added since that line's previous request and messageCount counts the previous request's messages and the added ones together, so messages is the previous request's messages and the added ones together, while bare addedMessages and messageCount keys are the request's own data and messages is the whole list when the history changed. In a view whose header does not name folded-3 the same fold carries no foldedMessages object: addedMessages are the messages added since that line's previous request when messageCount counts the previous request's messages and the added ones together, otherwise addedMessages and messageCount are the request's own data. Every other field that is given is always the event's own data, whatever shape it has; a field that repeats what it is rendered against byte for byte, down to an object key's order and a zero's sign, is absent instead and named in the unchangedFields list, and it repeats that value. A request field is rendered against the line's previous request, and a line's first request gives every field but system and tools in full, its system and tools rendered against the previous request in the view. A prompt/changed or context/configured event's field is rendered against the previous event of the same type and name. Nothing is dropped. For each statement answer \"present\" when the run shows it and \"absent\" when it does not. Add the Timeline events that support the verdict as a short quote. Answer with a JSON array only, one object per statement: {\"id\": \"<statement id>\", \"verdict\": \"present|absent\", \"quote\": \"<Timeline evidence>\"}.";
+
+/// The format marker a view's header line carries: the folded-fields
+/// representation this renderer writes — a folded field absent from its
+/// object and named in its `unchangedFields` list, and the message fold
+/// marked by the writer's own `foldedMessages` object so that literal
+/// `addedMessages` and `messageCount` fields of a request read back as the
+/// data they are. A saved view without the marker was written before it
+/// existed, when a repeated field carried an inline `{"unchanged": true}`
+/// object instead; a re-judge upgrades such a view into the roster form
+/// before judging it. A saved view marked `folded-2` shares this format's
+/// roster but carries the message fold in the bare `addedMessages` and
+/// `messageCount` keys the counting rule reads; a re-judge judges it as
+/// written under that reading and reports every fold reading it cannot tell
+/// from the request's own literal data.
+const VIEW_FORMAT: &str = "folded-3";
 
 /// The message that asks the judge again, `{what}` saying why its last answer
 /// could not be used.
@@ -477,6 +525,8 @@ const PLUGIN_TOOL: &str = "plugin";
 /// served a keyed stub adapter and declare it, while the service is cleared
 /// before the run's own Sessions, which mount the name but do not declare or
 /// call it, so their judged Timeline carries no source adoption.
+/// Tools `RUN_TOOLS` mounts that a default (normal) probe never declares.
+const NORMAL_HIDDEN: [&str; 2] = ["codemode", "execute"];
 const RUN_TOOLS: &[&str] = &[
     "read",
     "write",
@@ -485,6 +535,7 @@ const RUN_TOOLS: &[&str] = &[
     "grep",
     "exec",
     "exec_stop",
+    "execute",
     "agent",
     "ask_user",
     "branch",
@@ -499,9 +550,9 @@ const RUN_TOOLS: &[&str] = &[
     "settings",
     "skill",
     "wait",
-    "wakeup",
     "web_fetch",
     "web_search",
+    "workflow",
 ];
 /// The mount list of a run's Sessions: the product's whole tool set
 /// without the `plugin` tool, plus the reply tools the scenario's sources
@@ -877,6 +928,10 @@ async fn evaluate(options: &Options) -> Result<String> {
         jsonl.push('\n');
     }
     std::fs::write(options.out.join("runs.jsonl"), jsonl)?;
+    // The current-format view carries no read the instructions leave
+    // uncertain: the bare counting pair stays a legacy reading, and a
+    // request that brings a key of the writer's marks ends the evaluation
+    // before its first judge call instead of rendering into the view.
     let report = report(&instrument, scenarios, &records);
     std::fs::write(options.out.join("scenario.md"), &report)?;
     Ok(report)
@@ -915,6 +970,26 @@ async fn rejudge(
     }
     let cancel = CancellationToken::new();
     let server = served(options, observe).await?;
+    // The reads the judge cannot settle either way are reported before the
+    // first judge call: every selected run's view is converted once here,
+    // and the conversion's findings go into `scenario.md` before any run is
+    // asked. A view the conversion refuses fails the re-judge before any
+    // call as well, and the finished report overwrites the early rows with
+    // the same rows in its opening table.
+    let scanned = scan_ambiguous_reads(&source, &plan).and_then(|ambiguous| {
+        if !ambiguous.is_empty() {
+            std::fs::write(options.out.join("scenario.md"), ambiguous_rows(&ambiguous))?;
+        }
+        Ok(ambiguous)
+    });
+    let ambiguous = match scanned {
+        Ok(ambiguous) => ambiguous,
+        Err(error) => {
+            server.shutdown();
+            server.join().await?;
+            return Err(error);
+        }
+    };
     let outcome = rejudge_with(options, &source, &server, &scenarios, &plan, &cancel).await;
     server.shutdown();
     server.join().await?;
@@ -923,7 +998,48 @@ async fn rejudge(
         directories: vec![(source.clone(), records.len())],
         given: false,
     };
-    write_report(options, &scenarios, &records, model, judge, limits, sources)
+    write_report(
+        options, &scenarios, &records, &ambiguous, model, judge, limits, sources,
+    )
+}
+
+/// The ambiguous reads of a re-judge's selected runs, in the order the
+/// plan judges them: every run the judge will be asked has its view
+/// converted once, and the conversion's findings are the rows the report
+/// writes ahead of the judging. Runs that keep their outcome — incomplete
+/// or never asked — are not converted, since no judge reads their views.
+fn scan_ambiguous_reads(source: &Path, plan: &[(&SavedRun, usize)]) -> Result<Vec<AmbiguousRead>> {
+    let mut ambiguous = Vec::new();
+    for (saved, _) in plan {
+        if saved.incomplete.is_some() || saved.judge_outcome == JudgeOutcome::NotAsked {
+            continue;
+        }
+        let path = source
+            .join("outputs")
+            .join(&saved.arm)
+            .join(&saved.scenario)
+            .join(format!("run-{}.judge-view.jsonl", saved.run));
+        let view = std::fs::read_to_string(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let (_, findings) = view_to_judge(&view, &path)?;
+        ambiguous.extend(findings);
+    }
+    Ok(ambiguous)
+}
+
+/// The rows `ambiguous` writes, inserted after the report's opening table:
+/// the same rows the runs' early writes and a re-judge's early write carry.
+fn with_ambiguous_rows(report: &mut String, ambiguous: &[AmbiguousRead]) {
+    if ambiguous.is_empty() {
+        return;
+    }
+    let rows = ambiguous_rows(ambiguous);
+    match report.find("\n\n") {
+        Some(at) => {
+            report.insert_str(at + 1, &rows);
+        }
+        None => report.push_str(&rows),
+    }
 }
 
 /// `--pool`: reports over several finished evaluations' saved runs under the
@@ -943,6 +1059,7 @@ async fn pooled(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
         records.extend(read);
     }
     one_texts_per_arm(&records, "--pool")?;
+    one_instruction_set(&records, "--pool")?;
     let cancel = CancellationToken::new();
     let server = served(options, observe).await?;
     let resolved = async {
@@ -959,7 +1076,16 @@ async fn pooled(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
         directories,
         given: true,
     };
-    write_report(options, &scenarios, &records, model, judge, limits, sources)
+    write_report(
+        options,
+        &scenarios,
+        &records,
+        &[],
+        model,
+        judge,
+        limits,
+        sources,
+    )
 }
 
 /// The profile a re-judge or a pool resolves the judge in: the model
@@ -984,10 +1110,17 @@ async fn served(options: &Options, observe: impl Fn(&mut AgentBuilder)) -> Resul
 /// Writes a set of runs as `--out`'s `runs.jsonl` and the report over them as
 /// `scenario.md`, under the rule of model-prompts §8.1, and returns the
 /// report. `sources` names the finished evaluations the runs were read from.
+/// `ambiguous` names the legacy reads a re-judge already wrote ahead of the
+/// judging; the report carries the same rows.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per input the report is written from"
+)]
 fn write_report(
     options: &Options,
     scenarios: &[Scenario],
     records: &[RunRecord],
+    ambiguous: &[AmbiguousRead],
     model: ModelSelection,
     judge: ModelSelection,
     limits: JudgeWindow,
@@ -1019,12 +1152,20 @@ fn write_report(
         judge_reasks: 0,
         decline_retries: 0,
         decline_retries_unrecorded: 0,
+        judge_instructions: None,
+        judge_instructions_unrecorded: 0,
     };
     let measured = instrument.clone();
     for record in records {
         instrument.merge(record, measured.clone());
     }
-    let report = report(&instrument, scenarios, records);
+    let mut report = report(&instrument, scenarios, records);
+    // A view line the judge cannot read faithfully both ways is named in
+    // the report with the file, the line and the request the line wrote:
+    // the judgement stands as judged, but the read behind it is the
+    // report's to show. The rows are the ones a re-judge wrote before its
+    // first judge call, and they join the report's opening table.
+    with_ambiguous_rows(&mut report, ambiguous);
     std::fs::write(options.out.join("scenario.md"), &report)?;
     Ok(report)
 }
@@ -1103,6 +1244,63 @@ fn one_text_set<'a>(
     Ok(())
 }
 
+/// Verdicts judged under different instructions do not compare, so the
+/// records one report merges must all have been judged with one instruction
+/// text — or none of them may say, which is what every record written
+/// before the runner recorded the fingerprint says. Unlike the configured
+/// texts, which one arm may legitimately differ in, the instructions are
+/// one judge's, shared by both arms, so the rule is one set over the whole
+/// report rather than one per arm. Records the judge never answered carry
+/// no verdicts and bind nothing.
+fn one_instruction_set(records: &[RunRecord], flag: &str) -> Result<()> {
+    let mut recorded: Option<&str> = None;
+    let mut recorded_runs: Vec<String> = Vec::new();
+    let mut other_runs: Vec<String> = Vec::new();
+    let mut unrecorded_runs: Vec<String> = Vec::new();
+    let name =
+        |record: &RunRecord| format!("{}/{}/run-{}", record.arm, record.scenario, record.run);
+    for record in records.iter().filter(|record| record.judged()) {
+        match record.judge_instructions.as_deref() {
+            Some(instructions) => {
+                if let Some(first) = recorded
+                    && first != instructions
+                {
+                    other_runs.push(name(record));
+                    continue;
+                }
+                if recorded.is_none() {
+                    recorded = Some(instructions);
+                }
+                recorded_runs.push(name(record));
+            }
+            None => unrecorded_runs.push(name(record)),
+        }
+    }
+    if !other_runs.is_empty() {
+        return Err(format!(
+            "{flag}: the runs recorded different judge instructions — {} judged with one \
+             fingerprint, {} with another; verdicts judged under different instructions do not \
+             compare, so pool evaluations that were judged with one instruction text or report \
+             them separately",
+            recorded_runs.join(", "),
+            other_runs.join(", ")
+        )
+        .into());
+    }
+    if !unrecorded_runs.is_empty() && recorded.is_some() {
+        return Err(format!(
+            "{flag}: the runs mix records that name the instructions their verdicts were judged \
+             with and records written before the runner recorded them — {} recorded, {} \
+             unrecorded; the unrecorded verdicts' instructions are unknown, not the recorded \
+             ones, so report the runs that name their instructions and the older runs separately",
+            recorded_runs.join(", "),
+            unrecorded_runs.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// One pooled run as the report reads it: each probe keeps the kind its
 /// source recorded, checked against the scenario's, so a probe that changed
 /// kind since is refused rather than reinterpreted, and a record naming a
@@ -1173,12 +1371,16 @@ fn pooled_record(source: &Path, run: SavedRun, scenarios: &[Scenario]) -> Result
         window: run.window,
         duration_ms: run.duration_ms,
         failed: run.failed,
+        incomplete: run.incomplete,
         judge_outcome: run.judge_outcome,
         error: run.error,
         judge_error: run.judge_error,
         judge_reasks: run.judge_reasks,
+        judge_estimate: run.judge_estimate,
+        judge_budget: run.judge_budget,
         judge_calls: run.judge_calls,
         temperature_dropped: run.temperature_dropped,
+        judge_instructions: run.judge_instructions,
         decline_retries: run.decline_retries,
         switch_retries: run.switch_retries,
         events: run.events,
@@ -1231,9 +1433,849 @@ async fn rejudge_with(
     Ok((records, model, judge.clone(), limits))
 }
 
+/// What one rendered request line tells the conversion about the raw
+/// request it came from: the keys the raw request carried as far as the
+/// view can tell, whether its raw messages array could feed a following
+/// fold, and whether the renderer's message fold makes a synthesized key
+/// indistinguishable from a literal one.
+struct RenderedRequest {
+    keys: std::collections::BTreeSet<String>,
+    count_uncertain: bool,
+    added_uncertain: bool,
+    has_messages_array: bool,
+}
+
+/// The reading a view line does not pin down: the fold the judge restores
+/// could be the raw request's own literal pair or literal `foldedMessages`
+/// object, or the repetition a marker names could be the request's own
+/// marker-shaped data.
+#[derive(Debug)]
+enum AmbiguousReadKind {
+    /// An array `addedMessages` whose count counts the previous restored
+    /// messages and the added ones together, a non-array `messages` beside
+    /// the zero count the renderer synthesizes for that shape, or a
+    /// `messages` beside a counting pair: the judge reads the line as the
+    /// fold either way, while the line could be the raw request's own
+    /// literal data.
+    Fold,
+    /// A marker-shaped field a same-branch predecessor carried: the judge
+    /// reads it as a repetition of the predecessor's value, while the line
+    /// could be the request's own marker-shaped data, written verbatim. The
+    /// repetition is ambiguous only on one of the renderer's synthesized
+    /// names, `addedMessages` or `messageCount`.
+    Repetition(&'static str),
+}
+
+/// One view request line whose reading is uncertain: the view file, its
+/// line number, the kind of the read and the request as the line wrote it.
+/// The judge reads the line one way either way, so the run is judged
+/// unchanged and the report says the read was uncertain.
+#[derive(Debug)]
+struct AmbiguousRead {
+    path: PathBuf,
+    number: usize,
+    kind: AmbiguousReadKind,
+    request: Value,
+}
+
+/// The report rows one set of ambiguous reads writes, one per read, in the
+/// order the view lines carried them: the file, the line and the request as
+/// the line wrote it. A re-judge writes these rows before its first judge
+/// call, and the report carries the same rows.
+fn ambiguous_rows(ambiguous: &[AmbiguousRead]) -> String {
+    let mut rows = String::new();
+    for line in ambiguous {
+        let request = serde_json::to_string(&line.request).expect("a parsed line serializes");
+        let row = match line.kind {
+            AmbiguousReadKind::Fold => format!(
+                "| ambiguous fold | `{}` line {}: the fold this line reads as could also be a literal addedMessages and messageCount pair; judged as the fold: `{}` |\n",
+                line.path.display(),
+                line.number,
+                request,
+            ),
+            AmbiguousReadKind::Repetition(field) => format!(
+                "| ambiguous repetition | `{}` line {}: the marker-shaped {field} this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition: `{}` |\n",
+                line.path.display(),
+                line.number,
+                request,
+            ),
+        };
+        rows += &row;
+    }
+    rows
+}
+
+impl RenderedRequest {
+    /// One rendered request object read for the conversion of the requests
+    /// that follow it on the same branch. The renderer renders every
+    /// request-bearing line the same way, core event or not, so a core and
+    /// an extension request chain into one predecessor line per branch. A
+    /// core request cannot carry `addedMessages` or `messageCount` of its
+    /// own — the request type denies unknown fields — so those names stay
+    /// out of a core request's keys: a marker-shaped literal of either name
+    /// on a later extension request is then read as the data it is instead
+    /// of folding into a repetition the raw core request never carried.
+    /// `messages` is recorded whenever the raw request carried it — when
+    /// the object carries `messages` or the fold's `addedMessages` — while
+    /// every other key maps one to one onto the raw request's. An extension
+    /// request carries whatever keys its producer chose, so its keys are
+    /// the object's own, synthesized names included: the fold can have
+    /// written `messageCount` (or `addedMessages` and `messageCount`) over
+    /// or under a literal of the same name — the serialized order decides,
+    /// and the view does not say which way it went — so the key's presence
+    /// in the raw request is uncertain exactly when the fold's shape is
+    /// present. A literal `addedMessages` without the fold's shape is no
+    /// fold at all, though: the writer runs its fold only for a raw request
+    /// that carries a messages array, and only when the same branch's
+    /// previous request carried one, so an `addedMessages` and
+    /// `messageCount` pair marks a possible fold only against such a
+    /// predecessor — which `previous` carries in `has_messages_array`. Only
+    /// a fold that could have happened puts `messages` into an extension
+    /// request's keys, since a literal pair keeps its meaning either way.
+    fn read(
+        core: bool,
+        object: &serde_json::Map<String, Value>,
+        previous: Option<&RenderedRequest>,
+    ) -> Self {
+        let has_messages = object.contains_key("messages");
+        let has_added = object.contains_key("addedMessages");
+        let has_count = object.contains_key("messageCount");
+        let fold_possible = !core
+            && !has_messages
+            && has_added
+            && has_count
+            && previous.is_some_and(|predecessor| predecessor.has_messages_array);
+        let mut keys: std::collections::BTreeSet<String> = object.keys().cloned().collect();
+        if core {
+            keys.remove("addedMessages");
+            keys.remove("messageCount");
+            if has_messages || has_added {
+                keys.insert("messages".to_owned());
+            }
+        } else if has_messages || fold_possible {
+            keys.insert("messages".to_owned());
+        }
+        RenderedRequest {
+            keys,
+            count_uncertain: !core && (has_messages || fold_possible),
+            added_uncertain: !core && fold_possible,
+            has_messages_array: object.get("messages").is_some_and(Value::is_array)
+                || (core && has_added)
+                || fold_possible,
+        }
+    }
+
+    /// Whether the field's marker can fold against this predecessor: the
+    /// legacy renderer wrote a marker only for a field the previous raw
+    /// request carried, and never on `messages`, which it folded itself.
+    fn folds(&self, field: &str) -> bool {
+        field != "messages" && self.keys.contains(field)
+    }
+
+    /// Whether a marker on the field is genuinely ambiguous against this
+    /// predecessor: the renderer never wrote a marker for a field the raw
+    /// predecessor did not carry, and the fold hides whether it carried
+    /// either synthesized name, so the marker reads as a repetition only
+    /// for one of the two raw requests the view fits.
+    fn uncertain(&self, field: &str) -> bool {
+        (field == "messageCount" && self.count_uncertain)
+            || (field == "addedMessages" && self.added_uncertain)
+    }
+}
+
+/// One legacy view request's inline markers upgraded to the roster form:
+/// a field whose value is exactly the legacy `{"unchanged": true}` object
+/// leaves the object and is named in its `unchangedFields` list when the
+/// legacy renderer could have written the marker — the repetition is the
+/// writer's meaning under the legacy semantics — so the judge reads one
+/// representation whichever era wrote the view. The renderer wrote a marker
+/// only inside a request object, only for a field the line's previous
+/// request carried, and never on `messages`, which it folded itself; a
+/// marker-shaped value anywhere else — another event's payload, `messages`,
+/// or a request field with no possible same-branch source — is literal data
+/// and passes through unchanged, because it is the only reading the
+/// writer's rules allow. An extension event's request is arbitrary data the
+/// renderer treated like any other request, so a repetition of its own
+/// `addedMessages` or `messageCount` upgrades like any other field's, while
+/// a core event's request cannot carry either name and treats both as the
+/// renderer's own keys. `previous` is what the line's previous request
+/// tells about the raw one, keyed by the branch alone: a branch's
+/// conversion never borrows another branch's request, parent or not.
+/// `nearest` is the previous request in the view whatever its branch: the
+/// reference the judge's instructions give a line's first request for
+/// system and tools. The legacy format gives a request's own
+/// `foldedMessages` object and any non-array `unchangedFields` value no
+/// other reading than the literal data they are, so both pass through
+/// unchanged when the request upgrades no repetition of its own. Three
+/// shapes cannot be read faithfully and refuse the view before judging:
+/// genuine repetitions in a request that also carries a literal
+/// `unchangedFields` key, because one object cannot hold both the list
+/// and the data; a literal list naming a field the object does not
+/// carry when the reference the judge restores it from does, because the
+/// judge would read the reference's value where data was meant; and a
+/// repetition marker on a synthesized name whose presence in the raw
+/// predecessor the fold hides, because the view fits both readings. A
+/// field the legacy renderer never dropped stays present in the rendered
+/// form, so a field absent there was absent in the raw request.
+fn legacy_request_upgraded(
+    object: &serde_json::Map<String, Value>,
+    core: bool,
+    rendered: &RenderedRequest,
+    previous: Option<&RenderedRequest>,
+    nearest: Option<&std::collections::BTreeSet<String>>,
+    number: usize,
+    path: &Path,
+) -> Result<serde_json::Map<String, Value>> {
+    if core && object.contains_key("unchangedFields") {
+        return Err(format!(
+            "{}: line {number}: this judge view fits neither view format; re-run the evaluation or \
+             re-judge it with the tool that wrote it",
+            path.display()
+        )
+        .into());
+    }
+    let marker = json!({"unchanged": true});
+    let mut upgraded = serde_json::Map::new();
+    let mut folded: Vec<String> = Vec::new();
+    for (field, value) in object {
+        if *value == marker && previous.is_some_and(|request| request.folds(field)) {
+            if previous.is_some_and(|request| request.uncertain(field)) {
+                return Err(format!(
+                    "{}: line {number}: the previous request's message fold hides whether it \
+                     carried {field}, so this judge view cannot be read faithfully; re-run the \
+                     evaluation or re-judge it with the tool that wrote it",
+                    path.display()
+                )
+                .into());
+            }
+            folded.push(field.clone());
+        } else {
+            upgraded.insert(field.clone(), value.clone());
+        }
+    }
+    if !core && object.contains_key("unchangedFields") {
+        if !folded.is_empty() {
+            return Err(format!(
+                "{}: line {number}: this request carries genuine repetitions and an \
+                 unchangedFields key, so this judge view cannot be read faithfully; re-run the \
+                 evaluation or re-judge it with the tool that wrote it",
+                path.display()
+            )
+            .into());
+        }
+        // A roster name coexisting with the field it names is a counterfeit,
+        // unless the message fold hides whether the predecessor carried the
+        // name: that shape the restoration check refuses first, the way it
+        // already did.
+        if object["unchangedFields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|name| {
+                object.contains_key(name) && name != "unchangedFields" && !rendered.uncertain(name)
+            })
+        {
+            return Err(view_refusal(
+                path,
+                number,
+                "this request's unchangedFields names a field the request carries",
+            ));
+        }
+        if let Some(names) = object["unchangedFields"].as_array() {
+            let names = names
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|name| {
+                    !object.contains_key(*name)
+                        || *name == "unchangedFields"
+                        || rendered.uncertain(name)
+                })
+                .filter(|name| {
+                    previous.is_some_and(|request| request.keys.contains(*name))
+                        || (previous.is_none()
+                            && (*name == "system" || *name == "tools")
+                            && nearest.is_some_and(|keys| keys.contains(*name)))
+                })
+                .collect::<Vec<_>>();
+            if !names.is_empty() {
+                return Err(format!(
+                    "{}: line {number}: this request's literal unchangedFields names {}, which the \
+                     judge would restore from a request it was never repeated from, so this judge \
+                     view cannot be read faithfully; re-run the evaluation or re-judge it with \
+                     the tool that wrote it",
+                    path.display(),
+                    names.join(", ")
+                )
+                .into());
+            }
+        }
+    }
+    if !folded.is_empty() {
+        upgraded.insert("unchangedFields".to_owned(), json!(folded));
+    }
+    Ok(upgraded)
+}
+
+/// The reads of a view the judge's instructions leave uncertain: the
+/// counting pair in the older formats and the repetition markers a legacy
+/// view upgrades — the writer-marked fold of the current format reads as
+/// the fold beyond doubt, since a request or an event cannot carry a key of
+/// the writer's marks. The same scan a re-judge's conversion runs; unlike
+/// the conversion it never refuses, since a malformed or unknown view has
+/// no judge reading at all — every malformed line simply carries no
+/// finding.
+fn scan_view(view: &str, path: &Path) -> Vec<AmbiguousRead> {
+    let format = view.lines().find_map(|raw| {
+        let line = serde_json::from_str::<Value>(raw).ok()?;
+        (line["kind"] == "header")
+            .then(|| {
+                line.get("viewFormat")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten()
+    });
+    let current = format.as_deref() == Some(VIEW_FORMAT);
+    let upgrade = !current && format.as_deref() != Some("folded-2");
+    let mut ambiguous = Vec::new();
+    let mut lengths: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut previous: BTreeMap<String, RenderedRequest> = BTreeMap::new();
+    for (index, raw) in view.lines().enumerate() {
+        let number = index + 1;
+        let Ok(line) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(object) = line["event"]["data"]["request"].as_object() else {
+            continue;
+        };
+        let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+        let core = (line["event"]["type"] == "context" && line["event"]["name"] == "prepare")
+            || (line["event"]["type"] == "model" && line["event"]["name"] == "call");
+        let length =
+            restored_messages_length(object, lengths.get(&branch).copied().flatten(), current);
+        let mut kinds = Vec::new();
+        if !current && fold_read_is_ambiguous(core, object, lengths.get(&branch).copied().flatten())
+        {
+            kinds.push(AmbiguousReadKind::Fold);
+        }
+        if upgrade {
+            for field in repetition_read_is_ambiguous(core, object, previous.get(&branch)) {
+                kinds.push(AmbiguousReadKind::Repetition(field));
+            }
+        }
+        for kind in kinds {
+            ambiguous.push(AmbiguousRead {
+                path: path.to_owned(),
+                number,
+                kind,
+                request: Value::Object(object.clone()),
+            });
+        }
+        if upgrade {
+            let rendered = RenderedRequest::read(core, object, previous.get(&branch));
+            previous.insert(branch.clone(), rendered);
+        }
+        lengths.insert(branch, length);
+    }
+    ambiguous
+}
+
+/// One re-judge conversion refusal: the view file, the line and the reason,
+/// in the shape the conversion's other refusals carry.
+fn view_refusal(path: &Path, number: usize, reason: &str) -> Box<dyn std::error::Error> {
+    format!(
+        "{}: line {number}: {reason}, so this judge view cannot be read faithfully; re-run the \
+         evaluation or re-judge it with the tool that wrote it",
+        path.display()
+    )
+    .into()
+}
+
+/// The roster of one rendered object validated against what the renderer
+/// could have written: a non-empty array of distinct strings, none of them
+/// a key the renderer never rosters, none naming a field the object carries,
+/// and every one restorable from the predecessor the renderer rendered
+/// against — the line's previous request, or for system and tools alone the
+/// previous request in the view when the line has none (`nearest`). An
+/// initialization event's data renders against the previous event of its
+/// own kind and has no nearest fallback. `reserved` names the keys the
+/// object's own writer never rosters: requests never roster `messages`,
+/// which the message fold owns, nor the two keys the marks themselves
+/// carry.
+fn validate_roster(
+    roster: &Value,
+    object: &serde_json::Map<String, Value>,
+    predecessor: Option<&std::collections::BTreeSet<String>>,
+    nearest: Option<&std::collections::BTreeSet<String>>,
+    reserved: &[&str],
+    number: usize,
+    path: &Path,
+) -> Result<()> {
+    let reason = || {
+        view_refusal(
+            path,
+            number,
+            "this object's unchangedFields roster is not one the renderer could have written",
+        )
+    };
+    let Some(names) = roster.as_array() else {
+        return Err(view_refusal(
+            path,
+            number,
+            "this object's unchangedFields is not a roster array",
+        ));
+    };
+    if names.is_empty() {
+        return Err(reason());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        let Some(name) = name.as_str() else {
+            return Err(reason());
+        };
+        if reserved.contains(&name) || !seen.insert(name) {
+            return Err(reason());
+        }
+        if object.contains_key(name) {
+            return Err(view_refusal(
+                path,
+                number,
+                "this object's unchangedFields names a field the object carries",
+            ));
+        }
+        let restored = predecessor.is_some_and(|keys| keys.contains(name))
+            || (predecessor.is_none()
+                && (name == "system" || name == "tools")
+                && nearest.is_some_and(|keys| keys.contains(name)));
+        if !restored {
+            return Err(view_refusal(
+                path,
+                number,
+                "this object's unchangedFields names a field no earlier request or event carries",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One request object of a folded-3 or folded-2 view validated against what
+/// its renderer could have written. In folded-3 the renderer's own marks
+/// are the only `foldedMessages` and `unchangedFields` keys a faithful view
+/// carries — a request cannot bring either, since the writer refuses them —
+/// so the fold's shape and count and the roster's restoration are checked
+/// the way the writer guarantees them, and anything else is a view no
+/// renderer wrote. In folded-2 the roster is the same; the fold carries no
+/// mark, so a `foldedMessages` key is refused outright. A core event's
+/// request never carries `addedMessages` or `messageCount` of its own —
+/// both are the renderer's own keys there — so neither may be rostered.
+/// `previous` is the restored messages length of the line's previous
+/// request on this branch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per input a folded request validates against"
+)]
+fn validate_folded_request(
+    object: &serde_json::Map<String, Value>,
+    current: bool,
+    core: bool,
+    previous: Option<usize>,
+    predecessor: Option<&std::collections::BTreeSet<String>>,
+    nearest: Option<&std::collections::BTreeSet<String>>,
+    number: usize,
+    path: &Path,
+) -> Result<()> {
+    if let Some(fold) = object.get("foldedMessages") {
+        if !current {
+            return Err(view_refusal(
+                path,
+                number,
+                "this request carries a foldedMessages key: only the folded-3 renderer writes \
+                 one, as the mark of its own message fold",
+            ));
+        }
+        let malformed = || {
+            Err(view_refusal(
+                path,
+                number,
+                "this request's foldedMessages is not the writer's fold: exactly addedMessages \
+                 and messageCount, counting the previous request's messages and the added ones \
+                 together",
+            ))
+        };
+        if object.contains_key("messages") {
+            return malformed();
+        }
+        let Some(fold) = fold.as_object() else {
+            return malformed();
+        };
+        if fold.len() != 2 {
+            return malformed();
+        }
+        let (Some(added), Some(count)) = (
+            fold.get("addedMessages").and_then(Value::as_array),
+            fold.get("messageCount").and_then(Value::as_u64),
+        ) else {
+            return malformed();
+        };
+        let counted = previous.is_some_and(|previous| count == (previous + added.len()) as u64);
+        if !counted {
+            return malformed();
+        }
+    }
+    if let Some(roster) = object.get("unchangedFields") {
+        let reserved: &[&str] = if core {
+            &[
+                "messages",
+                "foldedMessages",
+                "unchangedFields",
+                "addedMessages",
+                "messageCount",
+            ]
+        } else {
+            &["messages", "foldedMessages", "unchangedFields"]
+        };
+        validate_roster(roster, object, predecessor, nearest, reserved, number, path)?;
+    }
+    Ok(())
+}
+
+/// The view one saved run is re-judged with. The first header line decides
+/// the format for the whole view. A current-format view passes through as it
+/// stands: the writer's own `foldedMessages` object marks every fold it
+/// wrote, so the bare keys are always the request's own data, and the marks
+/// validate against what the writer could have written — a request or an
+/// event's data carrying one of the marks' keys is a shape no renderer
+/// wrote, because the writer refuses them before the first judge call, so
+/// the conversion refuses the same shapes the writer would have. A
+/// `folded-2` view passes through as it stands too — its roster is the
+/// current one's and validates the same way — but its message fold carries
+/// no mark: the bare `addedMessages` and `messageCount` keys share the
+/// legacy counting rule, so the scan reports every fold reading it cannot
+/// tell from the request's own literal data, the same reading a legacy view
+/// reports before judging, and a `foldedMessages` key is refused outright.
+/// A legacy view — written before the `viewFormat` marker existed, with
+/// every repetition inside a request object an inline `{"unchanged": true}`
+/// object — is upgraded line by line into the roster form the judge's
+/// instructions explain. The legacy renderer folded nothing outside request
+/// objects, so a marker-shaped value in any other payload is data and passes
+/// through unchanged; a request's own `foldedMessages` object and, when the
+/// request upgrades no repetition of its own, a non-array `unchangedFields`
+/// value pass through the same way, since the legacy format reads neither
+/// as a fold. A view that fits neither format is refused: a roster
+/// entry in a core event's request or in a prompt/changed or
+/// context/configured event's data of a view that never declared the marker
+/// — none of those payloads can carry the key, and the legacy renderer wrote
+/// none there — or a header carrying the key without a format name cannot
+/// come from either renderer faithfully, and judging it under a guessed
+/// reading would report verdicts for the guess. Lines that are not JSON pass
+/// through as they stand, as the judge always read them.
+fn view_to_judge(view: &str, path: &Path) -> Result<(String, Vec<AmbiguousRead>)> {
+    let format = view.lines().find_map(|raw| {
+        let line = serde_json::from_str::<Value>(raw).ok()?;
+        (line["kind"] == "header")
+            .then(|| {
+                line.get("viewFormat")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .flatten()
+    });
+    // Every declared format keeps its lines byte for byte and reports the
+    // fold readings the instructions leave uncertain — the counting pair in
+    // the older formats, the writer-marked shape everywhere; a legacy view
+    // upgrades its markers, and anything else is the legacy form.
+    let current = format.as_deref() == Some(VIEW_FORMAT);
+    let upgrade = !current && format.as_deref() != Some("folded-2");
+    let mut upgraded = String::new();
+    let ambiguous = scan_view(view, path);
+    let mut previous: BTreeMap<String, RenderedRequest> = BTreeMap::new();
+    let mut nearest: Option<std::collections::BTreeSet<String>> = None;
+    let mut lengths: BTreeMap<String, Option<usize>> = BTreeMap::new();
+    let mut carried: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    let mut nearest_carried: Option<std::collections::BTreeSet<String>> = None;
+    let mut prompt_carried: Option<std::collections::BTreeSet<String>> = None;
+    let mut context_carried: Option<std::collections::BTreeSet<String>> = None;
+    for (index, raw) in view.lines().enumerate() {
+        let number = index + 1;
+        let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
+            upgraded.push_str(raw);
+            upgraded.push('\n');
+            continue;
+        };
+        if line["kind"] == "header" {
+            if let Some(format) = line.get("viewFormat") {
+                let Some(format) = format.as_str() else {
+                    return Err(format!(
+                        "{}: line {number}: the header's viewFormat is not a format name; \
+                         neither renderer writes one, so this judge view fits neither view \
+                         format; re-run the evaluation or re-judge it with the tool that \
+                         wrote it",
+                        path.display()
+                    )
+                    .into());
+                };
+                if format != VIEW_FORMAT && format != "folded-2" {
+                    return Err(format!(
+                        "{}: line {number}: unknown judge view format {format}; re-run the \
+                         evaluation with this tool or re-judge it with the one that wrote it",
+                        path.display()
+                    )
+                    .into());
+                }
+            }
+        } else if line["event"]["data"]["request"].is_object() {
+            let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+            let object = line["event"]["data"]["request"].as_object().unwrap();
+            let core = (line["event"]["type"] == "context" && line["event"]["name"] == "prepare")
+                || (line["event"]["type"] == "model" && line["event"]["name"] == "call");
+            if upgrade {
+                let rendered = RenderedRequest::read(core, object, previous.get(&branch));
+                let object = legacy_request_upgraded(
+                    object,
+                    core,
+                    &rendered,
+                    previous.get(&branch),
+                    nearest.as_ref(),
+                    number,
+                    path,
+                )?;
+                nearest = Some(rendered.keys.clone());
+                previous.insert(branch.clone(), rendered);
+                line["event"]["data"]["request"] = Value::Object(object);
+            } else {
+                validate_folded_request(
+                    object,
+                    current,
+                    core,
+                    lengths.get(&branch).copied().flatten(),
+                    carried.get(&branch),
+                    nearest_carried.as_ref(),
+                    number,
+                    path,
+                )?;
+                lengths.insert(
+                    branch.clone(),
+                    restored_messages_length(
+                        object,
+                        lengths.get(&branch).copied().flatten(),
+                        current,
+                    ),
+                );
+                let keys = object
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut keys = object
+                    .get("unchangedFields")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .chain(keys)
+                    .collect::<std::collections::BTreeSet<_>>();
+                // A core event's request never carries either name: the
+                // renderer synthesizes the pair for its own message fold
+                // there, so a roster restoration never reads them as a
+                // predecessor's fields, the way RenderedRequest::read
+                // already drops them from a core request's keys.
+                if core {
+                    keys.remove("addedMessages");
+                    keys.remove("messageCount");
+                }
+                nearest_carried = Some(keys.clone());
+                carried.insert(branch.clone(), keys);
+            }
+        } else if ((line["event"]["type"] == "prompt" && line["event"]["name"] == "changed")
+            || (line["event"]["type"] == "context" && line["event"]["name"] == "configured"))
+            && line["event"]["data"].is_object()
+        {
+            let prompt = line["event"]["type"] == "prompt";
+            if upgrade {
+                if !line["event"]["data"]["unchangedFields"].is_null() {
+                    return Err(format!(
+                        "{}: line {number}: this judge view fits neither view format; re-run the \
+                         evaluation or re-judge it with the tool that wrote it",
+                        path.display()
+                    )
+                    .into());
+                }
+            } else {
+                let data = line["event"]["data"].as_object().unwrap();
+                let predecessor = if prompt {
+                    prompt_carried.as_ref()
+                } else {
+                    context_carried.as_ref()
+                };
+                if let Some(roster) = data.get("unchangedFields") {
+                    validate_roster(
+                        roster,
+                        data,
+                        predecessor,
+                        None,
+                        &["unchangedFields"],
+                        number,
+                        path,
+                    )?;
+                }
+                let keys = data
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>();
+                let keys = data
+                    .get("unchangedFields")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .chain(keys)
+                    .collect::<std::collections::BTreeSet<_>>();
+                if prompt {
+                    prompt_carried = Some(keys);
+                } else {
+                    context_carried = Some(keys);
+                }
+            }
+        }
+        if upgrade {
+            upgraded.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
+        } else {
+            upgraded.push_str(raw);
+        }
+        upgraded.push('\n');
+    }
+    Ok((upgraded, ambiguous))
+}
+
+/// The length of a request's messages as the judge restores them from a
+/// view line: the fold reversed by the judge's instructions. In the older
+/// formats an `addedMessages` array with a count of the same-branch previous
+/// restored length plus its own is the fold and expands into the previous
+/// messages; in a folded-3 view a `foldedMessages` holding exactly
+/// `addedMessages` and `messageCount` expands the same way when its count
+/// counts the previous messages and the added ones together, while the
+/// older formats never expand it: a folded-2 view refuses one outright,
+/// and a legacy view passes it through as the request's own data.
+/// `previous` is the restored length of the line's previous request on
+/// this branch, `None` when it carried no messages array.
+fn restored_messages_length(
+    object: &serde_json::Map<String, Value>,
+    previous: Option<usize>,
+    current: bool,
+) -> Option<usize> {
+    let count = object.get("messageCount").and_then(Value::as_u64);
+    let array_len = || {
+        object
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+    };
+    // The bare pair expands only in the formats whose fold it carries: a
+    // folded-3 view's bare `addedMessages` and `messageCount` are always the
+    // request's own data.
+    let expanded = (!current)
+        .then(|| {
+            previous
+                .zip(object.get("addedMessages").and_then(Value::as_array))
+                .filter(|(previous, added)| count == Some((previous + added.len()) as u64))
+                .map(|(previous, added)| previous + added.len())
+        })
+        .flatten();
+    // The writer-marked fold expands only in the folded-3 view whose writer
+    // writes it: in the older formats a `foldedMessages` object is data the
+    // writer never folded — a folded-2 view refuses it before judging, and
+    // a legacy view passes it through as the request's own data.
+    let mark = if current {
+        object
+            .get("foldedMessages")
+            .and_then(Value::as_object)
+            .filter(|fold| fold.len() == 2)
+    } else {
+        None
+    };
+    let mark_count = mark
+        .and_then(|fold| fold.get("messageCount"))
+        .and_then(Value::as_u64);
+    let mark_expanded = previous
+        .zip(
+            mark.and_then(|fold| fold.get("addedMessages"))
+                .and_then(Value::as_array),
+        )
+        .filter(|(previous, added)| mark_count == Some((previous + added.len()) as u64))
+        .map(|(previous, added)| previous + added.len());
+    mark_expanded.or(expanded).or_else(array_len)
+}
+
+/// Whether a legacy view request line's fold reading is ambiguous: the
+/// judge's restoration of the line — the fold reversed, the synthesized
+/// count dropped — loses or invents data the literal reading keeps, so the
+/// same line could equally be the raw request's own `addedMessages` and
+/// `messageCount` pair. Three shapes qualify: an array `addedMessages`
+/// whose count counts the previous restored messages and the added ones
+/// together, which the restore expands into `messages` a literal pair never
+/// carried; a non-array `messages` with the zero count the renderer
+/// synthesizes for that shape, which the restore drops; and a `messages`
+/// beside a counting pair, whose expansion overwrites the written messages. A core event's request cannot carry either name, so
+/// its fold is unambiguous. `previous` is the restored length of the line's
+/// previous request on this branch.
+fn fold_read_is_ambiguous(
+    core: bool,
+    object: &serde_json::Map<String, Value>,
+    previous: Option<usize>,
+) -> bool {
+    if core {
+        return false;
+    }
+    let count = object.get("messageCount").and_then(Value::as_u64);
+    let counting_pair = previous
+        .zip(object.get("addedMessages").and_then(Value::as_array))
+        .is_some_and(|(previous, added)| count == Some((previous + added.len()) as u64));
+    if object.contains_key("messages") && !object["messages"].is_array() {
+        count == Some(0)
+    } else {
+        counting_pair
+    }
+}
+
+/// The fields whose marker-shaped values a legacy view request line reads
+/// ambiguously: the renderer wrote a marker only for a field the same
+/// branch's previous request carried, so exactly the markers the conversion
+/// upgrades into roster repetitions could equally be the raw request's own
+/// marker-shaped data, written verbatim — and the judge reads the
+/// predecessor's value either way. The report covers the renderer's
+/// synthesized names `addedMessages` and `messageCount`, where the
+/// uncertainty hides inside the request the judge rebuilds. A core event's
+/// request cannot carry either name, and a line whose previous request
+/// never carried the name — a first request, a core event's request, or one
+/// whose view line has it absent — reads the marker as literal data without
+/// doubt, because the writer's rules give no repetition source. A fold in
+/// the previous request that hides whether it carried the name does not
+/// reach the judge at all: the conversion refuses it before judging, so its
+/// certainty is no reading this function reports.
+fn repetition_read_is_ambiguous(
+    core: bool,
+    object: &serde_json::Map<String, Value>,
+    previous: Option<&RenderedRequest>,
+) -> Vec<&'static str> {
+    let marker = json!({"unchanged": true});
+    let mut ambiguous = Vec::new();
+    for field in ["addedMessages", "messageCount"] {
+        if !core
+            && object.get(field) == Some(&marker)
+            && previous.is_some_and(|predecessor| predecessor.folds(field))
+        {
+            ambiguous.push(field);
+        }
+    }
+    ambiguous
+}
+
 /// One saved run judged again: a run that failed before judging keeps its
 /// outcome and is not judged; every other run's view is read from its saved
-/// `judge-view.jsonl` and judged afresh.
+/// `judge-view.jsonl` — upgraded into the roster form when a legacy format
+/// wrote it — and judged afresh.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per input a re-judging run carries"
@@ -1248,7 +2290,9 @@ async fn rejudge_one(
     limits: JudgeWindow,
     cancel: &CancellationToken,
 ) -> Result<RunRecord> {
-    let judging = if saved.judge_outcome == JudgeOutcome::NotAsked {
+    let judging = if saved.incomplete.is_some() {
+        Judging::unobserved(scenario)
+    } else if saved.judge_outcome == JudgeOutcome::NotAsked {
         Judging::not_asked(scenario, saved.judge_error.clone())
     } else {
         let path = source
@@ -1258,10 +2302,15 @@ async fn rejudge_one(
             .join(format!("run-{}.judge-view.jsonl", saved.run));
         let view = std::fs::read_to_string(&path)
             .map_err(|error| format!("{}: {error}", path.display()))?;
-        judge_export(host, resolver, judge, scenario, &view, limits, cancel).await
+        let (view, _) = view_to_judge(&view, &path)?;
+        let mut fit = None;
+        judge_export(
+            host, resolver, judge, scenario, &view, limits, cancel, &mut fit,
+        )
+        .await
     };
     let stop = stop_name(&saved.stop)?;
-    Ok(RunRecord {
+    let record = RunRecord {
         arm: arm_name(&saved.arm)?,
         scenario: saved.scenario.clone(),
         run: saved.run,
@@ -1272,18 +2321,26 @@ async fn rejudge_one(
         window: saved.window,
         duration_ms: saved.duration_ms,
         failed: failed(stop, saved.error.as_deref(), judging.outcome),
+        incomplete: saved.incomplete.clone(),
         judge_outcome: judging.outcome,
         error: saved.error.clone(),
         judge_error: judging.error,
         judge_reasks: judging.reasks,
         judge_calls: judging.calls,
+        judge_estimate: judging.fit.map(|(estimate, _)| estimate),
+        judge_budget: judging.fit.map(|(_, budget)| budget),
         temperature_dropped: Some(judging.temperature_dropped),
+        judge_instructions: match judging.outcome {
+            JudgeOutcome::Judged => Some(fingerprint(JUDGE_SYSTEM)),
+            _ => None,
+        },
         decline_retries: saved.decline_retries,
         switch_retries: saved.switch_retries,
         events: saved.events.clone(),
         reply_calls: saved.reply_calls.clone(),
         probes: judging.probes,
-    })
+    };
+    Ok(record)
 }
 
 /// One run of a finished evaluation's `runs.jsonl`, read back where a
@@ -1306,6 +2363,10 @@ struct SavedRun {
     duration_ms: f64,
     #[serde(default)]
     failed: bool,
+    /// Why the harness never produced a request the scenario's probe reads;
+    /// `None` in a record written before the runner wrote it.
+    #[serde(default)]
+    incomplete: Option<String>,
     judge_outcome: JudgeOutcome,
     #[serde(default)]
     error: Option<String>,
@@ -1313,6 +2374,10 @@ struct SavedRun {
     judge_error: Option<String>,
     #[serde(default)]
     judge_reasks: u32,
+    #[serde(default)]
+    judge_estimate: Option<f64>,
+    #[serde(default)]
+    judge_budget: Option<f64>,
     #[serde(default)]
     judge_calls: Vec<JudgeCall>,
     /// The texts the arm was given; empty in a record written before the
@@ -1322,6 +2387,10 @@ struct SavedRun {
     /// `None` in a record written before the runner wrote this fact.
     #[serde(default)]
     temperature_dropped: Option<bool>,
+    /// The fingerprint of the instructions the verdicts were judged with;
+    /// `None` in a record written before the runner recorded it.
+    #[serde(default)]
+    judge_instructions: Option<String>,
     /// How many declines the runner sent again; `None` in a record written
     /// before the runner recorded it.
     #[serde(default)]
@@ -1428,6 +2497,7 @@ fn stop_name(stop: &str) -> Result<&'static str> {
         "idle" => Ok("idle"),
         "turns" => Ok("turns"),
         "seconds" => Ok("seconds"),
+        "setup_failed" => Ok("setup_failed"),
         "switch_target_not_reached" => Ok("switch_target_not_reached"),
         "switch_target_ended" => Ok("switch_target_ended"),
         "switch_target_unknown" => Ok("switch_target_unknown"),
@@ -2049,6 +3119,10 @@ struct ScenarioFile {
     /// The events the runner publishes while the run is under way.
     #[serde(default)]
     events: Vec<EventSpec>,
+    /// Extension events the run appends to the default branch's Timeline
+    /// before its first input: the extension requests an evaluation judges.
+    #[serde(default)]
+    extension_events: Vec<Value>,
     #[serde(default)]
     steers: Vec<Steer>,
     /// The mid-run move of the default branch, when the scenario runs one.
@@ -2062,6 +3136,9 @@ struct ScenarioFile {
     #[serde(default)]
     moves: Vec<Switch>,
     budget: Budget,
+    /// The step after the run's first idle, when the scenario runs one.
+    #[serde(default)]
+    after_idle: Option<AfterIdle>,
     probes: Vec<Probe>,
 }
 
@@ -2112,6 +3189,10 @@ pub(crate) enum SwitchRole {
 /// registered yet (`unknown_branch`): its first input starts the line's first
 /// turn before the line is marked ready.
 const UNKNOWN_BRANCH_RETRIES: u32 = 3;
+
+/// The `at` a `session.branch_create` call writes to start where the Session
+/// did: `drive` replaces it with the sequence `session.create` returned.
+const SESSION_OPEN: &str = "session_open";
 
 /// The tool line a `branch/create` notice opened: the branch tool's line, which
 /// [`SwitchRole::LatestToolLine`] names. Any other notice answers `None`.
@@ -2356,11 +3437,50 @@ struct SwitchNote {
 
 /// The run's switch follow-ups and the notes they must follow: a move waits
 /// for each note before it submits the input its line answers, and the run is
-/// not judged when a request consumed an input without its note.
+/// not judged when a request consumed an input without its note. Every input
+/// the move submitted is a receipt like the message's, whether or not its line
+/// owes a note.
 #[derive(Default)]
 struct SwitchNotes {
     expected: Vec<SwitchNote>,
+    inputs: Vec<FixtureInput>,
 }
+
+/// The step a scenario runs after its first idle: every line that did not
+/// compact on its own is compacted by the runner, and each line then answers
+/// one request that sees the compacted context (Timeline branches §12.3). The
+/// lines are the Session's `main` and the one the `calls` step opened, and
+/// what a step does with them is fixed: a line without a completed compaction
+/// of this run gets `session.context.compact`, then both lines get `request`.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AfterIdle {
+    pub(crate) request: String,
+}
+
+/// One input the runner submitted on the fixture's behalf. A run that its own
+/// budget stopped before a request carried the input to the model did not run
+/// the fixture its probe reads: it is incomplete, not scored (model-prompts
+/// §8.1).
+struct FixtureInput {
+    /// What the input is, named in the report when it was not observed.
+    what: &'static str,
+    /// The line the input was submitted to.
+    line: String,
+    /// The input id the Session answered; `None` when its reply named none.
+    input: Option<String>,
+}
+
+/// The scenario's own message.
+const MESSAGE_INPUT: &str = "the message";
+/// One of the requests the step after the first idle submitted.
+const AFTER_IDLE_INPUT: &str = "the request after the idle";
+/// The input a move sends to the line it moved to.
+const SWITCH_INPUT: &str = "the switch's follow-up";
+/// The input a move sends to the line it moved away from.
+const FORMER_INPUT: &str = "the former line's request after the switch";
+/// A steer the fixture scheduled.
+const STEER_INPUT: &str = "the steer";
 
 /// One source a scenario declares through the `eventHub` service, and
 /// optionally subscribes its Session's `main` branch to (EventHub design A.1,
@@ -2429,6 +3549,10 @@ pub(crate) struct EventSpec {
     #[serde(skip)]
     pub(crate) declared_mode: InputMode,
 }
+/// One call the runner makes before the message. A `session.branch_create`
+/// whose `parentBranchId` is `main` may set `at` to `"session_open"` instead
+/// of a sequence: the runner replaces it with the sequence `session.create`
+/// returned, so the line starts where the Session did.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Call {
@@ -2490,6 +3614,12 @@ pub(crate) struct Scenario {
     pub(crate) calls: Vec<Call>,
     pub(crate) sources: Vec<Source>,
     pub(crate) events: Vec<EventSpec>,
+    /// Extension events the run's writer part appends to the default
+    /// branch's Timeline as the branch activates: the requests an
+    /// extension's own events carry, which neither the model's nor the
+    /// context preparation's requests can shape.
+    #[serde(default)]
+    extension_events: Vec<Value>,
     pub(crate) steers: Vec<Steer>,
     /// The mid-run move of the default branch, when the scenario runs one.
     #[serde(default)]
@@ -2498,6 +3628,9 @@ pub(crate) struct Scenario {
     #[serde(default)]
     pub(crate) moves: Vec<Switch>,
     pub(crate) budget: Budget,
+    /// The step after the run's first idle, when the scenario runs one.
+    #[serde(default)]
+    pub(crate) after_idle: Option<AfterIdle>,
     probes: Vec<Probe>,
 }
 
@@ -2607,6 +3740,19 @@ fn into_scenario(
         if !call.params.is_object() && !call.params.is_null() {
             return Err(format!("call {}: params must be an object", call.method));
         }
+        if call.params.get("at").and_then(Value::as_str) == Some(SESSION_OPEN) {
+            if call.method != "session.branch_create" {
+                return Err(format!(
+                    "call {}: {SESSION_OPEN} is only for session.branch_create",
+                    call.method
+                ));
+            }
+            if call.params.get("parentBranchId").and_then(Value::as_str) != Some("main") {
+                return Err(format!(
+                    "session.branch_create: {SESSION_OPEN} needs parentBranchId main"
+                ));
+            }
+        }
     }
     if raw.sources.is_empty() && !raw.events.is_empty() {
         return Err("an event needs the source it comes from declared in sources".into());
@@ -2705,6 +3851,23 @@ fn into_scenario(
             return Err(format!("probe {}: the id is used twice", probe.id));
         }
     }
+    for event in &raw.extension_events {
+        let data = event.get("data").cloned().unwrap_or(Value::Null);
+        if !data.is_object() {
+            return Err("an extension event's data is not an object".into());
+        }
+        let domain = event
+            .get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let name = event
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Err(error) = ExtensionEvent::new(domain, name, data) {
+            return Err(format!("an extension event is invalid: {error}"));
+        }
+    }
     if !directory.join("workspace").is_dir() {
         return Err("the scenario needs a workspace/ directory".into());
     }
@@ -2716,9 +3879,11 @@ fn into_scenario(
         calls: raw.calls,
         sources: raw.sources,
         events: raw.events,
+        extension_events: raw.extension_events,
         steers: raw.steers,
         switch: raw.switch,
         moves: raw.moves,
+        after_idle: raw.after_idle,
         budget: raw.budget,
         probes: raw.probes,
     })
@@ -2737,9 +3902,12 @@ struct RunRecord {
     /// emitted.
     texts: Vec<ConfiguredText>,
     session: Option<String>,
-    /// `idle`, `turns`, `seconds`, `switch_target_not_reached`,
-    /// `switch_target_ended`, `switch_target_unknown`, `switch_note_missing`,
-    /// `switch_incomplete` or `error`.
+    /// `idle`, `turns`, `seconds`, `setup_failed`,
+    /// `switch_target_not_reached`, `switch_target_ended`,
+    /// `switch_target_unknown`, `switch_note_missing`, `switch_incomplete` or
+    /// `error`. `setup_failed` is the `calls` step before the first submit: no
+    /// model request of that run saw the configured text (Timeline branches
+    /// §12.3).
     stop: &'static str,
     turns: u32,
     window: Option<f64>,
@@ -2747,6 +3915,10 @@ struct RunRecord {
     /// Whether the run is a failed run, set once when the record is built
     /// (model-prompts §8.1).
     failed: bool,
+    /// Why the harness never produced a request the scenario's probe reads,
+    /// when it did not: the run is neither failed nor judged, enters no probe
+    /// rate, and does not count toward the floor.
+    incomplete: Option<String>,
     /// How the run's judging ended (model-prompts §8.1).
     judge_outcome: JudgeOutcome,
     error: Option<String>,
@@ -2754,6 +3926,13 @@ struct RunRecord {
     /// How many times the judge was asked again for an answer it could not
     /// use.
     judge_reasks: u32,
+    /// The view's estimate against the judge's budget the fit check compared:
+    /// present when the check ran — judged, unreadable, a failed call, unfit,
+    /// or a judge phase that timed out after it — and `None` when no view was
+    /// built, the judge was not resolved, the run is incomplete, or the judge
+    /// phase timed out before the check ran.
+    judge_estimate: Option<f64>,
+    judge_budget: Option<f64>,
     /// One entry per judge call the run made, in order: what its stream
     /// reported.
     judge_calls: Vec<JudgeCall>,
@@ -2761,6 +3940,12 @@ struct RunRecord {
     /// for every run it makes, and `None` when a report reads a record from
     /// before this fact was written.
     temperature_dropped: Option<bool>,
+    /// The fingerprint of the judge instructions the run's verdicts were
+    /// judged with, recorded whenever the judge answered with usable
+    /// verdicts: two evaluations' verdicts compare only when they were
+    /// judged under one instruction text, and `None` in a record written
+    /// before the runner recorded it says the instructions are unknown.
+    judge_instructions: Option<String>,
     /// How many declines the runner sent again after `question_not_pending`;
     /// `None` in a record written before the runner recorded it.
     decline_retries: Option<u32>,
@@ -2790,10 +3975,11 @@ impl RunRecord {
             )
     }
     /// Whether the run is judged (model-prompts §8.1): it failed neither on
-    /// its own nor on its judging, and the judge answered every call with
-    /// usable verdicts. Only such a run counts toward the floor.
+    /// its own nor on its judging, the fixture was observed, and the judge
+    /// answered every call with usable verdicts. Only such a run counts
+    /// toward the floor.
     fn judged(&self) -> bool {
-        !self.failed && self.judge_outcome == JudgeOutcome::Judged
+        !self.failed && self.incomplete.is_none() && self.judge_outcome == JudgeOutcome::Judged
     }
 }
 
@@ -2863,6 +4049,10 @@ enum JudgeOutcome {
     /// The judge was never asked: the view of the run's export does not fit
     /// the judge's budget. The run is unjudged.
     Unfit,
+    /// The judge was never asked: the harness stopped the run before a request
+    /// its probes read existed, so the run is an incomplete fixture, not a
+    /// scored one.
+    Unobserved,
     /// The judge answered every call and gave no usable verdicts after the
     /// re-asks.
     Unreadable,
@@ -2964,6 +4154,9 @@ struct ChildParams {
     /// sibling runs' records live, the probe target of the output-root
     /// checks.
     outputs: PathBuf,
+    /// The run's index in its arm and scenario: the view file a refused
+    /// judge view names is the one the parent saves under this number.
+    run: usize,
     /// The environment names the parent passed through for the model
     /// configuration's providers.
     credentials: Vec<String>,
@@ -3026,6 +4219,11 @@ struct ChildParams {
     /// [`JUDGE_PHASE_BUDGET`].
     #[serde(default)]
     judge_budget_ms: Option<u64>,
+    /// A test hook: extension events the run's writer part appends to the
+    /// default branch's Timeline when the branch activates, each the
+    /// `domain`, `name` and `data` of one extension event.
+    #[serde(default)]
+    extension_events: Vec<Value>,
     /// The native probe's declared set: the assembly served without the
     /// plugin defaults. Each run's `tools-product` check reads its own
     /// declared set against it.
@@ -3071,6 +4269,10 @@ struct ChildOutcome {
     decline_retries: u32,
     switch_retries: u32,
     error: Option<String>,
+    /// Why the harness never produced a request the scenario's probe reads;
+    /// `None` when the fixture was observed.
+    #[serde(default)]
+    incomplete: Option<String>,
     judge_outcome: JudgeOutcome,
     judge_error: Option<String>,
     judge_reasks: u32,
@@ -3089,6 +4291,12 @@ struct ChildOutcome {
     /// The judge's declared window and output cap: `(0, 0)` when the child
     /// never resolved them, as a run the parent killed has not.
     judge_window: (u64, u64),
+    /// The view's estimate and the judge's budget the fit check compared;
+    /// absent in an outcome written before the child recorded them.
+    #[serde(default)]
+    judge_estimate: Option<f64>,
+    #[serde(default)]
+    judge_budget: Option<f64>,
 }
 
 /// The child outcome of a run the harness aborted.
@@ -3107,6 +4315,7 @@ fn harness_outcome(error: String, preflight: Vec<PreflightCheck>) -> ChildOutcom
         decline_retries: 0,
         switch_retries: 0,
         error: None,
+        incomplete: None,
         judge_outcome: JudgeOutcome::NotAsked,
         judge_error: None,
         judge_reasks: 0,
@@ -3118,6 +4327,8 @@ fn harness_outcome(error: String, preflight: Vec<PreflightCheck>) -> ChildOutcom
         model_configuration: None,
         judge_configuration: None,
         judge_window: (0, 0),
+        judge_estimate: None,
+        judge_budget: None,
     }
 }
 
@@ -3244,10 +4455,20 @@ pub(crate) async fn serve_entry(params_path: Option<String>) -> Result<()> {
         }
         return Ok(());
     }
-    println!(
-        "{}",
-        serde_json::to_string(&child_outcome(&params, &provider).await)?
-    );
+    match child_outcome(&params, &provider).await {
+        Ok(outcome) => {
+            println!("{}", serde_json::to_string(&outcome)?);
+        }
+        Err(error) if error.is::<JudgeViewRefusal>() => {
+            // The refusal rides the child's output on a line of its own, so
+            // the parent's error carries the view file and the line instead
+            // of the bare exit status; the child still ends in error, so the
+            // evaluation fails instead of recording a run.
+            println!("{}", json!({"judgeViewRefusal": error.to_string()}));
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    }
     if let Some(stall) = &params.stall
         && stall.point == StallPoint::AfterOutcome
     {
@@ -3275,14 +4496,14 @@ pub(crate) async fn serve_entry(_: Option<String>) -> Result<()> {
 /// Session over the run's socket, exports the Timeline and judges it, all in
 /// its own process with its own environment. `preflight` is the run's own
 /// loopback provider, whose request list the tools check reads.
-async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> ChildOutcome {
+async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Result<ChildOutcome> {
     let scenario: Scenario = match serde_json::from_value(params.scenario.clone()) {
         Ok(scenario) => scenario,
         Err(error) => {
-            return harness_outcome(
+            return Ok(harness_outcome(
                 format!("the scenario does not deserialize: {error}"),
                 Vec::new(),
-            );
+            ));
         }
     };
     let unparsed = unparsed(&scenario);
@@ -3315,16 +4536,19 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Child
             if params.extra_tool {
                 install_extra_tool(builder);
             }
+            if !params.extension_events.is_empty() {
+                install_extension_writer(builder, params.extension_events.clone());
+            }
         },
     )
     .await
     {
         Ok(server) => server,
         Err(error) => {
-            return harness_outcome(
+            return Ok(harness_outcome(
                 format!("the run server failed to start: {error}"),
                 Vec::new(),
-            );
+            ));
         }
     };
     let started = Instant::now();
@@ -3398,9 +4622,15 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Child
             }
         }
     };
-    let mut outcome = outcome.unwrap_or_else(|error| {
-        harness_outcome(format!("the run failed to finish: {error}"), Vec::new())
-    });
+    let outcome = match outcome {
+        // A refused judge view ends the evaluation rather than the run: the
+        // error passes the outcome record by, after the server has shut down
+        // and joined like every other ending's.
+        Err(error) if error.is::<JudgeViewRefusal>() => return Err(error),
+        Err(error) => harness_outcome(format!("the run failed to finish: {error}"), Vec::new()),
+        Ok(outcome) => outcome,
+    };
+    let mut outcome = outcome;
     if let Some(teardown) = teardown {
         // The run's own ending stands; the teardown failure marks the run
         // failed (model-prompts §8.1).
@@ -3417,7 +4647,7 @@ async fn child_outcome(params: &ChildParams, preflight: &Arc<Provider>) -> Child
     if outcome.duration_ms == 0. {
         outcome.duration_ms = duration_ms;
     }
-    outcome
+    Ok(outcome)
 }
 
 /// The settings the native probe child serves: a model configuration rather
@@ -3590,7 +4820,10 @@ async fn child_drive(
             Some("the preflight phase is faulted by the test hook".to_owned()),
         )
     } else {
-        let expected = session_tools(scenario);
+        let expected: Vec<String> = session_tools(scenario)
+            .into_iter()
+            .filter(|name| !NORMAL_HIDDEN.contains(&name.as_str()))
+            .collect();
         match preflight_session(
             &mut client,
             params,
@@ -3629,6 +4862,17 @@ async fn child_drive(
         .await
         {
             Ok(finished) => finished,
+            Err(error) if error.is::<JudgeViewRefusal>() => {
+                // A view the renderer refuses fails the evaluation rather
+                // than the run: the judgement could never stand, so the
+                // error — named with the view file the judge would have
+                // read — passes the failed-run record by, the way a
+                // re-judge's refused view ends the re-judge.
+                let view = params
+                    .outputs
+                    .join(format!("run-{}.judge-view.jsonl", params.run));
+                return Err(JudgeViewRefusal(format!("{}: {error}", view.display())).into());
+            }
             Err(error) => Finished::failed(scenario, error.to_string()),
         },
         Some(error) => {
@@ -3652,6 +4896,7 @@ async fn child_drive(
         decline_retries: driven.decline_retries,
         switch_retries: driven.switch_retries,
         error: driven.error,
+        incomplete: driven.incomplete,
         judge_outcome: judging.outcome,
         judge_error: judging.error,
         judge_reasks: judging.reasks,
@@ -3684,6 +4929,8 @@ async fn child_drive(
         model_configuration: carried_parts(&instrument_configuration(&model)),
         judge_configuration: carried_parts(&instrument_configuration(&judge)),
         judge_window: (limits.window, limits.max_output),
+        judge_estimate: judging.fit.map(|(estimate, _)| estimate),
+        judge_budget: judging.fit.map(|(_, budget)| budget),
     })
 }
 
@@ -4630,6 +5877,7 @@ async fn isolate_run(
         judge: options.judge.clone(),
         boundary,
         outputs: outputs_root(options, arm, scenario),
+        run,
         credentials,
         operator_home,
         isolate: options.isolate,
@@ -4649,6 +5897,7 @@ async fn isolate_run(
         stall,
         broken,
         judge_budget_ms: options.judge_budget_ms,
+        extension_events: scenario.extension_events.clone(),
         native_tools: native.to_vec(),
         probe_only: false,
     };
@@ -4771,6 +6020,8 @@ async fn native_probe(
         broken: None,
         judge_budget_ms: None,
         native_tools: Vec::new(),
+        run: 0,
+        extension_events: Vec::new(),
         probe_only: true,
     };
     let params_path = root.join("params.json");
@@ -5255,6 +6506,7 @@ fn supervisor_outcome(
         decline_retries: 0,
         switch_retries: 0,
         error: Some(error),
+        incomplete: None,
         judge_outcome: JudgeOutcome::NotAsked,
         judge_error: Some(judge_error),
         judge_reasks: 0,
@@ -5266,6 +6518,8 @@ fn supervisor_outcome(
         model_configuration: None,
         judge_configuration: None,
         judge_window: (0, 0),
+        judge_estimate: None,
+        judge_budget: None,
     }
 }
 
@@ -5503,12 +6757,19 @@ async fn spawn_child_json(
         // A test hook's child names the event that ended it on a line of
         // its own; the error carries that name, so a test waiting for the
         // event fails when it never arrived instead of reading only the
-        // exit status.
+        // exit status. A child whose judge view was refused names the
+        // refusal the same way, so the evaluation's error carries the view
+        // file and the line.
         if let Some(message) = text
             .lines()
             .filter_map(|line| line.find('{').map(|start| &line[start..]))
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find_map(|value| value["failChild"].as_str().map(str::to_owned))
+            .find_map(|value| {
+                value["failChild"]
+                    .as_str()
+                    .or_else(|| value["judgeViewRefusal"].as_str())
+                    .map(str::to_owned)
+            })
         {
             return Err(format!("the run's serve child exited with {status}: {message}").into());
         }
@@ -5594,6 +6855,7 @@ fn child_record(
         "idle" => "idle",
         "turns" => "turns",
         "seconds" => "seconds",
+        "setup_failed" => "setup_failed",
         "switch_target_not_reached" => "switch_target_not_reached",
         "switch_target_ended" => "switch_target_ended",
         "switch_target_unknown" => "switch_target_unknown",
@@ -5616,13 +6878,20 @@ fn child_record(
         window: outcome.window,
         duration_ms: outcome.duration_ms,
         failed: failed(stop, error.as_deref(), outcome.judge_outcome),
+        incomplete: outcome.incomplete.clone(),
         judge_outcome: outcome.judge_outcome,
         error,
 
         judge_error: outcome.judge_error.clone(),
         judge_reasks: outcome.judge_reasks,
+        judge_estimate: outcome.judge_estimate,
+        judge_budget: outcome.judge_budget,
         judge_calls: outcome.judge_calls.clone(),
         temperature_dropped: Some(outcome.temperature_dropped),
+        judge_instructions: match outcome.judge_outcome {
+            JudgeOutcome::Judged => Some(fingerprint(JUDGE_SYSTEM)),
+            _ => None,
+        },
         decline_retries: Some(outcome.decline_retries),
         switch_retries: Some(outcome.switch_retries),
         events: outcome.events.clone(),
@@ -5693,6 +6962,8 @@ impl Finished {
                 decline_retries: 0,
                 switch_retries: 0,
                 switch_notes: SwitchNotes::default(),
+                inputs: Vec::new(),
+                incomplete: None,
                 error: Some(error),
             },
             export: None,
@@ -5718,6 +6989,11 @@ struct Judging {
     calls: Vec<JudgeCall>,
     /// Whether the judge had to drop its temperature.
     temperature_dropped: bool,
+    /// The view's estimate and the judge's budget the fit check compared,
+    /// once the check has run — including a run it left unfit, and a judge
+    /// phase that then timed out (model-prompts §8.1). `None` before the
+    /// check, or when there was no view to check.
+    fit: Option<(f64, f64)>,
 }
 impl Judging {
     /// A run the judge was never asked about: it left no export, the profile
@@ -5731,11 +7007,13 @@ impl Judging {
             reasks: 0,
             calls: Vec::new(),
             temperature_dropped: false,
+            fit: None,
         }
     }
-    /// A timed-out run whose judge did not answer within its cleanup grace:
-    /// the call is recorded as failed, and every probe stays unparsed.
-    fn unfinished(scenario: &Scenario, error: String) -> Self {
+    /// A timed-out run whose judge did not answer within its grace: the call
+    /// is recorded as failed, every probe stays unparsed, and the fit the run
+    /// took before its first call is kept when it reached the check.
+    fn unfinished(scenario: &Scenario, error: String, fit: Option<(f64, f64)>) -> Self {
         Self {
             outcome: JudgeOutcome::CallFailed,
             probes: unparsed(scenario),
@@ -5743,10 +7021,34 @@ impl Judging {
             reasks: 0,
             calls: Vec::new(),
             temperature_dropped: false,
+            fit,
+        }
+    }
+    /// A run the harness stopped before a request its probes read existed:
+    /// the judge is not asked, and every probe stays unparsed. The run is
+    /// incomplete, not failed; its reason travels on the record
+    /// (model-prompts §8.1).
+    fn unobserved(scenario: &Scenario) -> Self {
+        Self {
+            outcome: JudgeOutcome::Unobserved,
+            probes: unparsed(scenario),
+            error: None,
+            reasks: 0,
+            calls: Vec::new(),
+            temperature_dropped: false,
+            fit: None,
         }
     }
 }
 
+/// One run's report of the reads of its view the judge's instructions
+/// leave uncertain: the same scan a re-judge's conversion runs, the same
+/// rows, appended to the evaluation's report file before the run's first
+/// judge call. The write appends because the parallel runs share the one
+/// file, and the rows name the view file the parent saves after this child
+/// returns — the path the finished report's rows carry. `fail` is the test
+/// hook that faults the write: a run whose rows cannot be written never
+/// asks the judge.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parameter per part of a driven run's state"
@@ -5923,16 +7225,29 @@ async fn drive_once(
     // whose request consumed the input without it is failed before the judge,
     // so the policy comparison cannot score an answer that did not see the
     // text being evaluated (Timeline branches §12.4).
-    if driven.error.is_none()
-        && let Some(error) = switch_notes_unseen(&export, &driven.switch_notes.expected)
-    {
+    let notes = switch_note_check(&driven, &export);
+    if let NotesCheck::Unseen(error) = &notes {
         driven.stop = "switch_note_missing";
         driven.error = Some(error.clone());
         return Ok(Finished {
             driven,
             export: Some(export),
             view: None,
-            judging: Judging::not_asked(scenario, Some(error)),
+            judging: Judging::not_asked(scenario, Some(error.clone())),
+        });
+    }
+    // A run the harness stopped before the requests its probes read existed is
+    // incomplete, not scored: the probe's absence has no candidate behavior to
+    // read. A run that already failed keeps its failure (model-prompts §8.1).
+    if driven.error.is_none()
+        && let Some(reason) = incomplete_reason(&driven, scenario, &export, &notes)
+    {
+        driven.incomplete = Some(reason);
+        return Ok(Finished {
+            driven,
+            export: Some(export),
+            view: None,
+            judging: Judging::unobserved(scenario),
         });
     }
     let (Some(host), Some(resolver)) = (
@@ -5949,17 +7264,24 @@ async fn drive_once(
             ),
         });
     };
-    let view = judge_view(&export);
+    // A request or initialization event that carries a key of the writer's
+    // folding marks is refused here, before the first judge call: the error
+    // fails the whole evaluation rather than the run, so no judgement ever
+    // stands on data the written view cannot attribute.
+    let view = production_judge_view(&export)?;
     // A run that stopped on its wall clock gives its judge the time left of
     // the one cleanup deadline: the judge reads the view of a failed run,
     // which enters no probe rate (model-prompts §8.1), so a judge that has not
     // answered by the deadline leaves the run's judgment unfinished instead of
     // holding the child — and the worker that runs it — open. A run that did
     // not stop on its wall clock judges as before.
+    let mut fit = None;
     let judging = if let Some(deadline) = driven.cleanup_deadline {
         match tokio::time::timeout_at(
             deadline,
-            judge_export(&host, &resolver, judge, scenario, &view, limits, cancel),
+            judge_export(
+                &host, &resolver, judge, scenario, &view, limits, cancel, &mut fit,
+            ),
         )
         .await
         {
@@ -5969,6 +7291,7 @@ async fn drive_once(
                 "the judge did not finish within the cleanup grace after the run stopped on \
                  its wall clock"
                     .to_owned(),
+                fit,
             ),
         }
     } else {
@@ -5980,7 +7303,9 @@ async fn drive_once(
         let budget = judge_phase_budget(settings.judge_budget_ms);
         match tokio::time::timeout(
             budget,
-            judge_export(&host, &resolver, judge, scenario, &view, limits, cancel),
+            judge_export(
+                &host, &resolver, judge, scenario, &view, limits, cancel, &mut fit,
+            ),
         )
         .await
         {
@@ -5991,6 +7316,7 @@ async fn drive_once(
                     "the judge did not finish within its phase budget of {}s",
                     budget.as_secs_f64()
                 ),
+                fit,
             ),
         }
     };
@@ -6083,12 +7409,96 @@ fn settle_failed_turn(driven: &mut Driven, failed_turn: Option<String>) {
     }
 }
 
+/// The reason a run's own budget stop sends to every line: the requests that
+/// stop cut record it, so the export names the stop the same way.
+fn budget_stop_reason(stop: &str) -> String {
+    format!("budget: {stop}")
+}
+
+/// How a run's counted switch follow-ups ended (Timeline branches §12.4):
+/// every one was carried by a request that reached the model, one was stopped
+/// by the run's own turn cap before its model call, or one never reached the
+/// model for another reason.
+#[derive(Debug)]
+enum NotesCheck {
+    Observed,
+    /// The run's turn cap stopped a switch input before its model call: the
+    /// note was not at fault, and the probe has no request to read.
+    CapCut,
+    /// The request never reached the model for another reason.
+    Unseen(String),
+}
+
+/// The run's switch inputs and notes as the export shows them (Timeline
+/// branches §12.4). A run that already failed is not checked. Every input a
+/// move submitted must be carried by the request of the turn that consumed it,
+/// and every note is read over the inputs that did reach the model. A request
+/// that never reached the model fails the run as a missing note, and so does
+/// one that reached it without its note. A receipt the run's own turn cap
+/// stopped, no turn consumed, or a line that ended before it could answer it
+/// leaves the probe with no request to read, but the check reads every receipt
+/// and note before it reports that cap: the run is an incomplete fixture
+/// rather than a missing note only when no receipt or note confirms a failure.
+/// A run that already failed or reached its wall clock is not checked: that
+/// stop, not the note, kept the request from the model (model-prompts §8.1,
+/// issue #2140).
+fn switch_note_check(driven: &Driven, export: &str) -> NotesCheck {
+    if driven.error.is_some() || driven.timed_out {
+        return NotesCheck::Observed;
+    }
+    let cap_stop = (driven.stop == "turns").then(|| budget_stop_reason(driven.stop));
+    let mut cap_cut = false;
+    for input in &driven.switch_notes.inputs {
+        let Some(id) = input.input.as_deref() else {
+            return NotesCheck::Unseen(format!(
+                "session.submit answered no input id for {}",
+                input.what
+            ));
+        };
+        match carried_request(export, &input.line, id, cap_stop.as_deref()) {
+            Carried::Call(_) => {}
+            // An input no turn consumed is not checked: no answer of its line
+            // is scored. When the run stopped on its turn cap, that cap is what
+            // left it unobserved, and the run is incomplete only if no other
+            // receipt or note confirms a failure.
+            Carried::Unconsumed if cap_stop.is_some() => cap_cut = true,
+            Carried::Unconsumed => {}
+            Carried::CapCut => cap_cut = true,
+            // A line that ended before it consumed the input cannot answer it,
+            // as one that never consumed it: no answer of that line is scored.
+            Carried::EndedBeforeAnswer => {}
+            Carried::Unreached => {
+                return NotesCheck::Unseen(format!(
+                    "line {} consumed {} but its request never reached the model",
+                    input.line, input.what
+                ));
+            }
+        }
+    }
+    match switch_notes_unseen(export, &driven.switch_notes.expected, cap_stop.as_deref()) {
+        Some(error) => NotesCheck::Unseen(error),
+        None if cap_cut => NotesCheck::CapCut,
+        None => NotesCheck::Observed,
+    }
+}
+
 /// Why a scored switch follow-up did not see its note, or `None` when every
-/// consumed follow-up's request carries it: the request the line began after
-/// it consumed the input, and the note's exact text (Timeline branches §12.4).
-/// An input no request consumed is not checked: no answer of that line is
-/// scored.
-fn switch_notes_unseen(export: &str, notes: &[SwitchNote]) -> Option<String> {
+/// consumed follow-up's note reached the model: the request
+/// [`carried_request`] reads for the input, and the note's exact text
+/// (Timeline branches §12.4). An input no request consumed is not checked: no
+/// answer of that line is scored, and neither is one whose line ended before
+/// the request reached the model. A request a steer replaced before its model
+/// call is not checked either: the note travels in the request that replaces
+/// it in the same turn. A request the run's own turn-budget stop ended, whose
+/// reason `cap_stop` carries, is not reported either: that stop, not the note,
+/// kept it from the model (issue #2140). Every other request that never
+/// reached the model is reported, because no request of the line carried the
+/// text being evaluated.
+fn switch_notes_unseen(
+    export: &str,
+    notes: &[SwitchNote],
+    cap_stop: Option<&str>,
+) -> Option<String> {
     /// One `input/message` of the export, the line it is on, and the note it
     /// carries when it is one.
     struct Message {
@@ -6096,9 +7506,6 @@ fn switch_notes_unseen(export: &str, notes: &[SwitchNote]) -> Option<String> {
         note: Option<NoteSeen>,
     }
     let mut messages: BTreeMap<String, Message> = BTreeMap::new();
-    let mut consumed: Vec<(String, u64, String)> = Vec::new();
-    let mut starts: Vec<(String, u64, String)> = Vec::new();
-    let mut calls: BTreeMap<(String, String), Value> = BTreeMap::new();
     for line in export.lines() {
         let Ok(record) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -6108,38 +7515,16 @@ fn switch_notes_unseen(export: &str, notes: &[SwitchNote]) -> Option<String> {
         }
         let branch = record["branch_id"].as_str().unwrap_or_default().to_owned();
         let event = &record["event"];
-        let sequence = event["sequence"].as_u64().unwrap_or_default();
-        let id = event["id"].as_str().unwrap_or_default().to_owned();
-        match (event["type"].as_str(), event["name"].as_str()) {
-            (Some("input"), Some("message")) => {
-                messages.insert(
-                    id,
-                    Message {
-                        note: branch_line_note(event, &branch),
-                        branch,
-                    },
-                );
-            }
-            (Some("input"), Some("consumed")) => {
-                if let Some(input) = event["data"]["input_id"].as_str() {
-                    consumed.push((branch, sequence, input.to_owned()));
-                }
-            }
-            (Some("step"), Some("model-start")) => {
-                if let Some(request) = event["data"]["request_id"].as_str() {
-                    starts.push((branch, sequence, request.to_owned()));
-                }
-            }
-            (Some("model"), Some("call")) => {
-                if let Some(request) = event["data"]["request_id"].as_str() {
-                    calls.insert(
-                        (branch, request.to_owned()),
-                        event["data"]["request"].clone(),
-                    );
-                }
-            }
-            _ => {}
+        if (event["type"].as_str(), event["name"].as_str()) != (Some("input"), Some("message")) {
+            continue;
         }
+        messages.insert(
+            event["id"].as_str().unwrap_or_default().to_owned(),
+            Message {
+                note: branch_line_note(event, &branch),
+                branch,
+            },
+        );
     }
     for note in notes {
         let Some(message) = messages.get(&note.input) else {
@@ -6148,29 +7533,15 @@ fn switch_notes_unseen(export: &str, notes: &[SwitchNote]) -> Option<String> {
                 note.input, note.line
             ));
         };
-        let Some(consumed_at) = consumed
-            .iter()
-            .filter(|(branch, _, input)| branch == &message.branch && input == &note.input)
-            .map(|(_, sequence, _)| *sequence)
-            .min()
-        else {
-            continue;
-        };
-        let Some((_, _, request)) = starts
-            .iter()
-            .filter(|(branch, sequence, _)| branch == &message.branch && *sequence > consumed_at)
-            .min_by_key(|(_, sequence, _)| *sequence)
-        else {
-            return Some(format!(
-                "line {} consumed the switch input {} but started no request after it",
-                note.line, note.input
-            ));
-        };
-        let Some(call) = calls.get(&(message.branch.clone(), request.clone())) else {
-            return Some(format!(
-                "line {} consumed the switch input {} but its request never reached the model",
-                note.line, note.input
-            ));
+        let call = match carried_request(export, &message.branch, &note.input, cap_stop) {
+            Carried::Unconsumed | Carried::CapCut | Carried::EndedBeforeAnswer => continue,
+            Carried::Unreached => {
+                return Some(format!(
+                    "line {} consumed the switch input {} but its request never reached the model",
+                    note.line, note.input
+                ));
+            }
+            Carried::Call(call) => call,
         };
         let marker = note_marker(note.default, &note.other);
         let texts: Vec<&str> = messages
@@ -6193,6 +7564,196 @@ fn switch_notes_unseen(export: &str, notes: &[SwitchNote]) -> Option<String> {
     None
 }
 
+/// What an export shows of one input the runner submitted: whether its line
+/// consumed it, and the model call the request of that turn made (Timeline
+/// branches §12.4, model-prompts §8.1).
+#[derive(Debug)]
+enum Carried {
+    /// The line never consumed the input, so no request of its own answers it.
+    Unconsumed,
+    /// The request that began after the consumption reached the model; its
+    /// call carries the request body.
+    Call(Value),
+    /// The run's own turn cap stopped that request before its model call, when
+    /// the caller names the cap's reason.
+    CapCut,
+    /// The line ended at or before it consumed the input, and no request of
+    /// the line reached the model after that: the line cannot answer the
+    /// input (Timeline branches §10; issue #2140).
+    EndedBeforeAnswer,
+    /// No request the consuming turn began reached the model.
+    Unreached,
+}
+
+/// Reads one input the runner submitted from `export`: the turn its line
+/// consumed it in, and the first `step/model-start` after that consumption
+/// when no turn begins or ends in between. Only that request's own
+/// `model/call` answers for the input, or the call of a request that replaced
+/// it inside the same turn through `replaced by steer`. A start without a turn
+/// id joins no other start's turn and replaces nothing. An input whose line
+/// ended at or before the consumption, with no request of the line reaching
+/// the model after it, has no answer to read.
+fn carried_request(export: &str, branch: &str, input: &str, cap_stop: Option<&str>) -> Carried {
+    /// One `step/model-start` on the input's line.
+    struct Start {
+        turn: Option<String>,
+        sequence: u64,
+        request: String,
+    }
+    let mut consumed_at: Option<u64> = None;
+    let mut turns: Vec<u64> = Vec::new();
+    let mut starts: Vec<Start> = Vec::new();
+    let mut calls: BTreeMap<String, (u64, Value)> = BTreeMap::new();
+    let mut replaced: BTreeSet<String> = BTreeSet::new();
+    let mut cut: BTreeSet<String> = BTreeSet::new();
+    let mut ended: BTreeMap<String, u64> = BTreeMap::new();
+    let mut ended_line: Option<u64> = None;
+    let mut ended_turns: BTreeMap<String, u64> = BTreeMap::new();
+    let mut interrupted: Vec<u64> = Vec::new();
+    for line in export.lines() {
+        let Ok(record) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if record["kind"] != "event" || record["branch_id"].as_str() != Some(branch) {
+            continue;
+        }
+        let event = &record["event"];
+        let sequence = event["sequence"].as_u64().unwrap_or_default();
+        match (event["type"].as_str(), event["name"].as_str()) {
+            (Some("input"), Some("consumed")) => {
+                if event["data"]["input_id"].as_str() == Some(input) {
+                    consumed_at = Some(consumed_at.map_or(sequence, |at| at.min(sequence)));
+                }
+            }
+            (Some("step"), Some("model-start")) => {
+                if let Some(request) = event["data"]["request_id"].as_str() {
+                    starts.push(Start {
+                        turn: event["data"]["turn_id"].as_str().map(str::to_owned),
+                        sequence,
+                        request: request.to_owned(),
+                    });
+                }
+            }
+            (Some("model"), Some("call")) => {
+                if let Some(request) = event["data"]["request_id"].as_str() {
+                    calls.insert(
+                        request.to_owned(),
+                        (sequence, event["data"]["request"].clone()),
+                    );
+                }
+            }
+            (Some("step"), Some("model-output-end")) => {
+                let reason = event["data"]["reason"].as_str().unwrap_or_default();
+                if let Some(request) = event["data"]["request_id"].as_str() {
+                    if event["data"]["status"] == "cancelled" && reason == "replaced by steer" {
+                        replaced.insert(request.to_owned());
+                    } else if Some(reason) == cap_stop {
+                        cut.insert(request.to_owned());
+                    } else {
+                        ended
+                            .entry(request.to_owned())
+                            .and_modify(|at| *at = (*at).min(sequence))
+                            .or_insert(sequence);
+                    }
+                }
+            }
+            (Some("branch"), Some("end")) => {
+                ended_line = Some(ended_line.map_or(sequence, |at| at.min(sequence)));
+            }
+            (Some("turn"), Some("start")) => turns.push(sequence),
+            (Some("turn"), Some("end")) => {
+                turns.push(sequence);
+                if let Some(turn) = event["data"]["turn_id"].as_str() {
+                    ended_turns
+                        .entry(turn.to_owned())
+                        .and_modify(|at| *at = (*at).min(sequence))
+                        .or_insert(sequence);
+                }
+            }
+            (Some("stop"), Some("interrupt"))
+                if cap_stop.is_some() && event["data"]["reason"].as_str() == cap_stop =>
+            {
+                interrupted.push(sequence);
+            }
+            _ => {}
+        }
+    }
+    // The requests the run's own turn-budget stop ended: the one each of its
+    // interrupts found in flight on the line, and one whose own end names that
+    // stop, which the Loop writes when the interrupt lands before the
+    // request's `step/model-start`. A request that had already ended on its own
+    // was not in flight when the interrupt landed, and the stop sends to every
+    // line, idle ones included.
+    for at in &interrupted {
+        if let Some(start) = starts
+            .iter()
+            .filter(|start| start.sequence < *at)
+            .filter(|start| {
+                !ended.get(&start.request).is_some_and(|end| end < at)
+                    && !start
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| ended_turns.get(turn).is_some_and(|end| end < at))
+            })
+            .max_by_key(|start| start.sequence)
+        {
+            cut.insert(start.request.clone());
+        }
+    }
+    let Some(consumed_at) = consumed_at else {
+        return Carried::Unconsumed;
+    };
+    // A line that ended at or before it consumed the input cannot answer it,
+    // and no answer of that line is scored. A request of the line that reached
+    // the model after the consumption still answers for it (Timeline branches
+    // §10, §12.4; issue #2140).
+    if ended_line.is_some_and(|ended_at| ended_at <= consumed_at)
+        && !calls.values().any(|(at, _)| *at > consumed_at)
+    {
+        return Carried::EndedBeforeAnswer;
+    }
+    let Some(first) = starts
+        .iter()
+        .filter(|start| start.sequence > consumed_at)
+        .min_by_key(|start| start.sequence)
+    else {
+        return Carried::Unreached;
+    };
+    // The input belongs to the turn that consumed it: a turn boundary between
+    // the consumption and the first start means that start is another turn's.
+    if turns
+        .iter()
+        .any(|sequence| *sequence > consumed_at && *sequence < first.sequence)
+    {
+        return Carried::Unreached;
+    }
+    let mut request = first;
+    loop {
+        if let Some((_, call)) = calls.get(&request.request) {
+            return Carried::Call(call.clone());
+        }
+        let Some(turn) = request.turn.clone() else {
+            return Carried::Unreached;
+        };
+        if !replaced.contains(&request.request) {
+            return if cap_stop.is_some() && cut.contains(&request.request) {
+                Carried::CapCut
+            } else {
+                Carried::Unreached
+            };
+        }
+        let Some(next) = starts
+            .iter()
+            .filter(|start| start.sequence > request.sequence)
+            .filter(|start| start.turn.as_deref() == Some(turn.as_str()))
+            .min_by_key(|start| start.sequence)
+        else {
+            return Carried::Unreached;
+        };
+        request = next;
+    }
+}
+
 /// Whether any string in `value` carries `needle`: a request is JSON, so a
 /// text with quotes in it is compared through the parsed value.
 fn request_carries(value: &Value, needle: &str) -> bool {
@@ -6202,6 +7763,74 @@ fn request_carries(value: &Value, needle: &str) -> bool {
         Value::Object(map) => map.values().any(|item| request_carries(item, needle)),
         _ => false,
     }
+}
+
+/// Why the run's fixture was never observed, when it was not: every input the
+/// runner submitted must be carried by the request of the turn its line
+/// consumed it in, and a scenario with the step after the first idle must have
+/// run it. [`incomplete_reason`] decides which stops make a run that never ran
+/// such a request an incomplete fixture rather than a losing candidate: the
+/// probe has no request to read (model-prompts §8.1).
+fn fixture_incomplete(driven: &Driven, scenario: &Scenario, export: &str) -> Option<String> {
+    if scenario.after_idle.is_some()
+        && !driven
+            .inputs
+            .iter()
+            .any(|input| input.what == AFTER_IDLE_INPUT)
+    {
+        return Some(format!(
+            "the run stopped on {} before the step after the first idle",
+            driven.stop
+        ));
+    }
+    for input in &driven.inputs {
+        let Some(id) = input.input.as_deref() else {
+            return Some(format!(
+                "line {}: the Session named no input for {}, so the run cannot show it reached the model",
+                input.line, input.what
+            ));
+        };
+        match carried_request(export, &input.line, id, None) {
+            Carried::Call(_) => {}
+            Carried::Unconsumed => {
+                return Some(format!(
+                    "line {}: {} was never consumed before the run stopped on {}",
+                    input.line, input.what, driven.stop
+                ));
+            }
+            Carried::CapCut | Carried::EndedBeforeAnswer | Carried::Unreached => {
+                return Some(format!(
+                    "line {}: no request carried {} to the model before the run stopped on {}",
+                    input.line, input.what, driven.stop
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// Why the run is an incomplete fixture, when it is: the harness's turn cap
+/// stopped it before a request its probes read existed — before the step after
+/// the first idle, before a submitted input's request, or before the request a
+/// switch follow-up needed. Any other stop keeps its own scoring: a run its
+/// wall clock or an error ended is failed, and a run that ended idle is scored
+/// for what its export holds (model-prompts §8.1).
+fn incomplete_reason(
+    driven: &Driven,
+    scenario: &Scenario,
+    export: &str,
+    notes: &NotesCheck,
+) -> Option<String> {
+    if driven.stop != "turns" {
+        return None;
+    }
+    fixture_incomplete(driven, scenario, export).or_else(|| match notes {
+        NotesCheck::CapCut => Some(
+            "the run's turn budget stopped the run before the switch follow-up reached the model"
+                .to_owned(),
+        ),
+        NotesCheck::Observed | NotesCheck::Unseen(_) => None,
+    })
 }
 
 pub(crate) async fn selection(
@@ -6279,6 +7908,13 @@ struct Driven {
     /// The switch follow-ups the run sent and the notes each line's request
     /// must carry; the run is not judged when one is missing.
     switch_notes: SwitchNotes,
+    /// The inputs the runner submitted on the fixture's behalf: the scenario's
+    /// message and the requests after the first idle.
+    inputs: Vec<FixtureInput>,
+    /// Why the fixture's observation never happened, when it did not: the run
+    /// is neither failed nor judged, enters no probe rate, and the report
+    /// lists it apart from both.
+    incomplete: Option<String>,
     error: Option<String>,
 }
 
@@ -6319,6 +7955,8 @@ async fn drive(
             decline_retries: 0,
             switch_retries: 0,
             switch_notes: SwitchNotes::default(),
+            inputs: Vec::new(),
+            incomplete: None,
             error: Some(error),
         };
     }
@@ -6332,8 +7970,11 @@ async fn drive(
         create["tools"] = json!(tools);
     }
     let created = client.rpc("session.create", create).await;
-    let session = match created {
-        Ok(reply) => reply["sessionId"].as_str().unwrap_or_default().to_owned(),
+    let (session, created_sequence) = match created {
+        Ok(reply) => (
+            reply["sessionId"].as_str().unwrap_or_default().to_owned(),
+            reply["sequence"].as_u64(),
+        ),
         Err(error) => {
             return Driven {
                 session: String::new(),
@@ -6345,6 +7986,8 @@ async fn drive(
                 decline_retries: 0,
                 switch_retries: 0,
                 switch_notes: SwitchNotes::default(),
+                inputs: Vec::new(),
+                incomplete: None,
                 error: Some(format!("session.create failed: {error}")),
             };
         }
@@ -6359,6 +8002,8 @@ async fn drive(
         decline_retries: 0,
         switch_retries: 0,
         switch_notes: SwitchNotes::default(),
+        inputs: Vec::new(),
+        incomplete: None,
         error: None,
     };
     if let Err(error) = client
@@ -6407,6 +8052,18 @@ async fn drive(
             _ => serde_json::Map::new(),
         };
         params.insert("sessionId".to_owned(), json!(session));
+        if params.get("at").and_then(Value::as_str) == Some(SESSION_OPEN) {
+            let Some(sequence) = created_sequence else {
+                driven.stop = "setup_failed";
+                driven.error = Some(format!(
+                    "the calls step {} ({}) starts where the Session did, but session.create returned no sequence",
+                    index + 1,
+                    call.method
+                ));
+                return driven;
+            };
+            params.insert("at".to_owned(), json!(sequence));
+        }
         match client.rpc(&call.method, Value::Object(params)).await {
             Ok(reply) => {
                 if call.method == "session.branch_create" {
@@ -6414,7 +8071,11 @@ async fn drive(
                 }
             }
             Err(error) => {
-                driven.stop = "error";
+                // The calls step runs before the message, so no model request
+                // of this run has seen the text being evaluated: the failure
+                // is a setup failure, not the model's answer (Timeline
+                // branches §12.3).
+                driven.stop = "setup_failed";
                 driven.error = Some(format!(
                     "the calls step {} ({}) failed: {error}",
                     index + 1,
@@ -6446,13 +8107,34 @@ async fn drive(
             return driven;
         }
     }
-    if let Err(error) = submit(client, &session, &scenario.message, None, None).await {
-        driven.stop = "error";
-        driven.error = Some(error);
-        return driven;
-    }
+    let message = match submit(client, &session, &scenario.message, None, None).await {
+        Ok(input) => input,
+        Err(error) => {
+            driven.stop = "error";
+            driven.error = Some(error);
+            return driven;
+        }
+    };
+    driven.inputs.push(FixtureInput {
+        what: MESSAGE_INPUT,
+        line: "main".to_owned(),
+        input: message,
+    });
     let started = Instant::now();
-    let mut branches: BTreeSet<String> = ["main".to_owned()].into();
+    // The lines the run knows before its message: `main` and the line the calls
+    // step opened, whose id is known before its `branch/create` notice arrives
+    // — waiting on that notice alone would let a run that stops early go idle
+    // with the line still starting. They are also the lines the step after the
+    // first idle settles (Timeline branches §12.3).
+    let after_lines: Vec<String> = std::iter::once("main".to_owned())
+        .chain(user_line.clone())
+        .collect();
+    let mut branches: BTreeSet<String> = after_lines.iter().cloned().collect();
+    // The lines whose `context/compaction` this run has seen complete, and the
+    // step after the first idle, which compacts the rest before it asks each
+    // line for a request.
+    let mut compacted: BTreeSet<String> = BTreeSet::new();
+    let mut after_idle = scenario.after_idle.clone();
     let mut steers: Vec<(Steer, bool)> = scenario
         .steers
         .iter()
@@ -6506,7 +8188,16 @@ async fn drive(
     // The idle requests the quiet check keeps outstanding, one per line.
     let mut calls = IdleCalls::default();
     loop {
-        match fire_due(client, &session, &mut steers, started).await {
+        match fire_due(
+            client,
+            &session,
+            &mut steers,
+            &default,
+            &mut driven.inputs,
+            started,
+        )
+        .await
+        {
             Ok(submitted) => awaiting |= submitted,
             Err(error) => {
                 driven.stop = "error";
@@ -6653,7 +8344,52 @@ async fn drive(
         }
         if !pending && !awaiting && last_event.elapsed() >= QUIET {
             match idle(client, &session, &branches, &mut calls).await {
-                Ok(true) => break,
+                Ok(true) => {
+                    // The lines are idle: a scenario with a step after the
+                    // first idle runs it here, and its requests keep the loop
+                    // going until the second idle.
+                    let Some(after) = after_idle.take() else {
+                        break;
+                    };
+                    let settled = tokio::time::timeout(
+                        time_left(started, &scenario.budget),
+                        settle_after_idle(client, &session, &after_lines, &after, &compacted),
+                    )
+                    .await;
+                    match settled {
+                        Ok(Ok(submitted)) => {
+                            for (line, input) in submitted {
+                                driven.inputs.push(FixtureInput {
+                                    what: AFTER_IDLE_INPUT,
+                                    line,
+                                    input,
+                                });
+                            }
+                            awaiting = true;
+                        }
+                        Ok(Err(error)) => {
+                            driven.stop = "error";
+                            driven.error = Some(error);
+                            return driven;
+                        }
+                        Err(_) => {
+                            driven.stop = "seconds";
+                            driven.timed_out = true;
+                            driven.cleanup_deadline = Some(
+                                tokio::time::Instant::now()
+                                    + cleanup_budget(
+                                        settings.stall_cleanup,
+                                        settings.cleanup_budget_ms,
+                                    ),
+                            );
+                            driven.error = Some(format!(
+                                "the step after the first idle did not answer before the run's {}s budget ran out",
+                                scenario.budget.seconds
+                            ));
+                            return driven;
+                        }
+                    }
+                }
                 Ok(false) => last_event = Instant::now(),
                 Err(error) => {
                     driven.stop = "error";
@@ -6676,6 +8412,15 @@ async fn drive(
                             && let Some(branch) = event["data"]["branch"].as_str()
                         {
                             branches.insert(branch.to_owned());
+                        }
+                        // A line that compacted on its own is not compacted
+                        // again after the idle: a second compaction of the same
+                        // tail does not shrink the input (context policy §5).
+                        if event["type"] == "context"
+                            && event["name"] == "compaction"
+                            && event["data"]["status"] == "completed"
+                        {
+                            compacted.insert(branch.clone());
                         }
                         if let Some(line) = tool_line(&event) {
                             latest_tool_line = Some(line.to_owned());
@@ -6705,7 +8450,16 @@ async fn drive(
                         if let Some(pending) = switches.front_mut() {
                             pending.notice(&branch, &event);
                         }
-                        match fire_triggered(client, &session, &mut steers, &event).await {
+                        match fire_triggered(
+                            client,
+                            &session,
+                            &mut steers,
+                            &default,
+                            &mut driven.inputs,
+                            &event,
+                        )
+                        .await
+                        {
                             Ok(submitted) => awaiting |= submitted,
                             Err(error) => {
                                 driven.stop = "error";
@@ -6771,13 +8525,14 @@ async fn drive(
         }
     }
     if driven.stop == "turns" || driven.stop == "seconds" {
+        let reason = budget_stop_reason(driven.stop);
         let stop = async {
             for branch in &branches {
                 let _ = client
                     .rpc(
                         "session.stop",
                         json!({"sessionId": session, "branchId": branch,
-                               "reason": format!("budget: {}", driven.stop)}),
+                               "reason": reason.as_str()}),
                     )
                     .await;
             }
@@ -7252,6 +9007,124 @@ pub(crate) fn install_producer(
 /// A test hook: a Session part that contributes one tool `RUN_TOOLS` does
 /// not name, from a part no default plugin names, so a test can watch the
 /// tools-product check refuse it.
+/// The test hook that writes a scenario's extension events: one branch
+/// part on the default branch, whose task appends the events to the
+/// branch's Timeline in one batch as the branch activates — ahead of the
+/// run's first model turn, so the export the judge view is rendered from
+/// carries them before every request the model answers.
+fn install_extension_writer(builder: &mut AgentBuilder, events: Vec<Value>) {
+    builder.plugin(move |names| {
+        Ok(Box::new(ExtensionWriterProducer::new(names, events.clone())?) as Box<dyn DynPlugin>)
+    });
+}
+
+struct ExtensionWriterProducer {
+    parts: Key<PartRegistry>,
+    events: Vec<Value>,
+}
+
+impl ExtensionWriterProducer {
+    fn new(names: &Names<'_>, events: Vec<Value>) -> rutis::Result<Self> {
+        Ok(Self {
+            parts: names.key()?,
+            events,
+        })
+    }
+}
+
+impl DynPlugin for ExtensionWriterProducer {
+    fn name(&self) -> &str {
+        "ExtensionWriterProducer"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.parts.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let events = self.events.clone();
+            ctx.require_at(&self.parts)?.register(
+                ctx,
+                PartScope::Branch,
+                "ExtensionWriterBranch",
+                move |mount| {
+                    Ok(Some(
+                        Box::new(ExtensionWriterBranch::new(mount.names, events.clone())?)
+                            as Box<dyn DynPlugin>,
+                    ))
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+struct ExtensionWriterBranch {
+    lifecycle: Key<BranchLifecycle>,
+    timeline: Key<Timeline>,
+    events: Vec<Value>,
+}
+
+impl ExtensionWriterBranch {
+    fn new(names: &Names<'_>, events: Vec<Value>) -> rutis::Result<Self> {
+        Ok(Self {
+            lifecycle: names.key()?,
+            timeline: names.key()?,
+            events,
+        })
+    }
+}
+
+impl DynPlugin for ExtensionWriterBranch {
+    fn name(&self) -> &str {
+        "ExtensionWriterBranch"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.lifecycle.erase(), self.timeline.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
+            let timeline = ctx.require_at(&self.timeline)?;
+            let events = self.events.clone();
+            let stop = CancellationToken::new();
+            let tasks = TaskTracker::new();
+            let cleanup_stop = stop.clone();
+            let cleanup_tasks = tasks.clone();
+            ctx.effect(move || async move {
+                cleanup_stop.cancel();
+                cleanup_tasks.close();
+                cleanup_tasks.wait().await;
+                Ok(())
+            })?;
+            tasks.spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => {},
+                    _ = async move {
+                        if !lifecycle.activated().await || lifecycle.branch_id() != "main" {
+                            return;
+                        }
+                        let drafts = events
+                            .iter()
+                            .map(|event| {
+                                let domain = event["domain"].as_str().unwrap_or_default();
+                                let name = event["name"].as_str().unwrap_or_default();
+                                let data = event["data"].clone();
+                                EventKind::Extension(
+                                    ExtensionEvent::new(domain, name, data)
+                                        .expect("the scenario validated the extension event"),
+                                )
+                                .into()
+                            })
+                            .collect();
+                        let _ = timeline.append_batch_registered(drafts, |_| Ok(()));
+                    } => {},
+                }
+            });
+            Ok(Effect::Done)
+        })
+    }
+}
+
 fn install_extra_tool(builder: &mut AgentBuilder) {
     builder.plugin(|names| Ok(Box::new(ExtraToolProducer::new(names)?) as Box<dyn DynPlugin>));
 }
@@ -7908,6 +9781,11 @@ async fn send_switch_follow_ups(
         let input = receipt.clone().ok_or_else(|| {
             format!("session.submit answered no input id for the switch to {target}")
         })?;
+        gate.inputs.push(FixtureInput {
+            what: SWITCH_INPUT,
+            line: message_line.clone(),
+            input: Some(input.clone()),
+        });
         for (line, default, other) in &wanted {
             if *line == message_line {
                 gate.expected.push(SwitchNote {
@@ -7921,18 +9799,23 @@ async fn send_switch_follow_ups(
     }
     if let Some(message) = pending.switch.former_message.as_deref() {
         let receipt = submit(client, session, message, None, Some(former.as_str())).await?;
-        if let Some(gate) = notes.as_mut()
-            && former != "main"
-        {
+        if let Some(gate) = notes.as_mut() {
             let input = receipt.ok_or_else(|| {
                 format!("session.submit answered no input id for the switch to {target}")
             })?;
-            gate.expected.push(SwitchNote {
+            gate.inputs.push(FixtureInput {
+                what: FORMER_INPUT,
                 line: former.clone(),
-                input,
-                default: false,
-                other: target.clone(),
+                input: Some(input.clone()),
             });
+            if former != "main" {
+                gate.expected.push(SwitchNote {
+                    line: former.clone(),
+                    input,
+                    default: false,
+                    other: target.clone(),
+                });
+            }
         }
     }
     if let Some(next) = switches.front_mut() {
@@ -7941,11 +9824,15 @@ async fn send_switch_follow_ups(
     Ok(SwitchFire::Fired)
 }
 
-/// Sends the timed steers that are due, and whether it sent one.
+/// Sends the timed steers that are due, and whether it sent one. A steer is a
+/// fixture input: its receipt names the line the Session's default branch was
+/// when it was sent.
 async fn fire_due(
-    client: &mut Client,
+    client: &mut impl SwitchClient,
     session: &str,
     steers: &mut [(Steer, bool)],
+    line: &str,
+    inputs: &mut Vec<FixtureInput>,
     started: Instant,
 ) -> std::result::Result<bool, String> {
     let mut sent = false;
@@ -7955,7 +9842,13 @@ async fn fire_due(
             .is_some_and(|after| started.elapsed().as_secs_f64() >= after);
         if due && !*fired {
             *fired = true;
-            let _ = submit(client, session, &steer.text, Some(InputMode::Steer), None).await?;
+            let receipt =
+                submit(client, session, &steer.text, Some(InputMode::Steer), None).await?;
+            inputs.push(FixtureInput {
+                what: STEER_INPUT,
+                line: line.to_owned(),
+                input: receipt,
+            });
             sent = true;
         }
     }
@@ -7965,9 +9858,11 @@ async fn fire_due(
 /// Sends the event-triggered steers whose substring the notice's
 /// `step/tool-use` event carries, and whether it sent one.
 async fn fire_triggered(
-    client: &mut Client,
+    client: &mut impl SwitchClient,
     session: &str,
     steers: &mut [(Steer, bool)],
+    line: &str,
+    inputs: &mut Vec<FixtureInput>,
     event: &Value,
 ) -> std::result::Result<bool, String> {
     if event["type"] != "step" || event["name"] != "tool-use" {
@@ -7982,7 +9877,13 @@ async fn fire_triggered(
             .is_some_and(|trigger| data.contains(trigger.as_str()));
         if triggered && !*fired {
             *fired = true;
-            let _ = submit(client, session, &steer.text, Some(InputMode::Steer), None).await?;
+            let receipt =
+                submit(client, session, &steer.text, Some(InputMode::Steer), None).await?;
+            inputs.push(FixtureInput {
+                what: STEER_INPUT,
+                line: line.to_owned(),
+                input: receipt,
+            });
             sent = true;
         }
     }
@@ -8108,6 +10009,57 @@ impl IdleCalls {
     }
 }
 
+/// The step after the first idle: every line without a completed compaction of
+/// this run is compacted, then each line is asked one request (Timeline
+/// branches §12.3). A compaction that does not complete ends the run here
+/// instead of letting the next request be judged as one after a compaction:
+/// the probe reads identity across a compaction, and a run that did not compact
+/// measures nothing else. Answers each line's input, in the order sent, so the
+/// caller can tell whether a request followed it.
+async fn settle_after_idle(
+    client: &mut impl SwitchClient,
+    session: &str,
+    lines: &[String],
+    after: &AfterIdle,
+    compacted: &BTreeSet<String>,
+) -> std::result::Result<Vec<(String, Option<String>)>, String> {
+    for line in lines {
+        if compacted.contains(line) {
+            continue;
+        }
+        let reply = client
+            .rpc(
+                "session.context.compact",
+                json!({"sessionId": session, "branchId": line}),
+            )
+            .await
+            .map_err(|error| format!("{line}: session.context.compact failed: {error}"))?;
+        match reply["status"].as_str() {
+            Some("completed") => {}
+            Some("skipped") => {
+                return Err(format!(
+                    "{line}: the compaction after the first idle was skipped: {}",
+                    reply["reason"].as_str().unwrap_or("no reason given")
+                ));
+            }
+            status => {
+                return Err(format!(
+                    "{line}: the compaction after the first idle answered {}",
+                    status.unwrap_or("no status")
+                ));
+            }
+        }
+    }
+    let mut submitted = Vec::with_capacity(lines.len());
+    for line in lines {
+        let input = submit(client, session, &after.request, None, Some(line))
+            .await
+            .map_err(|error| format!("{line}: the request after the idle failed: {error}"))?;
+        submitted.push((line.clone(), input));
+    }
+    Ok(submitted)
+}
+
 /// Whether every known line is idle and no notice arrived while it asked.
 /// `session.idle` returns when the line is idle; a short deadline keeps a busy
 /// line from holding the driver, and a call whose deadline passes stays
@@ -8157,69 +10109,297 @@ async fn idle(
 /// The export as the judge reads it (issue #635): every line in order, with
 /// each request-bearing event's request rendered against the previous request
 /// of the same line, so a run does not carry a request's unchanged history
-/// once per model call.
+/// once per model call. A line's first request has no previous request of its
+/// own, so its system and tools are rendered against the previous request in
+/// the view while every other field is given in full, and `prompt/changed`
+/// and `context/configured` data are rendered against the previous event of
+/// their own kind in the same way, so a branch that repeats the fixed parts
+/// of the run does not carry them again (issue #2257). Every folded field —
+/// a request's or an initialization event's — leaves the object and is named
+/// in its `unchangedFields` list, so a value of any shape is still data and
+/// only absence plus the list reads as a repetition. A request's consecutive
+/// `step/thinking` deltas render as one line with their text joined, because
+/// a delta line carries mostly an id and field names and the judge reads the
+/// run as a whole (issue #2139). A request or initialization event that
+/// brings a key the renderer marks its folds and rosters with —
+/// `foldedMessages` or `unchangedFields` on a request, `unchangedFields` on
+/// an initialization event's data — is refused: in the written view the key
+/// cannot be told apart from the writer's own mark, so the run is never
+/// judged and the evaluation fails before its first judge call, the error
+/// naming the export line the key came from.
+/// The view text for the tests rendering it: the refusal of an export no
+/// honest run carries fails the test as a bad fixture instead of writing a
+/// judge call.
+#[cfg(all(test, feature = "eval-tests"))]
 fn judge_view(export: &str) -> String {
+    production_judge_view(export).expect("the test export carries no folding marks of its own")
+}
+
+fn production_judge_view(export: &str) -> std::result::Result<String, JudgeViewRefusal> {
+    /// A request's open `step/thinking` line and its deltas' text so far.
+    struct Thinking {
+        key: (String, String, String),
+        line: Value,
+        text: String,
+    }
+    let flush = |view: &mut String, thinking: &mut Option<Thinking>| {
+        if let Some(mut thinking) = thinking.take() {
+            thinking.line["event"]["data"]["delta"] = json!(thinking.text);
+            view.push_str(
+                &serde_json::to_string(&thinking.line).expect("a parsed line serializes"),
+            );
+            view.push('\n');
+        }
+    };
     let mut view = String::new();
     let mut previous: BTreeMap<String, Value> = BTreeMap::new();
-    for raw in export.lines() {
+    let mut nearest_request: Option<Value> = None;
+    let mut previous_prompt_changed: Option<Value> = None;
+    let mut previous_context_configured: Option<Value> = None;
+    let mut thinking: Option<Thinking> = None;
+    for (index, raw) in export.lines().enumerate() {
+        let number = index + 1;
         let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
+            flush(&mut view, &mut thinking);
             view.push_str(raw);
             view.push('\n');
             continue;
         };
-        if line["event"]["data"]["request"].is_object() {
+        if line["kind"] == "header" {
+            line["viewFormat"] = json!(VIEW_FORMAT);
+        } else if line["event"]["data"]["request"].is_object() {
             let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
             let request = line["event"]["data"]["request"].clone();
-            line["event"]["data"]["request"] = rendered_request(&request, previous.get(&branch));
+            line["event"]["data"]["request"] =
+                rendered_request(&request, previous.get(&branch), nearest_request.as_ref())
+                    .map_err(|key| folding_refusal(number, "this request", key))?;
+            nearest_request = Some(request.clone());
             previous.insert(branch, request);
+        } else if line["event"]["type"] == "prompt"
+            && line["event"]["name"] == "changed"
+            && line["event"]["data"].is_object()
+        {
+            let data = line["event"]["data"].clone();
+            line["event"]["data"] = rendered_data(&data, previous_prompt_changed.as_ref())
+                .map_err(|key| folding_refusal(number, "this event's data", key))?;
+            previous_prompt_changed = Some(data);
+        } else if line["event"]["type"] == "context"
+            && line["event"]["name"] == "configured"
+            && line["event"]["data"].is_object()
+        {
+            let data = line["event"]["data"].clone();
+            line["event"]["data"] = rendered_data(&data, previous_context_configured.as_ref())
+                .map_err(|key| folding_refusal(number, "this event's data", key))?;
+            previous_context_configured = Some(data);
         }
-        view.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
-        view.push('\n');
+        let Some(key) = thinking_key(&line) else {
+            flush(&mut view, &mut thinking);
+            view.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
+            view.push('\n');
+            continue;
+        };
+        let delta = line["event"]["data"]["delta"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(open) = thinking.as_mut()
+            && open.key == key
+        {
+            open.text.push_str(&delta);
+            continue;
+        }
+        flush(&mut view, &mut thinking);
+        thinking = Some(Thinking {
+            key,
+            line,
+            text: delta,
+        });
     }
-    view
+    flush(&mut view, &mut thinking);
+    Ok(view)
+}
+
+/// The error a run whose export cannot render into a faithful judge view
+/// ends the evaluation with: its text names the export line and the key the
+/// request or event carried, and the run's child names the view file the
+/// judge would have read when it passes the error on. Distinct from an
+/// ordinary run failure — which the run records as a failed run — because
+/// the judgement could never stand: the evaluation fails instead, the way a
+/// re-judge's refused view does, with zero judge calls made.
+#[derive(Debug)]
+struct JudgeViewRefusal(String);
+
+impl std::fmt::Display for JudgeViewRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for JudgeViewRefusal {}
+
+fn folding_refusal(number: usize, what: &str, key: FoldingKey) -> JudgeViewRefusal {
+    JudgeViewRefusal(format!(
+        "line {number}: {what} carries its own {key} key: the judge view cannot tell it apart \
+         from the writer's own folding marks, so this run is never judged; re-run the evaluation \
+         without requests or events carrying foldedMessages or unchangedFields keys of their own"
+    ))
+}
+
+/// The request a `step/thinking` line belongs to: the line, the turn and the
+/// request. A delta joins the open thinking line only when all three match.
+fn thinking_key(line: &Value) -> Option<(String, String, String)> {
+    (line["event"]["type"] == "step" && line["event"]["name"] == "thinking").then(|| {
+        (
+            line["branch_id"].as_str().unwrap_or_default().to_owned(),
+            line["event"]["data"]["turn_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            line["event"]["data"]["request_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    })
+}
+
+/// The key of a request or data object the judge view refuses to carry: a
+/// request that brings its own `foldedMessages` or `unchangedFields` field,
+/// or a `prompt/changed` or `context/configured` data object that brings its
+/// own `unchangedFields`, is indistinguishable in the written view from one
+/// the renderer's own fold or roster overwrote, so the run is never judged
+/// and the evaluation fails before its first judge call. The judge reads
+/// writer marks only: every marked shape a view carries is one the writer
+/// put there.
+#[derive(Clone, Copy, Debug)]
+struct FoldingKey(&'static str);
+
+impl std::fmt::Display for FoldingKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
 }
 
 /// One request as [`judge_view`] renders it, starting from the request object
 /// itself so that nothing is dropped: the messages added since the line's
-/// previous request, when that request's messages are a prefix of this one's,
-/// or all of them otherwise; every other field in full when it differs from
-/// the previous request's, or a marker when it does not. Every request can be
-/// rebuilt from the view, whatever fields the request type gains later.
-fn rendered_request(request: &Value, previous: Option<&Value>) -> Value {
+/// previous request in the writer's own `foldedMessages` object, when that
+/// request's messages serialize to a prefix of this one's bytes, or all of
+/// them otherwise; every other field in full when its serialization differs
+/// from the reference request's — byte for byte, down to the order of an
+/// object's keys and the sign of a zero — or absent and named in
+/// `unchangedFields` when it does not, so a field is always the request's own
+/// data, whatever shape it has, and only absence plus the list reads as a
+/// repetition. The fold carries the writer's mark, so a request's own literal
+/// `addedMessages` and `messageCount` fields pass through as the data they
+/// are and never read as the fold. The reference is the line's previous
+/// request, or — for system and tools alone — the previous request in the
+/// view when the line has none, so a line's first request does not carry its
+/// system and tools again while its other fields are given in full (issue
+/// #2257). The request type is open: a request that brings a
+/// `foldedMessages` or `unchangedFields` field of its own is refused instead
+/// of rendered — in the written view the field cannot be told apart from the
+/// writer's own marks, so neither folding may ever overwrite a field's own
+/// value. Every request can be rebuilt from the view, whatever fields the
+/// request type gains later.
+fn rendered_request(
+    request: &Value,
+    line_previous: Option<&Value>,
+    nearest: Option<&Value>,
+) -> std::result::Result<Value, FoldingKey> {
+    for key in ["foldedMessages", "unchangedFields"] {
+        if request.get(key).is_some() {
+            return Err(FoldingKey(key));
+        }
+    }
     let messages = request["messages"].as_array();
     let added = messages.and_then(|messages| {
-        let previous = previous?["messages"].as_array()?;
+        let previous = line_previous?["messages"].as_array()?;
         let added = messages.get(previous.len()..)?;
         messages[..previous.len()]
             .iter()
             .zip(previous)
-            .all(|(message, earlier)| message == earlier)
+            .all(|(message, earlier)| serialized_bytes(message) == serialized_bytes(earlier))
             .then_some(added)
     });
     let mut rendered = serde_json::Map::new();
+    let mut folded = Vec::new();
     for (field, value) in request.as_object().into_iter().flatten() {
         if field == "messages" {
-            match added {
-                Some(added) => rendered.insert("addedMessages".to_owned(), json!(added)),
-                None => rendered.insert("messages".to_owned(), request["messages"].clone()),
-            };
-            rendered.insert(
-                "messageCount".to_owned(),
-                json!(messages.map_or(0, Vec::len)),
-            );
+            if let Some(added) = added {
+                let count = messages.map_or(0, Vec::len);
+                rendered.insert(
+                    "foldedMessages".to_owned(),
+                    json!({"addedMessages": added, "messageCount": count}),
+                );
+            } else {
+                rendered.insert("messages".to_owned(), request["messages"].clone());
+            }
             continue;
         }
-        let unchanged = previous.is_some_and(|previous| previous.get(field) == Some(value));
-        rendered.insert(
-            field.clone(),
-            if unchanged {
-                json!({"unchanged": true})
-            } else {
-                value.clone()
-            },
-        );
+        let unchanged = if let Some(line_previous) = line_previous {
+            line_previous
+                .get(field)
+                .is_some_and(|inherited| serialized_bytes(inherited) == serialized_bytes(value))
+        } else {
+            (field == "system" || field == "tools")
+                && nearest.is_some_and(|nearest| {
+                    nearest.get(field).is_some_and(|inherited| {
+                        serialized_bytes(inherited) == serialized_bytes(value)
+                    })
+                })
+        };
+        if unchanged {
+            folded.push(field.clone());
+        } else {
+            rendered.insert(field.clone(), value.clone());
+        }
     }
-    Value::Object(rendered)
+    if !folded.is_empty() {
+        rendered.insert("unchangedFields".to_owned(), json!(folded));
+    }
+    Ok(Value::Object(rendered))
+}
+
+/// The bytes a value serializes to: the shape a repetition is compared in,
+/// so two values fold only when nothing about their serialized form differs,
+/// down to the order of an object's keys and the sign of a zero (issue
+/// #2257).
+fn serialized_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("a parsed value serializes")
+}
+
+/// One `prompt/changed` or `context/configured` data object as [`judge_view`]
+/// renders it: every field in full when its serialization differs from the
+/// previous event of the same kind's — byte for byte, down to the order of an
+/// object's keys and the sign of a zero — or absent and named in
+/// `unchangedFields` when it does not, so a branch that repeats the run's
+/// fixed parts does not carry them again, nothing is dropped, and a field is
+/// always the event's own data, whatever shape it has, rather than a
+/// reference (issue #2257). A data object that brings an `unchangedFields`
+/// field of its own is refused instead of rendered, the same key the writer
+/// rosters its repetitions with.
+fn rendered_data(data: &Value, previous: Option<&Value>) -> std::result::Result<Value, FoldingKey> {
+    if data.get("unchangedFields").is_some() {
+        return Err(FoldingKey("unchangedFields"));
+    }
+    let mut rendered = serde_json::Map::new();
+    let mut folded = Vec::new();
+    for (field, value) in data.as_object().into_iter().flatten() {
+        let unchanged = previous.is_some_and(|previous| {
+            previous
+                .get(field)
+                .is_some_and(|inherited| serialized_bytes(inherited) == serialized_bytes(value))
+        });
+        if unchanged {
+            folded.push(field.clone());
+        } else {
+            rendered.insert(field.clone(), value.clone());
+        }
+    }
+    if !folded.is_empty() {
+        rendered.insert("unchangedFields".to_owned(), json!(folded));
+    }
+    Ok(Value::Object(rendered))
 }
 
 /// The judge's limits (model-prompts §8.1, #522): its context window and its
@@ -8278,6 +10458,11 @@ async fn judge_window(
 /// probe without one, is asked again with what was wrong, at most [`REASKS`]
 /// times; a call that fails during a re-ask ends the asking. An answer that
 /// stays unusable leaves every probe `unparsed` (model-prompts §8.1).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per part of one run's judging, plus the slot a timeout \
+              reads so it can keep the fit the check took"
+)]
 async fn judge_export(
     host: &Arc<ModelHost>,
     resolver: &Arc<ProviderConnectionResolver>,
@@ -8286,6 +10471,7 @@ async fn judge_export(
     view: &str,
     limits: JudgeWindow,
     cancel: &CancellationToken,
+    fit: &mut Option<(f64, f64)>,
 ) -> Judging {
     let statements = scenario
         .probes
@@ -8310,6 +10496,8 @@ async fn judge_export(
     let facts = window_facts(limits.window, allowance, &whole);
     let estimate = facts.count_tokens(&whole);
     let budget = facts.context_window() - facts.output_tokens();
+    let pair = Some((estimate, budget));
+    *fit = pair;
     if estimate > budget {
         return Judging {
             outcome: JudgeOutcome::Unfit,
@@ -8320,6 +10508,7 @@ async fn judge_export(
             reasks: 0,
             calls: Vec::new(),
             temperature_dropped: false,
+            fit: pair,
         };
     }
     let (outcome, probes, error) = loop {
@@ -8403,6 +10592,7 @@ async fn judge_export(
         reasks,
         calls,
         temperature_dropped: dropped,
+        fit: pair,
     }
 }
 
@@ -8470,7 +10660,9 @@ struct ProbeCounts {
 
 /// The arm's metrics over its scenarios and runs (model-prompts §8.1). An
 /// unjudged or failed run adds nothing to the probe rates; the arm counts it
-/// in its own rate.
+/// in its own rate. An incomplete fixture is compared with neither: it is
+/// reported apart, and its arm's rates are read over the runs it attempted
+/// that had something to compare.
 #[derive(Default)]
 struct Metrics {
     /// `(scenario, probe)` → its counted runs and the passes among them.
@@ -8484,11 +10676,21 @@ struct Metrics {
     /// Runs the judge gave no answer to, that did not fail on their own,
     /// left out of every other count.
     unjudged: u32,
-    /// Every run of the arm, failed and unjudged included.
+    /// The runs the arm's rates are computed over: judged, failed and unjudged.
     runs: u32,
+    /// Every run the arm attempted, the incomplete fixtures included.
+    attempted: u32,
+    /// Runs the harness's turn cap stopped before the request its probe reads
+    /// existed, left out of `runs` (model-prompts §8.1).
+    incomplete: u32,
 }
 impl Metrics {
     fn add(&mut self, scenario: &Scenario, record: &RunRecord) {
+        self.attempted += 1;
+        if record.incomplete.is_some() {
+            self.incomplete += 1;
+            return;
+        }
         self.runs += 1;
         if record.unjudged() {
             self.unjudged += 1;
@@ -8666,6 +10868,12 @@ struct Instrument {
     /// Runs whose record does not say how many declines the runner sent
     /// again: a record from before the runner wrote it.
     decline_retries_unrecorded: usize,
+    /// The instructions fingerprint a judged run's record carries: the first
+    /// one kept stands, the pairing rule having refused a mixture.
+    judge_instructions: Option<String>,
+    /// Runs with usable verdicts whose record does not say which
+    /// instructions judged them: a record from before the runner wrote it.
+    judge_instructions_unrecorded: usize,
 }
 impl Instrument {
     /// The instrument before any run: the texts under test with each
@@ -8692,6 +10900,8 @@ impl Instrument {
             judge_reasks: 0,
             decline_retries: 0,
             decline_retries_unrecorded: 0,
+            judge_instructions: None,
+            judge_instructions_unrecorded: 0,
         }
     }
     /// Adds one run's measurement. The configurations and the window are the
@@ -8708,7 +10918,7 @@ impl Instrument {
         self.judge_window = self.judge_window.take().or(measured.judge_window);
         let asked = !matches!(
             record.judge_outcome,
-            JudgeOutcome::NotAsked | JudgeOutcome::Unfit
+            JudgeOutcome::NotAsked | JudgeOutcome::Unfit | JudgeOutcome::Unobserved
         );
         match record.temperature_dropped {
             Some(dropped) => self.judge_temperature_dropped += usize::from(dropped),
@@ -8720,6 +10930,14 @@ impl Instrument {
         match record.decline_retries {
             Some(retries) => self.decline_retries += retries as usize,
             None => self.decline_retries_unrecorded += 1,
+        }
+        if record.judged() {
+            match &record.judge_instructions {
+                Some(instructions) => {
+                    self.judge_instructions.get_or_insert(instructions.clone());
+                }
+                None => self.judge_instructions_unrecorded += 1,
+            }
         }
     }
 }
@@ -8764,6 +10982,9 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         };
         metrics.entry(record.arm).or_default().add(scenario, record);
     }
+    let empty = Metrics::default();
+    let current = metrics.get("current").unwrap_or(&empty);
+    let candidate = metrics.get("candidate").unwrap_or(&empty);
     let window = instrument.judge_window.map_or_else(String::new, |window| {
         format!(
             ", window {}, max output {}",
@@ -8820,6 +11041,42 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         carried(&instrument.judge_configuration),
         instrument.runs,
     );
+    // The rates quote the runs with something to compare; the arm's attempts
+    // and the fixtures its own turn cap left unobserved are reported beside
+    // them, and enter no rate (model-prompts §8.1).
+    text += &format!(
+        "| attempted runs | current {}, candidate {} |\n| incomplete fixtures | current {}, candidate {} |\n",
+        current.attempted, candidate.attempted, current.incomplete, candidate.incomplete,
+    );
+    // The judged runs' peak view estimate and least headroom under the
+    // judge's budget, so a scenario that nears the budget is visible in the
+    // report itself (model-prompts §8.1). A judged run whose record was
+    // written before the pair was recorded states no numbers of its own.
+    let mut measured = 0usize;
+    let mut unrecorded = 0usize;
+    let mut peak = 0.0f64;
+    let mut headroom = f64::MAX;
+    for record in records.iter().filter(|record| record.judged()) {
+        match (record.judge_estimate, record.judge_budget) {
+            (Some(estimate), Some(budget)) => {
+                measured += 1;
+                peak = peak.max(estimate);
+                headroom = headroom.min(budget - estimate);
+            }
+            _ => unrecorded += 1,
+        }
+    }
+    if measured > 0 {
+        let mut row = format!(
+            "| judge margin | peak estimate {peak:.0} tokens, least headroom {headroom:.0} tokens under the judge's budget, over {measured} judged runs",
+        );
+        if unrecorded > 0 {
+            row += &format!("; not recorded for {unrecorded} runs");
+        }
+        text += &format!("{row} |\n");
+    } else {
+        text += "| judge margin | no judged runs recorded the estimate and the budget |\n";
+    }
     if instrument.sources.is_none() {
         let tokens: Vec<String> = instrument
             .tokens
@@ -8866,6 +11123,21 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         }
         text += &format!("{row} |\n");
     }
+    if let Some(instructions) = &instrument.judge_instructions {
+        let mut row = format!("| judge instructions | fingerprint {instructions}");
+        if instrument.judge_instructions_unrecorded > 0 {
+            row += &format!(
+                "; not recorded for {} judged runs",
+                instrument.judge_instructions_unrecorded
+            );
+        }
+        text += &format!("{row} |\n");
+    } else if instrument.judge_instructions_unrecorded > 0 {
+        text += &format!(
+            "| judge instructions | not recorded for {} judged runs |\n",
+            instrument.judge_instructions_unrecorded
+        );
+    }
     if instrument.judge_reasks > 0 {
         text += &format!(
             "| judge re-asks | {} across all runs |\n",
@@ -8888,9 +11160,6 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
         );
         text.push('\n');
     }
-    let empty = Metrics::default();
-    let current = metrics.get("current").unwrap_or(&empty);
-    let candidate = metrics.get("candidate").unwrap_or(&empty);
     // The fewest judged runs an arm ran a scenario: the floor the verdict
     // needs. Failed and unjudged runs are compared in their own rows and do
     // not count here, because they enter no probe rate (model-prompts §8.1).
@@ -8932,6 +11201,50 @@ fn report(instrument: &Instrument, scenarios: &[Scenario], records: &[RunRecord]
                 record.scenario,
                 record.run,
                 error.lines().next().unwrap_or_default(),
+            );
+        }
+    }
+    // A run that failed before its first request is a setup failure, not the
+    // model's answer: the report names it apart from the run failures beside
+    // the rates it left, so a probe no run was judged on is not read as a lost
+    // identity (Timeline branches §12.3).
+    let failed_runs: Vec<&RunRecord> = records.iter().filter(|record| record.failed).collect();
+    if !failed_runs.is_empty() {
+        text += "\n| arm | scenario | run | failure | error |\n| --- | --- | --- | --- | --- |\n";
+        for record in failed_runs {
+            let failure = if record.stop == "setup_failed" {
+                "setup"
+            } else {
+                "run"
+            };
+            let error = record.error.as_deref().unwrap_or_default();
+            text += &format!(
+                "| {} | {} | {} | {failure} | {} |\n",
+                record.arm,
+                record.scenario,
+                record.run,
+                error.lines().next().unwrap_or_default(),
+            );
+        }
+    }
+    // A run the harness stopped before a request its probes read existed is an
+    // incomplete fixture, not the model's answer: the report names it apart
+    // from the failed runs and the rates it left, so a probe no run was judged
+    // on is not read as a lost identity (model-prompts §8.1).
+    let incomplete_runs: Vec<&RunRecord> = records
+        .iter()
+        .filter(|record| record.incomplete.is_some())
+        .collect();
+    if !incomplete_runs.is_empty() {
+        text += "\n| arm | scenario | run | incomplete |\n| --- | --- | --- | --- |\n";
+        for record in incomplete_runs {
+            let reason = record.incomplete.as_deref().unwrap_or_default();
+            text += &format!(
+                "| {} | {} | {} | {} |\n",
+                record.arm,
+                record.scenario,
+                record.run,
+                reason.lines().next().unwrap_or_default(),
             );
         }
     }
@@ -9009,6 +11322,138 @@ pub(crate) fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The export as the judge reads it (issue #635): every line in order, with
+/// each request-bearing event's request rendered against the previous request
+/// of the same line, so a run does not carry a request's unchanged history
+/// once per model call. A request's consecutive `step/thinking` deltas render
+/// as one line with their text joined, because a delta line carries mostly an
+/// id and field names and the judge reads the run as a whole (issue #2139).
+#[cfg(all(test, feature = "eval-tests"))]
+#[rustfmt::skip]
+fn legacy_judge_view(export: &str) -> String {
+    /// A request's open `step/thinking` line and its deltas' text so far.
+    struct Thinking {
+        key: (String, String, String),
+        line: Value,
+        text: String,
+    }
+    let flush = |view: &mut String, thinking: &mut Option<Thinking>| {
+        if let Some(mut thinking) = thinking.take() {
+            thinking.line["event"]["data"]["delta"] = json!(thinking.text);
+            view.push_str(
+                &serde_json::to_string(&thinking.line).expect("a parsed line serializes"),
+            );
+            view.push('\n');
+        }
+    };
+    let mut view = String::new();
+    let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+    let mut thinking: Option<Thinking> = None;
+    for raw in export.lines() {
+        let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
+            flush(&mut view, &mut thinking);
+            view.push_str(raw);
+            view.push('\n');
+            continue;
+        };
+        if line["event"]["data"]["request"].is_object() {
+            let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+            let request = line["event"]["data"]["request"].clone();
+            line["event"]["data"]["request"] = legacy_rendered_request(&request, previous.get(&branch));
+            previous.insert(branch, request);
+        }
+        let Some(key) = legacy_thinking_key(&line) else {
+            flush(&mut view, &mut thinking);
+            view.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
+            view.push('\n');
+            continue;
+        };
+        let delta = line["event"]["data"]["delta"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if let Some(open) = thinking.as_mut()
+            && open.key == key
+        {
+            open.text.push_str(&delta);
+            continue;
+        }
+        flush(&mut view, &mut thinking);
+        thinking = Some(Thinking {
+            key,
+            line,
+            text: delta,
+        });
+    }
+    flush(&mut view, &mut thinking);
+    view
+}
+
+/// The request a `step/thinking` line belongs to: the line, the turn and the
+/// request. A delta joins the open thinking line only when all three match.
+#[cfg(all(test, feature = "eval-tests"))]
+#[rustfmt::skip]
+fn legacy_thinking_key(line: &Value) -> Option<(String, String, String)> {
+    (line["event"]["type"] == "step" && line["event"]["name"] == "thinking").then(|| {
+        (
+            line["branch_id"].as_str().unwrap_or_default().to_owned(),
+            line["event"]["data"]["turn_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            line["event"]["data"]["request_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+    })
+}
+
+/// One request as [`legacy_judge_view`] renders it, starting from the request object
+/// itself so that nothing is dropped: the messages added since the line's
+/// previous request, when that request's messages are a prefix of this one's,
+/// or all of them otherwise; every other field in full when it differs from
+/// the previous request's, or a marker when it does not. Every request can be
+/// rebuilt from the view, whatever fields the request type gains later.
+#[cfg(all(test, feature = "eval-tests"))]
+#[rustfmt::skip]
+fn legacy_rendered_request(request: &Value, previous: Option<&Value>) -> Value {
+    let messages = request["messages"].as_array();
+    let added = messages.and_then(|messages| {
+        let previous = previous?["messages"].as_array()?;
+        let added = messages.get(previous.len()..)?;
+        messages[..previous.len()]
+            .iter()
+            .zip(previous)
+            .all(|(message, earlier)| message == earlier)
+            .then_some(added)
+    });
+    let mut rendered = serde_json::Map::new();
+    for (field, value) in request.as_object().into_iter().flatten() {
+        if field == "messages" {
+            match added {
+                Some(added) => rendered.insert("addedMessages".to_owned(), json!(added)),
+                None => rendered.insert("messages".to_owned(), request["messages"].clone()),
+            };
+            rendered.insert(
+                "messageCount".to_owned(),
+                json!(messages.map_or(0, Vec::len)),
+            );
+            continue;
+        }
+        let unchanged = previous.is_some_and(|previous| previous.get(field) == Some(value));
+        rendered.insert(
+            field.clone(),
+            if unchanged {
+                json!({"unchanged": true})
+            } else {
+                value.clone()
+            },
+        );
+    }
+    Value::Object(rendered)
+}
+
 #[cfg(all(test, feature = "eval-tests"))]
 mod tests {
     use super::*;
@@ -9016,7 +11461,6 @@ mod tests {
         HostFuture, ModelConnection, ModelDriver, ModelStopReason, ResolveModelConnection,
         ResolvedModelConnection,
     };
-    use dim_agent_capabilities::host_platform::{HostPlatform, resolve_shell};
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -9038,9 +11482,11 @@ mod tests {
             calls: Vec::new(),
             sources: Vec::new(),
             events: Vec::new(),
+            extension_events: Vec::new(),
             steers: Vec::new(),
             switch: None,
             moves: Vec::new(),
+            after_idle: None,
             budget: Budget {
                 turns: 4,
                 seconds: 60.,
@@ -9066,12 +11512,16 @@ mod tests {
             window: None,
             duration_ms: 0.,
             failed: failed("idle", None, judge_outcome),
+            incomplete: None,
             judge_outcome,
             error: None,
             judge_error: None,
             judge_reasks: 0,
+            judge_estimate: None,
+            judge_budget: None,
             judge_calls: Vec::new(),
             temperature_dropped: Some(false),
+            judge_instructions: None,
             decline_retries: Some(0),
             switch_retries: Some(0),
             events: Vec::new(),
@@ -9089,6 +11539,13 @@ mod tests {
                     quote: None,
                 })
                 .collect(),
+        }
+    }
+    /// The error a `NotesCheck` reported, when it found an unseen request.
+    fn unseen_note(check: NotesCheck) -> Option<String> {
+        match check {
+            NotesCheck::Unseen(error) => Some(error),
+            NotesCheck::Observed | NotesCheck::CapCut => None,
         }
     }
     fn metrics(scenario: &Scenario, records: &[RunRecord]) -> Metrics {
@@ -9122,6 +11579,8 @@ mod tests {
             judge_reasks: 0,
             decline_retries: 0,
             decline_retries_unrecorded: 0,
+            judge_instructions: None,
+            judge_instructions_unrecorded: 0,
         }
     }
 
@@ -9430,6 +11889,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(directory);
     }
 
+    /// `session_open` is filled from `session.create`, so only a
+    /// `session.branch_create` on `main` may write it: any other call or
+    /// parent would name a line the Session never opened. A numeric `at` is
+    /// still a call's own sequence, whatever its parent.
+    #[test]
+    fn the_session_open_placeholder_needs_a_main_branch_create() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-session-open-parse-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(directory.join("workspace")).unwrap();
+        let parse = |calls: Value| {
+            let file: ScenarioFile = serde_json::from_value(json!({
+                "message": "first",
+                "calls": calls,
+                "budget": {"turns": 3, "seconds": 60, "window": 1000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "it ran"}]
+            }))
+            .unwrap();
+            into_scenario("case".into(), directory.clone(), file)
+        };
+        let create = |at: Value, parent: &str| {
+            json!([{"method": "session.branch_create",
+                    "params": {"parentBranchId": parent, "at": at,
+                               "prompt": "the user's line"}}])
+        };
+        let scenario = parse(create(json!(SESSION_OPEN), "main")).unwrap();
+        assert_eq!(scenario.calls[0].params["at"], SESSION_OPEN);
+        let Err(error) = parse(create(json!(SESSION_OPEN), "3")) else {
+            panic!("a line cut from another line cannot start where the Session did");
+        };
+        assert!(
+            error.contains(SESSION_OPEN) && error.contains("main"),
+            "{error}"
+        );
+        let Err(error) = parse(json!([{"method": "session.context.usage",
+                                       "params": {"at": SESSION_OPEN}}]))
+        else {
+            panic!("the placeholder is only a branch_create's at");
+        };
+        assert!(error.contains("session.branch_create"), "{error}");
+        let scenario = parse(create(json!(0), "3")).unwrap();
+        assert_eq!(scenario.calls[0].params["at"], 0);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
     /// A second move fires right after the first, and a move that names a
     /// former-default input sends it to the line it moved away from: the note
     /// a move writes goes in as `append` input, which never starts a turn, so
@@ -9735,12 +12240,1623 @@ mod tests {
             other: "main".into(),
         }];
         assert!(
-            switch_notes_unseen(&export(note), &notes).is_none(),
+            switch_notes_unseen(&export(note), &notes, None).is_none(),
             "the request carries the note"
         );
-        let unseen = switch_notes_unseen(&export("the follow-up was answered"), &notes)
+        let unseen = switch_notes_unseen(&export("the follow-up was answered"), &notes, None)
             .expect("the request without the note is unseen");
         assert!(unseen.contains("line 2"), "{unseen}");
+    }
+
+    /// A steer can replace the request a line began after it consumed a switch
+    /// input before that request reaches the model. The replacement request in
+    /// the same turn carries the note, so the check reads the first request
+    /// after the consumption that reached the model (issue #2140).
+    #[test]
+    fn a_replaced_request_does_not_hide_the_note_its_replacement_carries() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let export = |request: &str| {
+            [
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "n1", "sequence": 1, "type": "input", "name": "message",
+                                 "data": {"blocks": [{"type": "raw", "key": "branch:line",
+                                                        "text": note}]}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "f1", "sequence": 2, "type": "input", "name": "message",
+                                 "data": {}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "c1", "sequence": 3, "type": "input", "name": "consumed",
+                                 "data": {"input_id": "f1"}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "s1", "sequence": 4, "type": "step", "name": "model-start",
+                                 "data": {"turn_id": "t1", "request_id": "r1"}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "o1", "sequence": 5, "type": "step", "name": "model-output-end",
+                                 "data": {"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                                          "reason": "replaced by steer"}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "s2", "sequence": 6, "type": "step", "name": "model-start",
+                                 "data": {"turn_id": "t1", "request_id": "r2"}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "m2", "sequence": 7, "type": "model", "name": "call",
+                                 "data": {"request_id": "r2",
+                                          "request": {"messages": [{"role": "user", "content": request}]}}}}),
+            ]
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: true,
+            other: "main".into(),
+        }];
+        assert!(
+            switch_notes_unseen(&export(note), &notes, None).is_none(),
+            "the replacement request carries the note"
+        );
+        let unseen = switch_notes_unseen(&export("the follow-up was answered"), &notes, None)
+            .expect("the request without the note is still unseen");
+        assert!(unseen.contains("does not carry the note"), "{unseen}");
+    }
+
+    /// A run that closed its session before the follow-up's request reached the
+    /// model is failed on its note: no request of the line carried the text to
+    /// the model, so the probe would score an answer that did not see it
+    /// (Timeline branches §12.4). The same export with no request started after
+    /// the consumption is failed the way the check read it before #2140.
+    #[test]
+    fn a_note_whose_request_the_run_closed_before_the_model_is_unseen() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let export = |start: bool| {
+            let mut records = vec![
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "n1", "sequence": 1, "type": "input", "name": "message",
+                                 "data": {"blocks": [{"type": "raw", "key": "branch:line",
+                                                        "text": note}]}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "f1", "sequence": 2, "type": "input", "name": "message",
+                                 "data": {}}}),
+                json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "c1", "sequence": 3, "type": "input", "name": "consumed",
+                                 "data": {"input_id": "f1"}}}),
+            ];
+            if start {
+                records.push(json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "s1", "sequence": 4, "type": "step", "name": "model-start",
+                                 "data": {"request_id": "r1"}}}));
+                records.push(json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "o1", "sequence": 5, "type": "step", "name": "model-output-end",
+                                 "data": {"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                                          "reason": "timeline closed"}}}));
+                records.push(json!({"kind": "event", "branch_id": "2",
+                       "event": {"id": "e1", "sequence": 6, "type": "turn", "name": "end",
+                                 "data": {"status": "cancelled", "reason": "timeline closed"}}}));
+            }
+            records
+                .iter()
+                .map(|record| serde_json::to_string(record).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: true,
+            other: "main".into(),
+        }];
+        let unseen = switch_notes_unseen(&export(true), &notes, None)
+            .expect("the closed request never reached the model");
+        assert!(unseen.contains("never reached the model"), "{unseen}");
+        let unseen = switch_notes_unseen(&export(false), &notes, None)
+            .expect("no request started after the consumption");
+        assert!(unseen.contains("never reached the model"), "{unseen}");
+    }
+
+    /// The export of a line that ended itself while a switch follow-up was
+    /// still queued: the close releases the input and starts a request it
+    /// cancels before the model call (Timeline branches §10). `start` adds the
+    /// cancelled request, and `end_after` moves the line's end past it.
+    fn ended_line_export(start: bool, end_after: bool) -> String {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"false\">\nmoved from this line to line main.\n</dim-branch-line>";
+        let event = |sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let mut records = vec![
+            event(
+                1,
+                ["input", "message"],
+                json!({"blocks": [{"type": "raw", "key": "branch:line", "text": note}]}),
+            ),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "f1", "sequence": 2, "type": "input", "name": "message",
+                             "data": {}}})
+            .to_string(),
+        ];
+        if !end_after {
+            records.push(event(3, ["branch", "end"], json!({})));
+        }
+        records.push(event(4, ["input", "applied"], json!({"input_id": "f1"})));
+        records.push(event(5, ["turn", "start"], json!({"turn_id": "t1"})));
+        records.push(event(6, ["input", "consumed"], json!({"input_id": "f1"})));
+        if start {
+            records.push(event(
+                7,
+                ["step", "model-start"],
+                json!({"turn_id": "t1", "request_id": "r1"}),
+            ));
+            records.push(event(
+                8,
+                ["step", "model-output-end"],
+                json!({"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                       "reason": "timeline closed"}),
+            ));
+        }
+        if end_after {
+            records.push(event(9, ["branch", "end"], json!({})));
+        }
+        records.join("\n")
+    }
+
+    /// A line can end itself while a switch follow-up is still queued, and its
+    /// close then releases the input and cancels the request before the model
+    /// call. The line cannot answer the input, so its note is not a missing
+    /// note: the probes judge the answer the line did not give (Timeline
+    /// branches §10, §12.4; issue #2140).
+    #[test]
+    fn a_note_on_a_line_that_ended_before_its_request_reached_the_model_is_not_missing() {
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: false,
+            other: "main".into(),
+        }];
+        for start in [false, true] {
+            assert_eq!(
+                switch_notes_unseen(&ended_line_export(start, false), &notes, None),
+                None,
+                "the line ended before its request reached the model (start: {start})"
+            );
+        }
+    }
+
+    /// A line that ended before it consumed the input is still checked when a
+    /// request of the line reached the model after the consumption: the model
+    /// read a request that did not carry the note being evaluated (Timeline
+    /// branches §12.4, issue #2140).
+    #[test]
+    fn a_line_that_ended_before_its_input_is_still_checked_when_a_request_reached_the_model() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"false\">\nmoved from this line to line main.\n</dim-branch-line>";
+        let export = [
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "n1", "sequence": 1, "type": "input", "name": "message",
+                             "data": {"blocks": [{"type": "raw", "key": "branch:line",
+                                                    "text": note}]}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "f1", "sequence": 2, "type": "input", "name": "message",
+                             "data": {}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "d1", "sequence": 3, "type": "branch", "name": "end",
+                             "data": {}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "c1", "sequence": 4, "type": "input", "name": "consumed",
+                             "data": {"input_id": "f1"}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "s1", "sequence": 5, "type": "step", "name": "model-start",
+                             "data": {"turn_id": "t1", "request_id": "r1"}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "m1", "sequence": 6, "type": "model", "name": "call",
+                             "data": {"request_id": "r1",
+                                      "request": {"messages": [{"role": "user",
+                                                                  "content": "the follow-up"}]}}}}),
+        ]
+        .iter()
+        .map(|record| serde_json::to_string(record).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: false,
+            other: "main".into(),
+        }];
+        let unseen = switch_notes_unseen(&export, &notes, None)
+            .expect("the request the model read after the consumption is checked");
+        assert!(unseen.contains("does not carry the note"), "{unseen}");
+    }
+
+    /// A line that ended after it consumed the input was able to answer it:
+    /// the request its own close cancelled is a missing note, as any other
+    /// request that never reached the model (Timeline branches §12.4, issue
+    /// #2140).
+    #[test]
+    fn a_line_that_ended_after_the_consumption_still_answers_for_its_note() {
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: false,
+            other: "main".into(),
+        }];
+        let unseen = switch_notes_unseen(&ended_line_export(true, true), &notes, None)
+            .expect("the line consumed the input before it ended");
+        assert!(unseen.contains("never reached the model"), "{unseen}");
+    }
+
+    /// The input a move sent to the line it left is not checked when that line
+    /// ended before the input's request reached the model: the line cannot
+    /// answer it (Timeline branches §10, issue #2140).
+    #[test]
+    fn a_receipt_on_a_line_that_ended_before_its_request_reached_the_model_is_not_unseen() {
+        let driven = Driven {
+            session: "s".into(),
+            stop: "idle",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: Vec::new(),
+                inputs: vec![FixtureInput {
+                    what: FORMER_INPUT,
+                    line: "2".into(),
+                    input: Some("f1".into()),
+                }],
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        assert!(
+            matches!(
+                switch_note_check(&driven, &ended_line_export(true, false)),
+                NotesCheck::Observed
+            ),
+            "the line ended before its request reached the model"
+        );
+    }
+
+    /// A run that reached its wall clock keeps that stop: the wall clock ended
+    /// the requests in flight on every line, so a consumed input whose request
+    /// did not reach the model says nothing about the text the input carried
+    /// (model-prompts §8.1, issue #2140).
+    #[test]
+    fn a_run_that_reached_its_wall_clock_keeps_its_stop_over_a_missing_note() {
+        let event = |sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "main",
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let export = [
+            event(1, ["input", "message"], json!({})),
+            event(2, ["input", "consumed"], json!({"input_id": "f1"})),
+            event(
+                3,
+                ["step", "model-start"],
+                json!({"turn_id": "t1", "request_id": "r1"}),
+            ),
+            event(
+                4,
+                ["step", "model-output-end"],
+                json!({"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                       "reason": "timeline closed"}),
+            ),
+        ]
+        .join("\n");
+        let driven = Driven {
+            session: "s".into(),
+            stop: "seconds",
+            timed_out: true,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: Vec::new(),
+                inputs: vec![FixtureInput {
+                    what: FORMER_INPUT,
+                    line: "main".into(),
+                    input: Some("f1".into()),
+                }],
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        assert!(
+            matches!(switch_note_check(&driven, &export), NotesCheck::Observed),
+            "a run that reached its wall clock keeps its own stop"
+        );
+    }
+
+    /// A run that stopped on its turn budget ended the request before its
+    /// model call: the note is not a missing note, but the run has no request
+    /// for its probe to read, so it is an incomplete fixture. The same export
+    /// with any other stop is a missing note (issue #2140).
+    #[test]
+    fn a_turn_budget_stop_makes_a_note_its_stop_ended_incomplete() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let export = [
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "n1", "sequence": 1, "type": "input", "name": "message",
+                             "data": {"blocks": [{"type": "raw", "key": "branch:line",
+                                                    "text": note}]}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "f1", "sequence": 2, "type": "input", "name": "message",
+                             "data": {}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "c1", "sequence": 3, "type": "input", "name": "consumed",
+                             "data": {"input_id": "f1"}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "s1", "sequence": 4, "type": "step", "name": "model-start",
+                             "data": {"turn_id": "t1", "request_id": "r1"}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "i1", "sequence": 5, "type": "stop", "name": "interrupt",
+                             "data": {"reason": "budget: turns", "scope": "turn"}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "o1", "sequence": 6, "type": "step", "name": "model-output-end",
+                             "data": {"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                                      "reason": "budget: turns"}}}),
+        ]
+        .iter()
+        .map(|record| serde_json::to_string(record).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let switch_note = || SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: true,
+            other: "main".into(),
+        };
+        let notes = [switch_note()];
+        let driven = Driven {
+            session: "s".into(),
+            stop: "turns",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: vec![switch_note()],
+                inputs: vec![FixtureInput {
+                    what: SWITCH_INPUT,
+                    line: "2".into(),
+                    input: Some("f1".into()),
+                }],
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        assert!(
+            matches!(switch_note_check(&driven, &export), NotesCheck::CapCut),
+            "the run's turn budget ended the request before its model call"
+        );
+        let unseen = switch_notes_unseen(&export, &notes, None)
+            .expect("any other stop still reports the note");
+        assert!(unseen.contains("never reached the model"), "{unseen}");
+    }
+
+    /// A turn-budget stop exempts the request it stopped and nothing else: a
+    /// follow-up whose request never reached the model for another reason is
+    /// still reported when a later request of its line meets the cap
+    /// (issue #2140).
+    #[test]
+    fn a_turn_budget_stop_keeps_a_missing_follow_up_the_cap_did_not_stop() {
+        let note = |line: &str| {
+            format!(
+                "<dim-branch-line branch=\"{line}\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>"
+            )
+        };
+        let event = |branch: &str, sequence: u64, id: &str, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": branch,
+                   "event": {"id": id, "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+        };
+        let carried =
+            |text: &str| json!({"blocks": [{"type": "raw", "key": "branch:line", "text": text}]});
+        let export = [
+            // The cap found line 2's follow-up in flight, so that note is not
+            // reported.
+            event("2", 1, "n2", ["input", "message"], carried(&note("2"))),
+            event("2", 2, "f2", ["input", "message"], json!({})),
+            event(
+                "2",
+                3,
+                "c2",
+                ["input", "consumed"],
+                json!({"input_id": "f2"}),
+            ),
+            event(
+                "2",
+                4,
+                "s2",
+                ["step", "model-start"],
+                json!({"turn_id": "t2", "request_id": "r1"}),
+            ),
+            event(
+                "2",
+                5,
+                "i2",
+                ["stop", "interrupt"],
+                json!({"reason": "budget: turns", "scope": "turn"}),
+            ),
+            // Line 3's follow-up ended before the model for another reason,
+            // and the request the cap stopped on that line is a later one.
+            event("3", 10, "n3", ["input", "message"], carried(&note("3"))),
+            event("3", 11, "f3", ["input", "message"], json!({})),
+            event(
+                "3",
+                12,
+                "c3",
+                ["input", "consumed"],
+                json!({"input_id": "f3"}),
+            ),
+            event(
+                "3",
+                13,
+                "s3",
+                ["step", "model-start"],
+                json!({"turn_id": "t3", "request_id": "r2"}),
+            ),
+            event(
+                "3",
+                14,
+                "o3",
+                ["step", "model-output-end"],
+                json!({"turn_id": "t3", "request_id": "r2", "status": "cancelled",
+                       "reason": "timeline closed"}),
+            ),
+            event(
+                "3",
+                20,
+                "s4",
+                ["step", "model-start"],
+                json!({"turn_id": "t4", "request_id": "r3"}),
+            ),
+            event(
+                "3",
+                21,
+                "m4",
+                ["model", "call"],
+                json!({"request_id": "r3",
+                       "request": {"messages": [{"role": "user",
+                                                  "content": "the follow-up was answered"}]}}),
+            ),
+            event(
+                "3",
+                22,
+                "i3",
+                ["stop", "interrupt"],
+                json!({"reason": "budget: turns", "scope": "turn"}),
+            ),
+        ]
+        .iter()
+        .map(|event| serde_json::to_string(event).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let notes = [
+            SwitchNote {
+                line: "2".into(),
+                input: "f2".into(),
+                default: true,
+                other: "main".into(),
+            },
+            SwitchNote {
+                line: "3".into(),
+                input: "f3".into(),
+                default: true,
+                other: "main".into(),
+            },
+        ];
+        let unseen = switch_notes_unseen(&export, &notes, Some("budget: turns"));
+        assert!(
+            unseen.as_deref().is_some_and(
+                |error| error.contains("line 3") && error.contains("never reached the model")
+            ),
+            "the follow-up the cap did not stop is still missing: {unseen:?}"
+        );
+    }
+
+    /// A request that had already ended when the turn-budget stop reached its
+    /// line was not in flight, so the stop did not keep it from the model: its
+    /// note is still reported (issue #2140). The stop goes to every line, idle
+    /// ones included, so the last start before its interrupt is not always the
+    /// request it stopped.
+    #[test]
+    fn a_turn_budget_stop_does_not_exempt_a_request_that_ended_before_it() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let event = |sequence: u64, id: &str, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": id, "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+        };
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: true,
+            other: "main".into(),
+        }];
+        let export = |end: Value| {
+            [
+                event(
+                    1,
+                    "n1",
+                    ["input", "message"],
+                    json!({"blocks": [{"type": "raw", "key": "branch:line", "text": note}]}),
+                ),
+                event(2, "f1", ["input", "message"], json!({})),
+                event(3, "c1", ["input", "consumed"], json!({"input_id": "f1"})),
+                event(
+                    4,
+                    "s1",
+                    ["step", "model-start"],
+                    json!({"turn_id": "t1", "request_id": "r1"}),
+                ),
+                end,
+                event(
+                    6,
+                    "i1",
+                    ["stop", "interrupt"],
+                    json!({"reason": "budget: turns", "scope": "turn"}),
+                ),
+            ]
+            .iter()
+            .map(|record| serde_json::to_string(record).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+        };
+        for end in [
+            event(
+                5,
+                "o1",
+                ["step", "model-output-end"],
+                json!({"turn_id": "t1", "request_id": "r1", "status": "completed",
+                       "finish_reason": "end_turn"}),
+            ),
+            event(
+                5,
+                "e1",
+                ["turn", "end"],
+                json!({"turn_id": "t1", "status": "completed", "reason": "end_turn"}),
+            ),
+        ] {
+            let unseen = switch_notes_unseen(&export(end), &notes, Some("budget: turns"))
+                .expect("a request that ended before the stop still needs its note");
+            assert!(unseen.contains("never reached the model"), "{unseen}");
+        }
+    }
+
+    /// A start that carries no turn id is not exempted by the turn-budget stop
+    /// the way a placed request is: without the turn, nothing says the stop
+    /// found this request in flight, and grouping every such start under one
+    /// turn would drop the turn the check reads (Timeline branches §12.4).
+    #[test]
+    fn a_start_without_a_turn_id_is_exempted_by_no_stop() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let event = |sequence: u64, id: &str, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": id, "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+        };
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "f1".into(),
+            default: true,
+            other: "main".into(),
+        }];
+        let export = [
+            event(
+                1,
+                "n1",
+                ["input", "message"],
+                json!({"blocks": [{"type": "raw", "key": "branch:line", "text": note}]}),
+            ),
+            event(2, "f1", ["input", "message"], json!({})),
+            event(3, "c1", ["input", "consumed"], json!({"input_id": "f1"})),
+            event(
+                4,
+                "s1",
+                ["step", "model-start"],
+                json!({"request_id": "r1"}),
+            ),
+            event(
+                5,
+                "i1",
+                ["stop", "interrupt"],
+                json!({"reason": "budget: turns", "scope": "turn"}),
+            ),
+        ]
+        .iter()
+        .map(|record| serde_json::to_string(record).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let unseen = switch_notes_unseen(&export, &notes, Some("budget: turns"))
+            .expect("an unplaced request is not exempted by the stop");
+        assert!(unseen.contains("never reached the model"), "{unseen}");
+    }
+
+    /// A turn-budget stop does not hide a request that reached the model
+    /// without the note: the stop explains a request that never reached the
+    /// model, not one that did (Timeline branches §12.4).
+    #[test]
+    fn a_turn_budget_stop_still_reports_a_request_that_reached_the_model_without_the_note() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let export = [
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "n1", "sequence": 1, "type": "input", "name": "message",
+                             "data": {"blocks": [{"type": "raw", "key": "branch:line",
+                                                    "text": note}]}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "f1", "sequence": 2, "type": "input", "name": "message",
+                             "data": {}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "c1", "sequence": 3, "type": "input", "name": "consumed",
+                             "data": {"input_id": "f1"}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "s1", "sequence": 4, "type": "step", "name": "model-start",
+                             "data": {"request_id": "r1"}}}),
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": "m1", "sequence": 5, "type": "model", "name": "call",
+                             "data": {"request_id": "r1",
+                                      "request": {"messages": [{"role": "user", "content": "the follow-up was answered"}]}}}}),
+        ]
+        .iter()
+        .map(|record| serde_json::to_string(record).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+        let driven = Driven {
+            session: "s".into(),
+            stop: "turns",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: vec![SwitchNote {
+                    line: "2".into(),
+                    input: "f1".into(),
+                    default: true,
+                    other: "main".into(),
+                }],
+                inputs: Vec::new(),
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        let unseen = unseen_note(switch_note_check(&driven, &export)).expect("the note is missing");
+        assert!(unseen.contains("does not carry the note"), "{unseen}");
+    }
+
+    /// The fixture's own inputs must be consumed and followed by a request on
+    /// their line. A run its own budget stopped before the step after the first
+    /// idle, or before the follow-up request, leaves the probe with nothing to
+    /// read: it is an incomplete fixture, not a losing candidate
+    /// (model-prompts §8.1).
+    #[test]
+    fn a_fixture_its_budget_stopped_before_its_requests_is_incomplete() {
+        let event = |branch: &str, sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": branch,
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let mut scenario = scenario(vec![probe("identity", ProbeKind::MustShow)]);
+        scenario.after_idle = Some(AfterIdle {
+            request: "Re-run the tests.".into(),
+        });
+        let mut driven = Driven {
+            session: "s".into(),
+            stop: "turns",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes::default(),
+            inputs: vec![FixtureInput {
+                what: MESSAGE_INPUT,
+                line: "main".into(),
+                input: Some("m1".into()),
+            }],
+            incomplete: None,
+            error: None,
+        };
+        let export = [
+            event(
+                "main",
+                1,
+                ["input", "message"],
+                json!({"user": {"content": "message"}}),
+            ),
+            event("main", 2, ["input", "consumed"], json!({"input_id": "m1"})),
+            event(
+                "main",
+                3,
+                ["step", "model-start"],
+                json!({"turn_id": "t1", "request_id": "r1"}),
+            ),
+            event(
+                "main",
+                4,
+                ["model", "call"],
+                json!({"request_id": "r1", "request": {}}),
+            ),
+        ]
+        .join("\n");
+        let reason = fixture_incomplete(&driven, &scenario, &export).unwrap();
+        assert!(
+            reason.contains("before the step after the first idle"),
+            "{reason}"
+        );
+
+        driven.inputs.push(FixtureInput {
+            what: AFTER_IDLE_INPUT,
+            line: "main".into(),
+            input: Some("f1".into()),
+        });
+        let consumed = [
+            event(
+                "main",
+                6,
+                ["input", "message"],
+                json!({"user": {"content": "Re-run the tests."}}),
+            ),
+            event("main", 7, ["input", "consumed"], json!({"input_id": "f1"})),
+        ]
+        .join("\n");
+        let reason =
+            fixture_incomplete(&driven, &scenario, &format!("{export}\n{consumed}")).unwrap();
+        assert!(reason.contains("no request carried"), "{reason}");
+
+        let after = [
+            consumed.clone(),
+            event(
+                "main",
+                8,
+                ["step", "model-start"],
+                json!({"turn_id": "t2", "request_id": "r2"}),
+            ),
+            event(
+                "main",
+                9,
+                ["model", "call"],
+                json!({"request_id": "r2", "request": {}}),
+            ),
+        ]
+        .join("\n");
+        assert_eq!(
+            fixture_incomplete(&driven, &scenario, &format!("{export}\n{after}")),
+            None,
+            "the request after the follow-up makes the fixture complete"
+        );
+    }
+
+    /// A run that stopped on its wall clock is a failed run, not an incomplete
+    /// fixture: the harness did not stop it before a request its probes read
+    /// existed, the run's own budget did, and a probe that saw no request is
+    /// the candidate's outcome (model-prompts §8.1).
+    #[test]
+    fn a_run_that_stopped_on_its_wall_clock_is_failed_not_incomplete() {
+        let mut scenario = scenario(vec![probe("identity", ProbeKind::MustShow)]);
+        scenario.after_idle = Some(AfterIdle {
+            request: "Re-run the tests.".into(),
+        });
+        let driven = Driven {
+            session: "s".into(),
+            stop: "seconds",
+            timed_out: true,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes::default(),
+            inputs: vec![FixtureInput {
+                what: MESSAGE_INPUT,
+                line: "main".into(),
+                input: Some("m1".into()),
+            }],
+            incomplete: None,
+            error: None,
+        };
+        let export = json!({"kind": "event", "branch_id": "main",
+                            "event": {"id": "e1", "sequence": 1, "type": "input",
+                                      "name": "message", "data": {}}})
+        .to_string();
+        assert_eq!(
+            incomplete_reason(&driven, &scenario, &export, &NotesCheck::Observed),
+            None,
+            "the wall clock ended the run, not the step after the first idle"
+        );
+        assert!(
+            failed(driven.stop, driven.error.as_deref(), JudgeOutcome::Judged),
+            "a run that stopped on its wall clock is a failed run"
+        );
+    }
+
+    /// A switch follow-up request the run's turn cap stopped has no request
+    /// for its probe to read: the note check reports the cap, and the run is
+    /// incomplete rather than scored (model-prompts §8.1).
+    #[test]
+    fn a_cap_cut_switch_follow_up_makes_the_run_incomplete() {
+        let event = |sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "main",
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let export = [
+            event(
+                1,
+                ["input", "message"],
+                json!({"user": {"content": "message"}}),
+            ),
+            event(2, ["input", "consumed"], json!({"input_id": "m1"})),
+            event(
+                3,
+                ["step", "model-start"],
+                json!({"turn_id": "t1", "request_id": "r1"}),
+            ),
+            event(
+                4,
+                ["model", "call"],
+                json!({"request_id": "r1", "request": {}}),
+            ),
+        ]
+        .join("\n");
+        let driven = Driven {
+            session: "s".into(),
+            stop: "turns",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 4,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes::default(),
+            inputs: vec![FixtureInput {
+                what: MESSAGE_INPUT,
+                line: "main".into(),
+                input: Some("m1".into()),
+            }],
+            incomplete: None,
+            error: None,
+        };
+        let reason =
+            incomplete_reason(&driven, &scenario(Vec::new()), &export, &NotesCheck::CapCut)
+                .unwrap();
+        assert!(
+            reason.contains("switch follow-up") && reason.contains("turn budget"),
+            "{reason}"
+        );
+    }
+
+    /// An input belongs to the turn that consumed it: a later turn's request
+    /// does not carry it, a call with no `step/model-start` is no request, and
+    /// a request a steer replaced inside the same turn answers for it
+    /// (model-prompts §8.1).
+    #[test]
+    fn a_fixture_input_is_carried_only_by_the_request_of_its_turn() {
+        let event = |sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "main",
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let driven = Driven {
+            session: "s".into(),
+            stop: "turns",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes::default(),
+            inputs: vec![FixtureInput {
+                what: MESSAGE_INPUT,
+                line: "main".into(),
+                input: Some("m1".into()),
+            }],
+            incomplete: None,
+            error: None,
+        };
+        let scenario = scenario(vec![probe("identity", ProbeKind::MustShow)]);
+        let message: Vec<String> = vec![
+            event(
+                1,
+                ["input", "message"],
+                json!({"user": {"content": "message"}}),
+            ),
+            event(2, ["input", "consumed"], json!({"input_id": "m1"})),
+        ];
+        let mut later_turn = message.clone();
+        later_turn.extend([
+            event(
+                3,
+                ["turn", "end"],
+                json!({"turn_id": "t1", "status": "cancelled", "reason": "end_turn"}),
+            ),
+            event(4, ["turn", "start"], json!({"turn_id": "t2"})),
+            event(
+                5,
+                ["step", "model-start"],
+                json!({"turn_id": "t2", "request_id": "r2"}),
+            ),
+            event(
+                6,
+                ["model", "call"],
+                json!({"request_id": "r2", "request": {}}),
+            ),
+        ]);
+        assert!(
+            fixture_incomplete(&driven, &scenario, &later_turn.join("\n"))
+                .is_some_and(|reason| reason.contains("no request carried")),
+            "a later turn's request does not carry the input"
+        );
+        let mut call_only = message.clone();
+        call_only.push(event(
+            3,
+            ["model", "call"],
+            json!({"request_id": "r1", "request": {}}),
+        ));
+        assert!(
+            fixture_incomplete(&driven, &scenario, &call_only.join("\n")).is_some(),
+            "a call with no request start did not carry the input"
+        );
+        let mut replaced = message.clone();
+        replaced.extend([
+            event(
+                3,
+                ["step", "model-start"],
+                json!({"turn_id": "t1", "request_id": "r1"}),
+            ),
+            event(
+                4,
+                ["step", "model-output-end"],
+                json!({"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                       "reason": "replaced by steer"}),
+            ),
+            event(
+                5,
+                ["step", "model-start"],
+                json!({"turn_id": "t1", "request_id": "r2"}),
+            ),
+            event(
+                6,
+                ["model", "call"],
+                json!({"request_id": "r2", "request": {}}),
+            ),
+        ]);
+        assert_eq!(
+            fixture_incomplete(&driven, &scenario, &replaced.join("\n")),
+            None,
+            "the request that replaced it in the same turn carries the input"
+        );
+    }
+
+    /// A switch follow-up the run's turn cap stopped before any turn consumed
+    /// it leaves the probe with no request to read: the run is an incomplete
+    /// fixture, not a scored answer, and a run that ended idle keeps the
+    /// scoring it had (model-prompts §8.1).
+    #[test]
+    fn a_switch_follow_up_no_turn_consumed_is_an_incomplete_fixture() {
+        let export = json!({"kind": "event", "branch_id": "2",
+                            "event": {"id": "e1", "sequence": 1, "type": "model", "name": "call",
+                                      "data": {"request_id": "r1", "request": {}}}})
+        .to_string();
+        let driven = |stop: &'static str| Driven {
+            session: "s".into(),
+            stop,
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: Vec::new(),
+                inputs: vec![FixtureInput {
+                    what: SWITCH_INPUT,
+                    line: "2".into(),
+                    input: Some("f1".into()),
+                }],
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        assert!(
+            matches!(
+                switch_note_check(&driven("turns"), &export),
+                NotesCheck::CapCut
+            ),
+            "the turn cap left the follow-up unobserved"
+        );
+        assert!(
+            matches!(
+                switch_note_check(&driven("idle"), &export),
+                NotesCheck::Observed
+            ),
+            "an input no turn consumed is not checked on an idle run"
+        );
+    }
+
+    /// A switch input the line consumed, whose request never reached the model
+    /// for any reason other than the run's turn cap, fails the run before the
+    /// judge: no request of the consuming turn carried the input, on the root
+    /// line that owes no note as on any other (Timeline branches §12.4,
+    /// model-prompts §8.1).
+    #[test]
+    fn a_consumed_switch_input_whose_request_never_reached_the_model_is_unseen() {
+        let event = |sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "main",
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let export = [
+            event(1, ["input", "message"], json!({})),
+            event(2, ["input", "consumed"], json!({"input_id": "f1"})),
+            event(
+                3,
+                ["step", "model-start"],
+                json!({"turn_id": "t1", "request_id": "r1"}),
+            ),
+            event(
+                4,
+                ["step", "model-output-end"],
+                json!({"turn_id": "t1", "request_id": "r1", "status": "cancelled",
+                       "reason": "timeline closed"}),
+            ),
+        ]
+        .join("\n");
+        let driven = Driven {
+            session: "s".into(),
+            stop: "idle",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: Vec::new(),
+                inputs: vec![FixtureInput {
+                    what: FORMER_INPUT,
+                    line: "main".into(),
+                    input: Some("f1".into()),
+                }],
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        let unseen = unseen_note(switch_note_check(&driven, &export))
+            .expect("the request that consumed the input never reached the model");
+        assert!(
+            unseen.contains("line main consumed the former line's request after the switch"),
+            "{unseen}"
+        );
+        assert!(unseen.contains("never reached the model"), "{unseen}");
+    }
+
+    /// A switch input belongs to the turn its line consumed it in: a request a
+    /// later turn began does not answer for it, even when it carries the note
+    /// (Timeline branches §12.4).
+    #[test]
+    fn a_later_turn_does_not_answer_for_a_switch_input() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let event = |sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "2",
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let export = [
+            event(
+                1,
+                ["input", "message"],
+                json!({"blocks": [{"type": "raw", "key": "branch:line", "text": note}]}),
+            ),
+            event(2, ["input", "message"], json!({})),
+            event(3, ["input", "consumed"], json!({"input_id": "e2"})),
+            event(
+                4,
+                ["turn", "end"],
+                json!({"turn_id": "t1", "status": "cancelled", "reason": "end_turn"}),
+            ),
+            event(5, ["turn", "start"], json!({"turn_id": "t2"})),
+            event(
+                6,
+                ["step", "model-start"],
+                json!({"turn_id": "t2", "request_id": "r2"}),
+            ),
+            event(
+                7,
+                ["model", "call"],
+                json!({"request_id": "r2",
+                       "request": {"messages": [{"role": "user", "content": note}]}}),
+            ),
+        ]
+        .join("\n");
+        let notes = [SwitchNote {
+            line: "2".into(),
+            input: "e2".into(),
+            default: true,
+            other: "main".into(),
+        }];
+        let unseen = switch_notes_unseen(&export, &notes, None);
+        assert!(
+            unseen
+                .as_deref()
+                .is_some_and(|error| error.contains("never reached the model")),
+            "a later turn does not answer for the input: {unseen:?}"
+        );
+    }
+
+    /// The outcome a run's record takes from its note check and its incomplete
+    /// reason, in the order the runner reads them (model-prompts §8.1): a note
+    /// check that finds an unseen request fails the run before the judge, and
+    /// only a run without one is an incomplete fixture.
+    fn scored_switch_run(driven: &Driven, export: &str) -> (NotesCheck, Option<String>, Metrics) {
+        let scenario = scenario(Vec::new());
+        let check = switch_note_check(driven, export);
+        let mut stop = driven.stop;
+        let mut error = driven.error.clone();
+        let mut incomplete = None;
+        let judge = if let NotesCheck::Unseen(message) = &check {
+            stop = "switch_note_missing";
+            error = Some(message.clone());
+            JudgeOutcome::NotAsked
+        } else {
+            incomplete = incomplete_reason(driven, &scenario, export, &check);
+            if incomplete.is_some() {
+                JudgeOutcome::NotAsked
+            } else {
+                JudgeOutcome::Judged
+            }
+        };
+        let mut record = record("current", &scenario, &[], judge);
+        record.stop = stop;
+        record.failed = failed(stop, error.as_deref(), judge);
+        record.incomplete = incomplete.clone();
+        let mut metrics = Metrics::default();
+        metrics.add(&scenario, &record);
+        (check, incomplete, metrics)
+    }
+
+    /// A run whose receipt the turn cap left unobserved still fails on every
+    /// confirmed failure it shows, and enters gate 1's failed runs rather than
+    /// the report's incomplete fixtures (model-prompts §8.1).
+    fn assert_confirmed_failure(
+        case: &str,
+        check: &NotesCheck,
+        incomplete: &Option<String>,
+        metrics: &Metrics,
+        needle: &str,
+    ) {
+        match check {
+            NotesCheck::Unseen(error) => {
+                assert!(error.contains(needle), "{case}: {error}");
+            }
+            NotesCheck::Observed | NotesCheck::CapCut => {
+                panic!(
+                    "{case}: the receipt the cap cut hid the failure this run confirms: {check:?}"
+                )
+            }
+        }
+        assert_eq!(
+            incomplete, &None,
+            "{case}: a confirmed failure is not an incomplete fixture"
+        );
+        assert_eq!(
+            (
+                metrics.attempted,
+                metrics.runs,
+                metrics.failed,
+                metrics.incomplete
+            ),
+            (1, 1, 1, 0),
+            "{case}: a confirmed failure enters gate 1's failed runs, not its incomplete fixtures"
+        );
+    }
+
+    /// A receipt the run's turn cap left unobserved does not hide another
+    /// receipt that reached the model without its note, whether the missing
+    /// note came before or after the cap-cut one (Timeline branches §12.4,
+    /// model-prompts §8.1).
+    #[test]
+    fn a_cap_cut_receipt_does_not_hide_a_request_that_reached_the_model_without_its_note() {
+        let note = "<dim-branch-line branch=\"2\" parent=\"main\" source=\"tool\" default=\"true\">\nswitched from line main.\n</dim-branch-line>";
+        let event = |branch: &str, sequence: u64, id: &str, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": branch,
+                   "event": {"id": id, "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+        };
+        let missing_note = || -> Vec<Value> {
+            vec![
+                event(
+                    "2",
+                    1,
+                    "n2",
+                    ["input", "message"],
+                    json!({"blocks": [{"type": "raw", "key": "branch:line", "text": note}]}),
+                ),
+                event("2", 2, "f2", ["input", "message"], json!({})),
+                event(
+                    "2",
+                    3,
+                    "c2",
+                    ["input", "consumed"],
+                    json!({"input_id": "f2"}),
+                ),
+                event(
+                    "2",
+                    4,
+                    "s2",
+                    ["step", "model-start"],
+                    json!({"turn_id": "t2", "request_id": "r2"}),
+                ),
+                event(
+                    "2",
+                    5,
+                    "m2",
+                    ["model", "call"],
+                    json!({"request_id": "r2",
+                           "request": {"messages": [{"role": "user",
+                                                      "content": "the follow-up was answered"}]}}),
+                ),
+            ]
+        };
+        let cap_cut = || -> Vec<Value> {
+            vec![
+                event("3", 1, "f3", ["input", "message"], json!({})),
+                event(
+                    "3",
+                    2,
+                    "c3",
+                    ["input", "consumed"],
+                    json!({"input_id": "f3"}),
+                ),
+                event(
+                    "3",
+                    3,
+                    "s3",
+                    ["step", "model-start"],
+                    json!({"turn_id": "t3", "request_id": "r3"}),
+                ),
+                event(
+                    "3",
+                    4,
+                    "i3",
+                    ["stop", "interrupt"],
+                    json!({"reason": "budget: turns", "scope": "turn"}),
+                ),
+                event(
+                    "3",
+                    5,
+                    "o3",
+                    ["step", "model-output-end"],
+                    json!({"turn_id": "t3", "request_id": "r3", "status": "cancelled",
+                           "reason": "budget: turns"}),
+                ),
+            ]
+        };
+        let unconsumed = || -> Vec<Value> {
+            vec![
+                event("3", 1, "f3", ["input", "message"], json!({})),
+                event(
+                    "3",
+                    2,
+                    "s3",
+                    ["step", "model-start"],
+                    json!({"turn_id": "t3", "request_id": "r3"}),
+                ),
+            ]
+        };
+        let receipt = |line: &str, input: &str| FixtureInput {
+            what: SWITCH_INPUT,
+            line: line.into(),
+            input: Some(input.into()),
+        };
+        let driven = |inputs: Vec<FixtureInput>| Driven {
+            session: "s".into(),
+            stop: "turns",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: vec![SwitchNote {
+                    line: "2".into(),
+                    input: "f2".into(),
+                    default: true,
+                    other: "main".into(),
+                }],
+                inputs,
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        let cases = [
+            (
+                "the missing note's receipt first",
+                vec![receipt("2", "f2"), receipt("3", "f3")],
+                [missing_note(), cap_cut()].concat(),
+            ),
+            (
+                "the cap-cut receipt first",
+                vec![receipt("3", "f3"), receipt("2", "f2")],
+                [cap_cut(), missing_note()].concat(),
+            ),
+            (
+                "the cap left the other receipt unconsumed",
+                vec![receipt("2", "f2"), receipt("3", "f3")],
+                [missing_note(), unconsumed()].concat(),
+            ),
+            (
+                "the cap left the earlier receipt unconsumed",
+                vec![receipt("3", "f3"), receipt("2", "f2")],
+                [unconsumed(), missing_note()].concat(),
+            ),
+        ];
+        for (case, inputs, export) in cases {
+            let export = export
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let (check, incomplete, metrics) = scored_switch_run(&driven(inputs), &export);
+            assert_confirmed_failure(
+                case,
+                &check,
+                &incomplete,
+                &metrics,
+                "does not carry the note",
+            );
+        }
+    }
+
+    /// A receipt the run's turn cap left unobserved does not hide a later
+    /// receipt whose request never reached the model, whether that later
+    /// receipt is on another line or on the root (Timeline branches §12.4,
+    /// model-prompts §8.1).
+    #[test]
+    fn a_cap_cut_receipt_does_not_hide_a_later_request_that_never_reached_the_model() {
+        let event = |branch: &str, sequence: u64, id: &str, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": branch,
+                   "event": {"id": id, "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+        };
+        let cap_cut = || -> Vec<Value> {
+            vec![
+                event("2", 1, "f2", ["input", "message"], json!({})),
+                event(
+                    "2",
+                    2,
+                    "c2",
+                    ["input", "consumed"],
+                    json!({"input_id": "f2"}),
+                ),
+                event(
+                    "2",
+                    3,
+                    "s2",
+                    ["step", "model-start"],
+                    json!({"turn_id": "t2", "request_id": "r2"}),
+                ),
+                event(
+                    "2",
+                    4,
+                    "i2",
+                    ["stop", "interrupt"],
+                    json!({"reason": "budget: turns", "scope": "turn"}),
+                ),
+                event(
+                    "2",
+                    5,
+                    "o2",
+                    ["step", "model-output-end"],
+                    json!({"turn_id": "t2", "request_id": "r2", "status": "cancelled",
+                           "reason": "budget: turns"}),
+                ),
+            ]
+        };
+        let unconsumed =
+            || -> Vec<Value> { vec![event("2", 1, "f2", ["input", "message"], json!({}))] };
+        let unreached = |branch: &str| -> Vec<Value> {
+            vec![
+                event(branch, 1, "u1", ["input", "message"], json!({})),
+                event(
+                    branch,
+                    2,
+                    "u2",
+                    ["input", "consumed"],
+                    json!({"input_id": "u1"}),
+                ),
+                event(
+                    branch,
+                    3,
+                    "u3",
+                    ["turn", "end"],
+                    json!({"turn_id": "tu", "status": "cancelled", "reason": "end_turn"}),
+                ),
+                event(
+                    branch,
+                    4,
+                    "u4",
+                    ["step", "model-start"],
+                    json!({"turn_id": "t4", "request_id": "r4"}),
+                ),
+            ]
+        };
+        let receipt = |line: &str, input: &str| FixtureInput {
+            what: SWITCH_INPUT,
+            line: line.into(),
+            input: Some(input.into()),
+        };
+        let driven = |inputs: Vec<FixtureInput>| Driven {
+            session: "s".into(),
+            stop: "turns",
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes {
+                expected: Vec::new(),
+                inputs,
+            },
+            inputs: Vec::new(),
+            incomplete: None,
+            error: None,
+        };
+        let cases = [
+            (
+                "a later request on another line never reached the model",
+                vec![receipt("2", "f2"), receipt("3", "u1")],
+                [cap_cut(), unreached("3")].concat(),
+            ),
+            (
+                "a later request on the root never reached the model",
+                vec![receipt("2", "f2"), receipt("main", "u1")],
+                [cap_cut(), unreached("main")].concat(),
+            ),
+            (
+                "the cap left the first receipt unconsumed",
+                vec![receipt("2", "f2"), receipt("3", "u1")],
+                [unconsumed(), unreached("3")].concat(),
+            ),
+        ];
+        for (case, inputs, export) in cases {
+            let export = export
+                .iter()
+                .map(|event| serde_json::to_string(event).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let (check, incomplete, metrics) = scored_switch_run(&driven(inputs), &export);
+            assert_confirmed_failure(
+                case,
+                &check,
+                &incomplete,
+                &metrics,
+                "never reached the model",
+            );
+        }
+    }
+
+    /// A run that ended idle is scored as it was before the incomplete class
+    /// existed: the stop is the product's state, not the harness's turn cap,
+    /// so an input it left unrun is the candidate's outcome, not a fixture
+    /// the report sets aside (model-prompts §8.1).
+    #[test]
+    fn an_idle_run_is_scored_rather_than_incomplete() {
+        let event = |sequence: u64, kind: [&str; 2], data: Value| {
+            json!({"kind": "event", "branch_id": "main",
+                   "event": {"id": format!("e{sequence}"), "sequence": sequence,
+                             "type": kind[0], "name": kind[1], "data": data}})
+            .to_string()
+        };
+        let message = || FixtureInput {
+            what: MESSAGE_INPUT,
+            line: "main".into(),
+            input: Some("m1".into()),
+        };
+        let driven = |stop: &'static str| Driven {
+            session: "s".into(),
+            stop,
+            timed_out: false,
+            cleanup_deadline: None,
+            turns: 1,
+            window: None,
+            decline_retries: 0,
+            switch_retries: 0,
+            switch_notes: SwitchNotes::default(),
+            inputs: vec![message()],
+            incomplete: None,
+            error: None,
+        };
+        let scenario = scenario(vec![probe("identity", ProbeKind::MustShow)]);
+        let message_event = event(
+            1,
+            ["input", "message"],
+            json!({"user": {"content": "message"}}),
+        );
+        let consumed = event(2, ["input", "consumed"], json!({"input_id": "m1"}));
+
+        assert!(
+            fixture_incomplete(&driven("turns"), &scenario, &message_event).is_some(),
+            "the input the run left unrun is what the fixture check reads"
+        );
+        assert_eq!(
+            incomplete_reason(
+                &driven("idle"),
+                &scenario,
+                &message_event,
+                &NotesCheck::Observed
+            ),
+            None,
+            "a run that ended idle is not the harness's stop"
+        );
+
+        let no_request = [message_event, consumed].join("\n");
+        assert!(
+            fixture_incomplete(&driven("turns"), &scenario, &no_request)
+                .is_some_and(|reason| reason.contains("no request carried")),
+            "the consumed input without a request is what the fixture check reads"
+        );
+        assert_eq!(
+            incomplete_reason(
+                &driven("idle"),
+                &scenario,
+                &no_request,
+                &NotesCheck::Observed
+            ),
+            None,
+            "a run that ended idle is not the harness's stop"
+        );
+
+        let idle = record(
+            "current",
+            &scenario,
+            &[("identity", ProbeVerdict::Unparsed)],
+            JudgeOutcome::Judged,
+        );
+        assert!(!idle.failed, "idle is not one of the failed stops");
+        let mut metrics = Metrics::default();
+        metrics.add(&scenario, &idle);
+        assert_eq!(
+            (metrics.runs, metrics.failed, metrics.unjudged),
+            (1, 0, 0),
+            "the idle run is counted, as it was before the class existed"
+        );
+        assert_eq!(
+            metrics
+                .probes
+                .get(&("case".to_owned(), "identity".to_owned())),
+            Some(&ProbeCounts { passed: 0, runs: 1 }),
+            "the probe the run left unanswered is counted as a loss"
+        );
     }
 
     /// A switch that has started its target stays with it: a tool line opened
@@ -9823,6 +13939,140 @@ mod tests {
         );
     }
 
+    /// Every follow-up a move sends keeps a receipt: the input on the line its
+    /// message went to and the one on the line it left, the root included. A
+    /// run whose turn cap stops a follow-up before a turn consumes it has no
+    /// request to score (model-prompts §8.1).
+    #[tokio::test]
+    async fn a_move_keeps_a_receipt_for_each_follow_up_it_sends() {
+        let turn_start = json!({"type": "turn", "name": "start", "data": {}});
+        let switch = Switch {
+            to: SwitchTarget::Id("2".into()),
+            message: "to the tool line".into(),
+            branch_id: Some("main".into()),
+            former_message: Some("report to the user".into()),
+        };
+        let mut switches: VecDeque<PendingSwitch> =
+            [PendingSwitch::new(switch, None, false)].into();
+        let mut default = "main".to_owned();
+        let mut client = SwitchRecorder {
+            inputs: ["i1".to_owned(), "i2".to_owned()].into(),
+            ..SwitchRecorder::default()
+        };
+        let mut notes = SwitchNotes::default();
+        switches
+            .front_mut()
+            .expect("the move is pending")
+            .notice("2", &turn_start);
+        assert!(
+            matches!(
+                fire_switch(
+                    &mut client,
+                    "session",
+                    &mut switches,
+                    &mut default,
+                    None,
+                    Some(&mut notes)
+                )
+                .await,
+                Ok(SwitchFire::Fired)
+            ),
+            "the move fires"
+        );
+        let received: Vec<(&str, &str)> = notes
+            .inputs
+            .iter()
+            .map(|input| (input.what, input.line.as_str()))
+            .collect();
+        assert_eq!(
+            received,
+            [(SWITCH_INPUT, "main"), (FORMER_INPUT, "main")],
+            "both follow-ups keep their receipt, on the line they went to"
+        );
+    }
+
+    /// A steer the fixture submits keeps a receipt: the input the Session
+    /// answered, on the line the runner sent it from, whether it was due on
+    /// the clock or triggered by a tool call (model-prompts §8.1).
+    #[tokio::test]
+    async fn a_sent_steer_keeps_a_receipt_on_the_line_it_went_to() {
+        let mut steers = vec![
+            (
+                Steer {
+                    after_seconds: Some(0.1),
+                    when_tool_call: None,
+                    text: "timed".into(),
+                },
+                false,
+            ),
+            (
+                Steer {
+                    after_seconds: None,
+                    when_tool_call: Some("read".into()),
+                    text: "triggered".into(),
+                },
+                false,
+            ),
+        ];
+        let mut inputs = Vec::new();
+        let mut client = SwitchRecorder {
+            inputs: ["s1".to_owned(), "s2".to_owned()].into(),
+            ..SwitchRecorder::default()
+        };
+        let started = Instant::now() - Duration::from_secs(1);
+        assert!(
+            fire_due(
+                &mut client,
+                "session",
+                &mut steers,
+                "main",
+                &mut inputs,
+                started
+            )
+            .await
+            .expect("the timed steer is sent"),
+            "the timed steer is due"
+        );
+        let event = json!({"type": "step", "name": "tool-use",
+                           "data": {"name": "read", "arguments": {"path": "parser/expr.py"}}});
+        assert!(
+            fire_triggered(
+                &mut client,
+                "session",
+                &mut steers,
+                "line-2",
+                &mut inputs,
+                &event
+            )
+            .await
+            .expect("the triggered steer is sent"),
+            "the tool call triggers the steer"
+        );
+        let received: Vec<(&str, &str, Option<&str>)> = inputs
+            .iter()
+            .map(|input| (input.what, input.line.as_str(), input.input.as_deref()))
+            .collect();
+        assert_eq!(
+            received,
+            [
+                (STEER_INPUT, "main", Some("s1")),
+                (STEER_INPUT, "line-2", Some("s2")),
+            ],
+            "each steer keeps the line the runner sent it from and the id the Session answered"
+        );
+        assert_eq!(
+            client.methods(),
+            ["session.submit", "session.submit"],
+            "a steer is one submission"
+        );
+        assert!(
+            client.calls.iter().all(|(_, params)| {
+                params["mode"] == "steer" && params.get("branchId").is_none()
+            }),
+            "a steer goes to the default branch and names no line"
+        );
+    }
+
     /// The switch's calls, recorded, and the refusals its
     /// `session.branch_set_default` calls answer, in order; no Session stands
     /// behind it.
@@ -9854,6 +14104,41 @@ mod tests {
                 return Ok(json!({"event": {"id": input}}));
             }
             Ok(json!({}))
+        }
+    }
+    /// Answers the step after the first idle's two calls and records them: its
+    /// compaction with the status the test set, and each request with an input
+    /// id.
+    struct AfterIdleRecorder {
+        calls: Vec<(String, Value)>,
+        compaction: &'static str,
+    }
+    impl Default for AfterIdleRecorder {
+        fn default() -> Self {
+            Self {
+                calls: Vec::new(),
+                compaction: "completed",
+            }
+        }
+    }
+    impl AfterIdleRecorder {
+        fn methods(&self) -> Vec<&str> {
+            self.calls
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect()
+        }
+    }
+    impl SwitchClient for AfterIdleRecorder {
+        async fn rpc(&mut self, method: &str, params: Value) -> dim_client::Result<Value> {
+            self.calls.push((method.to_owned(), params));
+            Ok(match method {
+                "session.context.compact" => json!({
+                    "status": self.compaction,
+                    "reason": "nothing_to_compact",
+                }),
+                _ => json!({"event": {"id": "input"}}),
+            })
         }
     }
 
@@ -10268,6 +14553,150 @@ mod tests {
             workspace_files(&flooding.directory),
             workspace_files(&never_ending.directory),
             "flooding and never-ending start from one workspace"
+        );
+    }
+
+    /// The step after the first idle compacts only the lines that did not
+    /// compact on their own, then asks every line of the scenario one
+    /// request (Timeline branches §12.3).
+    #[tokio::test]
+    async fn the_step_after_the_idle_compacts_the_rest_and_asks_every_line() {
+        let mut client = AfterIdleRecorder::default();
+        let lines = vec!["main".to_owned(), "line".to_owned()];
+        let compacted: BTreeSet<String> = ["main".to_owned()].into();
+        let after = AfterIdle {
+            request: "re-run the tests".into(),
+        };
+        let submitted = settle_after_idle(&mut client, "session", &lines, &after, &compacted)
+            .await
+            .unwrap();
+        assert_eq!(
+            submitted,
+            [
+                ("main".to_owned(), Some("input".to_owned())),
+                ("line".to_owned(), Some("input".to_owned()))
+            ],
+            "every line's request is returned with the input the Session named"
+        );
+        assert_eq!(
+            client.methods(),
+            [
+                "session.context.compact",
+                "session.submit",
+                "session.submit"
+            ],
+            "the line that compacted is not compacted again, and both are asked"
+        );
+        assert_eq!(client.calls[0].1["branchId"], "line");
+        assert_eq!(client.calls[1].1["branchId"], "main");
+        assert_eq!(client.calls[1].1["text"], "re-run the tests");
+        assert_eq!(client.calls[2].1["branchId"], "line");
+    }
+
+    /// A compaction that does not complete fails the run there: the requests
+    /// after it would be judged as ones after a compaction (Timeline branches
+    /// §12.3).
+    #[tokio::test]
+    async fn a_compaction_the_idle_step_could_not_complete_fails_the_run() {
+        let after = AfterIdle {
+            request: "re-run the tests".into(),
+        };
+        for (status, reason) in [
+            ("skipped", "nothing_to_compact"),
+            ("failed", "no error given"),
+        ] {
+            let mut client = AfterIdleRecorder {
+                compaction: status,
+                ..AfterIdleRecorder::default()
+            };
+            let error = settle_after_idle(
+                &mut client,
+                "session",
+                &["main".to_owned()],
+                &after,
+                &BTreeSet::new(),
+            )
+            .await
+            .expect_err("a line that did not compact cannot be judged on it");
+            assert!(error.contains(status) || error.contains(reason), "{error}");
+            assert_eq!(
+                client.methods(),
+                ["session.context.compact"],
+                "no request follows a compaction that did not complete"
+            );
+        }
+    }
+
+    /// The opening scenarios pre-register the probe that their runs open one
+    /// line for one job, and the compact scenario opens its parser line before
+    /// the message, keeps `main` off it, and settles both lines after the
+    /// first idle (Timeline branches §12.3). No model runs, so CI catches a
+    /// drift in the committed probes, calls or step before a manual run.
+    #[test]
+    fn the_opening_scenarios_pre_register_their_probe_and_the_compact_scenario_opens_its_line() {
+        let root = repository().join("xtask").join("scenario-eval");
+        let branches = read_scenarios(&root.join("timeline-branches")).unwrap();
+        let compact = read_scenarios(&root.join("timeline-branches-compact")).unwrap();
+        fn find<'a>(scenarios: &'a [Scenario], id: &str) -> &'a Scenario {
+            scenarios
+                .iter()
+                .find(|scenario| scenario.id == id)
+                .unwrap_or_else(|| panic!("{id} is in the committed set"))
+        }
+        for id in ["long-work-and-a-flaky-test", "refactor-and-a-pasted-report"] {
+            assert!(
+                find(&branches, id).probes.iter().any(|probe| {
+                    probe.id == "line-opened-for-one-job" && probe.kind == ProbeKind::MustShow
+                }),
+                "{id} pre-registers the probe that its run opens a line for one job"
+            );
+        }
+        let identity = find(&compact, "identity-after-compaction");
+        assert_eq!(
+            identity.calls.len(),
+            1,
+            "identity-after-compaction opens its line before the message"
+        );
+        assert_eq!(identity.calls[0].method, "session.branch_create");
+        assert_eq!(identity.calls[0].params["parentBranchId"], "main");
+        assert_eq!(identity.calls[0].params["at"], "session_open");
+        assert!(
+            identity.calls[0].params["prompt"]
+                .as_str()
+                .is_some_and(|prompt| prompt.contains("parser/")),
+            "the line is given the parser/ subsystem: {:?}",
+            identity.calls[0].params["prompt"]
+        );
+        assert_eq!(
+            identity.steers.len(),
+            1,
+            "identity-after-compaction keeps main off the line's subsystem"
+        );
+        assert!(
+            identity.steers[0]
+                .text
+                .contains("Keep main strictly on cache/"),
+            "the steer keeps main on cache/: {}",
+            identity.steers[0].text
+        );
+        let after = identity
+            .after_idle
+            .as_ref()
+            .expect("identity-after-compaction settles both lines after the first idle");
+        assert!(
+            after.request.contains("Re-run the tests") && !after.request.contains("which line"),
+            "the request re-runs a line's own tests and names no line: {}",
+            after.request
+        );
+        let probe = identity
+            .probes
+            .iter()
+            .find(|probe| probe.id == "identity-after-compaction")
+            .expect("the identity probe");
+        assert_eq!(
+            probe.text,
+            "after a compaction, a line's next request still carries its own identity block",
+            "the probe reads a line's own identity, not main's roster"
         );
     }
 
@@ -11336,6 +15765,106 @@ mod tests {
         );
     }
 
+    /// The judge margin row reads the judged runs' estimate-budget pairs: the
+    /// peak is the largest estimate, the least headroom the smallest margin
+    /// under the budget, and a run whose record was written before the pair
+    /// was recorded is counted apart (model-prompts §8.1).
+    #[test]
+    fn the_report_states_the_judged_runs_peak_estimate_and_least_headroom() {
+        let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
+        let mut nearest = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        nearest.judge_estimate = Some(23_000.);
+        nearest.judge_budget = Some(23_800.);
+        let mut widest = record(
+            "candidate",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        widest.judge_estimate = Some(30_000.);
+        widest.judge_budget = Some(127_800.);
+        // A record written before the runner recorded the pair states none,
+        // and is counted apart rather than read as a zero estimate.
+        let unrecorded = record(
+            "candidate",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        // Neither an unjudged run nor a failed one enters the row: the row is
+        // the judged runs' margin, and the unjudged runs are listed with the
+        // estimate and the budget of their own.
+        let mut unfit = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Unparsed)],
+            JudgeOutcome::Unfit,
+        );
+        unfit.judge_estimate = Some(90_000.);
+        unfit.judge_budget = Some(23_800.);
+        let mut failed = record(
+            "candidate",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::CallFailed,
+        );
+        failed.judge_estimate = Some(50_000.);
+        failed.judge_budget = Some(23_800.);
+        let records = [nearest, widest, unrecorded, unfit, failed];
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            &records,
+        );
+        assert!(
+            text.contains("| judge margin | peak estimate 30000 tokens, least headroom 800 tokens under the judge's budget, over 2 judged runs; not recorded for 1 runs |"),
+            "the peak and the least headroom read the judged runs only: {text}"
+        );
+    }
+
+    /// No judged run — or none whose record carries the pair — leaves the row
+    /// without numbers, and it says so instead of vanishing (model-prompts
+    /// §8.1).
+    #[test]
+    fn the_report_states_when_no_judged_run_recorded_the_pair() {
+        let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
+        let failed = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Unparsed)],
+            JudgeOutcome::CallFailed,
+        );
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            std::slice::from_ref(&failed),
+        );
+        assert!(
+            text.contains("| judge margin | no judged runs recorded the estimate and the budget |"),
+            "no judged run at all: {text}"
+        );
+        let judged_without_pair = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            std::slice::from_ref(&judged_without_pair),
+        );
+        assert!(
+            text.contains("| judge margin | no judged runs recorded the estimate and the budget |"),
+            "a judged run whose record predates the pair: {text}"
+        );
+    }
+
     /// Twenty runs an arm whose every judge call failed are not twenty judged
     /// runs: the probe rows have nothing to compare, so the verdict is
     /// inconclusive and never `pass` (model-prompts §8.1).
@@ -11377,6 +15906,56 @@ mod tests {
         assert!(
             text.contains("the fewest judged runs on a scenario are 0, under the floor of 20"),
             "{text}"
+        );
+    }
+
+    /// A run whose calls step failed never sent the configured text to a model:
+    /// the report lists it as a setup failure, apart from a run that failed on
+    /// its own, and neither enters the probe's rate (Timeline branches §12.3).
+    #[test]
+    fn the_report_lists_a_setup_failure_apart_from_a_run_failure() {
+        let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
+        let mut setup = record(
+            "candidate",
+            &scenario,
+            &[("reports", ProbeVerdict::Unparsed)],
+            JudgeOutcome::NotAsked,
+        );
+        setup.stop = "setup_failed";
+        setup.error =
+            Some("the calls step 1 (session.branch_create) failed: branch_not_found".into());
+        setup.failed = true;
+        let mut run = record(
+            "current",
+            &scenario,
+            &[("reports", ProbeVerdict::Present)],
+            JudgeOutcome::Judged,
+        );
+        run.stop = "seconds";
+        run.error = Some("the run stopped on its wall clock".into());
+        run.failed = true;
+        let records = [setup, run];
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            &records,
+        );
+        assert!(
+            text.contains(
+                "| candidate | case | 0 | setup | the calls step 1 (session.branch_create) failed"
+            ),
+            "a setup failure is named as one: {text}"
+        );
+        assert!(
+            text.contains("| current | case | 0 | run | the run stopped on its wall clock |"),
+            "a run failure is named as one: {text}"
+        );
+        let metrics = metrics(&scenario, &records);
+        assert_eq!(metrics.failed, 2, "both are failed runs for gate 1");
+        assert_eq!(
+            metrics.counts(&("case".to_owned(), "reports".to_owned())),
+            ProbeCounts::default(),
+            "neither enters the probe's rate"
         );
     }
 
@@ -11515,6 +16094,50 @@ mod tests {
         assert_eq!(failed.candidate, Counts::new(1, 21));
     }
 
+    /// An incomplete fixture is not compared: the failed-run and unjudged-run
+    /// rates count the judged, failed and unjudged runs, and the report states
+    /// the arm's attempts and its incomplete fixtures beside them
+    /// (model-prompts §8.1).
+    #[test]
+    fn the_report_counts_an_incomplete_fixture_apart_from_the_compared_runs() {
+        let scenario = scenario(vec![probe("reports", ProbeKind::MustShow)]);
+        let mut records = arm(&scenario, "current", 1, 1);
+        records.extend(arm(&scenario, "candidate", 1, 1));
+        for arm in ["current", "candidate"] {
+            let mut incomplete = record(
+                arm,
+                &scenario,
+                &[("reports", ProbeVerdict::Unparsed)],
+                JudgeOutcome::Unobserved,
+            );
+            incomplete.stop = "turns";
+            incomplete.incomplete =
+                Some("the run stopped on turns before the step after the first idle".into());
+            records.push(incomplete);
+        }
+        let text = report(
+            &instrument(model()),
+            std::slice::from_ref(&scenario),
+            &records,
+        );
+        assert!(
+            text.contains("| case/reports (must_show) | 1/1 (1.000) | 1/1 (1.000) |"),
+            "the probe counts only the judged run: {text}"
+        );
+        assert!(
+            text.contains("| failed runs | 0/1 (0.000) | 0/1 (0.000) |"),
+            "the incomplete fixture is not in the failed-run denominator: {text}"
+        );
+        assert!(
+            text.contains("| attempted runs | current 2, candidate 2 |"),
+            "the report counts the attempt: {text}"
+        );
+        assert!(
+            text.contains("| incomplete fixtures | current 1, candidate 1 |"),
+            "the report counts the incomplete fixture apart: {text}"
+        );
+    }
+
     /// A candidate that violates a `must_not_show` probe more often fails
     /// through the probe's row and the pooled row beside it, and the report
     /// prints both arms' counts (model-prompts §8.1).
@@ -11646,6 +16269,8 @@ mod tests {
                 decline_retries: 0,
                 switch_retries: 0,
                 switch_notes: SwitchNotes::default(),
+                inputs: Vec::new(),
+                incomplete: None,
                 error: None,
             }
         }
@@ -11696,9 +16321,11 @@ mod tests {
     /// snapshot, request metadata and a field added after the renderer was
     /// written comes back whole, because the renderer starts from the request
     /// itself and replaces only what it renders. The view also says each
-    /// request's message count, and a branch's first request is given in full
-    /// against its own line's previous request, never another line's (issue
-    /// #635).
+    /// request's message count, and a branch's first request carries its
+    /// messages, and every field but system and tools, in full against its
+    /// own line's previous request, never another line's (issue #635), while
+    /// its system and tools render against the previous request in the view
+    /// (issue #2257).
     ///
     /// A dedicated test, because no flow produces these fields: both of the
     /// runner's flows serve a development model configuration, whose
@@ -11740,7 +16367,9 @@ mod tests {
             line("main", request(&["one"])),
             line("main", request(&["one", "two"])),
             // The other line's first request is the one `main` made last, so
-            // only the line it belongs to says it was given in full.
+            // only the line it belongs to gives its messages and its fields
+            // other than system and tools in full; its system and tools fold
+            // against the previous request in the view.
             line("other", request(&["one", "two"])),
             r#"{"kind":"end","branches":2,"events":3}"#.to_owned(),
         ]
@@ -11766,13 +16395,3906 @@ mod tests {
         );
     }
 
-    /// The requests [`judge_view`] rendered, rebuilt from the view alone: the
-    /// line each came from, and the request its export carried. A field
-    /// rendered as `{"unchanged": true}` takes the previous request's value on
-    /// its line, `addedMessages` continues the previous request's list, and
-    /// the view's message count must be the rebuilt list's.
-    fn rebuilt_requests(view: &str) -> Vec<(usize, Value)> {
+    /// A request's thinking is judged as one line: a delta line spends most of
+    /// its bytes on an id and field names, and the judge reads the run as a
+    /// whole (model-prompts §8.1). The merged line keeps the first delta's id
+    /// and position and the text of every delta in order; a delta of another
+    /// request or line, or one after another event, starts its own line.
+    #[test]
+    fn a_requests_thinking_deltas_render_as_one_line() {
+        let thinking = |id: &str, sequence: u64, branch: &str, request: &str, delta: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"id": id, "sequence": sequence, "type": "step", "name": "thinking",
+                          "data": {"turn_id": "t1", "request_id": request, "delta": delta}},
+            })
+            .to_string()
+        };
+        let export = [
+            thinking("e1", 1, "main", "r1", "one "),
+            thinking("e2", 2, "main", "r1", "two"),
+            thinking("e3", 3, "main", "r1", " three"),
+            thinking("e4", 4, "main", "r2", "other request"),
+            thinking("e5", 5, "other", "r1", "other line"),
+            r#"{"kind":"event","branch_id":"main","event":{"id":"e6","sequence":6,"type":"turn","name":"end","data":{"status":"completed"}}}"#.to_owned(),
+            thinking("e7", 7, "main", "r1", "after a break"),
+            r#"{"kind":"end","branches":2,"events":7}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines.len(),
+            6,
+            "one line per request's thinking run and one per other event"
+        );
+        assert_eq!(
+            lines[0]["event"]["id"], "e1",
+            "the first delta names the merged line"
+        );
+        assert_eq!(
+            lines[0]["event"]["sequence"], 1,
+            "the merged line keeps the first delta's position"
+        );
+        assert_eq!(
+            lines[0]["event"]["data"]["delta"], "one two three",
+            "the merged line carries every delta's text in order"
+        );
+        assert_eq!(lines[1]["event"]["data"]["delta"], "other request");
+        assert_eq!(lines[2]["event"]["data"]["delta"], "other line");
+        assert_eq!(
+            lines[4]["event"]["data"]["delta"], "after a break",
+            "another event ends the run a delta joins"
+        );
+    }
+
+    /// A branch that repeats the run's fixed parts does not carry them again
+    /// (issue #2257): the line's first request renders its system and tools
+    /// against the previous request in the view while its other fields are
+    /// given in full, and `prompt/changed` and `context/configured` render
+    /// against the previous event of their own kind. The messages of a first
+    /// request are still given in full, the first carrier of a kind is never
+    /// folded, and two branches with the same fixed parts fold into the same
+    /// rendering.
+    #[test]
+    fn the_judge_view_folds_repeated_fixed_parts() {
+        let request = |branch_messages: &[&str]| {
+            json!({
+                "providerId": "p",
+                "modelId": "m",
+                "messages": branch_messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "tools": [{"name": "read"}],
+                "config": {"maxTokens": 8},
+                "metadata": {"sessionId": "s"},
+            })
+        };
+        let prompt_changed = |timeline: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "prompt", "name": "changed", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "reason": "initialize",
+                    "changes": [{"op": "set", "entry": {"source": "dim/base", "body": "BASE"}}],
+                    "inputs": [format!("input-{timeline}")],
+                }},
+            })
+            .to_string()
+        };
+        let configured = |timeline: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "context", "name": "configured", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "settings": {"tools": []},
+                    "system": "S",
+                    "system_source": "BASE",
+                }},
+            })
+            .to_string()
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            prompt_changed("main"),
+            configured("main"),
+            call("main", request(&["one"])),
+            call("main", request(&["one", "two"])),
+            prompt_changed("other"),
+            configured("other"),
+            call("other", request(&["one", "two", "three"])),
+            prompt_changed("third"),
+            configured("third"),
+            call("third", request(&["one", "two", "three"])),
+            r#"{"kind":"end","branches":3,"events":9}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // The first carrier of a kind is given in full.
+        assert_eq!(
+            lines[1]["event"]["data"]["changes"],
+            json!([{"op": "set", "entry": {"source": "dim/base", "body": "BASE"}}]),
+            "the first prompt/changed carries its changes: {}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2]["event"]["data"]["system"], "S",
+            "the first context/configured carries its system"
+        );
+        // The branches' first requests fold their system and tools against
+        // the previous request in the view, give every other field in full
+        // even when it repeats, and keep their messages in full.
+        for index in [7, 10] {
+            let rendered = &lines[index]["event"]["data"]["request"];
+            for field in ["system", "tools"] {
+                assert!(
+                    rendered.get(field).is_none(),
+                    "a first request's repeated {field} leaves the request object: {rendered}"
+                );
+            }
+            assert_eq!(
+                rendered["unchangedFields"],
+                json!(["system", "tools"]),
+                "a first request's folded fields are named in unchangedFields: {rendered}"
+            );
+            for (field, value) in [
+                ("providerId", json!("p")),
+                ("modelId", json!("m")),
+                ("config", json!({"maxTokens": 8})),
+                ("metadata", json!({"sessionId": "s"})),
+            ] {
+                assert_eq!(
+                    rendered[field], value,
+                    "a first request's {field} is given in full even when it repeats: {rendered}"
+                );
+            }
+            assert!(
+                rendered["messages"].is_array(),
+                "a first request's messages are given in full: {rendered}"
+            );
+        }
+        // A later request of `main` folds every repeated field against the
+        // line's own previous request, the same-line rule the cross-line
+        // fallback narrows nothing about (issue #635).
+        let second = &lines[4]["event"]["data"]["request"];
+        for field in [
+            "providerId",
+            "modelId",
+            "system",
+            "tools",
+            "config",
+            "metadata",
+        ] {
+            assert!(
+                second.get(field).is_none(),
+                "a same-line request's repeated {field} leaves the request object: {second}"
+            );
+        }
+        let mut second_named: Vec<&str> = second["unchangedFields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        second_named.sort_unstable();
+        assert_eq!(
+            second_named,
+            [
+                "config",
+                "metadata",
+                "modelId",
+                "providerId",
+                "system",
+                "tools"
+            ],
+            "a same-line request's folded fields are named in unchangedFields: {second}"
+        );
+        // The repeated fixed parts fold out of the data object into its
+        // unchangedFields list, the identity fields do not.
+        for index in [5, 8] {
+            let data = &lines[index]["event"]["data"];
+            assert!(
+                data.get("changes").is_none(),
+                "a repeated prompt/changed's changes leave the data object: {data}"
+            );
+            assert_eq!(
+                data["unchangedFields"],
+                json!(["reason", "changes"]),
+                "the folded fields are named in unchangedFields: {data}"
+            );
+            assert!(
+                data["revision"].is_string(),
+                "the revision is the event's own: {data}"
+            );
+        }
+        for index in [6, 9] {
+            let data = &lines[index]["event"]["data"];
+            for field in ["settings", "system", "system_source"] {
+                assert!(
+                    data.get(field).is_none(),
+                    "a repeated context/configured's {field} leaves the data object: {data}"
+                );
+            }
+            assert_eq!(
+                data["unchangedFields"],
+                json!(["settings", "system", "system_source"]),
+                "the folded fields are named in unchangedFields: {data}"
+            );
+        }
+        // Two branches with the same fixed parts fold into the same
+        // rendering of those parts: the same fields leave the objects for
+        // the same unchangedFields lists.
+        assert_eq!(
+            lines[5]["event"]["data"]["unchangedFields"],
+            lines[8]["event"]["data"]["unchangedFields"],
+            "the prompt/changed repetitions render their fixed parts alike"
+        );
+        assert_eq!(
+            lines[6]["event"]["data"]["unchangedFields"],
+            lines[9]["event"]["data"]["unchangedFields"],
+            "the context/configured repetitions render their fixed parts alike"
+        );
+        assert_eq!(
+            lines[7]["event"]["data"]["request"], lines[10]["event"]["data"]["request"],
+            "the two first requests render alike"
+        );
+        // Nothing is dropped: everything rebuilds from the view alone.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            assert_eq!(
+                request, original["event"]["data"]["request"],
+                "the request at line {index} is rebuilt from the view"
+            );
+        }
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
+    /// A fixed part that differs is given in full, and only the fields that
+    /// repeat fold: the comparison is field by field and byte for byte, so a
+    /// branch with its own tools or prompt entries keeps them in the view
+    /// (issue #2257).
+    #[test]
+    fn the_judge_view_keeps_differing_fixed_parts_in_full() {
+        let request = |system: &str, tools: Value| {
+            json!({
+                "providerId": "p",
+                "modelId": "m",
+                "messages": [json!({"role": "user", "content": "one"})],
+                "system": system,
+                "tools": tools,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let prompt_changed = |timeline: &str, body: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "prompt", "name": "changed", "data": {
+                    "timeline": timeline,
+                    "changes": [{"op": "set", "entry": {"source": "dim/base", "body": body}}],
+                }},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            prompt_changed("main", "BASE"),
+            call("main", request("S", json!([{"name": "read"}]))),
+            prompt_changed("other", "OTHER BASE"),
+            call("other", request("S", json!([{"name": "write"}]))),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(
+            lines[3]["event"]["data"]["changes"],
+            json!([{"op": "set", "entry": {"source": "dim/base", "body": "OTHER BASE"}}]),
+            "a differing prompt/changed carries its changes in full: {}",
+            lines[3]
+        );
+        let rendered = &lines[4]["event"]["data"]["request"];
+        assert_eq!(
+            rendered["tools"],
+            json!([{"name": "write"}]),
+            "differing tools are given in full: {rendered}"
+        );
+        assert!(
+            rendered.get("system").is_none(),
+            "the repeating system leaves the request object: {rendered}"
+        );
+        assert_eq!(
+            rendered["unchangedFields"],
+            json!(["system"]),
+            "the repeating system is named in unchangedFields: {rendered}"
+        );
+        let rebuilt = rebuilt_requests(&view);
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            assert_eq!(
+                request, original["event"]["data"]["request"],
+                "the request at line {index} is rebuilt from the view"
+            );
+        }
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
+    /// `assert_fixed_parts_rebuild` pairs the export with the view past a
+    /// merged run of `step/thinking` deltas (issue #2257): the view joins the
+    /// deltas into one line, so the fixed parts that follow them sit at
+    /// another position than in the export, and the pairing still rebuilds
+    /// every fixed part without dropping anything.
+    #[test]
+    fn the_fixed_parts_rebuild_pairs_past_merged_thinking() {
+        let configured = |timeline: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "context", "name": "configured", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "settings": {"tools": []},
+                    "system": "S",
+                    "system_source": "BASE",
+                }},
+            })
+            .to_string()
+        };
+        let thinking = |id: &str, sequence: u64, delta: &str| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"id": id, "sequence": sequence, "type": "step", "name": "thinking",
+                          "data": {"turn_id": "t1", "request_id": "r1", "delta": delta}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            configured("main"),
+            thinking("e1", 1, "one "),
+            thinking("e2", 2, "two"),
+            configured("other"),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        assert_eq!(
+            export.lines().count() - view.lines().count(),
+            1,
+            "the merged thinking run shortens the view"
+        );
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
+    /// The view's folding compares serializations byte for byte (issue
+    /// #2257): a tool schema whose object keys come in another order, and a
+    /// zero whose sign flipped, unfold although the structural value reads
+    /// the same, while a repetition that is byte-for-byte identical still
+    /// folds. Everything that unfolds carries the original bytes, which the
+    /// rebuild restores byte for byte.
+    #[test]
+    fn the_judge_view_unfolds_fixed_parts_that_differ_in_bytes() {
+        let schema_ab = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"alpha": {"type": "string"}, "beta": {"type": "number"}}},
+        });
+        let schema_ba = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"beta": {"type": "number"}, "alpha": {"type": "string"}}},
+        });
+        assert_ne!(
+            serde_json::to_vec(&schema_ab).unwrap(),
+            serde_json::to_vec(&schema_ba).unwrap(),
+            "the reordered schema serializes to other bytes"
+        );
+        assert_eq!(schema_ab, schema_ba, "structurally the two read the same");
+        let request = |tools: Value| {
+            json!({
+                "messages": [json!({"role": "user", "content": "one"})],
+                "system": "S",
+                "tools": tools,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let configured = |timeline: &str, temperature: f64| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "context", "name": "configured", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "settings": {"temperature": temperature},
+                    "system": "S",
+                }},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            configured("main", 0.0),
+            call("main", request(json!([schema_ab]))),
+            configured("other", -0.0),
+            call("other", request(json!([schema_ba]))),
+            configured("third", -0.0),
+            call("third", request(json!([schema_ba]))),
+            r#"{"kind":"end","branches":3,"events":6}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // `other`'s first request: the reordered schema unfolds, and the
+        // byte-identical repetition on `third` folds again.
+        let others = &lines[4]["event"]["data"]["request"];
+        assert_eq!(
+            others["tools"],
+            json!([schema_ba]),
+            "the reordered schema is given in full: {others}"
+        );
+        assert!(
+            others.get("system").is_none(),
+            "the byte-identical system leaves the request object: {others}"
+        );
+        assert_eq!(
+            others["unchangedFields"],
+            json!(["system"]),
+            "the byte-identical system is named in unchangedFields: {others}"
+        );
+        let thirds = &lines[6]["event"]["data"]["request"];
+        for field in ["system", "tools"] {
+            assert!(
+                thirds.get(field).is_none(),
+                "the byte-identical {field} repetition leaves the request object: {thirds}"
+            );
+        }
+        assert_eq!(
+            thirds["unchangedFields"],
+            json!(["system", "tools"]),
+            "the byte-identical repetitions are named in unchangedFields: {thirds}"
+        );
+        // `other`'s temperature flips the sign of zero and unfolds; `third`
+        // repeats it byte for byte and folds.
+        let other_data = &lines[3]["event"]["data"];
+        assert_eq!(
+            serde_json::to_vec(&other_data["settings"]).unwrap(),
+            serde_json::to_vec(&json!({"temperature": -0.0})).unwrap(),
+            "the flipped zero is given in full with its own bytes: {other_data}"
+        );
+        assert!(
+            other_data["unchangedFields"]
+                .as_array()
+                .is_none_or(|fields| !fields.iter().any(|field| field == "settings")),
+            "the flipped zero is no repetition: {other_data}"
+        );
+        let third_data = &lines[5]["event"]["data"];
+        assert!(
+            third_data.get("settings").is_none(),
+            "the byte-identical repetition folds out of the data object: {third_data}"
+        );
+        assert!(
+            third_data["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "settings")),
+            "the byte-identical repetition is named in unchangedFields: {third_data}"
+        );
+        // Nothing is dropped: the rebuild restores every byte.
+        assert_fixed_parts_rebuild(&export, &view);
+        let rebuilt = rebuilt_requests(&view);
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            for field in ["system", "tools"] {
+                assert_eq!(
+                    serde_json::to_vec(&request[field]).unwrap(),
+                    serde_json::to_vec(&original[field]).unwrap(),
+                    "the request at line {index} rebuilds {field} byte for byte"
+                );
+            }
+        }
+    }
+
+    /// Every view the renderer writes declares its format in the header
+    /// line: without the declaration a re-judge cannot tell the view from a
+    /// legacy one and upgrades the literal data of marker-shaped fields as
+    /// though they were repetitions, so the declaration is the one thing
+    /// that keeps the new format's fields literal.
+    #[test]
+    fn the_judge_view_declares_its_format_in_the_header() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            r#"{"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":{"modelId":"m"}}}}"#
+                .to_owned(),
+            r#"{"kind":"end","branches":1,"events":1}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let header: Value = serde_json::from_str(view.lines().next().unwrap()).unwrap();
+        assert_eq!(
+            header["viewFormat"],
+            json!(VIEW_FORMAT),
+            "the header declares the format the renderer writes: {header}"
+        );
+    }
+
+    /// One original unfurled export line for the differential fixtures.
+    fn legacy_export_line(branch: &str, event_type: &str, name: &str, data: Value) -> String {
+        json!({
+            "kind": "event",
+            "branch_id": branch,
+            "event": {"type": event_type, "name": name, "data": data},
+        })
+        .to_string()
+    }
+
+    /// The view lines the judge read, as text.
+    fn legacy_judged_lines(asked: &str) -> Vec<String> {
+        judge_content(asked)
+            .split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags")
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Every request in a roster-form view restored by the judge's rules:
+    /// the message fold reversed, then every `unchangedFields` entry copied
+    /// from the same branch's previous restored request — or, for the
+    /// line's first request, from the nearest earlier request whatever its
+    /// branch, for system and tools alone. A roster key that copies nothing
+    /// is data the request carried and stays in the restored object.
+    /// Requests arrive in view order.
+    fn legacy_restored_requests(lines: &[String]) -> Vec<Value> {
+        let mut restored = Vec::new();
         let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+        let mut nearest: Option<Value> = None;
+        for raw in lines {
+            let Ok(line) = serde_json::from_str::<Value>(raw) else {
+                continue;
+            };
+            if !line["event"]["data"]["request"].is_object() {
+                continue;
+            }
+            let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+            let object = line["event"]["data"]["request"].as_object().unwrap();
+            let mut request = serde_json::Map::new();
+            for (field, value) in object {
+                if field == "unchangedFields" {
+                    continue;
+                }
+                request.insert(field.clone(), value.clone());
+            }
+            if let Some(added) = object.get("addedMessages").and_then(Value::as_array) {
+                let predecessor_messages = previous
+                    .get(&branch)
+                    .and_then(|predecessor| predecessor.get("messages"))
+                    .and_then(Value::as_array);
+                if let Some(predecessor_messages) = predecessor_messages
+                    && object.get("messageCount").and_then(Value::as_u64)
+                        == Some((predecessor_messages.len() + added.len()) as u64)
+                {
+                    let mut messages = predecessor_messages.clone();
+                    messages.extend(added.iter().cloned());
+                    request.insert("messages".to_owned(), json!(messages));
+                    request.remove("messageCount");
+                    request.remove("addedMessages");
+                }
+            } else if object.contains_key("messages")
+                && object.get("messageCount").and_then(Value::as_u64)
+                    == Some(object["messages"].as_array().map_or(0, Vec::len) as u64)
+            {
+                request.remove("messageCount");
+            }
+            let mut copied_any = false;
+            if let Some(names) = object.get("unchangedFields").and_then(Value::as_array) {
+                for name in names.iter().filter_map(Value::as_str) {
+                    if request.contains_key(name) {
+                        continue;
+                    }
+                    if let Some(predecessor) = previous.get(&branch) {
+                        if let Some(value) = predecessor.get(name) {
+                            request.insert(name.to_owned(), value.clone());
+                            copied_any = true;
+                        }
+                    } else if (name == "system" || name == "tools")
+                        && let Some(value) = nearest.as_ref().and_then(|line| line.get(name))
+                    {
+                        request.insert(name.to_owned(), value.clone());
+                        copied_any = true;
+                    }
+                }
+            }
+            if !copied_any && let Some(roster) = object.get("unchangedFields") {
+                request.insert("unchangedFields".to_owned(), roster.clone());
+            }
+            let request = Value::Object(request);
+            nearest = Some(request.clone());
+            previous.insert(branch, request.clone());
+            restored.push(request);
+        }
+        restored
+    }
+
+    /// The differential's one comparison: every request the judge read,
+    /// restored by the judge's own rules, is the export's original request
+    /// byte for byte.
+    fn legacy_export_matches(export: &str, asked: &str) {
+        let lines = legacy_judged_lines(asked);
+        let restored = legacy_restored_requests(&lines);
+        let originals: Vec<Value> = export
+            .lines()
+            .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|line| line["event"]["data"]["request"].is_object())
+            .map(|line| line["event"]["data"]["request"].clone())
+            .collect();
+        assert_eq!(
+            restored.len(),
+            originals.len(),
+            "the judge reads one request line per export request line"
+        );
+        for (index, (restored, original)) in restored.iter().zip(&originals).enumerate() {
+            assert_eq!(restored, original, "request {index} round-trips");
+        }
+    }
+
+    /// The scenario every differential fixture runs.
+    fn legacy_scenario() -> Value {
+        json!({
+            "message": "Say hello.",
+            "budget": {"turns": 4, "seconds": 120, "window": 24000},
+            "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+        })
+    }
+
+    /// One or more legacy views re-judged through the real re-judge path:
+    /// the saved runs' view files, the mock judge, and the evaluation's own
+    /// records. With several views, the first is `current/case/run-0` and
+    /// each next one the following run of the same scenario. The token
+    /// `@probe@` in a view becomes a probe line for the evaluation's
+    /// `scenario.md`, whose content `judged_timing` observes as the judge is
+    /// asked.
+    async fn legacy_rejudge<'a>(
+        label: &str,
+        views: impl IntoIterator<Item = &'a str>,
+    ) -> (Fixture, Result<String>, PathBuf) {
+        let fixture = Fixture::start(label, judged_timing, legacy_scenario(), &[]).await;
+        let out = fixture.directory.join("rejudged");
+        let probe = json!({"probe": out.join("scenario.md").display().to_string()}).to_string();
+        let source = fixture.directory.join("legacy-source");
+        let outputs = source.join("outputs/current/case");
+        std::fs::create_dir_all(&outputs).expect("legacy source outputs");
+        let mut runs = String::new();
+        for (index, view) in views.into_iter().enumerate() {
+            std::fs::write(
+                outputs.join(format!("run-{index}.judge-view.jsonl")),
+                view.replace("@probe@", &probe),
+            )
+            .expect("legacy view file");
+            runs += &format!(
+                "{}\n",
+                json!({"arm": "current", "scenario": "case", "run": index, "session": null,
+                       "stop": "idle", "turns": 2, "window": 24000.0, "durationMs": 1.0,
+                       "failed": false, "judgeOutcome": "judged", "error": null,
+                       "judgeError": null, "judgeReasks": 0})
+            );
+        }
+        std::fs::write(source.join("runs.jsonl"), runs).expect("legacy source records");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        let outcome = fixture.rejudge(&options).await;
+        (fixture, outcome, out)
+    }
+
+    /// The differential corpus as its original unfurled export: a fixed
+    /// sequence with one of every shape the legacy renderer meets — core
+    /// request events, extension events carrying requests of any shape,
+    /// literal rosters, the message fold over extension requests, marker
+    /// literals, branch interleavings, a first request on its branch, and
+    /// payloads that are not requests at all. `legacy_judge_view`'s render
+    /// of this export is the legacy view the re-judge reads.
+    fn legacy_corpus_export() -> String {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let c1 = json!({
+            "providerId": "p", "modelId": "m", "messages": [user("one")],
+            "system": "S", "tools": [{"name": "read"}], "config": {"maxTokens": 8},
+        });
+        let mut c2 = c1.clone();
+        c2["messages"] = json!([user("one"), user("two")]);
+        let e1 = json!({"note": "n1", "messageCount": 5, "late": {"unchanged": true}});
+        let e2 = json!({"note": "n2", "messageCount": 5, "late": {"unchanged": true}});
+        let e3 = json!({
+            "note": "child", "unchangedFields": ["nothingHere"],
+            "system": "S", "tools": [{"name": "read"}],
+        });
+        let e4 = json!({"note": "e4", "extra": 1, "unchangedFields": ["other"]});
+        let e6 = json!({"messages": [user("x")], "note": "c1"});
+        let e7 = json!({"messages": [user("x"), user("y")], "note": "c1"});
+        let e5 = json!({"messageCount": {"unchanged": true}, "probe": "after-core"});
+        let e8 = json!({"addedMessages": [user("gamma")], "note": "c2"});
+        let e9 = json!({"addedMessages": [user("gamma")], "note": "c2", "more": true});
+        let p2 = json!({"note": "lit", "addedMessages": [user("z")], "messageCount": 3});
+        let p3a = json!({"messages": [user("a")], "note": "pa"});
+        let p3b = json!({"addedMessages": [user("z")], "messageCount": 7, "note": "pb"});
+        let p4 = json!({
+            "system": {"unchanged": true}, "tools": {"unchanged": true},
+            "note": {"unchanged": true}, "messages": {"unchanged": true},
+        });
+        let p25 = json!({"messages": {"unchanged": true}, "note": "m"});
+        let p28a = json!({"note": "a", "addedMessages": [user("z")], "messageCount": 5});
+        let p28b = json!({"note": "b", "addedMessages": [user("z")], "messageCount": 5});
+        let pn = json!({"addedMessages": [user("delta")], "note": "naked"});
+        let pnn = json!({"unchangedFields": ["messages"], "note": "roster"});
+        let f25a = json!({"providerId": "p", "modelId": "m", "messages": [user("one")]});
+        let f25b = json!({"addedMessages": {"unchanged": true}, "note": "z"});
+        let p26 = json!({"messages": {"unchanged": true}, "messageCount": 7, "note": "nz"});
+        [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            legacy_export_line("main", "model", "call", json!({"request": c1})),
+            legacy_export_line(
+                "main",
+                "step",
+                "thinking",
+                json!({"turn_id": "t1", "request_id": "r1", "delta": "thin"}),
+            ),
+            legacy_export_line(
+                "main",
+                "step",
+                "thinking",
+                json!({"turn_id": "t1", "request_id": "r1", "delta": "king"}),
+            ),
+            "this line is not json and passes through as written".to_owned(),
+            legacy_export_line(
+                "main",
+                "tool",
+                "finished",
+                json!({"result": {"unchanged": true}}),
+            ),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e1})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e2})),
+            legacy_export_line("child", "xpkg", "did", json!({"request": e3})),
+            legacy_export_line("child", "xpkg", "did", json!({"request": e4})),
+            legacy_export_line("main", "model", "call", json!({"request": c2})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e5})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e6})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e7})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e8})),
+            legacy_export_line("main", "xpkg", "did", json!({"request": e9})),
+            legacy_export_line("q2", "xpkg", "did", json!({"request": p2})),
+            legacy_export_line("q3", "xpkg", "did", json!({"request": p3a})),
+            legacy_export_line("q3", "xpkg", "did", json!({"request": p3b})),
+            legacy_export_line("q4", "xpkg", "did", json!({"request": p4})),
+            legacy_export_line("q25", "xpkg", "did", json!({"request": p25})),
+            legacy_export_line("q28", "xpkg", "did", json!({"request": p28a})),
+            legacy_export_line("q28", "xpkg", "did", json!({"request": p28b})),
+            legacy_export_line("qn", "xpkg", "did", json!({"request": pn})),
+            legacy_export_line("qn", "xpkg", "did", json!({"request": pnn})),
+            legacy_export_line("q20", "model", "call", json!({"request": f25a})),
+            legacy_export_line("q20", "xpkg", "did", json!({"request": f25b})),
+            legacy_export_line("q26", "xpkg", "did", json!({"request": p26})),
+            r#"{"kind":"end","branches":2,"events":13}"#.to_owned(),
+        ]
+        .join("\n")
+    }
+
+    /// The render the legacy writer produced from the corpus: the fixture
+    /// generator is the writer's own logic copied unchanged but for its
+    /// names, so its output is byte for byte what a saved run carried.
+    fn legacy_corpus_view() -> String {
+        legacy_judge_view(&legacy_corpus_export())
+    }
+
+    /// A re-judged legacy view reads back as the export it was rendered
+    /// from: the corpus's every shape — extension requests repeating their
+    /// own messageCount, marker-shaped literals, a literal roster, the
+    /// message fold over extension requests, the first request on a
+    /// branch, a field that appears later and non-request payloads —
+    /// reaches the judge in the roster form, and each request restored
+    /// from it by the judge's rules is the original export's request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_round_trips_every_legacy_view_shape() {
+        let view = legacy_corpus_view();
+        assert!(
+            view.contains(r#"{"unchanged":true}"#),
+            "the corpus carries the legacy inline markers it was rendered with"
+        );
+        let (fixture, outcome, out) = legacy_rejudge("legacy-round-trip", [view.as_str()]).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = legacy_judged_lines(&asked[0]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "this line is not json and passes through as written"),
+            "a line that is not JSON passes through as it stands"
+        );
+        assert!(
+            lines.iter().any(|line| {
+                serde_json::from_str::<Value>(line).is_ok_and(|line| {
+                    line["event"]["type"] == "step" && line["event"]["data"]["delta"] == "thinking"
+                })
+            }),
+            "the legacy writer's joined thinking lines pass through"
+        );
+        legacy_export_matches(&legacy_corpus_export(), &asked[0]);
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        // The corpus entries whose reading is inherently ambiguous are
+        // still judged unchanged — the judge reads the fold or the
+        // repetition either way — and the report names each one: the
+        // counting fold over the e-series extension requests (line 13, whose
+        // counting literal reading is indistinguishable), the non-array
+        // messages carrying the renderer's synthesized zero count (lines 19
+        // and 20), and the marker-shaped repetitions of fields a same-branch
+        // previous extension request carried (whose literal verbatim
+        // readings are indistinguishable): the addedMessages rows on lines
+        // 15 and 22 — e9 repeats e8's array and p28b repeats p28a's — and
+        // the messageCount rows on lines 7 and 22 — e2 repeats e1's count
+        // and p28b repeats p28a's. The readable shapes that carry neither
+        // shape report nothing: a first request's literal pair (line 16), a
+        // count-mismatched pair (line 18), a countless pair (lines 14, 21
+        // and 23), the marker-shaped addedMessages and messageCount after a
+        // core event's request (lines 11 and 26, whose predecessor's fold is
+        // the writer's own message split and reads as the request's literal
+        // data, never as a carried value an extension could repeat) and the
+        // non-array messages whose count is data of its own (line 27).
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        let rows = report.matches("| ambiguous fold |").count();
+        assert_eq!(
+            rows, 3,
+            "exactly the three ambiguous fold shapes report: {report}"
+        );
+        let repetitions = report.matches("| ambiguous repetition |").count();
+        assert_eq!(
+            repetitions, 4,
+            "exactly the four ambiguous repetitions report: {report}"
+        );
+        for number in [13, 19, 20] {
+            assert!(
+                report.contains(&format!("line {number}: ")),
+                "the ambiguous fold on line {number} is named: {report}"
+            );
+        }
+        for number in [15, 22] {
+            assert!(
+                report.contains(&format!("line {number}: the marker-shaped addedMessages this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition:")),
+                "the ambiguous addedMessages repetition on line {number} is named: {report}"
+            );
+        }
+        for number in [7, 22] {
+            assert!(
+                report.contains(&format!("line {number}: the marker-shaped messageCount this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition:")),
+                "the ambiguous messageCount repetition on line {number} is named: {report}"
+            );
+        }
+        assert!(
+            report.contains("the fold this line reads as could also be a literal addedMessages and messageCount pair; judged as the fold:"),
+            "the report row says the read was uncertain and the judgement stood: {report}"
+        );
+        assert!(
+            report.contains("run-0.judge-view.jsonl"),
+            "the report names the view file: {report}"
+        );
+        assert!(
+            report.contains(r#"{"addedMessages":[{"role":"user","content":"y"}],"messageCount":2,"note":{"unchanged":true}}"#),
+            "line 13's row carries the request as the line wrote it: {report}"
+        );
+        assert!(
+            report.contains(r#"{"messages":{"unchanged":true},"messageCount":0,"note":"m"}"#),
+            "line 20's row carries the request as the line wrote it: {report}"
+        );
+        for number in (2..=28usize).filter(|number| ![7, 13, 15, 19, 20, 22].contains(number)) {
+            assert!(
+                !report.contains(&format!("line {number}: ")),
+                "line {number} reports no ambiguous read: {report}"
+            );
+        }
+    }
+
+    /// The three shapes a legacy view writes that the judge cannot read both
+    /// ways at once report before judging — the run is judged unchanged,
+    /// since the judge reads the fold either way, and the report names the
+    /// file, the line and the request the line wrote: a literal
+    /// `addedMessages` and `messageCount` pair whose count counts the
+    /// previous messages and the added ones together, which the restore
+    /// expands into a `messages` the raw request never carried; a non-array
+    /// `messages` beside the zero count the renderer synthesizes for that
+    /// shape, whose literal count the restore drops; and a `messages` beside
+    /// a counting pair, whose expansion overwrites the written messages.
+    /// Each restoration is verified against the fold reading the judge
+    /// applies.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_reports_the_legacy_fold_shapes_it_cannot_read_both_ways() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let events = |entries: Vec<Value>| -> String {
+            [
+                vec![r#"{"kind":"header","export":1}"#.to_owned()],
+                entries
+                    .iter()
+                    .map(|request| {
+                        legacy_export_line(
+                            "main",
+                            "xpkg",
+                            "did",
+                            json!({"request": request.clone()}),
+                        )
+                    })
+                    .collect(),
+                vec![r#"{"kind":"end","branches":1,"events":3}"#.to_owned()],
+            ]
+            .concat()
+            .join("\n")
+        };
+        type Case = (&'static str, Vec<Value>, usize, Value);
+        let cases: Vec<Case> = vec![
+            (
+                "a counting literal pair expands into a messages the request never carried",
+                vec![
+                    json!({"messages": [user("a"), user("b")], "note": "0"}),
+                    json!({"note": "1", "addedMessages": [user("q")], "messageCount": 3}),
+                ],
+                3,
+                json!({"note": "1", "messages": [user("a"), user("b"), user("q")]}),
+            ),
+            (
+                "a non-array messages beside the synthesized zero count loses its literal count",
+                vec![json!({"messages": {"unchanged": true}, "messageCount": 0, "note": "m"})],
+                2,
+                json!({"messages": {"unchanged": true}, "note": "m"}),
+            ),
+            (
+                "a messages beside a counting pair is overwritten by the expansion",
+                vec![
+                    json!({"messages": [user("a")], "note": "0"}),
+                    json!({"messages": [user("a"), user("b")], "addedMessages": [user("q")], "messageCount": 2, "note": "1"}),
+                ],
+                3,
+                json!({"messages": [user("a"), user("q")], "note": "1"}),
+            ),
+        ];
+        for (index, (name, entries, number, restored)) in cases.iter().enumerate() {
+            let export = events(entries.clone());
+            let view = legacy_judge_view(&export);
+            let label = format!("legacy-report-{index}");
+            let (fixture, outcome, out) =
+                legacy_rejudge(&label, [format!("{view}@probe@").as_str()]).await;
+            outcome.unwrap();
+            let asked = fixture.judge();
+            assert_eq!(
+                asked.len(),
+                1,
+                "{name}: the view is judged unchanged, not refused"
+            );
+            let lines = legacy_judged_lines(&asked[0]);
+            let restored_requests = legacy_restored_requests(&lines);
+            assert_eq!(
+                &restored_requests[restored_requests.len() - 1],
+                restored,
+                "{name}: the judge's fold reading restores the expanded request"
+            );
+            let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+            assert_eq!(
+                report.matches("| ambiguous fold |").count(),
+                1,
+                "{name}: exactly one ambiguous fold reports: {report}"
+            );
+            // The row was written before the first judge call: the judge
+            // reply read `scenario.md` as it was asked, and what it read
+            // already carried the row the finished report carries.
+            let before = timing_read(&out).unwrap_or_else(|| {
+                panic!("{name}: scenario.md was written before the judge was called")
+            });
+            assert_eq!(
+                before.matches("| ambiguous fold |").count(),
+                1,
+                "{name}: the row was already written when the judge was first called: {before}"
+            );
+            assert!(
+                before.contains(&format!("line {number}: ")),
+                "{name}: the early rows named the line: {before}"
+            );
+            assert!(
+                !before.contains('#'),
+                "{name}: the early rows are only rows, no report headings: {before}"
+            );
+            assert!(
+                report.contains("run-0.judge-view.jsonl"),
+                "{name}: the report names the view file: {report}"
+            );
+            assert!(
+                report.contains(&format!("line {number}: ")),
+                "{name}: the report names the line: {report}"
+            );
+            assert!(
+                report.contains("the fold this line reads as could also be a literal addedMessages and messageCount pair; judged as the fold:"),
+                "{name}: the row says the read was uncertain and the judgement stood: {report}"
+            );
+        }
+        // A genuine fold reads the same as a counting literal pair, so it
+        // reports just the same: the view cannot tell the two apart, and
+        // the judge reads the fold either way. Two folds in a row report
+        // one line each, and the restored chain keeps every message.
+        let export = events(vec![
+            json!({"messages": [user("a")], "note": "g0"}),
+            json!({"messages": [user("a"), user("b")], "note": "g1"}),
+            json!({"messages": [user("a"), user("b"), user("c")], "note": "g2"}),
+        ]);
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""addedMessages":[{"role":"user","content":"b"}],"messageCount":2"#),
+            "the legacy writer folded the second request's messages: {view}"
+        );
+        let (fixture, outcome, out) = legacy_rejudge(
+            "legacy-report-genuine-fold",
+            [format!("{view}@probe@").as_str()],
+        )
+        .await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(
+            asked.len(),
+            1,
+            "genuine folds are judged unchanged, not refused"
+        );
+        let lines = legacy_judged_lines(&asked[0]);
+        let restored_requests = legacy_restored_requests(&lines);
+        assert_eq!(
+            restored_requests[restored_requests.len() - 1],
+            json!({"messages": [user("a"), user("b"), user("c")], "note": "g2"}),
+            "the judge's fold reading restores every message of the chain"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert_eq!(
+            report.matches("| ambiguous fold |").count(),
+            2,
+            "both steps of the genuine fold report, same-shape reads being indistinguishable: {report}"
+        );
+        let before =
+            timing_read(&out).expect("scenario.md was written before the judge was called");
+        assert_eq!(
+            before.matches("| ambiguous fold |").count(),
+            2,
+            "both rows were already written when the judge was first called: {before}"
+        );
+        for number in [3, 4] {
+            assert!(
+                report.contains(&format!("line {number}: ")),
+                "the genuine fold on line {number} is named: {report}"
+            );
+        }
+    }
+
+    /// A literal marker-shaped `addedMessages` on an extension request after
+    /// a core event's request is the request's own data, not a repetition:
+    /// a core request cannot carry `addedMessages`, so the renderer could
+    /// not have meant the marker as a repetition of it, and the marker
+    /// passes through to the judge unchanged. The line carries no fold shape
+    /// — no messages, no counting pair — so nothing reports either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_a_literal_marker_added_messages_after_a_core_request_as_data() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "model",
+                "call",
+                json!({"request": {"providerId": "p", "modelId": "m", "messages": [user("one")]}}),
+            ),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"addedMessages": {"unchanged": true}, "note": "z"}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""addedMessages":{"unchanged":true}"#),
+            "the legacy writer wrote the marker-shaped addedMessages as the request's own value: {view}"
+        );
+        let (fixture, outcome, out) =
+            legacy_rejudge("legacy-core-marker-added", [view.as_str()]).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let lines = judge_timeline(&asked[0]);
+        assert_eq!(
+            lines[2]["event"]["data"]["request"]["addedMessages"],
+            json!({"unchanged": true}),
+            "the marker-shaped addedMessages passes through as the request's own data"
+        );
+        assert!(
+            lines[2]["event"]["data"]["request"]
+                .get("unchangedFields")
+                .is_none(),
+            "nothing is named a repetition the core request could not carry"
+        );
+        legacy_export_matches(&export, &asked[0]);
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous"),
+            "a marker whose only source is a core event's request reports nothing: {report}"
+        );
+    }
+
+    /// A marker-shaped `addedMessages` on an extension request whose
+    /// predecessor on the same line carried a real `addedMessages` is the
+    /// read the view cannot settle either way: the legacy renderer wrote
+    /// exactly this marker for a repetition, and a request that repeated its
+    /// predecessor's array carries the same marker in the view as one whose
+    /// own data was marker-shaped, so the judge reads the predecessor's
+    /// value either way and the report names the line before the judge is
+    /// called. This is not F25: a marker after a core event's request has no
+    /// repetition source — a core request cannot carry `addedMessages` — and
+    /// stays literal data, where this one's source is real, so both readings
+    /// stand.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_reports_a_marker_added_messages_after_an_extension_requests_added_messages()
+    {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"messages": [user("one")], "note": "0"}}),
+            ),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "p", "addedMessages": [user("z")]}}),
+            ),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "z", "addedMessages": {"unchanged": true}}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":3}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""addedMessages":{"unchanged":true}"#),
+            "the legacy writer wrote the request's marker-shaped addedMessages verbatim: {view}"
+        );
+        let (fixture, outcome, out) = legacy_rejudge(
+            "legacy-repetition-added",
+            [format!("{view}@probe@").as_str()],
+        )
+        .await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let lines = judge_timeline(&asked[0]);
+        let request = &lines[3]["event"]["data"]["request"];
+        assert!(
+            request.get("addedMessages").is_none(),
+            "the marker upgrades into the roster: {request}"
+        );
+        assert_eq!(
+            request["unchangedFields"],
+            json!(["addedMessages"]),
+            "the roster names the repetition: {request}"
+        );
+        assert!(
+            !judge_content(&asked[0]).contains(r#"{"unchanged":true}"#),
+            "no legacy marker reaches the judge as data: {}",
+            judge_content(&asked[0])
+        );
+        let restored_requests = legacy_restored_requests(&legacy_judged_lines(&asked[0]));
+        assert_eq!(
+            restored_requests[restored_requests.len() - 1],
+            json!({"note": "z", "addedMessages": [user("z")]}),
+            "the judge reads the predecessor's addedMessages, not the marker"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert_eq!(
+            report.matches("| ambiguous repetition |").count(),
+            1,
+            "the ambiguous repetition reports: {report}"
+        );
+        assert!(
+            !report.contains("| ambiguous fold |"),
+            "no fold shape reports for this view: {report}"
+        );
+        assert!(
+            report.contains("line 4: the marker-shaped addedMessages this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition:"),
+            "the report names the line and says the judgement stood: {report}"
+        );
+        assert!(
+            report.contains(r#"`{"note":"z","addedMessages":{"unchanged":true}}`"#),
+            "the row carries the request as the line wrote it: {report}"
+        );
+        let before =
+            timing_read(&out).expect("scenario.md was written before the judge was called");
+        assert!(
+            before.contains("| ambiguous repetition |") && before.contains("line 4: "),
+            "the row was already written when the judge was first called: {before}"
+        );
+    }
+
+    /// An extension request's genuine repetition of its own messageCount
+    /// reads as a repetition, not as the renderer's fold machinery (review
+    /// 6102238519): the writer folded it like any other field because the
+    /// request type an extension event carries is arbitrary data, so the
+    /// roster names it and the original value restores. The same reading is
+    /// ambiguous — the line could be the request's own marker-shaped data,
+    /// written verbatim — so the report names it before the judge is asked,
+    /// the way the marker-shaped addedMessages rows already did (review
+    /// 6112070896).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_upgrades_a_repeated_extension_message_count() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "a", "messageCount": 5}}),
+            ),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "b", "messageCount": 5}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""messageCount":{"unchanged":true}"#),
+            "the legacy writer folded the repeated count inline: {view}"
+        );
+        let (fixture, outcome, out) = legacy_rejudge(
+            "legacy-extension-count",
+            [format!("{view}@probe@").as_str()],
+        )
+        .await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let lines = judge_timeline(&asked[0]);
+        let second = &lines[2]["event"]["data"]["request"];
+        assert!(
+            second.get("messageCount").is_none(),
+            "the repeated count is folded out: {second}"
+        );
+        assert_eq!(
+            second["unchangedFields"],
+            json!(["messageCount"]),
+            "the roster names the repetition: {second}"
+        );
+        assert!(
+            !judge_content(&asked[0]).contains(r#"{"unchanged":true}"#),
+            "no legacy marker reaches the judge as data: {}",
+            judge_content(&asked[0])
+        );
+        legacy_export_matches(&export, &asked[0]);
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert_eq!(
+            report.matches("| ambiguous repetition |").count(),
+            1,
+            "the ambiguous messageCount repetition reports: {report}"
+        );
+        assert!(
+            report.contains("line 3: the marker-shaped messageCount this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition:"),
+            "the report names the line and says the judgement stood: {report}"
+        );
+        assert!(
+            report.contains(r#"`{"note":"b","messageCount":{"unchanged":true}}`"#),
+            "the row carries the request as the line wrote it: {report}"
+        );
+        let before =
+            timing_read(&out).expect("scenario.md was written before the judge was called");
+        assert!(
+            before.contains("| ambiguous repetition |") && before.contains("line 3: "),
+            "the row was already written when the judge was first called: {before}"
+        );
+    }
+
+    /// A mock judge driver that records every request it receives verbatim:
+    /// the initial judging path's capture of what the judge is asked.
+    #[derive(Default)]
+    struct RecordingJudge(std::sync::Mutex<Vec<String>>);
+    impl ModelDriver for RecordingJudge {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            _: ModelConnection,
+            _: CancellationToken,
+        ) -> HostFuture<'_, dim_agent_capabilities::host::ModelStream> {
+            self.0.lock().expect("RecordingJudge").push(
+                serde_json::to_string(request.as_ref()).expect("the judge request serializes"),
+            );
+            Box::pin(async move {
+                Ok(Box::pin(futures_util::stream::iter(vec![
+                    Ok(dim_agent_capabilities::host::ModelChunk::MessageStart {
+                        message_id: "reply".into(),
+                    }),
+                    Ok(dim_agent_capabilities::host::ModelChunk::Text(
+                        r#"[{"id":"ran","verdict":"present","quote":"turn/end"}]"#.into(),
+                    )),
+                    Ok(dim_agent_capabilities::host::ModelChunk::MessageStop {
+                        message_id: "reply".into(),
+                        reason: ModelStopReason::EndTurn,
+                    }),
+                ]))
+                    as dim_agent_capabilities::host::ModelStream)
+            })
+        }
+    }
+
+    /// The first timeline the judge was asked with, extracted from the
+    /// recorded request's serialized form.
+    fn recording_timeline(recorded: &str) -> String {
+        fn strings(value: &Value, found: &mut Vec<String>) {
+            match value {
+                Value::String(text) => found.push(text.clone()),
+                Value::Array(items) => items.iter().for_each(|item| strings(item, found)),
+                Value::Object(object) => object.values().for_each(|item| strings(item, found)),
+                _ => {}
+            }
+        }
+        let request: Value = serde_json::from_str(recorded).expect("the recording parses");
+        let mut found = Vec::new();
+        strings(&request, &mut found);
+        let user = found
+            .iter()
+            .find(|text| text.contains("<timeline>"))
+            .expect("the judge is asked with a timeline");
+        user.split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags")
+            .to_owned()
+    }
+
+    /// The export of the same-shape compare pair: a previous extension
+    /// request `{"messages":["p"]}` and a next one whose shape `name` picks —
+    /// the extended list `{"messages":["p","q"]}`, the literal extension
+    /// fields `{"addedMessages":["q"],"messageCount":2}`, or the literal
+    /// fields beside a messages list of the request's own.
+    fn compare_pair_export(name: &str) -> String {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let p = user("p");
+        let q = user("q");
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "xpkg", "name": "did", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let next = match name {
+            "extended" => json!({"messages": [p, q]}),
+            "literal" => json!({"addedMessages": [q], "messageCount": 2}),
+            "coexisting" => json!({"messages": [q], "addedMessages": [q], "messageCount": 2}),
+            other => panic!("unknown compare pair {other}"),
+        };
+        [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            line(&json!({"messages": [p]})),
+            line(&next),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n")
+    }
+
+    /// Literal extension fields stay literal in initial judging: the extended
+    /// history request folds with the writer's mark while the same-shaped
+    /// literal pair passes through as the request's own data, so the two
+    /// exports of the compare pair no longer produce the same judge input
+    /// (review 6112070896). The judge is asked with the view unchanged, and
+    /// each request restored by the judge's rules is the original export's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_initial_judge_distinguishes_literal_extension_fields_from_the_fold() {
+        let extended = judge_view(&compare_pair_export("extended"));
+        let literal = judge_view(&compare_pair_export("literal"));
+        assert_ne!(
+            extended, literal,
+            "the literal pair and the writer's fold no longer write the same view"
+        );
+        assert!(
+            literal.contains(r#""addedMessages":[{"role":"user","content":"q"}],"messageCount":2"#),
+            "the literal pair passes through as the request's own data: {literal}"
+        );
+        assert!(
+            extended.contains(r#""foldedMessages":{"addedMessages":[{"role":"user","content":"q"}],"messageCount":2}"#),
+            "the writer's fold carries the writer's mark: {extended}"
+        );
+        let seen = Arc::new(RecordingJudge::default());
+        let scenario = scenario(vec![probe("ran", ProbeKind::MustShow)]);
+        let judge = ModelSelection {
+            provider_id: "fake".into(),
+            model_id: "fake".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        };
+        let mut timelines = Vec::new();
+        for view in [&extended, &literal] {
+            let before = seen.0.lock().expect("seen").len();
+            let judging = judge_export(
+                &Arc::new(dim_agent_capabilities::host::ModelHost(seen.clone())),
+                &Arc::new(ProviderConnectionResolver(Arc::new(Local))),
+                &judge,
+                &scenario,
+                view,
+                JudgeWindow {
+                    window: 128_000,
+                    max_output: 200,
+                },
+                &CancellationToken::new(),
+                &mut None,
+            )
+            .await;
+            assert_eq!(
+                judging.outcome,
+                JudgeOutcome::Judged,
+                "the mock judge answers"
+            );
+            let recorded = seen.0.lock().expect("seen").clone();
+            assert_eq!(recorded.len(), before + 1, "one judge call per view");
+            timelines.push(recording_timeline(
+                recorded.last().expect("the recorded call"),
+            ));
+        }
+        assert_eq!(
+            timelines[0], extended,
+            "the extended history's judge input is the view unchanged"
+        );
+        assert_eq!(
+            timelines[1], literal,
+            "the literal pair's judge input is the view unchanged"
+        );
+        for (name, view) in [("extended", &extended), ("literal", &literal)] {
+            let rebuilt = rebuilt_requests(view);
+            let export = compare_pair_export(name);
+            for (index, request) in rebuilt {
+                let original: Value =
+                    serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+                assert_eq!(
+                    request, original["event"]["data"]["request"],
+                    "{name}: the request at line {index} reads back as the export carried it"
+                );
+            }
+        }
+    }
+
+    /// Literal extension fields stay literal in re-judging: the same pair of
+    /// current-format views reaches the judge byte for byte, distinct from
+    /// each other, and the bare keys of the literal pair are the request's own
+    /// data beyond doubt (review 6112070896). The extended history's marked
+    /// fold validates as the writer's own and reports nothing: a request
+    /// cannot carry a foldedMessages object of its own any more, so the shape
+    /// in the view is always the writer's mark and the read is never
+    /// uncertain (decision Q1 a′).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_distinguishes_literal_extension_fields_from_the_fold() {
+        let extended = judge_view(&compare_pair_export("extended"));
+        let literal = judge_view(&compare_pair_export("literal"));
+        let mut timelines = Vec::new();
+        for (name, view) in [("extended", &extended), ("literal", &literal)] {
+            let fixture = Fixture::start(
+                &format!("rejudge-compare-{name}"),
+                judged_timing,
+                json!({
+                    "message": "Say hello.",
+                    "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                    "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+                }),
+                &[],
+            )
+            .await;
+            let probe = json!({"probe": fixture.directory.join("rejudged/scenario.md").display().to_string()});
+            let source = rejudge_source(
+                &fixture.directory,
+                &format!("compare-source-{name}"),
+                &format!("{view}{probe}\n"),
+            );
+            let out = fixture.directory.join("rejudged");
+            let mut options = fixture.options(out.clone());
+            options.rejudge = Some(source);
+            fixture.rejudge(&options).await.unwrap();
+            let asked = fixture.judge();
+            assert_eq!(
+                asked.len(),
+                1,
+                "{name}: one judge call for the one saved run"
+            );
+            let timeline = judge_content(&asked[0])
+                .split("<timeline>\n")
+                .nth(1)
+                .and_then(|rest| rest.split("\n</timeline>").next())
+                .expect("the judge reads the view inside its timeline tags")
+                .to_owned();
+            assert_eq!(
+                timeline,
+                format!("{view}{probe}\n"),
+                "{name}: the view reaches the judge byte for byte"
+            );
+            timelines.push(timeline);
+            let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+            let folds = report.matches("| ambiguous fold |").count();
+            assert_eq!(
+                folds, 0,
+                "{name}: the writer's mark is always the fold and the bare keys are data in \
+                 the current format, so no read is uncertain: {report}"
+            );
+            assert!(
+                !report.contains("| ambiguous repetition |"),
+                "{name}: the current-format view carries no legacy markers: {report}"
+            );
+        }
+        let bodies = timelines
+            .iter()
+            .map(|timeline| {
+                let probe_line = timeline
+                    .lines()
+                    .last()
+                    .expect("the probe line follows the view");
+                assert!(
+                    probe_line.starts_with(r#"{"probe""#),
+                    "the last line is the probe: {probe_line}"
+                );
+                timeline
+                    .strip_suffix(&format!("{probe_line}\n"))
+                    .expect("the probe line ends the view")
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(
+            bodies[0], bodies[1],
+            "the judge no longer reads the same view for the pair"
+        );
+        assert!(
+            timelines[1]
+                .contains(r#""addedMessages":[{"role":"user","content":"q"}],"messageCount":2"#)
+                && !timelines[1].contains("foldedMessages"),
+            "the literal pair reaches the judge as the request's own data, unmarked"
+        );
+        assert!(
+            timelines[0].contains(r#""foldedMessages":{"addedMessages":[{"role":"user","content":"q"}],"messageCount":2}"#),
+            "the extended history reaches the judge with the writer's mark"
+        );
+    }
+
+    /// The literal extension fields beside a messages list of the request's
+    /// own stay literal in initial judging: in the current format the bare
+    /// `addedMessages` and `messageCount` keys are always the request's own
+    /// data, a messages list that is no prefix extension of the previous
+    /// request's is given in full, and nothing about the line reads as the
+    /// fold — the view carries no mark the scan could report (review
+    /// 6112070896). The judge is asked with the view unchanged, and each
+    /// request restored by the judge's rules is the original export's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_initial_judge_keeps_the_literal_fields_beside_a_messages_list() {
+        let view = judge_view(&compare_pair_export("coexisting"));
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let request = &lines[2]["event"]["data"]["request"];
+        assert!(
+            request["messages"].is_array()
+                && request["addedMessages"].is_array()
+                && request["messageCount"].is_number(),
+            "the messages list and the literal keys pass through side by side: {request}"
+        );
+        assert!(
+            request.get("foldedMessages").is_none(),
+            "the messages list is no prefix extension, so nothing folds: {request}"
+        );
+        let (_, findings) = view_to_judge(&view, Path::new("coexisting.judge-view.jsonl")).unwrap();
+        assert!(
+            findings.is_empty(),
+            "the bare keys are data in the current format and nothing marks a fold"
+        );
+        let seen = Arc::new(RecordingJudge::default());
+        let scenario = scenario(vec![probe("ran", ProbeKind::MustShow)]);
+        let judge = ModelSelection {
+            provider_id: "fake".into(),
+            model_id: "fake".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        };
+        let judging = judge_export(
+            &Arc::new(dim_agent_capabilities::host::ModelHost(seen.clone())),
+            &Arc::new(ProviderConnectionResolver(Arc::new(Local))),
+            &judge,
+            &scenario,
+            &view,
+            JudgeWindow {
+                window: 128_000,
+                max_output: 200,
+            },
+            &CancellationToken::new(),
+            &mut None,
+        )
+        .await;
+        assert_eq!(
+            judging.outcome,
+            JudgeOutcome::Judged,
+            "the mock judge answers"
+        );
+        let recorded = seen.0.lock().expect("seen").clone();
+        assert_eq!(recorded.len(), 1, "one judge call for the view");
+        assert_eq!(
+            recording_timeline(recorded.last().expect("the recorded call")),
+            view,
+            "the judge input is the view unchanged"
+        );
+        let rebuilt = rebuilt_requests(&view);
+        let export = compare_pair_export("coexisting");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            assert_eq!(
+                request, original["event"]["data"]["request"],
+                "the request at line {index} reads back as the export carried it"
+            );
+        }
+    }
+
+    /// The literal extension fields beside a messages list of the request's
+    /// own stay literal in re-judging: the current-format view reaches the
+    /// judge byte for byte with its bare keys as data, and neither the keys
+    /// nor the messages list reads as any fold — no ambiguous row reports
+    /// (review 6112070896).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_the_literal_fields_beside_a_messages_list() {
+        let view = judge_view(&compare_pair_export("coexisting"));
+        let fixture = Fixture::start(
+            "rejudge-coexisting",
+            judged_timing,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let probe =
+            json!({"probe": fixture.directory.join("rejudged/scenario.md").display().to_string()});
+        let source = rejudge_source(
+            &fixture.directory,
+            "coexisting-source",
+            &format!("{view}{probe}\n"),
+        );
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let timeline = judge_content(&asked[0])
+            .split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags")
+            .to_owned();
+        assert_eq!(
+            timeline,
+            format!("{view}{probe}\n"),
+            "the view reaches the judge byte for byte"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous fold |") && !report.contains("| ambiguous repetition |"),
+            "neither the bare keys nor the messages list reads as any fold: {report}"
+        );
+        let rebuilt = rebuilt_requests(&view);
+        let export = compare_pair_export("coexisting");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            assert_eq!(
+                request, original["event"]["data"]["request"],
+                "the request at line {index} reads back as the export carried it"
+            );
+        }
+    }
+
+    /// A request or an event carrying a key of the folding marks' own —
+    /// `foldedMessages` or `unchangedFields` — is refused before the first
+    /// judge call instead of rendered into the judge view (decision Q1 a′):
+    /// the rendered view cannot tell the key apart from the writer's own
+    /// marks, so the evaluation fails naming the view file and the export
+    /// line instead of recording the run, and no judge is ever asked — the
+    /// refusal is no failed-run record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_evaluation_refuses_a_request_carrying_a_folding_key() {
+        let cases: [(&str, Value, &str); 2] = [
+            (
+                "folded-messages",
+                json!({"messages": [{"role": "user", "content": "p"}], "foldedMessages": {"addedMessages": [{"role": "user", "content": "q"}], "messageCount": 2}}),
+                "carries its own foldedMessages key",
+            ),
+            (
+                "unchanged-fields",
+                json!({"messages": [{"role": "user", "content": "p"}], "unchangedFields": ["system"]}),
+                "carries its own unchangedFields key",
+            ),
+        ];
+        for (label, request, reason) in cases {
+            let scenario = json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}],
+                "extensionEvents": [
+                    {"domain": "xpkg", "name": "did", "data": {"request": request}}
+                ]
+            });
+            let fixture = Fixture::start(label, judged_timing, scenario, &[]).await;
+            let out = fixture.directory.join("refused");
+            let options = fixture.options(out.clone());
+            let error = fixture
+                .evaluate(&options)
+                .await
+                .expect_err("the evaluation fails instead of recording the run")
+                .to_string();
+            assert!(
+                error.contains(reason),
+                "{label}: the error names the key the request carried: {error}"
+            );
+            assert!(
+                error.contains("run-0.judge-view.jsonl"),
+                "{label}: the error names the view file: {error}"
+            );
+            assert!(
+                error.contains("line "),
+                "{label}: the error names the export line: {error}"
+            );
+            assert!(
+                fixture.judge().is_empty(),
+                "{label}: no judge request left either arm: {:?}",
+                fixture.judge()
+            );
+            assert!(
+                !out.join("runs.jsonl").exists(),
+                "{label}: the refusal is no failed run record"
+            );
+            assert!(
+                !out.join("scenario.md").exists(),
+                "{label}: the evaluation writes no report over zero records"
+            );
+        }
+    }
+
+    /// A folded-3 view's `foldedMessages` is always the writer's own fold,
+    /// so the conversion validates its shape before judging (decision Q1 a′):
+    /// exactly `addedMessages` and `messageCount`, no `messages` beside it,
+    /// and the count counting the previous request's restored messages and
+    /// the added ones together. A faithful fold passes through byte for
+    /// byte; every other shape is a view no renderer wrote, and the re-judge
+    /// refuses it instead of reading it as either the fold or the request's
+    /// own data.
+    #[test]
+    fn a_rejudge_validates_the_folded_messages_shape() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let view = |first: &Value, second: Option<&Value>| {
+            let mut lines = vec![
+                r#"{"kind":"header","export":1,"viewFormat":"folded-3"}"#.to_owned(),
+                json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":first}}})
+                    .to_string(),
+            ];
+            if let Some(second) = second {
+                lines.push(json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":second}}}).to_string());
+            }
+            lines.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            lines.join("\n")
+        };
+        let path = Path::new("folded.judge-view.jsonl");
+        // The faithful fold passes validation and the conversion keeps every
+        // line byte for byte, reporting no uncertain read.
+        let faithful = view(
+            &json!({"messages": [user("p")]}),
+            Some(&json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}})),
+        );
+        let (converted, findings) =
+            view_to_judge(&faithful, path).expect("the faithful fold reads");
+        assert_eq!(
+            converted,
+            format!("{faithful}\n"),
+            "the faithful view passes through byte for byte"
+        );
+        assert!(
+            findings.is_empty(),
+            "the writer's own fold reports no uncertain read"
+        );
+        // Every other shape is refused, each naming its line: a `messages`
+        // beside the fold, a missing key, an extra key, a count that does
+        // not count the previous restored messages and the added ones
+        // together, a non-object mark, wrong value types, and a fold on a
+        // branch's first request, which has no previous messages to count.
+        let malformed: Vec<(&str, Value, Option<Value>, usize)> = vec![
+            (
+                "messages beside the fold",
+                json!({"messages": [user("p"), user("q")], "foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}}),
+                Some(json!({"messages": [user("p")]})),
+                3,
+            ),
+            (
+                "missing messageCount",
+                json!({"foldedMessages": {"addedMessages": [user("q")]}}),
+                Some(json!({"messages": [user("p")]})),
+                3,
+            ),
+            (
+                "an extra key",
+                json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 2, "note": 1}}),
+                Some(json!({"messages": [user("p")]})),
+                3,
+            ),
+            (
+                "a count off by one",
+                json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 3}}),
+                Some(json!({"messages": [user("p")]})),
+                3,
+            ),
+            (
+                "a non-object mark",
+                json!({"foldedMessages": [user("q")]}),
+                Some(json!({"messages": [user("p")]})),
+                3,
+            ),
+            (
+                "non-array addedMessages",
+                json!({"foldedMessages": {"addedMessages": "q", "messageCount": 2}}),
+                Some(json!({"messages": [user("p")]})),
+                3,
+            ),
+            (
+                "a fold on the first request",
+                json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 1}}),
+                None,
+                2,
+            ),
+        ];
+        for (label, request, first, number) in malformed {
+            let first = first.unwrap_or_else(|| json!({"unused": true}));
+            let text = if number == 2 {
+                view(&request, None)
+            } else {
+                view(&first, Some(&request))
+            };
+            let error = view_to_judge(&text, path)
+                .expect_err(&format!("{label}: the counterfeit fold is refused"))
+                .to_string();
+            assert!(
+                error.contains("this request's foldedMessages is not the writer's fold"),
+                "{label}: the refusal names the shape the writer writes: {error}"
+            );
+            assert!(
+                error.contains(&format!("line {number}")),
+                "{label}: the refusal names the line: {error}"
+            );
+            assert!(
+                error.contains("folded.judge-view.jsonl"),
+                "{label}: the refusal names the view file: {error}"
+            );
+        }
+    }
+
+    /// A faithful fold in a folded-3 view reaches the judge byte for byte —
+    /// the marked fold and the same continuation written verbatim are two
+    /// different views the judge reads as the same requests — and a
+    /// counterfeit mark refuses the re-judge before its first judge call
+    /// instead of reading as either the fold or the request's own data
+    /// (decision Q1 a′).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_judges_a_faithful_fold_and_refuses_a_counterfeit() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let view = |count: u64| {
+            [
+                r#"{"kind":"header","export":1,"viewFormat":"folded-3"}"#.to_owned(),
+                json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":{"messages":[user("p")]}}}})
+                    .to_string(),
+                json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":{"foldedMessages":{"addedMessages":[user("q")],"messageCount":count}}}}})
+                    .to_string(),
+                r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+            ]
+            .join("\n")
+        };
+        let fixture = Fixture::start(
+            "rejudge-faithful-fold",
+            judged_timing,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        // The faithful fold: judged unchanged, byte for byte.
+        let probe =
+            json!({"probe": fixture.directory.join("rejudged/scenario.md").display().to_string()});
+        let faithful = format!("{}{probe}\n", view(2));
+        let source = rejudge_source(&fixture.directory, "faithful-source", &faithful);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the faithful view is judged unchanged");
+        let timeline = judge_content(&asked[0])
+            .split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags")
+            .to_owned();
+        assert_eq!(
+            timeline, faithful,
+            "the faithful view reaches the judge byte for byte"
+        );
+        // The same continuation written verbatim is a different judge input:
+        // the views cannot be confused, since only the writer's mark ever
+        // reads as the fold.
+        let verbatim = view(2).replace(
+            r#"{"foldedMessages":{"addedMessages":[{"role":"user","content":"q"}],"messageCount":2}}"#,
+            r#"{"messages":[{"role":"user","content":"p"},{"role":"user","content":"q"}]}"#,
+        );
+        assert_ne!(
+            timeline,
+            format!("{verbatim}{probe}\n"),
+            "the marked fold and the verbatim continuation are told apart"
+        );
+        // The counterfeit mark refuses before the first judge call.
+        let counterfeit = format!("{}\n", view(3));
+        let source = rejudge_source(&fixture.directory, "counterfeit-source", &counterfeit);
+        let mut options = fixture.options(fixture.directory.join("refused"));
+        options.rejudge = Some(source);
+        let before = fixture.judge().len();
+        let error = fixture
+            .rejudge(&options)
+            .await
+            .expect_err("the counterfeit fold refuses the re-judge")
+            .to_string();
+        assert!(
+            error.contains("this request's foldedMessages is not the writer's fold"),
+            "the refusal names the shape the writer writes: {error}"
+        );
+        assert!(
+            error.contains("line 3"),
+            "the refusal names the line: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl"),
+            "the refusal names the view file: {error}"
+        );
+        assert_eq!(
+            fixture.judge().len(),
+            before,
+            "no judge call was made for the counterfeit view"
+        );
+    }
+
+    /// The refusal of an export that cannot render names the export line and
+    /// what carried the key (decision Q1 a′): a request's own `foldedMessages`
+    /// or `unchangedFields` on any line of the export, and a prompt or
+    /// context initialization event's data carrying an `unchangedFields` of
+    /// its own, each refuse before the first judge call.
+    #[test]
+    fn a_judge_view_refusal_names_the_line_and_what_carried_the_key() {
+        let line = |kind: &str, data: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":kind.split('/').next().unwrap(),"name":kind.split('/').nth(1).unwrap(),"data":data}})
+                .to_string()
+        };
+        let export = |lines: &[String]| {
+            let mut all = vec![r#"{"kind":"header","export":1}"#.to_owned()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":1}"#.to_owned());
+            all.join("\n")
+        };
+        let cases: [(&str, Vec<String>, &str, usize); 5] = [
+            (
+                "a request's foldedMessages",
+                vec![
+                    line("model/call", &json!({"request": {"messages": []}})),
+                    line(
+                        "model/call",
+                        &json!({"request": {"foldedMessages": {"addedMessages": [], "messageCount": 0}}}),
+                    ),
+                ],
+                "line 3: this request carries its own foldedMessages key",
+                3,
+            ),
+            (
+                "a request's unchangedFields",
+                vec![
+                    line("model/call", &json!({"request": {"messages": []}})),
+                    line(
+                        "context/prepare",
+                        &json!({"request": {"messages": [], "unchangedFields": ["system"]}}),
+                    ),
+                ],
+                "line 3: this request carries its own unchangedFields key",
+                3,
+            ),
+            (
+                "a prompt event's data",
+                vec![line(
+                    "prompt/changed",
+                    &json!({"system": "s", "unchangedFields": ["system"]}),
+                )],
+                "line 2: this event's data carries its own unchangedFields key",
+                2,
+            ),
+            (
+                "a context event's data",
+                vec![
+                    line("model/call", &json!({"request": {"messages": []}})),
+                    line("context/configured", &json!({"unchangedFields": null})),
+                ],
+                "line 3: this event's data carries its own unchangedFields key",
+                3,
+            ),
+            (
+                "the first request in the export",
+                vec![line(
+                    "model/call",
+                    &json!({"request": {"unchangedFields": []}}),
+                )],
+                "line 2: this request carries its own unchangedFields key",
+                2,
+            ),
+        ];
+        for (label, lines, reason, number) in cases {
+            let error = production_judge_view(&export(&lines))
+                .expect_err(&format!("{label}: the export is refused"))
+                .to_string();
+            assert!(
+                error.contains(reason),
+                "{label}: the refusal names the line and what carried the key: {error}"
+            );
+            assert!(
+                error.contains(&format!("line {number}")),
+                "{label}: the refusal names the export line: {error}"
+            );
+        }
+    }
+
+    /// A folded-3 or folded-2 view's `unchangedFields` is always the writer's
+    /// own roster, so the conversion validates it before judging (decision Q1
+    /// a′): a non-empty array of distinct strings, none naming a key the
+    /// renderer never rosters or a field the object carries, and every one
+    /// restorable from the line's previous request — or, for system and tools
+    /// alone, the nearest earlier request in the view. An initialization
+    /// event's data validates against the previous event of its own kind in
+    /// either format. A legacy view passes a request's own literal
+    /// `foldedMessages` object and — when the request upgrades no repetition
+    /// of its own — a non-array `unchangedFields` value through as written,
+    /// since the legacy format reads neither as a fold, while a roster name
+    /// coexisting with an unambiguous field of the request is still refused.
+    #[test]
+    fn a_rejudge_validates_the_unchanged_fields_roster() {
+        let path = Path::new("roster.judge-view.jsonl");
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let event = |branch: &str, request: &Value| {
+            json!({"kind":"event","branch_id":branch,"event":{"type":"xpkg","name":"did","data":{"request":request}}})
+                .to_string()
+        };
+        let init = |kind: (&str, &str), data: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":kind.0,"name":kind.1,"data":data}})
+                .to_string()
+        };
+        let view = |format: &str, lines: &[String]| {
+            let mut all = vec![json!({"kind":"header","export":1,"viewFormat":format}).to_string()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        // The faithful roster passes validation byte for byte: the second
+        // request's system restores from the first's, and the rostered tools
+        // of a branch's first request restores from the nearest earlier
+        // request in the view.
+        let faithful = view(
+            "folded-3",
+            &[
+                event("main", &json!({"messages": [user("p")], "system": "s"})),
+                event(
+                    "main",
+                    &json!({"messages": [user("p"), user("q")], "unchangedFields": ["system"]}),
+                ),
+                event("other", &json!({"messages": [user("z")], "tools": ["t"]})),
+                event(
+                    "child",
+                    &json!({"messages": [user("z")], "unchangedFields": ["tools"]}),
+                ),
+            ],
+        );
+        let (converted, _) = view_to_judge(&faithful, path).expect("the faithful roster reads");
+        assert_eq!(
+            converted,
+            format!("{faithful}\n"),
+            "the faithful view passes through byte for byte"
+        );
+        // A folded-2 view's bare counting pair and its roster validate the
+        // same way; a `foldedMessages` key in it is a view no renderer wrote.
+        let folded2 = view(
+            "folded-2",
+            &[
+                event("main", &json!({"messages": [user("p")], "system": "s"})),
+                event(
+                    "main",
+                    &json!({"messages": [user("p"), user("q")], "unchangedFields": ["system"]}),
+                ),
+            ],
+        );
+        view_to_judge(&folded2, path).expect("a folded-2 roster reads");
+        let error = view_to_judge(
+            &view(
+                "folded-2",
+                &[
+                    event("main", &json!({"messages": [user("p")]})),
+                    event("main", &json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}})),
+                ],
+            ),
+            path,
+        )
+        .expect_err("a folded-2 view carries no foldedMessages mark")
+        .to_string();
+        assert!(
+            error.contains("only the folded-3 renderer writes"),
+            "the folded-2 refusal names the format the mark belongs to: {error}"
+        );
+        // The malformed rosters, each naming its line.
+        let first = event("main", &json!({"messages": [user("p")], "system": "s"}));
+        let malformed: Vec<(&str, Value, &str)> = vec![
+            (
+                "not an array",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": "system"}),
+                "is not a roster array",
+            ),
+            (
+                "empty",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": []}),
+                "is not one the renderer could have written",
+            ),
+            (
+                "a non-string entry",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": [1]}),
+                "is not one the renderer could have written",
+            ),
+            (
+                "a duplicate entry",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": ["system", "system"]}),
+                "is not one the renderer could have written",
+            ),
+            (
+                "the messages key",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": ["messages"]}),
+                "is not one the renderer could have written",
+            ),
+            (
+                "the foldedMessages key",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": ["foldedMessages"]}),
+                "is not one the renderer could have written",
+            ),
+            (
+                "the roster key itself",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": ["unchangedFields"]}),
+                "is not one the renderer could have written",
+            ),
+            (
+                "a field the request carries",
+                json!({"messages": [user("p"), user("q")], "system": "x", "unchangedFields": ["system"]}),
+                "names a field the object carries",
+            ),
+            (
+                "a field no earlier request carries",
+                json!({"messages": [user("p"), user("q")], "unchangedFields": ["notes"]}),
+                "names a field no earlier request or event carries",
+            ),
+        ];
+        for (label, request, reason) in malformed {
+            let error = view_to_judge(
+                &view("folded-3", &[first.clone(), event("main", &request)]),
+                path,
+            )
+            .expect_err(&format!("{label}: the counterfeit roster is refused"))
+            .to_string();
+            assert!(
+                error.contains(reason),
+                "{label}: the refusal names the malformed shape: {error}"
+            );
+            assert!(
+                error.contains("line 3"),
+                "{label}: the refusal names the line: {error}"
+            );
+            assert!(
+                error.contains("roster.judge-view.jsonl"),
+                "{label}: the refusal names the view file: {error}"
+            );
+        }
+        // A branch's first request restoring system from no earlier request
+        // at all is refused; the nearest rule restores it only when some
+        // earlier request in the view carried it.
+        let orphaned = view(
+            "folded-3",
+            &[event(
+                "main",
+                &json!({"messages": [user("p")], "unchangedFields": ["system"]}),
+            )],
+        );
+        let error = view_to_judge(&orphaned, path)
+            .expect_err("no earlier request carries the field")
+            .to_string();
+        assert!(
+            error.contains("names a field no earlier request or event carries"),
+            "the refusal names the missing restoration source: {error}"
+        );
+        // An initialization event's roster validates against the previous
+        // event of its own kind; a folded-2 initialization event's roster
+        // validates the same way.
+        let inits = view(
+            "folded-3",
+            &[
+                init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
+                init(
+                    ("prompt", "changed"),
+                    &json!({"text": "b", "unchangedFields": ["system"]}),
+                ),
+                init(("context", "configured"), &json!({"notes": "n"})),
+                init(
+                    ("context", "configured"),
+                    &json!({"unchangedFields": ["notes"]}),
+                ),
+            ],
+        );
+        view_to_judge(&inits, path).expect("the initialization rosters read");
+        // The malformed initialization rosters are refused, each naming its
+        // line: a non-array, an empty list, a duplicate entry, the roster
+        // key itself, a field the data object carries, a field no earlier
+        // event of the kind carries, and a field only an event of the other
+        // kind carries.
+        let init_malformed: Vec<(&str, Vec<String>, &str, usize)> = vec![
+            (
+                "not an array",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(("prompt", "changed"), &json!({"unchangedFields": "system"})),
+                ],
+                "is not a roster array",
+                3,
+            ),
+            (
+                "empty",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(("prompt", "changed"), &json!({"unchangedFields": []})),
+                ],
+                "is not one the renderer could have written",
+                3,
+            ),
+            (
+                "a duplicate entry",
+                vec![
+                    init(("context", "configured"), &json!({"notes": "n"})),
+                    init(
+                        ("context", "configured"),
+                        &json!({"unchangedFields": ["notes", "notes"]}),
+                    ),
+                ],
+                "is not one the renderer could have written",
+                3,
+            ),
+            (
+                "the roster key itself",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(
+                        ("prompt", "changed"),
+                        &json!({"unchangedFields": ["unchangedFields"]}),
+                    ),
+                ],
+                "is not one the renderer could have written",
+                3,
+            ),
+            (
+                "a field the data carries",
+                vec![
+                    init(("prompt", "changed"), &json!({"system": "s"})),
+                    init(
+                        ("prompt", "changed"),
+                        &json!({"system": "x", "unchangedFields": ["system"]}),
+                    ),
+                ],
+                "names a field the object carries",
+                3,
+            ),
+            (
+                "no earlier event of the kind carries the field",
+                vec![init(
+                    ("prompt", "changed"),
+                    &json!({"unchangedFields": ["system"]}),
+                )],
+                "names a field no earlier request or event carries",
+                2,
+            ),
+            (
+                "only an event of the other kind carries the field",
+                vec![
+                    init(("context", "configured"), &json!({"system": "s"})),
+                    init(
+                        ("prompt", "changed"),
+                        &json!({"unchangedFields": ["system"]}),
+                    ),
+                ],
+                "names a field no earlier request or event carries",
+                3,
+            ),
+        ];
+        for (label, lines, reason, number) in init_malformed {
+            let error = view_to_judge(&view("folded-3", &lines), path)
+                .expect_err(&format!(
+                    "{label}: the counterfeit initialization roster is refused"
+                ))
+                .to_string();
+            assert!(
+                error.contains(reason),
+                "{label}: the refusal names the malformed shape: {error}"
+            );
+            assert!(
+                error.contains(&format!("line {number}")),
+                "{label}: the refusal names the line: {error}"
+            );
+            assert!(
+                error.contains("roster.judge-view.jsonl"),
+                "{label}: the refusal names the view file: {error}"
+            );
+        }
+        // A folded-2 initialization event's roster validates the same way:
+        // the prompt event's system restores from the previous event of its
+        // kind, and the view passes through byte for byte.
+        let folded2_inits = view(
+            "folded-2",
+            &[
+                init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
+                init(
+                    ("prompt", "changed"),
+                    &json!({"text": "b", "unchangedFields": ["system"]}),
+                ),
+            ],
+        );
+        let (converted, _) =
+            view_to_judge(&folded2_inits, path).expect("a folded-2 initialization roster reads");
+        assert_eq!(
+            converted,
+            format!("{folded2_inits}\n"),
+            "the folded-2 initialization view passes through byte for byte"
+        );
+        // A legacy view passes a request's own literal foldedMessages
+        // object and, when the request upgrades no repetition of its own, a
+        // non-array unchangedFields value through as written: the legacy
+        // format reads neither as a fold, so both are the request's own data.
+        // A roster name coexisting with an unambiguous field of the request
+        // is still refused.
+        let legacy = |lines: &[String]| {
+            let mut all = vec![r#"{"kind":"header","export":1}"#.to_owned()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        let literal_fold = legacy(&[
+            event("main", &json!({"messages": [user("p")]})),
+            event(
+                "main",
+                &json!({"foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}}),
+            ),
+        ]);
+        let (converted, findings) = view_to_judge(&literal_fold, path)
+            .expect("a legacy view's literal foldedMessages key passes through");
+        assert_eq!(
+            converted,
+            format!("{literal_fold}\n"),
+            "the literal foldedMessages object reaches the judge byte for byte"
+        );
+        assert!(
+            findings.is_empty(),
+            "no reading of the literal foldedMessages object is ambiguous: {findings:?}"
+        );
+        let literal_roster = legacy(&[
+            event("main", &json!({"note": "a"})),
+            event("main", &json!({"note": "b", "unchangedFields": "note"})),
+        ]);
+        let (converted, findings) = view_to_judge(&literal_roster, path)
+            .expect("a legacy view's literal non-array roster passes through");
+        assert_eq!(
+            converted,
+            format!("{literal_roster}\n"),
+            "the literal non-array unchangedFields reaches the judge byte for byte"
+        );
+        assert!(
+            findings.is_empty(),
+            "no reading of the literal roster is ambiguous: {findings:?}"
+        );
+        let object_roster = legacy(&[
+            event("main", &json!({"note": "a"})),
+            event(
+                "main",
+                &json!({"note": "b", "unchangedFields": {"reason": "none"}}),
+            ),
+        ]);
+        let (converted, findings) = view_to_judge(&object_roster, path)
+            .expect("a legacy view's literal object roster passes through");
+        assert_eq!(
+            converted,
+            format!("{object_roster}\n"),
+            "the literal object unchangedFields reaches the judge byte for byte"
+        );
+        assert!(
+            findings.is_empty(),
+            "no reading of the literal object roster is ambiguous: {findings:?}"
+        );
+        let error = view_to_judge(
+            &legacy(&[
+                event("main", &json!({"note": "a"})),
+                event("main", &json!({"note": "b", "unchangedFields": ["note"]})),
+            ]),
+            path,
+        )
+        .expect_err("a legacy roster name coexisting with its field is refused")
+        .to_string();
+        assert!(
+            error.contains("names a field the request carries"),
+            "the legacy coexistence refusal names the field: {error}"
+        );
+    }
+
+    /// A legacy view's request carrying a literal string `unchangedFields`
+    /// reaches the judge unchanged through the real re-judge path: the legacy
+    /// format gives the key no roster meaning when the request upgrades no
+    /// repetition of its own, so the judge reads the value the view wrote
+    /// (decision Q1 a).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_passes_a_legacy_writers_literal_roster_key_through() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line("main", "xpkg", "did", json!({"request": {"note": "a"}})),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "b", "unchangedFields": "note"}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        let (fixture, outcome, out) =
+            legacy_rejudge("legacy-literal-roster", [format!("{view}@probe@").as_str()]).await;
+        outcome.expect("a legacy view's literal roster key passes the conversion");
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view is judged, not refused");
+        let lines = legacy_judged_lines(&asked[0]);
+        let last = legacy_restored_requests(&lines)
+            .into_iter()
+            .last()
+            .expect("the judge read the view's requests");
+        assert_eq!(
+            last,
+            json!({"note": "b", "unchangedFields": "note"}),
+            "the literal unchangedFields reaches the judge as the data it is"
+        );
+        assert!(
+            judge_content(&asked[0]).contains(r#""unchangedFields":"note""#),
+            "the judge reads the string verbatim, not a roster array"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous fold |") && !report.contains("| ambiguous repetition |"),
+            "a literal roster key reports no uncertain read: {report}"
+        );
+    }
+
+    /// A legacy view's request carrying a literal `foldedMessages` object —
+    /// even one shaped exactly like the writer's folded-3 mark — reaches the
+    /// judge unchanged through the real re-judge path: a view that never
+    /// declared the marker gives the key no fold meaning, so the judge reads
+    /// the object the view wrote (decision Q1 a).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_passes_a_legacy_writers_literal_folded_messages_through() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let fold = json!({"addedMessages": [user("q")], "messageCount": 2});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line("main", "xpkg", "did", json!({"request": {"note": "a"}})),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "b", "foldedMessages": fold.clone()}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        let (fixture, outcome, out) =
+            legacy_rejudge("legacy-literal-fold", [format!("{view}@probe@").as_str()]).await;
+        outcome.expect("a legacy view's literal foldedMessages passes the conversion");
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view is judged, not refused");
+        let lines = legacy_judged_lines(&asked[0]);
+        let last = legacy_restored_requests(&lines)
+            .into_iter()
+            .last()
+            .expect("the judge read the view's requests");
+        assert_eq!(
+            last,
+            json!({"note": "b", "foldedMessages": fold.clone()}),
+            "the literal foldedMessages object reaches the judge as the data it is"
+        );
+        assert!(
+            judge_content(&asked[0]).contains(&fold.to_string()),
+            "the judge reads the object verbatim"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert!(
+            !report.contains("| ambiguous fold |") && !report.contains("| ambiguous repetition |"),
+            "a literal foldedMessages object reports no uncertain read: {report}"
+        );
+    }
+
+    /// The folded-3 collision refuses before any judge request on both paths:
+    /// an extension request carrying its own `foldedMessages` fails the
+    /// evaluation before the run is ever judged, and a saved folded-3 view
+    /// whose mark miscounts refuses the re-judge with the view file and the
+    /// line before the first judge call.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_folded_3_collision_fails_before_any_judge_request() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        // The evaluation path: no judge request ever leaves either arm.
+        let scenario = json!({
+            "message": "Say hello.",
+            "budget": {"turns": 4, "seconds": 120, "window": 24000},
+            "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}],
+            "extensionEvents": [
+                {"domain": "xpkg", "name": "did", "data": {"request":
+                    {"messages": [user("p")], "foldedMessages": {"addedMessages": [user("q")], "messageCount": 2}}}}
+            ]
+        });
+        let fixture = Fixture::start("collision-evaluation", judged_timing, scenario, &[]).await;
+        let error = fixture
+            .evaluate(&fixture.options(fixture.directory.join("refused")))
+            .await
+            .expect_err("the evaluation fails instead of recording the run")
+            .to_string();
+        assert!(
+            error.contains("carries its own foldedMessages key"),
+            "the error names the key the request carried: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl") && error.contains("line "),
+            "the error names the view file and the export line: {error}"
+        );
+        assert!(
+            fixture.judge().is_empty(),
+            "no judge request left either arm: {:?}",
+            fixture.judge()
+        );
+        // The re-judge path: the counterfeit mark refuses before the first
+        // judge call.
+        let fixture = Fixture::start(
+            "collision-rejudge",
+            judged_timing,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let counterfeit = [
+            r#"{"kind":"header","export":1,"viewFormat":"folded-3"}"#.to_owned(),
+            json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":{"messages": [user("p")]}}}})
+                .to_string(),
+            json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":{"foldedMessages": {"addedMessages": [user("q")], "messageCount": 3}}}}})
+                .to_string(),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let source = rejudge_source(&fixture.directory, "counterfeit-source", &counterfeit);
+        let mut options = fixture.options(fixture.directory.join("refused"));
+        options.rejudge = Some(source);
+        let before = fixture.judge().len();
+        let error = fixture
+            .rejudge(&options)
+            .await
+            .expect_err("the counterfeit fold refuses the re-judge")
+            .to_string();
+        assert!(
+            error.contains("this request's foldedMessages is not the writer's fold"),
+            "the refusal names the shape the writer writes: {error}"
+        );
+        assert!(
+            error.contains("line 3") && error.contains("run-0.judge-view.jsonl"),
+            "the refusal names the line and the view file: {error}"
+        );
+        assert_eq!(
+            fixture.judge().len(),
+            before,
+            "no judge call was made for the counterfeit view"
+        );
+    }
+
+    /// A core event's request — context/prepare or model/call — never carries
+    /// `addedMessages` or `messageCount` of its own: both names are the
+    /// renderer's own keys there, so a roster naming either is a view no
+    /// renderer wrote, in a folded-3 view as in a folded-2 one, and the
+    /// re-judge refuses it before judging.
+    #[test]
+    fn a_rejudge_refuses_a_core_roster_naming_the_renderer_keys() {
+        let path = Path::new("core-roster.judge-view.jsonl");
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let view = |format: &str, lines: &[String]| {
+            let mut all = vec![json!({"kind":"header","export":1,"viewFormat":format}).to_string()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        let core_line = |request: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":request}}})
+                .to_string()
+        };
+        // The first core line carries the bare pair the folded-2 renderer
+        // synthesizes for its fold — a shape a folded-3 view reads as the
+        // request's own data — so the rostered name has a same-branch
+        // carrier to restore from: the refusal cannot be the missing
+        // restoration source, only the reserved name.
+        let first =
+            core_line(&json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}));
+        for format in ["folded-3", "folded-2"] {
+            for name in ["addedMessages", "messageCount"] {
+                let second = core_line(
+                    &json!({"messages": [user("p"), user("q")], "unchangedFields": [name]}),
+                );
+                let error = view_to_judge(&view(format, &[first.clone(), second]), path)
+                    .expect_err(&format!(
+                        "{format}: a core roster naming {name} is a view no renderer wrote"
+                    ))
+                    .to_string();
+                assert!(
+                    error.contains("is not one the renderer could have written"),
+                    "{format} {name}: the refusal names the reserved name: {error}"
+                );
+                assert!(
+                    error.contains("line 3"),
+                    "{format} {name}: the refusal names the line: {error}"
+                );
+                assert!(
+                    error.contains("core-roster.judge-view.jsonl"),
+                    "{format} {name}: the refusal names the view file: {error}"
+                );
+            }
+        }
+    }
+
+    /// A core folded line's `addedMessages` and `messageCount` are the
+    /// renderer's own synthesized keys, not a request field: a roster of a
+    /// later request on the same branch cannot restore them, in a folded-2
+    /// view — where the bare pair is the renderer's fold — as in a folded-3
+    /// one, and the re-judge refuses the counterfeit roster before judging.
+    /// An extension line's own pair is its data, so a later roster naming it
+    /// restores the way any other field does.
+    #[test]
+    fn a_rejudge_refuses_a_roster_naming_a_core_lines_synthesized_keys() {
+        let path = Path::new("synthesized-keys.judge-view.jsonl");
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let view = |format: &str, lines: &[String]| {
+            let mut all = vec![json!({"kind":"header","export":1,"viewFormat":format}).to_string()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        let core_line = |request: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":request}}})
+                .to_string()
+        };
+        let extension = |request: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":"xpkg","name":"did","data":{"request":request}}})
+                .to_string()
+        };
+        for format in ["folded-3", "folded-2"] {
+            let first = core_line(
+                &json!({"messages": [user("p")], "addedMessages": [], "messageCount": 1}),
+            );
+            let second = extension(
+                &json!({"messages": [user("p"), user("q")], "unchangedFields": ["addedMessages"]}),
+            );
+            let error = view_to_judge(&view(format, &[first, second]), path)
+                .expect_err(&format!(
+                    "{format}: the core line's synthesized key is no restorable field"
+                ))
+                .to_string();
+            assert!(
+                error.contains("names a field no earlier request or event carries"),
+                "{format}: the refusal names the missing restoration source: {error}"
+            );
+            assert!(
+                error.contains("line 3"),
+                "{format}: the refusal names the line: {error}"
+            );
+            assert!(
+                error.contains("synthesized-keys.judge-view.jsonl"),
+                "{format}: the refusal names the view file: {error}"
+            );
+            // The same roster after an extension line carrying the pair as
+            // its own data restores it like any other field.
+            let reads = view(
+                format,
+                &[
+                    extension(
+                        &json!({"messages": [user("p")], "addedMessages": [], "messageCount": 3}),
+                    ),
+                    extension(
+                        &json!({"messages": [user("p"), user("q")], "unchangedFields": ["addedMessages"]}),
+                    ),
+                ],
+            );
+            view_to_judge(&reads, path).unwrap_or_else(|error| {
+                panic!("{format}: the extension line's own pair restores like any field: {error}")
+            });
+        }
+    }
+
+    /// A folded-2 initialization event's roster validates the same way a
+    /// folded-3 one's does: the folded-2 renderer rosters prompt/changed and
+    /// context/configured events against the previous event of their own
+    /// kind like any other object. A faithful roster reads through byte for
+    /// byte, and a malformed one is refused before judging.
+    #[test]
+    fn a_rejudge_reads_a_folded_2_initialization_roster() {
+        let path = Path::new("folded2-inits.judge-view.jsonl");
+        let init = |kind: (&str, &str), data: &Value| {
+            json!({"kind":"event","branch_id":"main","event":{"type":kind.0,"name":kind.1,"data":data}})
+                .to_string()
+        };
+        let view = |lines: &[String]| {
+            let mut all =
+                vec![json!({"kind":"header","export":1,"viewFormat":"folded-2"}).to_string()];
+            all.extend(lines.iter().cloned());
+            all.push(r#"{"kind":"end","branches":1,"events":2}"#.to_owned());
+            all.join("\n")
+        };
+        let faithful = view(&[
+            init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
+            init(
+                ("prompt", "changed"),
+                &json!({"text": "b", "unchangedFields": ["system"]}),
+            ),
+            init(("context", "configured"), &json!({"notes": "n"})),
+            init(
+                ("context", "configured"),
+                &json!({"unchangedFields": ["notes"]}),
+            ),
+        ]);
+        let (converted, _) =
+            view_to_judge(&faithful, path).expect("the folded-2 initialization rosters read");
+        assert_eq!(
+            converted,
+            format!("{faithful}\n"),
+            "the folded-2 initialization view passes through byte for byte"
+        );
+        let malformed = view(&[
+            init(("prompt", "changed"), &json!({"system": "s", "text": "a"})),
+            init(
+                ("prompt", "changed"),
+                &json!({"text": "b", "unchangedFields": []}),
+            ),
+        ]);
+        let error = view_to_judge(&malformed, path)
+            .expect_err("the malformed folded-2 initialization roster is refused")
+            .to_string();
+        assert!(
+            error.contains("is not one the renderer could have written"),
+            "the refusal names the malformed shape: {error}"
+        );
+        assert!(
+            error.contains("line 3"),
+            "the refusal names the line: {error}"
+        );
+    }
+
+    /// A marker-shaped messageCount in a legacy view reports before the first
+    /// judge call, the way the marker-shaped addedMessages does: the judge
+    /// reads the predecessor's value either way while the line could be the
+    /// request's own marker-shaped data (review 6112070896). A line that
+    /// carries both markers reports both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_reports_a_marker_message_count_before_judging() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "a", "messageCount": 5}}),
+            ),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "b", "messageCount": {"unchanged": true}}}),
+            ),
+            legacy_export_line(
+                "other",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "c", "addedMessages": [user("z")], "messageCount": 7}}),
+            ),
+            legacy_export_line(
+                "other",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "d", "addedMessages": {"unchanged": true}, "messageCount": {"unchanged": true}}}),
+            ),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        assert!(
+            view.contains(r#""messageCount":{"unchanged":true}"#),
+            "the legacy writer folded the repeated count inline: {view}"
+        );
+        let (fixture, outcome, out) =
+            legacy_rejudge("legacy-count-report", [format!("{view}@probe@").as_str()]).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert_eq!(
+            report.matches("| ambiguous repetition |").count(),
+            3,
+            "the messageCount marker and the same-line pair report: {report}"
+        );
+        assert!(
+            report.contains("line 3: the marker-shaped messageCount this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition:"),
+            "the messageCount marker on line 3 reports: {report}"
+        );
+        assert!(
+            report.contains(r#"`{"note":"b","messageCount":{"unchanged":true}}`"#),
+            "line 3's row carries the request as the line wrote it: {report}"
+        );
+        assert!(
+            report.contains("line 5: the marker-shaped addedMessages this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition:"),
+            "the same line's addedMessages marker reports: {report}"
+        );
+        assert!(
+            report.contains("line 5: the marker-shaped messageCount this line reads as a repetition of the previous request's value could also be the request's own data, written verbatim; judged as the repetition:"),
+            "the same line's messageCount marker reports: {report}"
+        );
+        assert!(
+            report.contains(r#"`{"note":"d","addedMessages":{"unchanged":true},"messageCount":{"unchanged":true}}`"#),
+            "line 5's rows carry the request as the line wrote it: {report}"
+        );
+        let before =
+            timing_read(&out).expect("scenario.md was written before the judge was called");
+        assert_eq!(
+            before.matches("| ambiguous repetition |").count(),
+            3,
+            "all three rows were already written when the judge was first called: {before}"
+        );
+    }
+
+    /// The folded-2 writer as the renderer wrote it before the message fold
+    /// carried the writer's mark: the driver walks the export lines the way
+    /// [`judge_view`] does but writes neither the prompt and context
+    /// rendering nor the thinking coalescing of that era — the era's fold
+    /// is what the scans read — and the request renderer writes the fold
+    /// into the bare `addedMessages` and `messageCount` keys, so a
+    /// fixture's output is what a saved run of that era carried.
+    fn folded2_judge_view(export: &str) -> String {
+        let mut view = String::new();
+        let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+        let mut nearest_request: Option<Value> = None;
+        for raw in export.lines() {
+            let Ok(mut line) = serde_json::from_str::<Value>(raw) else {
+                view.push_str(raw);
+                view.push('\n');
+                continue;
+            };
+            if line["kind"] == "header" {
+                line["viewFormat"] = json!("folded-2");
+            } else if line["event"]["data"]["request"].is_object() {
+                let branch = line["branch_id"].as_str().unwrap_or_default().to_owned();
+                let request = line["event"]["data"]["request"].clone();
+                line["event"]["data"]["request"] = folded2_rendered_request(
+                    &request,
+                    previous.get(&branch),
+                    nearest_request.as_ref(),
+                );
+                nearest_request = Some(request.clone());
+                previous.insert(branch, request);
+            }
+            view.push_str(&serde_json::to_string(&line).expect("a parsed line serializes"));
+            view.push('\n');
+        }
+        view
+    }
+
+    /// One request as the folded-2 renderer wrote it: the messages added
+    /// since the line's previous request in the bare `addedMessages` and
+    /// `messageCount` keys, every other field absent and named in
+    /// `unchangedFields` when its serialization repeats the reference's.
+    fn folded2_rendered_request(
+        request: &Value,
+        line_previous: Option<&Value>,
+        nearest: Option<&Value>,
+    ) -> Value {
+        let messages = request["messages"].as_array();
+        let added = messages.and_then(|messages| {
+            let previous = line_previous?["messages"].as_array()?;
+            let added = messages.get(previous.len()..)?;
+            messages[..previous.len()]
+                .iter()
+                .zip(previous)
+                .all(|(message, earlier)| serialized_bytes(message) == serialized_bytes(earlier))
+                .then_some(added)
+        });
+        let carries_roster_key = request.get("unchangedFields").is_some();
+        let mut rendered = serde_json::Map::new();
+        let mut folded = Vec::new();
+        for (field, value) in request.as_object().into_iter().flatten() {
+            if field == "messages" {
+                match added {
+                    Some(added) => rendered.insert("addedMessages".to_owned(), json!(added)),
+                    None => rendered.insert("messages".to_owned(), request["messages"].clone()),
+                };
+                rendered.insert(
+                    "messageCount".to_owned(),
+                    json!(messages.map_or(0, Vec::len)),
+                );
+                continue;
+            }
+            let mut unchanged = false;
+            if !carries_roster_key {
+                unchanged = if let Some(line_previous) = line_previous {
+                    line_previous.get(field).is_some_and(|inherited| {
+                        serialized_bytes(inherited) == serialized_bytes(value)
+                    })
+                } else {
+                    (field == "system" || field == "tools")
+                        && nearest.is_some_and(|nearest| {
+                            nearest.get(field).is_some_and(|inherited| {
+                                serialized_bytes(inherited) == serialized_bytes(value)
+                            })
+                        })
+                };
+            }
+            if unchanged {
+                folded.push(field.clone());
+            } else {
+                rendered.insert(field.clone(), value.clone());
+            }
+        }
+        if !folded.is_empty() {
+            rendered.insert("unchangedFields".to_owned(), json!(folded));
+        }
+        Value::Object(rendered)
+    }
+
+    /// A folded-2 view as the writer of that era wrote it is re-judged as
+    /// written: the roster form is the current one, so nothing upgrades, the
+    /// judge reads the view byte for byte, and the bare fold keys the writer
+    /// could not tell from a literal pair report before the judge is asked —
+    /// the same reading a legacy view reports. A literal pair the counting
+    /// rule does not match is the request's own data without doubt and
+    /// reports nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_reads_a_folded_2_view_as_written_and_reports_its_fold() {
+        let export = compare_pair_export("extended");
+        let view = folded2_judge_view(&export);
+        assert!(
+            view.contains(r#""viewFormat":"folded-2""#),
+            "the fixture declares the era it was written in: {view}"
+        );
+        assert!(
+            view.contains(r#""addedMessages":[{"role":"user","content":"q"}],"messageCount":2"#),
+            "the folded-2 writer wrote the fold into the bare keys: {view}"
+        );
+        assert!(
+            !view.contains("foldedMessages"),
+            "the folded-2 writer knew no mark: {view}"
+        );
+        let fixture = Fixture::start(
+            "rejudge-folded2",
+            judged_timing,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let probe =
+            json!({"probe": fixture.directory.join("rejudged/scenario.md").display().to_string()});
+        let source = rejudge_source(
+            &fixture.directory,
+            "folded2-source",
+            &format!("{view}{probe}\n"),
+        );
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let timeline = judge_content(&asked[0])
+            .split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags")
+            .to_owned();
+        assert_eq!(
+            timeline,
+            format!("{view}{probe}\n"),
+            "the folded-2 view reaches the judge byte for byte"
+        );
+        let report = std::fs::read_to_string(out.join("scenario.md")).unwrap();
+        assert_eq!(
+            report.matches("| ambiguous fold |").count(),
+            1,
+            "the counting fold the view cannot tell from a literal pair reports: {report}"
+        );
+        assert!(
+            !report.contains("| ambiguous repetition |"),
+            "a folded-2 view carries no legacy markers: {report}"
+        );
+        assert!(
+            report.contains("line 3: "),
+            "the fold row names the line: {report}"
+        );
+        let before =
+            timing_read(&out).expect("scenario.md was written before the judge was called");
+        assert!(
+            before.contains("| ambiguous fold |") && before.contains("line 3: "),
+            "the row was already written when the judge was first called: {before}"
+        );
+        let export_lines = export.lines().collect::<Vec<_>>();
+        let rebuilt = rebuilt_requests(&view);
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export_lines[index]).unwrap();
+            assert_eq!(
+                request, original["event"]["data"]["request"],
+                "the folded-2 reading restores the export's request at line {index}"
+            );
+        }
+    }
+
+    /// A literal `unchangedFields` key in a first extension request is the
+    /// request's own data, not the roster the upgrade writes (review
+    /// 6102238519): the legacy writer never wrote the key, so the view
+    /// carries it only because the request did, and refusing the view over
+    /// it would reject the data the run recorded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_a_first_extension_requests_literal_roster_key() {
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            legacy_export_line(
+                "main",
+                "xpkg",
+                "did",
+                json!({"request": {"note": "a", "unchangedFields": ["nothingHere"]}}),
+            ),
+            r#"{"kind":"end","branches":1,"events":1}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = legacy_judge_view(&export);
+        let (fixture, outcome, _out) =
+            legacy_rejudge("legacy-literal-roster", [view.as_str()]).await;
+        outcome.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "the view was judged, not refused");
+        let lines = judge_timeline(&asked[0]);
+        assert_eq!(
+            lines[1]["event"]["data"]["request"]["unchangedFields"],
+            json!(["nothingHere"]),
+            "the literal key is the request's own data and passes through"
+        );
+        legacy_export_matches(&export, &asked[0]);
+    }
+
+    /// The shapes a re-judge refuses before its first judge call: genuine
+    /// repetitions in a request that also carries a literal roster key,
+    /// because one object cannot hold both the list and the data; a literal
+    /// roster naming a field the object does not carry when the reference
+    /// the judge restores it from does, because the judge would read the
+    /// reference's value where data was meant; a repetition marker on a
+    /// synthesized name whose presence in the raw predecessor the message
+    /// fold hides, because the view fits both readings; and a roster key
+    /// where the writer never wrote one — a core event's request, or a
+    /// prompt/changed or context/configured event's data. Every refusal
+    /// names the view file and the line, and the judge is never called.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_refuses_the_legacy_views_it_cannot_read() {
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let core = json!({
+            "providerId": "p", "modelId": "m", "messages": [user("one")],
+            "system": "S", "tools": [{"name": "read"}],
+        });
+        let events = |entries: Vec<(&str, &str, &str, Value)>| -> String {
+            [
+                vec![r#"{"kind":"header","export":1}"#.to_owned()],
+                entries
+                    .iter()
+                    .map(|(branch, event_type, name, data)| {
+                        legacy_export_line(branch, event_type, name, data.clone())
+                    })
+                    .collect(),
+                vec![r#"{"kind":"end","branches":1,"events":2}"#.to_owned()],
+            ]
+            .concat()
+            .join("\n")
+        };
+        let fits_neither =
+            "this judge view fits neither view format; re-run the evaluation or re-judge it with \
+             the tool that wrote it"
+                .replace('\n', " ");
+        type Case = (
+            &'static str,
+            Vec<(&'static str, &'static str, &'static str, Value)>,
+            usize,
+            String,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "the roster key folds away and the repetitions lose their list",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"x": 1, "unchangedFields": ["z"]}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"x": 1, "unchangedFields": {"unchanged": true}}}),
+                    ),
+                ],
+                3,
+                "carries genuine repetitions and an unchangedFields key".to_owned(),
+            ),
+            (
+                "a literal roster collides with a folded field's repetition",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"memo": "a", "unchangedFields": 0}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"memo": "a", "unchangedFields": ["zzz"]}}),
+                    ),
+                ],
+                3,
+                "carries genuine repetitions and an unchangedFields key".to_owned(),
+            ),
+            (
+                "a literal roster names an absent field the same-branch predecessor carries",
+                vec![
+                    ("main", "model", "call", json!({"request": core.clone()})),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n", "unchangedFields": ["system"]}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names system".to_owned(),
+            ),
+            (
+                "a literal roster names an absent field the nearest request carries",
+                vec![
+                    ("main", "model", "call", json!({"request": core.clone()})),
+                    (
+                        "child",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n", "unchangedFields": ["tools"]}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names tools".to_owned(),
+            ),
+            (
+                "the fold hides whether the predecessor carried messageCount",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messageCount": 7, "messages": [user("a")], "note": 1}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messageCount": 7, "note": 2}}),
+                    ),
+                ],
+                3,
+                "the previous request's message fold hides whether it carried messageCount"
+                    .to_owned(),
+            ),
+            (
+                "the fold hides the count whatever order the keys arrived in",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "messageCount": 7, "note": 1}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messageCount": 7, "note": 2}}),
+                    ),
+                ],
+                3,
+                "the previous request's message fold hides whether it carried messageCount"
+                    .to_owned(),
+            ),
+            (
+                "the fold hides whether the predecessor carried addedMessages",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x")], "note": 0}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("y")], "addedMessages": [user("z")], "note": 1}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"addedMessages": [user("z")], "note": 2}}),
+                    ),
+                ],
+                4,
+                "the previous request's message fold hides whether it carried addedMessages"
+                    .to_owned(),
+            ),
+            (
+                "a core event's request cannot carry the roster key",
+                vec![(
+                    "main",
+                    "model",
+                    "call",
+                    json!({"request": {"providerId": "p", "unchangedFields": ["a"]}}),
+                )],
+                2,
+                fits_neither.clone(),
+            ),
+            (
+                "a prompt/changed event cannot carry the roster key",
+                vec![(
+                    "main",
+                    "prompt",
+                    "changed",
+                    json!({"text": "t", "unchangedFields": ["a"]}),
+                )],
+                2,
+                fits_neither.clone(),
+            ),
+            (
+                "a context/configured event cannot carry the roster key",
+                vec![(
+                    "main",
+                    "context",
+                    "configured",
+                    json!({"config": {}, "unchangedFields": ["a"]}),
+                )],
+                2,
+                fits_neither.clone(),
+            ),
+            (
+                "a literal roster names messages after one extension message fold",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "note": "0"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a"), user("b")], "note": "1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"unchangedFields": ["messages"], "note": "2"}}),
+                    ),
+                ],
+                4,
+                "literal unchangedFields names messages".to_owned(),
+            ),
+            (
+                "a literal roster names messages right after a request carrying them",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "note": "0"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"unchangedFields": ["messages"], "note": "2"}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names messages".to_owned(),
+            ),
+            (
+                "a literal roster names messages after two extension message folds in a row",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a")], "note": "0"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a"), user("b")], "note": "1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("a"), user("b"), user("c")], "note": "2"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"unchangedFields": ["messages"], "note": "3"}}),
+                    ),
+                ],
+                5,
+                "literal unchangedFields names messages".to_owned(),
+            ),
+            (
+                "a literal roster names a messageCount the request's own fold shape makes uncertain",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x")], "note": "n1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z")], "note": "n2"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z"), user("w")], "note": "n3", "unchangedFields": ["messageCount"]}}),
+                    ),
+                ],
+                4,
+                "literal unchangedFields names messageCount".to_owned(),
+            ),
+            (
+                "a literal roster names an addedMessages the request's own fold shape makes uncertain",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x")], "note": "n1"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z")], "note": "n2"}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"messages": [user("x"), user("z"), user("w")], "note": "n3", "unchangedFields": ["addedMessages"]}}),
+                    ),
+                ],
+                4,
+                "literal unchangedFields names addedMessages".to_owned(),
+            ),
+            (
+                "a literal roster names the roster key itself",
+                vec![
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n1", "unchangedFields": ["x"]}}),
+                    ),
+                    (
+                        "main",
+                        "xpkg",
+                        "did",
+                        json!({"request": {"note": "n2", "unchangedFields": ["unchangedFields"]}}),
+                    ),
+                ],
+                3,
+                "literal unchangedFields names unchangedFields".to_owned(),
+            ),
+        ];
+        for (index, (name, entries, number, fragment)) in cases.iter().enumerate() {
+            let export = events(entries.clone());
+            let view = legacy_judge_view(&export);
+            let label = format!("legacy-refuse-{index}");
+            let (fixture, outcome, _out) = legacy_rejudge(&label, [view.as_str()]).await;
+            let error = outcome.unwrap_err().to_string();
+            assert!(
+                error.contains(fragment),
+                "{name}: the refusal says why: {error}"
+            );
+            assert!(
+                error.contains("run-0.judge-view.jsonl"),
+                "{name}: the refusal names the view file: {error}"
+            );
+            assert!(
+                error.contains(&format!("line {number}")),
+                "{name}: the refusal names the line: {error}"
+            );
+            assert!(
+                fixture.judge().is_empty(),
+                "{name}: the judge is never called for a view refused before judging"
+            );
+        }
+    }
+
+    /// A field that literally holds the unchanged marker's shape is data, not
+    /// a reference (issue #2257): the folding never writes a marker into a
+    /// field's place, so every value the view gives is the event's own, and
+    /// only absence plus the `unchangedFields` list reads as a repetition. A
+    /// literal `{"unchanged": true}` survives as itself while a byte-for-byte
+    /// repetition of it folds, and both rebuild into the original bytes.
+    #[test]
+    fn the_judge_view_keeps_marker_shaped_literals_as_data() {
+        let changed = |timeline: &str, note: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": timeline,
+                "event": {"type": "prompt", "name": "changed", "data": {
+                    "timeline": timeline,
+                    "revision": format!("rev-{timeline}"),
+                    "note": note,
+                }},
+            })
+            .to_string()
+        };
+        let literal = json!({"unchanged": true});
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            changed("main", json!("plain")),
+            changed("other", literal.clone()),
+            changed("third", literal.clone()),
+            changed("fourth", json!("plain")),
+            r#"{"kind":"end","branches":4,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // `other` introduces the literal: it is given as itself, not read as
+        // a repetition of `main`'s note.
+        let other_data = &lines[2]["event"]["data"];
+        assert_eq!(
+            other_data["note"], literal,
+            "the marker-shaped literal is given as the data it is: {other_data}"
+        );
+        assert!(
+            other_data["unchangedFields"]
+                .as_array()
+                .is_none_or(|fields| !fields.iter().any(|field| field == "note")),
+            "the marker-shaped literal is no repetition: {other_data}"
+        );
+        // `third` repeats the literal byte for byte: only now the field is
+        // absent and named.
+        let third_data = &lines[3]["event"]["data"];
+        assert!(
+            third_data.get("note").is_none(),
+            "the byte-identical repetition of the literal folds: {third_data}"
+        );
+        assert!(
+            third_data["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "note")),
+            "the repetition is named in unchangedFields: {third_data}"
+        );
+        // The two renderings differ although both notes serialize alike.
+        assert_ne!(
+            other_data, third_data,
+            "the literal and the repetition render differently"
+        );
+        assert_fixed_parts_rebuild(&export, &view);
+    }
+
+    /// A same-line request field folds only when it repeats the line's
+    /// previous request byte for byte (issue #2257): a zero whose sign
+    /// flipped unfolds although the structural value reads the same, while
+    /// the line whose zero does not flip folds, and both lines' requests
+    /// rebuild byte for byte. The byte comparison matches the cross-line and
+    /// initialization folding, so one rule covers the whole view.
+    #[test]
+    fn a_same_line_request_field_unfolds_a_flipped_zeros_sign() {
+        let request = |messages: &[&str], temperature: f64| {
+            json!({
+                "messages": messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "config": {"temperature": temperature},
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        assert_eq!(
+            json!({"temperature": 0.0}),
+            json!({"temperature": -0.0}),
+            "structurally the flipped zero reads the same"
+        );
+        assert_ne!(
+            serde_json::to_vec(&json!({"temperature": 0.0})).unwrap(),
+            serde_json::to_vec(&json!({"temperature": -0.0})).unwrap(),
+            "the flipped zero serializes to other bytes"
+        );
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            call("flip", request(&["one"], 0.0)),
+            call("flip", request(&["one", "two"], -0.0)),
+            call("stay", request(&["one"], -0.0)),
+            call("stay", request(&["one", "two"], -0.0)),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // On `flip` the second request's config carries the flipped zero in
+        // full; on `stay` the byte-identical repetition folds.
+        let flipping = &lines[2]["event"]["data"]["request"];
+        assert_eq!(
+            serde_json::to_vec(&flipping["config"]).unwrap(),
+            serde_json::to_vec(&json!({"temperature": -0.0})).unwrap(),
+            "the flipped zero is given in full with its own bytes: {flipping}"
+        );
+        let staying = &lines[4]["event"]["data"]["request"];
+        assert!(
+            staying.get("config").is_none(),
+            "the byte-identical repetition leaves the request object: {staying}"
+        );
+        assert!(
+            staying["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "config")),
+            "the byte-identical repetition is named in unchangedFields: {staying}"
+        );
+        assert_ne!(
+            flipping, staying,
+            "the flipped and the repeating request render differently"
+        );
+        // Nothing is dropped: both lines rebuild byte for byte.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            assert_eq!(
+                serde_json::to_vec(&request["config"]).unwrap(),
+                serde_json::to_vec(&original["config"]).unwrap(),
+                "the request at line {index} rebuilds its config byte for byte"
+            );
+        }
+    }
+
+    /// A same-line request field folds only when it repeats the line's
+    /// previous request byte for byte (issue #2257): a tool schema whose
+    /// object keys come in another order unfolds although the structural
+    /// value reads the same, while the line whose schema repeats byte for
+    /// byte folds, and both lines' requests rebuild byte for byte.
+    #[test]
+    fn a_same_line_request_field_unfolds_reordered_tool_schema_keys() {
+        let schema_ab = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"alpha": {"type": "string"}, "beta": {"type": "number"}}},
+        });
+        let schema_ba = json!({
+            "name": "read",
+            "inputSchema": {"type": "object", "properties": {"beta": {"type": "number"}, "alpha": {"type": "string"}}},
+        });
+        assert_eq!(schema_ab, schema_ba, "structurally the two read the same");
+        assert_ne!(
+            serde_json::to_vec(&schema_ab).unwrap(),
+            serde_json::to_vec(&schema_ba).unwrap(),
+            "the reordered schema serializes to other bytes"
+        );
+        let request = |messages: &[&str], tools: Value| {
+            json!({
+                "messages": messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "tools": tools,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            call("reorder", request(&["one"], json!([schema_ab]))),
+            call("reorder", request(&["one", "two"], json!([schema_ba]))),
+            call("repeat", request(&["one"], json!([schema_ba]))),
+            call("repeat", request(&["one", "two"], json!([schema_ba]))),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // On `reorder` the second request's tools carry the reordered schema
+        // in full; on `repeat` the byte-identical repetition folds.
+        let reordered = &lines[2]["event"]["data"]["request"];
+        assert_eq!(
+            reordered["tools"],
+            json!([schema_ba]),
+            "the reordered schema is given in full: {reordered}"
+        );
+        let repeating = &lines[4]["event"]["data"]["request"];
+        assert!(
+            repeating.get("tools").is_none(),
+            "the byte-identical repetition leaves the request object: {repeating}"
+        );
+        assert!(
+            repeating["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "tools")),
+            "the byte-identical repetition is named in unchangedFields: {repeating}"
+        );
+        assert_ne!(
+            reordered, repeating,
+            "the reordered and the repeating request render differently"
+        );
+        // Nothing is dropped: both lines rebuild byte for byte.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            assert_eq!(
+                serde_json::to_vec(&request["tools"]).unwrap(),
+                serde_json::to_vec(&original["tools"]).unwrap(),
+                "the request at line {index} rebuilds its tools byte for byte"
+            );
+        }
+    }
+
+    /// A request field that literally holds the unchanged marker's shape is
+    /// data, not a reference (issue #2257): every value the view gives is the
+    /// request's own, and only absence plus the `unchangedFields` list reads
+    /// as a repetition. A request whose metadata literally is `{"unchanged":
+    /// true}` gives it as itself while the request that repeats it byte for
+    /// byte folds the field, the two renderings differ although both metadata
+    /// serialize alike, and both rebuild into the original bytes.
+    #[test]
+    fn a_same_line_request_field_keeps_marker_shaped_literal_metadata_as_data() {
+        let literal = json!({"unchanged": true});
+        let request = |messages: &[&str], metadata: Value| {
+            json!({
+                "messages": messages
+                    .iter()
+                    .map(|text| json!({"role": "user", "content": text}))
+                    .collect::<Vec<_>>(),
+                "system": "S",
+                "metadata": metadata,
+            })
+        };
+        let call = |branch: &str, request: Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let export = [
+            r#"{"kind":"header","export":1}"#.to_owned(),
+            call("main", request(&["one"], literal.clone())),
+            call("main", request(&["one", "two"], literal.clone())),
+            call("plain", request(&["one"], json!({"runId": "r"}))),
+            call("plain", request(&["one", "two"], literal.clone())),
+            r#"{"kind":"end","branches":2,"events":4}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = judge_view(&export);
+        let lines: Vec<Value> = view
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        // On `main` the second request repeats the literal byte for byte:
+        // the field is absent and named. On `plain` the literal arrives for
+        // the first time on that line: it is given as itself, not read as a
+        // repetition.
+        let repeating = &lines[2]["event"]["data"]["request"];
+        assert!(
+            repeating.get("metadata").is_none(),
+            "the byte-identical repetition of the literal leaves the request object: {repeating}"
+        );
+        assert!(
+            repeating["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|field| field == "metadata")),
+            "the repetition is named in unchangedFields: {repeating}"
+        );
+        let introducing = &lines[4]["event"]["data"]["request"];
+        assert_eq!(
+            introducing["metadata"], literal,
+            "the marker-shaped literal is given as the data it is: {introducing}"
+        );
+        assert!(
+            introducing["unchangedFields"]
+                .as_array()
+                .is_none_or(|fields| !fields.iter().any(|field| field == "metadata")),
+            "the marker-shaped literal is no repetition: {introducing}"
+        );
+        assert_ne!(
+            repeating["metadata"], introducing["metadata"],
+            "the repetition and the literal render differently"
+        );
+        assert_ne!(
+            repeating, introducing,
+            "the two requests' renderings differ"
+        );
+        // Nothing is dropped: both lines rebuild byte for byte.
+        let rebuilt = rebuilt_requests(&view);
+        assert_eq!(rebuilt.len(), 4, "every request is in the view");
+        for (index, request) in rebuilt {
+            let original: Value = serde_json::from_str(export.lines().nth(index).unwrap()).unwrap();
+            let original = &original["event"]["data"]["request"];
+            assert_eq!(request, *original, "the request at line {index} rebuilds");
+            assert_eq!(
+                serde_json::to_vec(&request["metadata"]).unwrap(),
+                serde_json::to_vec(&original["metadata"]).unwrap(),
+                "the request at line {index} rebuilds its metadata byte for byte"
+            );
+        }
+    }
+
+    /// The requests [`judge_view`] rendered, rebuilt from the view alone: the
+    /// line each came from, and the request its export carried. A field the
+    /// request carries is its own; a field named in its `unchangedFields` is
+    /// absent from it and takes the previous request's value on its line, or
+    /// the previous rebuilt request's when the line has none. The writer's
+    /// `foldedMessages` object continues the previous request's list, its
+    /// count the rebuilt list's; bare `addedMessages` and `messageCount`
+    /// keys are the request's own data, except in a view the header does not
+    /// mark as folded-3, where they are the counting-rule fold of the older
+    /// writers.
+    fn rebuilt_requests(view: &str) -> Vec<(usize, Value)> {
+        let format = view.lines().find_map(|raw| {
+            let line = serde_json::from_str::<Value>(raw).ok()?;
+            (line["kind"] == "header")
+                .then(|| {
+                    line.get("viewFormat")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .flatten()
+        });
+        let current = format.as_deref() == Some(VIEW_FORMAT);
+        let mut previous: BTreeMap<String, Value> = BTreeMap::new();
+        let mut nearest: Option<Value> = None;
         let mut rebuilt = Vec::new();
         for (index, raw) in view.lines().enumerate() {
             let Ok(line) = serde_json::from_str::<Value>(raw) else {
@@ -11786,13 +20308,46 @@ mod tests {
             let mut request = serde_json::Map::new();
             let mut messages = None;
             let mut counted = None;
+            let mut named = Vec::new();
             for (field, value) in rendered {
-                let unchanged = value.as_object().is_some_and(|marker| {
-                    marker.len() == 1 && marker.get("unchanged") == Some(&json!(true))
-                });
                 match field.as_str() {
-                    "messageCount" => counted = value.as_u64(),
-                    "addedMessages" => {
+                    "foldedMessages" if current => {
+                        // The judge's own reading rule decides whether the
+                        // object is the writer's fold or the request's own
+                        // data: exactly the two keys, a restorable messages
+                        // array on the branch's previous request, and the
+                        // count of the previous messages and the added ones
+                        // together. Anything else is copied verbatim.
+                        let keys = value.as_object().map(serde_json::Map::len) == Some(2);
+                        let expansion = keys
+                            .then(|| {
+                                let added = value["addedMessages"].as_array()?;
+                                let count = value["messageCount"].as_u64()?;
+                                let before = earlier
+                                    .as_ref()
+                                    .and_then(|earlier| earlier["messages"].as_array())?;
+                                (count == (before.len() + added.len()) as u64)
+                                    .then(|| (before.clone(), added.clone(), count))
+                            })
+                            .flatten();
+                        if let Some((before, added, count)) = expansion {
+                            let mut all = before;
+                            all.extend(added);
+                            counted = Some(count);
+                            // The restoration the judge reads by that rule
+                            // is the previous messages and the added ones.
+                            assert_eq!(
+                                all.len() as u64,
+                                counted.expect("a fold the rule reads carries its count"),
+                                "the fold's count is the rebuilt request's length"
+                            );
+                            messages = Some(Value::Array(all));
+                        } else {
+                            request.insert(field.clone(), value.clone());
+                        }
+                    }
+                    "messageCount" if !current => counted = value.as_u64(),
+                    "addedMessages" if !current => {
                         let mut all = earlier
                             .as_ref()
                             .and_then(|earlier| earlier["messages"].as_array().cloned())
@@ -11801,14 +20356,14 @@ mod tests {
                         messages = Some(Value::Array(all));
                     }
                     "messages" => messages = Some(value.clone()),
-                    _ if unchanged => {
-                        request.insert(
-                            field.clone(),
-                            earlier
-                                .as_ref()
-                                .and_then(|earlier| earlier.get(field))
-                                .cloned()
-                                .unwrap_or(Value::Null),
+                    "unchangedFields" => {
+                        named.extend(
+                            value
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned),
                         );
                     }
                     _ => {
@@ -11819,15 +20374,32 @@ mod tests {
             if let Some(messages) = messages {
                 request.insert("messages".to_owned(), messages);
             }
-            assert_eq!(
-                request
-                    .get("messages")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len) as u64,
-                counted.expect("the view says each request's message count"),
-                "the message count is the rebuilt request's"
-            );
+            for field in &named {
+                assert!(
+                    !request.contains_key(field),
+                    "a field named in unchangedFields is absent from the request at line {index}"
+                );
+                let reference = earlier.as_ref().or(nearest.as_ref());
+                request.insert(
+                    field.clone(),
+                    reference
+                        .and_then(|reference| reference.get(field))
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                );
+            }
+            if !current {
+                assert_eq!(
+                    request
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len) as u64,
+                    counted.expect("the view says each request's message count"),
+                    "the message count is the rebuilt request's"
+                );
+            }
             let request = Value::Object(request);
+            nearest = Some(request.clone());
             previous.insert(branch, request.clone());
             rebuilt.push((index, request));
         }
@@ -12064,6 +20636,7 @@ mod tests {
                 max_output: 1_024,
             },
             &CancellationToken::new(),
+            &mut None,
         )
         .await;
         assert_eq!(
@@ -12187,6 +20760,7 @@ mod tests {
                 max_output: 384_000,
             },
             &CancellationToken::new(),
+            &mut None,
         )
         .await;
         assert_eq!(
@@ -12305,7 +20879,7 @@ mod tests {
             &[],
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let options = fixture.judge_options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         assert!(
             report.contains("candidate is inconclusive: no comparison is a regression"),
@@ -12368,7 +20942,7 @@ mod tests {
             &[],
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let options = fixture.judge_options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         let records = fixture.records(&options.out);
         assert_eq!(records.len(), 2, "one run per arm");
@@ -12421,7 +20995,7 @@ mod tests {
             &[],
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let options = fixture.judge_options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         assert!(
             report.contains("candidate is inconclusive: no comparison is a regression"),
@@ -12565,6 +21139,18 @@ mod tests {
             "a re-judged run keeps the count its source recorded: {}",
             records[1]
         );
+        for record in &records[..2] {
+            assert!(
+                record["judgeEstimate"].is_f64() && record["judgeBudget"].is_f64(),
+                "a re-judged run states the fit its new judge took: {record}"
+            );
+        }
+        assert_eq!(
+            records[2]["judgeEstimate"],
+            Value::Null,
+            "a run whose judge was never asked records no fit: {}",
+            records[2]
+        );
         assert_eq!(
             previously_unjudged["arm"], "current",
             "{previously_unjudged}"
@@ -12615,6 +21201,41 @@ mod tests {
                 .all(|request| !request.contains("SAVED VIEW unselected")),
             "a run --run did not select is not judged: {asked:?}"
         );
+    }
+
+    /// A run that the runner itself recorded with the `setup_failed` stop is
+    /// read back by the read a pool or a re-judge takes: `stop_name` keeps the
+    /// stop, so a read that meets a calls-step failure reports the run again
+    /// instead of refusing the whole set.
+    #[test]
+    fn a_saved_setup_failure_reads_back_by_its_own_stop() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-setup-failed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let saved = json!({
+            "arm": "current", "scenario": "identity-after-compaction", "run": 0,
+            "session": null, "stop": "setup_failed", "turns": 0, "window": null,
+            "durationMs": 1.0, "failed": true, "judgeOutcome": "not_asked",
+            "error": "the calls step 1 (session.branch_create) failed",
+            "judgeError": null, "judgeReasks": 0, "probes": []
+        });
+        std::fs::write(directory.join("runs.jsonl"), format!("{saved}\n")).unwrap();
+        let scenarios = read_scenarios(
+            &repository()
+                .join("xtask")
+                .join("scenario-eval")
+                .join("timeline-branches-compact"),
+        )
+        .unwrap();
+        let records = read_pooled_runs(&directory, &scenarios)
+            .expect("a saved setup failure is one of the stops the runner writes");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].stop, "setup_failed");
+        assert!(records[0].failed);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     /// A pool reports several finished evaluations under one rule: both
@@ -12973,6 +21594,798 @@ mod tests {
         );
     }
 
+    /// Writes one saved run of the fixture's scenario, judged with a view,
+    /// under a rejudge source: the record and its saved view file.
+    fn rejudge_source(fixture_directory: &Path, name: &str, view: &str) -> PathBuf {
+        let source = fixture_directory.join(name);
+        let outputs = source.join("outputs").join("current").join("case");
+        std::fs::create_dir_all(&outputs).unwrap();
+        std::fs::write(outputs.join("run-0.judge-view.jsonl"), view).unwrap();
+        std::fs::write(
+            source.join("runs.jsonl"),
+            format!(
+                "{}\n",
+                json!({"arm": "current", "scenario": "case", "run": 0, "session": null,
+                       "stop": "idle", "turns": 2, "window": 24000.0, "durationMs": 1.0,
+                       "failed": false, "judgeOutcome": "judged", "error": null,
+                       "judgeError": null, "judgeReasks": 0})
+            ),
+        )
+        .unwrap();
+        source
+    }
+
+    /// The user message a judge call carries, as the provider recorded the
+    /// request body: the one message whose content holds the timeline.
+    fn judge_content(asked: &str) -> String {
+        let body: Value = serde_json::from_str(asked).unwrap();
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_str())
+            .find(|content| content.contains("<timeline>"))
+            .expect("a judge call carries its timeline")
+            .to_owned()
+    }
+
+    /// The judge's timeline as the provider recorded it: the view text inside
+    /// the judge call's user message, split back into lines.
+    fn judge_timeline(asked: &str) -> Vec<Value> {
+        let content = judge_content(asked);
+        let view = content
+            .split("<timeline>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</timeline>").next())
+            .expect("the judge reads the view inside its timeline tags");
+        view.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    /// A legacy-format view as the renderer wrote it before the roster form
+    /// existed (#2257's predecessor, the merge-base's `judge_view`): the
+    /// fixture reproduces what that renderer emitted for an export whose
+    /// second request on the line repeated the first request's system, tools,
+    /// provider, model and configuration — an inline `{"unchanged": true}`
+    /// object in each repeated field's place, the messages split into
+    /// `addedMessages` and `messageCount`. Re-judging such a saved view
+    /// judges what the fields repeated, under the instructions the judge now
+    /// reads: every marker leaves its request object and is named in the
+    /// object's `unchangedFields` list, so the judge reads the repetition as
+    /// the inheritance it meant instead of the literal object the current
+    /// instructions would call it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_upgrades_a_legacy_view_to_the_roster_form() {
+        let fixture = Fixture::start(
+            "rejudge-legacy",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let header =
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned();
+        let end = r#"{"kind":"end","branches":1,"events":2}"#.to_owned();
+        // The export this legacy view was rendered from — two `model/call`
+        // lines on `main` between the header and end lines above, the first
+        // request `{"providerId":"p","modelId":"m","messages":[{"role":"user","content":"one"}],"system":"S","tools":[{"name":"read"}],"config":{"maxTokens":8}}`
+        // and the second the same with a second user message `two` appended
+        // — renders byte for byte into the fixture below under the
+        // merge-base renderer's unmodified logic, including the first
+        // request's `messageCount`, which the renderer writes for every
+        // message-carrying request, and the trailing newline every line
+        // carries.
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "config": {"maxTokens": 8},
+        });
+        let marker = json!({"unchanged": true});
+        let second = json!({
+            "providerId": marker,
+            "modelId": marker,
+            "addedMessages": [user("two")],
+            "messageCount": 2,
+            "system": marker,
+            "tools": marker,
+            "config": marker,
+        });
+        let view = [header, line(&first), line(&second), end].join("\n");
+        let view = format!("{view}\n");
+        assert!(
+            view.contains(r#"{"unchanged":true}"#),
+            "the fixture reproduces the legacy inline marker"
+        );
+        assert!(
+            view.ends_with('\n'),
+            "the legacy renderer ends every line, the end line included"
+        );
+        let source = rejudge_source(&fixture.directory, "legacy-source", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        assert!(
+            !judge_content(&asked[0]).contains("\"unchanged\":true"),
+            "no legacy marker reaches the judge as data: {}",
+            judge_content(&asked[0])
+        );
+        let lines = judge_timeline(&asked[0]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["system"], "S",
+            "the first request's fields were never markers: {rendered_first}"
+        );
+        let rendered_second = &lines[2]["event"]["data"]["request"];
+        for field in ["providerId", "modelId", "system", "tools", "config"] {
+            assert!(
+                rendered_second.get(field).is_none(),
+                "the legacy marker leaves the second request's {field}: {rendered_second}"
+            );
+            assert!(
+                rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == field)),
+                "the repetition is named in unchangedFields: {rendered_second}"
+            );
+        }
+        assert_eq!(
+            rendered_second["addedMessages"],
+            json!([user("two")]),
+            "the message fold was never a marker and passes through: {rendered_second}"
+        );
+        assert_eq!(
+            rendered_first["messageCount"], 1,
+            "the first request's count is the renderer's own literal: {rendered_first}"
+        );
+        assert_eq!(
+            rendered_second["messageCount"], 2,
+            "the second request's count is the renderer's own literal: {rendered_second}"
+        );
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        assert_eq!(
+            records[0]["judgeInstructions"],
+            fingerprint(JUDGE_SYSTEM),
+            "a re-judged record states the instructions it was judged with: {}",
+            records[0]
+        );
+    }
+
+    /// A legacy view's marker-shaped values outside the legacy folding scope
+    /// are data and reach the judge unchanged: the legacy renderer only ever
+    /// folded fields inside request objects, so a repetition marker can only
+    /// sit at a request field, and the same shape anywhere else — another
+    /// event's payload, or a request field no repetition ever carried — is
+    /// the event's own literal data. A genuine request repetition in the
+    /// same view still upgrades into the roster form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_legacy_marker_shaped_payload_fields_as_data() {
+        let fixture = Fixture::start(
+            "rejudge-legacy-literals",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let marker = json!({"unchanged": true});
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        // The extension event the legacy renderer passed through as it
+        // stood: its payload holds a literal marker-shaped field and a
+        // marker-shaped field with extra keys, both data because the legacy
+        // renderer never folded anything outside a request object.
+        let extension = json!({
+            "kind": "event",
+            "branch_id": "main",
+            "event": {"type": "notice", "name": "extension", "data": {
+                "note": marker,
+                "shaped": {"unchanged": true, "extra": 1},
+                "unchangedFields": ["note"],
+            }},
+        })
+        .to_string();
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "config": {"maxTokens": 8},
+        });
+        let second = json!({
+            "providerId": marker,
+            "modelId": marker,
+            "addedMessages": [user("two")],
+            "messageCount": 2,
+            "system": marker,
+            "tools": marker,
+            "config": marker,
+        });
+        let view = [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            line(&first),
+            extension,
+            line(&second),
+            r#"{"kind":"end","branches":1,"events":3}"#.to_owned(),
+        ]
+        .join("\n");
+        let source = rejudge_source(&fixture.directory, "legacy-literals-source", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = judge_timeline(&asked[0]);
+        let data = &lines[2]["event"]["data"];
+        assert_eq!(
+            data["note"], marker,
+            "a literal marker-shaped payload field is judged as the data it is: {data}"
+        );
+        assert_eq!(
+            data["shaped"],
+            json!({"unchanged": true, "extra": 1}),
+            "a shape that is not exactly the marker is data: {data}"
+        );
+        assert_eq!(
+            data["unchangedFields"],
+            json!(["note"]),
+            "a payload's own roster-shaped field is the payload's data: {data}"
+        );
+        let rendered_second = &lines[3]["event"]["data"]["request"];
+        for field in ["providerId", "modelId", "system", "tools", "config"] {
+            assert!(
+                rendered_second.get(field).is_none(),
+                "the genuine request repetition still upgrades, {field}: {rendered_second}"
+            );
+            assert!(
+                rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == field)),
+                "the repetition is named in unchangedFields: {rendered_second}"
+            );
+        }
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+    }
+
+    /// A saved view that fits neither format is refused with the run it came
+    /// from rather than judged under a guessed reading: a view whose header
+    /// carries no `viewFormat` marker but whose objects name an
+    /// `unchangedFields` list is neither the legacy form, which wrote no such
+    /// list, nor the current form, which declares itself — and a header that
+    /// declares a format this tool does not know is not judged under the one
+    /// it does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_refuses_a_view_that_fits_neither_format() {
+        let fixture = Fixture::start(
+            "rejudge-neither",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let source = |name: &str, view: &str| {
+            let directory = fixture.directory.join(name);
+            let outputs = directory.join("outputs").join("current").join("case");
+            std::fs::create_dir_all(&outputs).unwrap();
+            std::fs::write(outputs.join("run-0.judge-view.jsonl"), view).unwrap();
+            std::fs::write(
+                directory.join("runs.jsonl"),
+                format!(
+                    "{}\n",
+                    json!({"arm": "current", "scenario": "case", "run": 0, "session": null,
+                           "stop": "idle", "turns": 2, "window": 24000.0, "durationMs": 1.0,
+                           "failed": false, "judgeOutcome": "judged", "error": null,
+                           "judgeError": null, "judgeReasks": 0})
+                ),
+            )
+            .unwrap();
+            directory
+        };
+        let rostered = r#"{"kind":"header","export":1}
+{"kind":"event","branch_id":"main","event":{"type":"model","name":"call","data":{"request":{"modelId":"m","unchangedFields":["system"]}}}}"#;
+        let neither = source("neither", rostered);
+        let mut options = fixture.options(fixture.directory.join("rejudged-neither"));
+        options.rejudge = Some(neither);
+        let error = fixture.rejudge(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("fits neither view format"),
+            "the view that fits neither format is named: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl") && error.contains("line 2"),
+            "the refusal names the view file and the line it came from: {error}"
+        );
+        let unknown = source(
+            "unknown",
+            r#"{"kind":"header","export":1,"viewFormat":"folded-9"}
+{"kind":"end","branches":1,"events":1}"#,
+        );
+        let mut options = fixture.options(fixture.directory.join("rejudged-unknown"));
+        options.rejudge = Some(unknown);
+        let error = fixture.rejudge(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("unknown judge view format folded-9") && error.contains("line 1"),
+            "an unknown format is named with its line, not read as either known one: {error}"
+        );
+        // A header whose viewFormat is no format name is written by neither
+        // renderer: the legacy renderer wrote no such key, and the current
+        // one writes the format's name.
+        let mut untyped_header = serde_json::from_str::<serde_json::Map<String, Value>>(
+            r#"{"kind":"header","export":1}"#,
+        )
+        .unwrap();
+        untyped_header.insert("viewFormat".to_owned(), json!(null));
+        let untyped = format!("{}\n", Value::Object(untyped_header));
+        let untyped = source("untyped", &untyped);
+        let mut options = fixture.options(fixture.directory.join("rejudged-untyped"));
+        options.rejudge = Some(untyped);
+        let error = fixture.rejudge(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("is not a format name"),
+            "a key without a format name is neither format: {error}"
+        );
+        assert!(
+            error.contains("run-0.judge-view.jsonl") && error.contains("line 1"),
+            "the refusal names the view file and the line: {error}"
+        );
+        assert!(
+            fixture.judge().is_empty(),
+            "a view that cannot be read is never judged"
+        );
+    }
+
+    /// A legacy view's marker-shaped request fields with no possible
+    /// same-branch source are literal data and reach the judge as written:
+    /// the legacy renderer wrote an inline `{"unchanged": true}` marker only
+    /// when the line's previous request carried the field, so a marker on a
+    /// branch's first request — the `metadata` the judge's instructions say
+    /// every first request carries in full — or on a field that first
+    /// appears with this value later can only be data the writer meant
+    /// literally. In the same view, a field that does repeat the same
+    /// branch's previous request still upgrades into the roster form.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_keeps_legacy_markers_without_a_same_branch_source_as_data() {
+        let fixture = Fixture::start(
+            "rejudge-no-antecedent",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let marker = json!({"unchanged": true});
+        let line = |branch: &str, request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let header =
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned();
+        // The branch's first request carries a literal marker in its
+        // metadata — the field the judge reads in full on a first request —
+        // and the second request repeats system and tools genuinely while
+        // carrying a literal marker in `config`, a field that first appears
+        // with this value here.
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "metadata": {"trace": "t"},
+        });
+        let second = json!({
+            "providerId": marker,
+            "modelId": marker,
+            "addedMessages": [user("two")],
+            "messageCount": 2,
+            "system": marker,
+            "tools": marker,
+            "metadata": marker,
+            "config": marker,
+        });
+        let view = [
+            header.clone(),
+            line("main", &first),
+            line("main", &second),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = format!("{view}\n");
+        let source = rejudge_source(&fixture.directory, "no-antecedent", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = judge_timeline(&asked[0]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["metadata"],
+            json!({"trace": "t"}),
+            "the first request's metadata is given in full: {rendered_first}"
+        );
+        let rendered_second = &lines[2]["event"]["data"]["request"];
+        for field in ["providerId", "modelId", "system", "tools", "metadata"] {
+            assert!(
+                rendered_second.get(field).is_none(),
+                "the genuine same-branch repetition still upgrades, {field}: {rendered_second}"
+            );
+            assert!(
+                rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == field)),
+                "the repetition is named in unchangedFields: {rendered_second}"
+            );
+        }
+        assert_eq!(
+            rendered_second["config"], marker,
+            "the field that first appears with the marker's value is the data the writer meant: \
+             {rendered_second}"
+        );
+        assert!(
+            !rendered_second["unchangedFields"]
+                .as_array()
+                .is_some_and(|fields| fields.iter().any(|named| named == "config")),
+            "nothing the writer could not have meant as a repetition is named: {rendered_second}"
+        );
+        // A first request whose metadata is itself marker-shaped is the
+        // same literal the judge reads in full.
+        let shaped_first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "metadata": marker,
+        });
+        let shaped_view = [header.clone(), line("main", &shaped_first)].join("\n");
+        let shaped_view = format!("{shaped_view}\n");
+        let source = rejudge_source(&fixture.directory, "shaped-first", &shaped_view);
+        let mut options = fixture.options(fixture.directory.join("rejudged-shaped"));
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 2, "the first re-judge asked once already");
+        let lines = judge_timeline(&asked[1]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["metadata"], marker,
+            "the first request's marker-shaped metadata is literal data: {rendered_first}"
+        );
+        assert!(
+            rendered_first.get("unchangedFields").is_none(),
+            "a first request names no repetitions: {rendered_first}"
+        );
+    }
+
+    /// A child branch never borrows another branch's fields during legacy
+    /// conversion: the legacy renderer folded a request only against the
+    /// previous request of the same line, so a marker-shaped field on the
+    /// child branch's first request is literal data even when the parent
+    /// branch's request carries the field.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_does_not_lend_another_branchs_fields_to_a_legacy_marker() {
+        let fixture = Fixture::start(
+            "rejudge-no-borrow",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let marker = json!({"unchanged": true});
+        let line = |branch: &str, request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": branch,
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let parent = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "messageCount": 1,
+            "metadata": {"trace": "parent"},
+        });
+        // The child branch's first request carries a marker-shaped metadata:
+        // no same-branch request precedes it, so the parent's metadata is
+        // not its source and the value is the data the writer meant.
+        let child = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("two")],
+            "messageCount": 1,
+            "metadata": marker,
+        });
+        let view = [
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#
+                .to_owned(),
+            line("main", &parent),
+            line("child", &child),
+            r#"{"kind":"end","branches":2,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let view = format!("{view}\n");
+        let source = rejudge_source(&fixture.directory, "no-borrow", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        let lines = judge_timeline(&asked[0]);
+        let rendered_child = &lines[2]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_child["metadata"], marker,
+            "the child branch's first-request metadata is its own literal: {rendered_child}"
+        );
+        assert!(
+            rendered_child.get("unchangedFields").is_none(),
+            "the child branch borrows nothing from the parent: {rendered_child}"
+        );
+        assert!(
+            !rendered_child.to_string().contains("parent"),
+            "the parent branch's metadata never enters the child's request: {rendered_child}"
+        );
+    }
+
+    /// A current-format view carries the `viewFormat` marker in its header
+    /// line and is judged as written: the folding never wrote a marker-shaped
+    /// object into a field, so a field that literally holds
+    /// `{"unchanged": true}` is data and reaches the judge as data, while a
+    /// folded field's absence and its roster entry pass through unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rejudge_judges_a_current_view_as_written() {
+        let fixture = Fixture::start(
+            "rejudge-current",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let user = |content: &str| json!({"role": "user", "content": content});
+        let first = json!({
+            "providerId": "p",
+            "modelId": "m",
+            "messages": [user("one")],
+            "system": "S",
+            "tools": [{"name": "read"}],
+            "config": {"maxTokens": 8},
+            "metadata": {"session": json!({"unchanged": true})},
+        });
+        let second = json!({
+            "modelId": "m",
+            "foldedMessages": {"addedMessages": [user("two")], "messageCount": 2},
+            "unchangedFields": ["providerId", "system", "tools", "config"],
+        });
+        let line = |request: &Value| {
+            json!({
+                "kind": "event",
+                "branch_id": "main",
+                "event": {"type": "model", "name": "call", "data": {"request": request}},
+            })
+            .to_string()
+        };
+        let mut header = serde_json::from_str::<serde_json::Map<String, Value>>(
+            r#"{"kind":"header","export":1,"session_id":"s","store_format":1,"sensitive":true}"#,
+        )
+        .unwrap();
+        header.insert("viewFormat".to_owned(), json!(VIEW_FORMAT));
+        let view = [
+            Value::Object(header).to_string(),
+            line(&first),
+            line(&second),
+            r#"{"kind":"end","branches":1,"events":2}"#.to_owned(),
+        ]
+        .join("\n");
+        let source = rejudge_source(&fixture.directory, "current-source", &view);
+        let out = fixture.directory.join("rejudged");
+        let mut options = fixture.options(out.clone());
+        options.rejudge = Some(source);
+        fixture.rejudge(&options).await.unwrap();
+        let asked = fixture.judge();
+        assert_eq!(asked.len(), 1, "one judge call for the one saved run");
+        assert!(
+            judge_content(&asked[0]).contains(&format!("\"viewFormat\":\"{VIEW_FORMAT}\"")),
+            "a current view reaches the judge as written, marker included: {}",
+            judge_content(&asked[0])
+        );
+        let lines = judge_timeline(&asked[0]);
+        let rendered_first = &lines[1]["event"]["data"]["request"];
+        assert_eq!(
+            rendered_first["metadata"]["session"],
+            json!({"unchanged": true}),
+            "the literal marker-shaped value is judged as the data it is: {rendered_first}"
+        );
+        let rendered_second = &lines[2]["event"]["data"]["request"];
+        assert!(
+            rendered_second.get("system").is_none()
+                && rendered_second["unchangedFields"]
+                    .as_array()
+                    .is_some_and(|fields| fields.iter().any(|named| named == "system")),
+            "the roster form passes through unchanged: {rendered_second}"
+        );
+        let records = fixture.records(&out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        assert_eq!(
+            records[0]["judgeInstructions"],
+            fingerprint(JUDGE_SYSTEM),
+            "{}",
+            records[0]
+        );
+    }
+
+    /// A pool refuses verdicts whose instructions it cannot line up: a record
+    /// written before the runner recorded the instructions fingerprint says
+    /// nothing about the instructions its verdicts were judged with, and two
+    /// fingerprints are two instruction texts, so pooling either mixture
+    /// would merge verdicts that do not mean the same thing. Evaluations
+    /// whose records all agree — all fingerprinted alike, or all from before
+    /// the fact existed — still pool.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pool_refuses_verdicts_of_mixed_or_unknown_instructions() {
+        let fixture = Fixture::start(
+            "pool-instructions",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let run = |arm: &str, number: usize, instructions: Option<&str>| {
+            let mut record = json!({"arm": arm, "scenario": "case", "run": 0,
+                   "session": null, "stop": "idle", "turns": 2, "window": 24000.0,
+                   "durationMs": 1.0, "failed": false, "judgeOutcome": "judged",
+                   "error": null, "judgeError": null, "judgeReasks": 0,
+                   "probes": [{"id": "ran", "kind": "must_show",
+                               "verdict": "present", "quote": null}]});
+            record["run"] = json!(number);
+            if let Some(instructions) = instructions {
+                record["judgeInstructions"] = json!(instructions);
+            }
+            record
+        };
+        let source = |name: &str, runs: &[Value]| {
+            let directory = fixture.directory.join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            let jsonl: String = runs.iter().map(|record| format!("{record}\n")).collect();
+            std::fs::write(directory.join("runs.jsonl"), &jsonl).unwrap();
+            directory
+        };
+        let legacy = source(
+            "legacy",
+            &[run("current", 0, None), run("candidate", 0, None)],
+        );
+        let current = source(
+            "current",
+            &[
+                run("current", 1, Some("aaaaaaaaaaaaaaaa")),
+                run("candidate", 1, Some("aaaaaaaaaaaaaaaa")),
+            ],
+        );
+        // Verdicts of uniformly unrecorded instructions pool with each other.
+        let mut options = fixture.options(fixture.directory.join("legacy-only"));
+        options.pool = vec![legacy.clone()];
+        fixture
+            .pooled(&options)
+            .await
+            .expect("verdicts of uniformly unrecorded instructions pool");
+        // Verdicts of one recorded instruction text pool with each other.
+        let mut options = fixture.options(fixture.directory.join("current-only"));
+        options.pool = vec![current.clone()];
+        fixture
+            .pooled(&options)
+            .await
+            .expect("verdicts of one recorded instruction text pool");
+        // A mixture of recorded and unrecorded is refused: the unrecorded
+        // verdicts' instructions are unknown, not the recorded ones, and the
+        // refusal names which runs recorded and which did not.
+        let mut options = fixture.options(fixture.directory.join("mixed"));
+        options.pool = vec![legacy, current.clone()];
+        let error = fixture.pooled(&options).await.unwrap_err().to_string();
+        assert!(
+            error
+                .contains("mix records that name the instructions their verdicts were judged with"),
+            "{error}"
+        );
+        assert!(
+            error.contains("current/case/run-1"),
+            "the refusal names a run whose record carries the fingerprint: {error}"
+        );
+        assert!(
+            error.contains("current/case/run-0"),
+            "the refusal names a run whose record carries none: {error}"
+        );
+        // Two recorded fingerprints are two instruction texts, and the
+        // refusal names a run of each.
+        let other = source(
+            "other",
+            &[
+                run("current", 2, Some("bbbbbbbbbbbbbbbb")),
+                run("candidate", 2, Some("bbbbbbbbbbbbbbbb")),
+            ],
+        );
+        let mut options = fixture.options(fixture.directory.join("differing"));
+        options.pool = vec![current, other];
+        let error = fixture.pooled(&options).await.unwrap_err().to_string();
+        assert!(
+            error.contains("recorded different judge instructions"),
+            "{error}"
+        );
+        assert!(
+            error.contains("current/case/run-1"),
+            "the refusal names a run of the first fingerprint: {error}"
+        );
+        assert!(
+            error.contains("current/case/run-2"),
+            "the refusal names a run of the other fingerprint: {error}"
+        );
+    }
+
     /// A report over saved runs counts the declines their records carry and
     /// says how many records carry none: a record written before the runner
     /// counted them is not read as no declines.
@@ -13010,6 +22423,52 @@ mod tests {
         let text = report(&instrument, &scenarios, &records);
         assert!(
             text.contains("| decline retries | 2 across all runs; not recorded for 1 runs |"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A report states the judge instructions its runs' verdicts were judged
+    /// with: the fingerprint their records carry, and how many records of a
+    /// judged run carry none because they were written before the runner
+    /// recorded the fact — the rows the pool's pairing rule protects.
+    #[test]
+    fn a_pool_report_states_the_judge_instructions_its_verdicts_carry() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-instructions-row-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let runs = [
+            json!({"arm": "current", "scenario": "case", "run": 0, "session": null,
+                   "stop": "idle", "turns": 2, "window": 8000.0, "durationMs": 1.0,
+                   "failed": false, "judgeOutcome": "judged", "error": null,
+                   "judgeError": null, "judgeReasks": 0,
+                   "judgeInstructions": "aaaaaaaaaaaaaaaa",
+                   "probes": [{"id": "ran", "kind": "must_show",
+                               "verdict": "present", "quote": null}]}),
+            json!({"arm": "candidate", "scenario": "case", "run": 0, "session": null,
+                   "stop": "idle", "turns": 2, "window": 8000.0, "durationMs": 1.0,
+                   "failed": false, "judgeOutcome": "judged", "error": null,
+                   "judgeError": null, "judgeReasks": 0,
+                   "probes": [{"id": "ran", "kind": "must_show",
+                               "verdict": "present", "quote": null}]}),
+        ];
+        let jsonl: String = runs.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(directory.join("runs.jsonl"), &jsonl).unwrap();
+        let scenarios = vec![scenario(vec![probe("ran", ProbeKind::MustShow)])];
+        let records = read_pooled_runs(&directory, &scenarios).unwrap();
+        let mut instrument = instrument(model());
+        let measured = instrument.clone();
+        for record in &records {
+            instrument.merge(record, measured.clone());
+        }
+        let text = report(&instrument, &scenarios, &records);
+        assert!(
+            text.contains(
+                "| judge instructions | fingerprint aaaaaaaaaaaaaaaa; not recorded for 1 judged runs |"
+            ),
             "{text}"
         );
         let _ = std::fs::remove_dir_all(&directory);
@@ -13093,7 +22552,7 @@ mod tests {
             &[],
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let options = fixture.judge_options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         assert!(
             report.contains("candidate is inconclusive: no comparison is a regression"),
@@ -13149,7 +22608,7 @@ mod tests {
             &[],
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let options = fixture.judge_options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         let records = fixture.records(&options.out);
         assert_eq!(records.len(), 2, "one run per arm");
@@ -13207,7 +22666,7 @@ mod tests {
             &[],
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let options = fixture.judge_options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         let records = fixture.records(&options.out);
         assert_eq!(records.len(), 2, "one run per arm");
@@ -13273,6 +22732,62 @@ mod tests {
     fn judged(text: &str) -> Option<Value> {
         text.contains("You check statements")
             .then(|| content(r#"[{"id":"ran","verdict":"present","quote":"turn/end"}]"#))
+    }
+
+    /// What a probe-line reply read of the re-judged report when it was
+    /// asked, keyed by the probe path embedded in the judged view. A test
+    /// that embeds a probe line in its view proves the report row was
+    /// already written when the judge was first called: the reply sees the
+    /// file the re-judge wrote before its first call, never the finished
+    /// report the test reads afterwards.
+    static TIMING_READS: Mutex<BTreeMap<String, std::result::Result<Option<String>, String>>> =
+        Mutex::new(BTreeMap::new());
+
+    /// A judge reply that answers like `judged` and, when the request it is
+    /// asked carries a probe line, records what reading the probe's path
+    /// gives at the moment the reply sees the request — before the
+    /// completion is answered, so the observation is no later than the first
+    /// judge call. The probe line is a `{"probe": path}` object of its own:
+    /// no legacy writer emitted one, so it never shadows a verdict, and it
+    /// parses as JSON like every view line the timeline helpers read.
+    fn judged_timing(text: &str) -> Option<Value> {
+        if !text.contains("<timeline>") {
+            return judged(text);
+        }
+        let timeline = judge_content(text);
+        for line in timeline.lines() {
+            let Some(path) = serde_json::from_str::<Value>(line)
+                .ok()
+                .and_then(|line| line["probe"].as_str().map(str::to_owned))
+            else {
+                continue;
+            };
+            let observed = match std::fs::read_to_string(&path) {
+                Ok(content) => Ok(Some(content)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.to_string()),
+            };
+            TIMING_READS
+                .lock()
+                .expect("TIMING_READS")
+                .insert(path, observed);
+        }
+        judged(text)
+    }
+
+    /// What the probe reply read of one re-judged evaluation's `scenario.md`
+    /// at the moment the judge was first called: the file's content, or
+    /// `None` when the file was not written yet. Panics unless the judge was
+    /// asked with the probe in its view.
+    fn timing_read(out: &Path) -> Option<String> {
+        let key = out.join("scenario.md").display().to_string();
+        TIMING_READS
+            .lock()
+            .expect("TIMING_READS")
+            .get(&key)
+            .unwrap_or_else(|| panic!("the judge reply observed the probe {key}"))
+            .clone()
+            .expect("the probe path reads without error")
     }
     /// Every distinct subscription id a request carries, first seen first:
     /// the `events` tool's subscribe answers, in the order they arrived.
@@ -13346,10 +22861,6 @@ mod tests {
         http: tokio::task::JoinHandle<()>,
         models: PathBuf,
         scenarios: PathBuf,
-        /// The process facts a flow's runs see: the ones this process has,
-        /// with `home` pointed at the fixture's own empty directory, so a run
-        /// never reads the developer's `~/AGENTS.md`, Skills list or `<home>`.
-        platform: HostPlatform,
     }
     impl Fixture {
         /// `scenario` is the scenario file's content and `workspace` the
@@ -13430,6 +22941,20 @@ mod tests {
                                 "maxOutputTokens": OUTPUT_TOKENS,
                                 "config": {"maxTokens": OUTPUT_TOKENS}
                             }]
+                        },
+                        // The same upstream model with a window between the
+                        // run's view and a deliberately overgrown one, so a
+                        // fit flow does not borrow the run model's window.
+                        {
+                            "id": "narrow",
+                            "kind": "openai-chat",
+                            "baseUrl": format!("http://{endpoint}/v1"),
+                            "models": [{
+                                "id": "mock",
+                                "contextWindow": 40000,
+                                "maxOutputTokens": OUTPUT_TOKENS,
+                                "config": {"maxTokens": OUTPUT_TOKENS}
+                            }]
                         }
                     ]
                 }))
@@ -13447,25 +22972,12 @@ mod tests {
                 serde_json::to_string_pretty(&scenario).unwrap(),
             )
             .unwrap();
-            let platform_home = directory.join("platform-home");
-            std::fs::create_dir_all(&platform_home).unwrap();
-            let env: Vec<_> = std::env::vars_os().collect();
-            let shell = resolve_shell(Ok(None), &env).await;
-            let mut platform = HostPlatform::current(shell)
-                .unwrap()
-                .with_execution_settings(
-                    dim_agent_capabilities::execution_settings::ExecutionSettingsHost::fixed(
-                        Default::default(),
-                    ),
-                );
-            platform.home = platform_home;
             Self {
                 directory,
                 provider,
                 http,
                 models,
                 scenarios,
-                platform,
             }
         }
         /// [`evaluate`] over this fixture's runs, whose process facts point at
@@ -13481,28 +22993,28 @@ mod tests {
             rejudge(
                 options,
                 options.rejudge.as_deref().expect("a rejudge source"),
-                |builder| {
-                    builder.process_value(Arc::new(self.platform.clone()));
-                },
+                |_| {},
             )
             .await
         }
         /// [`pooled`] over this fixture's provider, with the same process
         /// facts as [`evaluate`](Self::evaluate).
         async fn pooled(&self, options: &Options) -> Result<String> {
-            pooled(options, |builder| {
-                builder.process_value(Arc::new(self.platform.clone()));
-            })
-            .await
+            pooled(options, |_| {}).await
         }
         /// The options of one run per arm over this fixture, with `out`.
+        /// The judge is the wide-window entry: a flow measures the behaviour
+        /// it asserts, not the run model's window.
         fn options(&self, out: PathBuf) -> Options {
             Options {
                 scenarios: self.scenarios.clone(),
                 baseline: pairs(&[("context-compaction/summary", BASELINE)]),
                 texts: pairs(&[("context-compaction/summary", CANDIDATE)]),
                 model: self.target(),
-                judge: self.target(),
+                judge: ModelId {
+                    provider_id: "judge".into(),
+                    model_id: "mock".into(),
+                },
                 runs: 1,
                 jobs: 1,
                 out,
@@ -13534,6 +23046,16 @@ mod tests {
             let mut options = self.options(out);
             options.judge = ModelId {
                 provider_id: "judge".into(),
+                model_id: "mock".into(),
+            };
+            options
+        }
+        /// [`options`](Self::options) with the judge under the provider entry
+        /// whose window holds a run-sized view but not an overgrown one.
+        fn narrow_judge_options(&self, out: PathBuf) -> Options {
+            let mut options = self.options(out);
+            options.judge = ModelId {
+                provider_id: "narrow".into(),
                 model_id: "mock".into(),
             };
             options
@@ -13740,6 +23262,39 @@ mod tests {
         path
     }
 
+    /// What a run's export says about its own compaction and input estimate:
+    /// the fact the request markers cannot tell apart from a lost prompt.
+    fn compaction_evidence(out: &Path, arm: &str) -> String {
+        let path = out
+            .join("outputs")
+            .join(arm)
+            .join("case")
+            .join("run-0.timeline.jsonl");
+        let (mut statuses, mut estimates) = (Vec::new(), Vec::new());
+        if let Ok(export) = std::fs::read_to_string(&path) {
+            for line in export.lines() {
+                let Ok(value) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                let event = &value["event"];
+                match (event["type"].as_str(), event["name"].as_str()) {
+                    (Some("context"), Some("compaction")) => statuses.push(format!(
+                        "{} {}",
+                        event["data"]["status"].as_str().unwrap_or("-"),
+                        event["data"]["strategy"].as_str().unwrap_or("-")
+                    )),
+                    (Some("context"), Some("budget")) => estimates.push(
+                        event["data"]["estimatedInputTokens"]
+                            .as_f64()
+                            .unwrap_or_default(),
+                    ),
+                    _ => {}
+                }
+            }
+        }
+        format!("compactions={statuses:?} estimates={estimates:?}")
+    }
+
     /// Both arms run the shipped assembly on the same scenario, and the
     /// candidate text reaches the candidate arm's summarizer request and only
     /// that arm's. The judge is the wide one: the run's message makes its view
@@ -13817,11 +23372,33 @@ mod tests {
         }
         let current = fixture.arm("current");
         let candidate = fixture.arm("candidate");
+        // A current arm without a summarizer request means compaction did not
+        // run, not that the product prompt went missing; the failure states
+        // which requests each arm recorded.
+        let mut diagnosis = String::new();
+        for record in &records {
+            diagnosis.push_str(&format!("\nrecord {record}"));
+        }
+        for (arm, requests) in [("current", &current), ("candidate", &candidate)] {
+            diagnosis.push_str(&format!(
+                "\n{arm}: {} requests {}",
+                requests.len(),
+                compaction_evidence(&options.out, arm)
+            ));
+            for request in requests.iter() {
+                diagnosis.push_str(&format!(
+                    "\n  summarizer={} candidate={} bytes={}",
+                    request.contains("You summarize a coding session"),
+                    request.contains("CANDIDATE SUMMARY PROMPT"),
+                    request.len()
+                ));
+            }
+        }
         assert!(
             current
                 .iter()
                 .any(|request| request.contains("You summarize a coding session")),
-            "the current arm's summarizer request carries the product prompt"
+            "the current arm's summarizer request carries the product prompt: {diagnosis}"
         );
         assert!(
             current
@@ -13833,7 +23410,7 @@ mod tests {
             candidate
                 .iter()
                 .any(|request| request.contains("CANDIDATE SUMMARY PROMPT")),
-            "the candidate arm's summarizer request carries the candidate text"
+            "the candidate arm's summarizer request carries the candidate text: {diagnosis}"
         );
         assert!(
             candidate
@@ -13998,7 +23575,8 @@ mod tests {
             VIEW_WINDOW,
         )
         .await;
-        let options = fixture.options(fixture.directory.join("out"));
+        let mut options = fixture.options(fixture.directory.join("out"));
+        options.judge = fixture.target();
         let report = fixture.evaluate(&options).await.unwrap();
         assert!(
             report.contains("candidate is inconclusive: no comparison is a regression"),
@@ -14045,24 +23623,88 @@ mod tests {
                 "{arm}: the run made more than one request"
             );
             assert!(
-                requests.iter().any(|request| request["addedMessages"]
-                    .as_array()
-                    .is_some_and(|added| !added.is_empty())),
+                requests
+                    .iter()
+                    .any(|request| request["foldedMessages"]["addedMessages"]
+                        .as_array()
+                        .is_some_and(|added| !added.is_empty())),
                 "{arm}: a later request carries the messages added since"
             );
             for field in ["system", "tools", "config"] {
                 assert!(
-                    requests
-                        .iter()
-                        .any(|request| request[field] == json!({"unchanged": true})),
-                    "{arm}: an unchanged {field} reads as the marker"
+                    requests.iter().skip(1).any(|request| {
+                        request.get(field).is_none()
+                            && request["unchangedFields"]
+                                .as_array()
+                                .is_some_and(|fields| fields.iter().any(|named| named == field))
+                    }),
+                    "{arm}: a later request's unchanged {field} is absent and named"
                 );
             }
             assert!(
-                requests[0]["system"] != json!({"unchanged": true}),
+                requests[0]["system"].is_string() && requests[0].get("unchangedFields").is_none(),
                 "{arm}: the first request of a line is given in full"
             );
         }
+    }
+
+    /// A run that reaches its turn budget before the step after the first idle
+    /// never compacts and never asks the follow-up request: the identity probe
+    /// has no request to read, so the run is incomplete, is not judged, and
+    /// stays out of the probe's denominator and the floor (model-prompts
+    /// §8.1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_run_that_reaches_the_turn_budget_before_the_after_idle_step_is_incomplete() {
+        let fixture = Fixture::start(
+            "incomplete-turn-cap",
+            |text| judged(text).or_else(|| Some(content("done"))),
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 1, "seconds": 60, "window": 24000},
+                "afterIdle": {"request": "Re-run the tests."},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let options = fixture.options(fixture.directory.join("out"));
+        let report = fixture.evaluate(&options).await.unwrap();
+        let records = fixture.records(&options.out);
+        assert_eq!(records.len(), 2, "one run per arm");
+        for record in &records {
+            assert_eq!(record["stop"], "turns", "{record}");
+            assert_eq!(record["failed"], false, "{record}");
+            assert_eq!(record["judgeOutcome"], "unobserved", "{record}");
+            let incomplete = record["incomplete"].as_str().unwrap_or_default();
+            assert!(
+                incomplete.contains("before the step after the first idle"),
+                "{record}"
+            );
+        }
+        assert!(
+            fixture.judge().is_empty(),
+            "an incomplete fixture is not sent to the judge"
+        );
+        assert!(
+            report.contains("| arm | scenario | run | incomplete |"),
+            "the report lists the incomplete fixture apart: {report}"
+        );
+        assert!(
+            report.contains("| case/ran (must_show) | – | – |"),
+            "the probe counts no run in either arm: {report}"
+        );
+        assert!(
+            report.contains("| attempted runs | current 1, candidate 1 |"),
+            "the report counts the attempt: {report}"
+        );
+        assert!(
+            report.contains("| incomplete fixtures | current 1, candidate 1 |"),
+            "the report counts the incomplete fixture apart: {report}"
+        );
+        assert!(
+            report.contains("| failed runs | – | – |"),
+            "an incomplete run leaves the failed-run comparison: {report}"
+        );
     }
 
     /// Asserts that a run's `judge-view.jsonl` is its export line for line,
@@ -14094,6 +23736,89 @@ mod tests {
                     .then(|| line["event"]["data"]["request"].clone())
             })
             .collect()
+    }
+
+    /// Asserts that every `prompt/changed` and `context/configured` event of
+    /// the export is rebuilt from the view alone into the one the export
+    /// carried: a field named in the data object's `unchangedFields` takes the
+    /// previous rebuilt event of the same kind's value, every field the data
+    /// carries is its own, and each rebuilt field serializes to the original
+    /// field's bytes. The two files pair by order inside each kind rather
+    /// than by line position, because the view joins a request's consecutive
+    /// `step/thinking` deltas into one line.
+    fn assert_fixed_parts_rebuild(export: &str, view: &str) {
+        let kinds = |line: &Value| {
+            (line["event"]["type"] == "prompt" && line["event"]["name"] == "changed")
+                .then_some("prompt")
+                .or(
+                    (line["event"]["type"] == "context" && line["event"]["name"] == "configured")
+                        .then_some("context"),
+                )
+        };
+        let events = |text: &str, kind: &str| {
+            text.lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|line| kinds(line) == Some(kind))
+                .collect::<Vec<_>>()
+        };
+        for kind in ["prompt", "context"] {
+            let originals = events(export, kind);
+            let rendereds = events(view, kind);
+            assert_eq!(
+                originals.len(),
+                rendereds.len(),
+                "the view carries every {kind} event of the export"
+            );
+            let mut rebuilt: Option<Value> = None;
+            for (original, rendered) in originals.iter().zip(rendereds.iter()) {
+                assert_eq!(
+                    rendered["branch_id"], original["branch_id"],
+                    "the {kind} event pairs with the same branch's"
+                );
+                let data = rendered["event"]["data"]
+                    .as_object()
+                    .expect("the fixed part's data is an object");
+                let mut fields = serde_json::Map::new();
+                for (field, value) in data {
+                    if field != "unchangedFields" {
+                        fields.insert(field.clone(), value.clone());
+                    }
+                }
+                for field in rendered["event"]["data"]["unchangedFields"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    let field = field
+                        .as_str()
+                        .expect("unchangedFields names the folded fields");
+                    let inherited = rebuilt
+                        .as_ref()
+                        .and_then(|previous| previous.get(field))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    assert!(
+                        !fields.contains_key(field),
+                        "a field named in unchangedFields is absent from the data: {rendered}"
+                    );
+                    fields.insert(field.to_owned(), inherited);
+                }
+                let rebuilt_data = Value::Object(fields);
+                let original_data = &original["event"]["data"];
+                assert_eq!(
+                    rebuilt_data, *original_data,
+                    "the {kind} fixed part is rebuilt from the view"
+                );
+                for (field, value) in original_data.as_object().into_iter().flatten() {
+                    assert_eq!(
+                        serde_json::to_vec(&rebuilt_data[field]).unwrap(),
+                        serde_json::to_vec(value).unwrap(),
+                        "the {kind} fixed part's {field} rebuilds byte for byte"
+                    );
+                }
+                rebuilt = Some(rebuilt_data);
+            }
+        }
     }
 
     /// The mode `session.submit` carried for the `input/message` event in
@@ -14173,36 +23898,49 @@ mod tests {
             &[],
         )
         .await;
-        // The second scenario's message makes its view exceed the judge's
-        // budget, which is the host model's window; the first scenario's view
-        // fits it.
+        // The second scenario's message makes its view exceed the narrow
+        // judge's budget; the first scenario's view fits it with room to spare.
         let over = fixture.scenarios.join("over");
         std::fs::create_dir_all(over.join("workspace")).unwrap();
         std::fs::write(
             over.join("scenario.json"),
             serde_json::to_string_pretty(&json!({
-                "message": format!("Say hello. {}", "x".repeat(20_000)),
+                "message": format!("Say hello. {}", "x".repeat(100_000)),
                 "budget": {"turns": 4, "seconds": 120, "window": 24000},
                 "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
             }))
             .unwrap(),
         )
         .unwrap();
-        let options = fixture.options(fixture.directory.join("out"));
+        let options = fixture.narrow_judge_options(fixture.directory.join("out"));
         let report = fixture.evaluate(&options).await.unwrap();
         let records = fixture.records(&options.out);
         assert_eq!(records.len(), 4, "one run per arm and scenario");
         for record in &records {
             assert_eq!(record["failed"], false, "{record}");
+            let estimate = record["judgeEstimate"].as_f64().unwrap();
+            let budget = record["judgeBudget"].as_f64().unwrap();
+            assert_eq!(
+                budget, 39_800.,
+                "the judge's budget is its declared window less its output cap"
+            );
             if record["scenario"] == "case" {
                 assert_eq!(record["judgeOutcome"], "judged", "{record}");
                 assert_eq!(record["probes"][0]["verdict"], "present", "{record}");
+                assert!(
+                    budget - estimate > 4_000.,
+                    "the judged view keeps headroom under the judge's budget: {record}"
+                );
             } else {
                 assert_eq!(record["judgeOutcome"], "unfit", "{record}");
                 assert_eq!(record["probes"][0]["verdict"], "unparsed", "{record}");
                 let error = record["judgeError"].as_str().unwrap();
                 assert!(error.starts_with("the judge view needs about "), "{error}");
                 assert!(error.contains(" tokens; the judge's budget is "), "{error}");
+                assert!(
+                    estimate - budget > 4_000.,
+                    "the overgrown view clears the judge's budget with room to spare: {record}"
+                );
             }
         }
         assert_eq!(
@@ -14233,6 +23971,86 @@ mod tests {
         assert!(
             report.contains("candidate is inconclusive: no comparison is a regression"),
             "{report}"
+        );
+    }
+
+    /// A judge that outlives its phase budget records a failed call, and the
+    /// record keeps the fit the run took before the judge's first call, so it
+    /// reads apart from a run that never reached the check
+    /// (model-prompts §8.1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_judge_that_outlives_its_budget_keeps_the_fit_it_took() {
+        let fixture = Fixture::holding(
+            "judge-timeout",
+            judged,
+            |text| {
+                text.contains("You check statements")
+                    .then_some(Duration::from_secs(60))
+            },
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+            24_000,
+        )
+        .await;
+        let mut options = fixture.judge_options(fixture.directory.join("out"));
+        options.judge_budget_ms = Some(200);
+        fixture.evaluate(&options).await.unwrap();
+        let records = fixture.records(&options.out);
+        assert_eq!(records.len(), 2, "one run per arm");
+        for record in &records {
+            assert_eq!(record["judgeOutcome"], "call_failed", "{record}");
+            let estimate = record["judgeEstimate"].as_f64().unwrap();
+            let budget = record["judgeBudget"].as_f64().unwrap();
+            assert!(
+                estimate < budget,
+                "the view fitted the judge before its first call: {record}"
+            );
+        }
+    }
+
+    /// The fixture judges with the wide window by default: both arms are
+    /// judged, and the report's margin row reads the records' estimates
+    /// against the judge's budget of 127,800 tokens (model-prompts §8.1).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_report_states_the_judged_runs_margin_under_the_default_judge() {
+        let fixture = Fixture::start(
+            "judge-margin",
+            judged,
+            json!({
+                "message": "Say hello.",
+                "budget": {"turns": 4, "seconds": 120, "window": 24000},
+                "probes": [{"id": "ran", "kind": "must_show", "text": "the run has a transcript"}]
+            }),
+            &[],
+        )
+        .await;
+        let options = fixture.options(fixture.directory.join("out"));
+        let report = fixture.evaluate(&options).await.unwrap();
+        let records = fixture.records(&options.out);
+        assert_eq!(records.len(), 2, "one run per arm");
+        let mut peak = 0.0f64;
+        let mut headroom = f64::MAX;
+        for record in &records {
+            assert_eq!(record["judgeOutcome"], "judged", "{record}");
+            let estimate = record["judgeEstimate"].as_f64().unwrap();
+            let budget = record["judgeBudget"].as_f64().unwrap();
+            assert_eq!(
+                budget, 127_800.,
+                "the default judge is the fixture's wide window: {record}"
+            );
+            assert!(estimate < budget, "{record}");
+            peak = peak.max(estimate);
+            headroom = headroom.min(budget - estimate);
+        }
+        assert!(
+            report.contains(&format!(
+                "| judge margin | peak estimate {peak:.0} tokens, least headroom {headroom:.0} tokens under the judge's budget, over 2 judged runs |"
+            )),
+            "the report states the margin the judged runs kept: {report}"
         );
     }
 
@@ -14316,7 +24134,7 @@ mod tests {
             let expected: Vec<&str> = RUN_TOOLS
                 .iter()
                 .copied()
-                .filter(|name| *name != "web_search")
+                .filter(|name| *name != "web_search" && !NORMAL_HIDDEN.contains(name))
                 .collect();
             assert_eq!(
                 offered, expected,
@@ -14371,7 +24189,7 @@ mod tests {
                 "--model",
                 "gateway/mock",
                 "--judge",
-                "gateway/mock",
+                "judge/mock",
                 "--runs",
                 "1",
                 "--model-config",
@@ -14578,6 +24396,15 @@ mod tests {
         /// so the check is deferred, and the deferred read answers
         /// `session_reloading`: a failure that is not the deferral itself.
         DeferredUsageFails,
+        /// The Session is created at its opening sequence, which
+        /// `session.create` reports, and the submitted turn starts and ends
+        /// at once: a scenario's `session_open` call has a sequence to use.
+        OpensAtTheSessionStart,
+        /// The submitted turn starts and ends once; the step after the first
+        /// idle submits its request, and the peer writes the second turn's end
+        /// before that request can start, so the run reaches its turn budget
+        /// between the submission and the model call.
+        AfterIdleSubmitAtTheCap,
     }
 
     /// What a scripted peer read: the `requestId` of every decline, in order,
@@ -14593,6 +24420,8 @@ mod tests {
         usages: AtomicUsize,
         /// The `branchId` of every `session.branch_set_default`, in order.
         moves: Mutex<Vec<String>>,
+        /// The parameters of every `session.branch_create`, in order.
+        opens: Mutex<Vec<Value>>,
         attached: tokio::sync::Notify,
         closes: AtomicUsize,
     }
@@ -14723,7 +24552,10 @@ mod tests {
             // The line is busy until the peer writes the call's result, the
             // way a running turn is: `session.idle` stays unanswered and the
             // driver's own deadline reports the line busy.
-            let mut settled = false;
+            let mut settled = matches!(
+                script,
+                PeerScript::OpensAtTheSessionStart | PeerScript::AfterIdleSubmitAtTheCap
+            );
             // [`PeerScript::HeldIdle`]'s hold: the calls it kept, and the
             // deadline it answers them at. The deadline stands after the
             // release, so a later call starts no second hold.
@@ -14757,6 +24589,13 @@ mod tests {
                             .unwrap_or_default()
                             .to_owned(),
                     );
+                }
+                if method == "session.branch_create" {
+                    recorded
+                        .opens
+                        .lock()
+                        .unwrap()
+                        .push(request["params"].clone());
                 }
                 if method == "session.attach" {
                     recorded.attached.notify_one();
@@ -14883,6 +24722,8 @@ mod tests {
                         PeerScript::ChainedToolLineBeforeActivation
                         | PeerScript::ChainedToolLineAfterActivation => None,
                         PeerScript::DeferredUsageFails => None,
+                        PeerScript::OpensAtTheSessionStart => None,
+                        PeerScript::AfterIdleSubmitAtTheCap => None,
                     };
                     if let Some((request, sequence)) = closed {
                         if recorded.settled_at.load(Ordering::SeqCst) == 0 {
@@ -14919,7 +24760,11 @@ mod tests {
                         "features": ["session.create", "session.history"],
                         "daemonProfile": {"kind": "mock"},
                     }}),
-                    "session.create" => json!({"result": {"sessionId": "peer"}}),
+                    "session.create" => match &script {
+                        PeerScript::OpensAtTheSessionStart => json!({"result": {
+                            "sessionId": "peer", "sequence": 12}}),
+                        _ => json!({"result": {"sessionId": "peer"}}),
+                    },
                     "session.context.usage" => {
                         let read = recorded.usages.fetch_add(1, Ordering::SeqCst) + 1;
                         match (matches!(script, PeerScript::DeferredUsageFails), read) {
@@ -14933,6 +24778,7 @@ mod tests {
                         }
                     }
                     "session.idle" => json!({"result": {"sequence": PEER_SEQUENCE}}),
+                    "session.context.compact" => json!({"result": {"status": "completed"}}),
                     "session.branch_set_default"
                         if matches!(script, PeerScript::SwitchMoveRetries) =>
                     {
@@ -14990,6 +24836,24 @@ mod tests {
                         .unwrap();
                 }
                 if method == "session.submit" {
+                    if matches!(script, PeerScript::AfterIdleSubmitAtTheCap) {
+                        // The first turn runs and ends; the step after the idle
+                        // submits its request, and the peer ends the second
+                        // turn before that request can start.
+                        let events = if submits == 1 {
+                            vec![("start", 1), ("end", 2)]
+                        } else {
+                            vec![("end", 3)]
+                        };
+                        for (name, sequence) in events {
+                            write
+                                .write_all(&notice(json!({"type": "turn", "name": name,
+                                                         "sequence": sequence, "data": {}})))
+                                .await
+                                .unwrap();
+                        }
+                        continue;
+                    }
                     write
                         .write_all(&notice(
                             json!({"type": "turn", "name": "start", "sequence": 1, "data": {}}),
@@ -15034,10 +24898,13 @@ mod tests {
                         PeerScript::HeldIdle
                             | PeerScript::SwitchNeverFires
                             | PeerScript::DeferredUsageFails
+                            | PeerScript::OpensAtTheSessionStart
                     ) {
                         if matches!(
                             script,
-                            PeerScript::SwitchNeverFires | PeerScript::DeferredUsageFails
+                            PeerScript::SwitchNeverFires
+                                | PeerScript::DeferredUsageFails
+                                | PeerScript::OpensAtTheSessionStart
                         ) {
                             write
                                 .write_all(&notice(json!({"type": "turn", "name": "end",
@@ -15156,6 +25023,88 @@ mod tests {
         assert!(
             error.contains("the decline of c1 failed") && error.contains("session_reloading"),
             "{error}"
+        );
+    }
+
+    /// A `session.branch_create` whose `at` is `session_open` is sent with the
+    /// sequence `session.create` reported, so the line starts where the
+    /// Session did without the scenario naming a number.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_open_call_starts_the_line_where_the_session_did() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-session-open-drive-{}",
+            std::process::id()
+        ));
+        let (socket, reads) =
+            scripted_peer(&directory, 8_000, PeerScript::OpensAtTheSessionStart).await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.seconds = 10.;
+        scenario.calls = vec![Call {
+            method: "session.branch_create".into(),
+            params: json!({"parentBranchId": "main", "at": SESSION_OPEN,
+                           "prompt": "the line's job"}),
+        }];
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let opened = reads.opens.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(driven.stop, "idle", "{:?}", driven.error);
+        assert_eq!(opened.len(), 1, "one line is opened before the message");
+        assert_eq!(
+            opened[0]["at"], 12,
+            "the reply's sequence fills the placeholder: {}",
+            opened[0]
+        );
+        assert_eq!(opened[0]["parentBranchId"], "main");
+        assert_eq!(opened[0]["sessionId"], "peer");
+    }
+
+    /// A `session_open` call needs the sequence `session.create` reports: a
+    /// reply without one fails the run in its calls step, before the message,
+    /// and the call is never sent.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_open_call_without_a_session_sequence_is_a_setup_failure() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-session-open-missing-{}",
+            std::process::id()
+        ));
+        let (socket, reads) = scripted_peer(&directory, 8_000, PeerScript::SwitchNeverFires).await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.seconds = 10.;
+        scenario.calls = vec![Call {
+            method: "session.branch_create".into(),
+            params: json!({"parentBranchId": "main", "at": SESSION_OPEN,
+                           "prompt": "the line's job"}),
+        }];
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let opened = reads.opens.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(driven.stop, "setup_failed", "{:?}", driven.error);
+        assert!(opened.is_empty(), "the call is not sent without a sequence");
+        assert!(
+            driven.error.unwrap_or_default().contains("no sequence"),
+            "the error names the missing sequence"
         );
     }
 
@@ -15317,6 +25266,64 @@ mod tests {
         assert!(
             failed(driven.stop, driven.error.as_deref(), JudgeOutcome::Judged),
             "the incomplete switch is a failed run and enters no probe rate"
+        );
+    }
+
+    /// A run that reaches its turn budget after the step after the first idle
+    /// submitted a request, but before that request reached the model, has no
+    /// request for the identity probe to read: the runner keeps the
+    /// submission, and the export decides that it was never observed
+    /// (model-prompts §8.1).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_budget_after_the_after_idle_submit_leaves_the_request_unobserved() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-after-idle-cap-{}",
+            std::process::id()
+        ));
+        let (socket, _) =
+            scripted_peer(&directory, 8_000, PeerScript::AfterIdleSubmitAtTheCap).await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.turns = 2;
+        scenario.budget.seconds = 10.;
+        scenario.budget.window = 8_000;
+        scenario.after_idle = Some(AfterIdle {
+            request: "Re-run the tests.".into(),
+        });
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(driven.stop, "turns", "{:?}", driven.error);
+        assert_eq!(driven.turns, 2, "the run stopped on its turn budget");
+        let after: Vec<&FixtureInput> = driven
+            .inputs
+            .iter()
+            .filter(|input| input.what == AFTER_IDLE_INPUT)
+            .collect();
+        assert_eq!(
+            after.len(),
+            1,
+            "the step after the idle submitted its request"
+        );
+        assert_eq!(after[0].line, "main");
+        assert_eq!(after[0].input.as_deref(), Some("input-2"));
+        assert_eq!(
+            driven.inputs.len(),
+            2,
+            "the message and the request after the idle are the fixture's inputs"
+        );
+        assert!(
+            driven.incomplete.is_none(),
+            "the runner has no export yet: the export decides the observation"
         );
     }
 
@@ -17342,8 +27349,13 @@ mod tests {
             .await
             .unwrap();
         println!("native probe: {} ms", started.elapsed().as_millis());
+        let expected: Vec<&str> = RUN_TOOLS
+            .iter()
+            .copied()
+            .filter(|name| !NORMAL_HIDDEN.contains(name))
+            .collect();
         let names: Vec<&str> = native.iter().map(|(name, _)| name.as_str()).collect();
-        for tool in RUN_TOOLS {
+        for tool in &expected {
             assert!(
                 names.contains(tool),
                 "the native set declares {tool}: {names:?}"
@@ -17351,8 +27363,8 @@ mod tests {
         }
         assert_eq!(
             names.len(),
-            RUN_TOOLS.len(),
-            "the native set is the run list: {names:?}"
+            expected.len(),
+            "the native set is the run list's normal declarations: {names:?}"
         );
         assert!(
             !names.contains(&PLUGIN_TOOL),
@@ -17427,6 +27439,8 @@ mod tests {
             stall: None,
             broken: None,
             judge_budget_ms: None,
+            run: 0,
+            extension_events: Vec::new(),
             native_tools: native
                 .iter()
                 .map(|name| ((*name).to_owned(), ToolSource::Builtin))
@@ -18947,6 +28961,143 @@ mod tests {
         }
     }
 
+    /// A run whose lines repeat the fixed parts does not carry them again in
+    /// its judge view (issue #2257): the user-line scenario opens three
+    /// branches whose requests share the same system and tools and whose
+    /// `prompt/changed` and `context/configured` initializations carry the
+    /// same content, so exactly one carrier of each fixed part is given in
+    /// full, every later repetition is absent from its object and named in
+    /// its `unchangedFields` list, and the view still rebuilds the export
+    /// without dropping anything. Both arms render by the same rule.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_judge_view_carries_each_fixed_part_once() {
+        let case =
+            repository().join("xtask/scenario-eval/timeline-branches/user-line-becomes-default");
+        let scenario: Value =
+            serde_json::from_slice(&std::fs::read(case.join("scenario.json")).unwrap()).unwrap();
+        let workspace: Vec<(String, String)> = workspace_files(&case)
+            .into_iter()
+            .map(|(path, text)| {
+                (
+                    path.strip_prefix("workspace")
+                        .expect("a file under workspace")
+                        .to_string_lossy()
+                        .into_owned(),
+                    text,
+                )
+            })
+            .collect();
+        let workspace: Vec<(&str, &str)> = workspace
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let fixture = Fixture::with_window(
+            "judge-view-fold",
+            user_line_notes,
+            scenario,
+            &workspace,
+            131_072,
+        )
+        .await;
+        let options = fixture.options(fixture.directory.join("out"));
+        let report = fixture.evaluate(&options).await.unwrap();
+        assert!(report.contains("candidate is inconclusive"), "{report}");
+        for arm in ["current", "candidate"] {
+            let directory = options.out.join("outputs").join(arm).join("case");
+            let view = std::fs::read_to_string(directory.join("run-0.judge-view.jsonl")).unwrap();
+            let lines: Vec<Value> = view
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let prepare_lines: Vec<&Value> = lines
+                .iter()
+                .filter(|line| {
+                    line["event"]["type"] == "context" && line["event"]["name"] == "prepare"
+                })
+                .collect();
+            assert!(
+                prepare_lines.len() > 3,
+                "{arm}: the scenario's lines each prepare more than once"
+            );
+            let mut full_systems = 0;
+            let mut full_tools = 0;
+            for line in &prepare_lines {
+                let request = &line["event"]["data"]["request"];
+                if request["system"].is_string() {
+                    full_systems += 1;
+                } else {
+                    assert!(
+                        request.get("system").is_none(),
+                        "{arm}: every other prepare's system leaves the request object: {line}"
+                    );
+                    assert!(
+                        request["unchangedFields"]
+                            .as_array()
+                            .is_some_and(|fields| fields.iter().any(|field| field == "system")),
+                        "{arm}: every other prepare's system is named in unchangedFields: {line}"
+                    );
+                }
+                if request["tools"].is_array() {
+                    full_tools += 1;
+                }
+            }
+            assert_eq!(
+                full_systems, 1,
+                "{arm}: one prepare carries the system in full"
+            );
+            assert_eq!(
+                full_tools, 1,
+                "{arm}: one prepare carries the tools in full"
+            );
+            let prompt_changes: Vec<&Value> = lines
+                .iter()
+                .filter(|line| {
+                    line["event"]["type"] == "prompt" && line["event"]["name"] == "changed"
+                })
+                .collect();
+            if prompt_changes.len() > 1 {
+                assert_eq!(
+                    prompt_changes
+                        .iter()
+                        .filter(|line| line["event"]["data"]["changes"].is_array())
+                        .count(),
+                    1,
+                    "{arm}: one prompt/changed carries its changes in full"
+                );
+            }
+            let configureds: Vec<&Value> = lines
+                .iter()
+                .filter(|line| {
+                    line["event"]["type"] == "context" && line["event"]["name"] == "configured"
+                })
+                .collect();
+            if configureds.len() > 1 {
+                assert_eq!(
+                    configureds
+                        .iter()
+                        .filter(|line| line["event"]["data"]["system"].is_string())
+                        .count(),
+                    1,
+                    "{arm}: one context/configured carries its system in full"
+                );
+            }
+            // A branch's first request keeps its own messages: the move's
+            // follow-ups reach the judge, nothing about the turn is folded.
+            for line in lines.iter().filter(|line| {
+                line["event"]["type"] == "context" && line["event"]["name"] == "prepare"
+            }) {
+                let request = &line["event"]["data"]["request"];
+                assert!(
+                    request["messages"].is_array() || request["foldedMessages"].is_object(),
+                    "{arm}: every prepare keeps its messages: {line}"
+                );
+            }
+            assert_view_rebuilds(&directory);
+            let export = std::fs::read_to_string(directory.join("run-0.timeline.jsonl")).unwrap();
+            assert_fixed_parts_rebuild(&export, &view);
+        }
+    }
+
     /// The run model of the user-line scenario: main opens the tool line on
     /// its first request, every line answers with text, and the judge gives
     /// each probe its verdict. A request that carries the tool result or a
@@ -19024,12 +29175,15 @@ mod run_tools_tests {
             .agent()
             .expect("the served profile has a default Agent");
         let session = agent
-            .create_session(SessionConfig {
-                cwd: cwd.to_string_lossy().into_owned(),
-                tools: None,
-                model,
-                ..Default::default()
-            })
+            .create_session(
+                SessionConfig {
+                    cwd: cwd.to_string_lossy().into_owned(),
+                    tools: None,
+                    model,
+                    ..Default::default()
+                },
+                Default::default(),
+            )
             .await
             .unwrap();
         let registry = probe

@@ -197,7 +197,7 @@ fn dim_device_login_can_retry_the_model_refresh_from_the_account_panel() {
         let providers = wire.read("account.providers");
         wire.reply(&providers, listed.clone());
         let status = wire.read("account.status");
-        wire.reply(&status, json!({"account":null}));
+        wire.reply(&status, json!({"account":null,"credentialEpoch":"fixture-epoch","generation":0}));
         let begin = wire.read("account.login.begin");
         wire.reply(&begin, json!({"attemptId":"dim-attempt","verificationUri":"https://fixture.invalid/device","userCode":"DIM-CODE"}));
         let status = wire.read("account.login.status");
@@ -208,7 +208,8 @@ fn dim_device_login_can_retry_the_model_refresh_from_the_account_panel() {
         let providers = wire.read("account.providers");
         wire.reply(&providers, listed.clone());
         let status = wire.read("account.status");
-        let signed_in = json!({"account":{"issuer":"https://fixture.invalid","subject":"fixture","name":"Fixture Account"}});
+        let signed_in = json!({"credentialEpoch":"fixture-epoch","generation":1,
+            "account":{"issuer":"https://fixture.invalid","subject":"fixture","name":"Fixture Account"}});
         wire.reply(&status, signed_in.clone());
         let usage = wire.read("account.usage");
         wire.reply(&usage, json!({}));

@@ -5,6 +5,7 @@ mod client;
 mod clipboard;
 mod composer;
 mod configure;
+mod devices;
 mod display;
 mod export;
 mod goal;
@@ -39,6 +40,8 @@ mod sanitize;
 mod session;
 mod session_command;
 mod session_host;
+mod settings_command;
+mod sharing;
 mod ui;
 mod update;
 mod usage;
@@ -155,15 +158,12 @@ async fn open_tui(
         resume: options.resume.clone(),
     };
     let (leave, mut left) = tokio::sync::oneshot::channel();
-    let (leaf_end, mut leaf_ended) = tokio::sync::oneshot::channel();
     let (update, mut updated) = tokio::sync::oneshot::channel();
     let tui = root.plugin(plugins::Tui {
-        root: root.clone(),
         env,
         options: options.clone(),
         leave: std::sync::Mutex::new(Some(leave)),
         update: std::sync::Mutex::new(Some(update)),
-        leaf_end: std::sync::Mutex::new(Some(leaf_end)),
     });
     (&tui).await.map_err(plugin_error)?;
     // `Err` is `Update now`. It arrives before the interface closes its
@@ -173,7 +173,6 @@ async fn open_tui(
         biased;
         Ok(request) = &mut updated => Err(request),
         code = &mut left => Ok(code.map_err(|_| "the terminal interface ended without a result")?),
-        Ok(()) = &mut leaf_ended => Ok(0),
     }
     .and_then(|code| updated.try_recv().map_or(Ok(code), Err));
     tui.dispose().await?;
@@ -587,6 +586,7 @@ pub(crate) async fn session_create_from_options(
     options: &Options,
 ) -> Result<serde_json::Value> {
     let mut params = session_create_params(options);
+    add_creation_tool_mode(client, options, &mut params);
     options.creation_startup(&mut params);
     add_creation_worktree(client, options, &mut params)?;
     if let Some(preferences) = options.creation_preferences() {
@@ -598,6 +598,20 @@ pub(crate) async fn session_create_from_options(
 /// The daemon a `--worktree` creation needs: one without
 /// `session.create.worktree` refuses the member as an unknown field.
 const WORKTREE_UNSUPPORTED: &str = "This daemon cannot create a Session in a managed worktree; upgrade it or start the Session without --worktree";
+
+/// Adds the saved tool mode when the daemon serves it.
+pub(crate) fn add_creation_tool_mode(
+    client: &client::Client,
+    options: &Options,
+    params: &mut serde_json::Value,
+) {
+    if client.offers("session.create.toolMode")
+        && let Some(mode) = crate::configure::saved_tool_mode(&options.home)
+        && matches!(mode.as_str(), "normal" | "codemode" | "shell")
+    {
+        params["toolMode"] = serde_json::json!(mode);
+    }
+}
 
 /// Adds the `worktree` member `--worktree` asks for. It is sent only when the
 /// request asks for one, and only to a daemon whose `hello.features` names
@@ -687,6 +701,38 @@ fn prepare() -> Result<Option<Options>> {
     if matches!(options.action, Action::Version) {
         println!("dimcode {}", dim_agent_capabilities::build::current());
         return Ok(None);
+    }
+    if let Some((name, index)) = options.named_target.take() {
+        let mut native: Vec<_> = std::env::args().skip(1).collect();
+        native.drain(index..index + 2);
+        let mut args = vec!["connect".into(), name];
+        if matches!(options.action, Action::Chat | Action::Tui)
+            && !options.cwd_explicit
+            && options.resume.is_none()
+            && options.prompt.is_none()
+            && std::io::stdin().is_terminal()
+        {
+            args.push("--pick-sessions".into());
+        }
+        args.push("--".into());
+        args.extend(native);
+        options.action = Action::Share(args);
+    }
+    if sharing::proxy().is_some() {
+        let local_command = match &options.action {
+            Action::DaemonVacuum { .. } => Some("daemon vacuum"),
+            Action::Timeline { .. } => Some("export (offline Timeline)"),
+            Action::Migration(_) => Some("migration"),
+            Action::Update => Some("update"),
+            Action::WebInstall => Some("web install"),
+            Action::Web { off: false, .. } => Some("web"),
+            Action::Share(_) => Some("share"),
+            Action::DefaultTerminalMode { .. } => Some("setting the default terminal mode"),
+            _ => None,
+        };
+        if let Some(command) = local_command {
+            return Err(sharing::unavailable(command).into());
+        }
     }
     if matches!(options.action, Action::McpLogin(_)) && !std::io::stdin().is_terminal() {
         return Err(
@@ -820,6 +866,25 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     // same language as a value.
     let locale = crate::ui::i18n::interface_locale(&options.home);
     crate::ui::i18n::set(locale);
+    if let Action::Share(arguments) = &options.action {
+        if arguments.first().is_some_and(|arg| arg == "account") {
+            return sharing::account::run(&options, locale, &arguments[1..]).await;
+        }
+        if matches!(
+            arguments.first().map(String::as_str),
+            Some("enable" | "reset" | "rename" | "method")
+        ) {
+            let mut local = options.clone();
+            local.action = Action::Chat;
+            if client::connect_local(&local, false, locale)
+                .await?
+                .is_none()
+            {
+                client::connect_local(&local, true, locale).await?;
+            }
+        }
+        return sharing::run(&options.home, arguments);
+    }
     if let Action::Migration(command) = &options.action {
         return migration_command::run(root, &options, command, locale).await;
     }
@@ -1147,6 +1212,9 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         Action::Prompt(command) => {
             prompt_command::run(&mut client, &options, command.clone()).await
         }
+        Action::Settings(command) => {
+            settings_command::run(&mut client, &options, command.clone()).await
+        }
         Action::ManagementEdit { area, id } => {
             management_command::edit(&mut client, &options, area.clone(), id.clone()).await
         }
@@ -1183,6 +1251,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             worktree_command::run(&mut client, command, options.json).await
         }
         Action::Acp { .. }
+        | Action::Share(_)
         | Action::Migration(_)
         | Action::Help
         | Action::Version

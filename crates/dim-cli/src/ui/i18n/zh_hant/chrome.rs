@@ -1,5 +1,95 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完成",
+        "Account sharing changed." => "帳號共享狀態已變更。",
+        "Dim account remote access" => "Dim 帳號遠端存取",
+        "Add device" => "新增裝置",
+        "Authorized devices" => "已授權裝置",
+        "Allow connections" => "允許連線",
+        "Revoke all local pairings" => "撤銷所有本機配對",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "中斷區域網路及 Tailscale 終端機並要求重新配對？"
+        }
+        "Account sharing is unavailable in this build." => "此版本尚未設定帳號遠端存取。",
+        "Authorize and enable" => "授權並開啟",
+        "Enable a connection method first." => "請先開啟一種連線方式。",
+        "No authorized devices" => "尚無已授權裝置",
+        "Revoke access" => "撤銷授權",
+        "Device authorization" => "裝置授權",
+        "Revoke access?" => "撤銷授權？",
+        "Show QR code" => "顯示 QR 碼",
+        "Account invitation" => "帳號邀請",
+        "Generate a new code" => "重新產生",
+        "Device authorized" => "裝置已獲授權",
+        "Enlarge the terminal to show the QR code." => "放大終端機以顯示 QR 碼。",
+        "Space toggle · Enter open · Esc back" => "空白鍵 切換 · Enter 詳情 · Esc 返回",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 選擇 · Enter 確定 · Esc 返回",
+        "Sharing helper stopped." => "共享程序已停止。",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "你的 Dim 方案已到期，無法使用 Dim 託管的模型。"
+        }
+        "Renew your Dim plan: {url}" => "續訂 Dim 方案：{url}",
+        "Computers" => "電腦",
+        "Reconnect {name}" => "重新連線至 {name}",
+        "Resume this view" => "恢復目前畫面",
+        "Current" => "目前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘記配對",
+        "Forget the saved pairing for {name}?" => "忘記與 {name} 的本機配對記錄？",
+        "Remembered" => "已記住",
+        "Pairing required" => "需要配對",
+        "New pairing code" => "產生配對碼",
+        "Pairing code" => "配對碼",
+        "Revoke all pairings" => "撤銷所有配對",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "中斷所有共享終端機並要求重新配對？"
+        }
+        "Valid for five minutes and one computer." => "五分鐘內有效，僅供一台電腦使用。",
+        "Pairing code expired." => "配對碼已過期。",
+        "Enter the pairing code shown on the other computer" => "請輸入另一台電腦上顯示的配對碼",
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "配對碼無效或已過期，請在另一台電腦上產生新碼。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "配對已重設，請在另一台電腦上產生新碼。"
+        }
+        "Add by address…" => "依位址新增…",
+        "Connection method" => "連線方式",
+        "Backend" => "後端",
+        "Allowed node or tag" => "允許的節點或標籤",
+        "Backend (system or node hostname)" => "後端（system 或節點主機名稱）",
+        "Pairing" => "配對",
+        "Terminal" => "終端機",
+        "Ready" => "可用",
+        "Starting…" => "正在啟動…",
+        "Tailscale is not running" => "Tailscale 未執行",
+        "Sign in to Tailscale" => "請登入 Tailscale",
+        "Tailscale node key expired" => "Tailscale 節點金鑰已過期",
+        "Choose an allowed node or tag" => "請選擇允許的節點或標籤",
+        "LAN or Tailscale" => "區域網路或 Tailscale",
+        "Connecting…" => "連線中…",
+        "New session…" => "新增工作階段…",
+        "Choose a directory" => "選擇目錄",
+        "Drives" => "磁碟機",
+        "Parent" => "上一層",
+        "Start a session here" => "在此目錄新增工作階段",
+        "Enter a path…" => "輸入路徑…",
+        "Computer address" => "電腦位址",
+        "Directory path" => "目錄路徑",
+        "Remember on this computer" => "在這台電腦記住權杖",
+        "Enter confirm · Esc back" => "Enter 確認 · Esc 返回",
+        "choose a computer and session" => "選擇電腦和工作階段",
+        "Finding computers…" => "正在尋找電腦…",
+        "No computers" => "沒有可用的電腦",
+        "This computer" => "本機",
+        "Remote access" => "遠端存取",
+        "Allow connections to this computer" => "允許其他電腦連線到本機",
+        "Computer name" => "電腦名稱",
+        "Addresses" => "位址",
+        "y confirm · Esc cancel" => "y 確認 · Esc 取消",
+        "Enter save · Esc cancel" => "Enter 儲存 · Esc 取消",
+        "Loading…" => "載入中…",
+        "Beginning of conversation" => "已到對話開頭",
+        "Tab / Enter complete" => "Tab / Enter 補全",
         "Queue" => "佇列",
         "Export session" => "匯出工作階段",
         "Enter steer · x delete held · Esc close" => "Enter steer · x 刪除暫存訊息 · Esc 關閉",
@@ -217,6 +307,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "已開啟連結",
         "Link: {url}" => "連結：{url}",
         "Not available" => "無法使用",
+        "Compaction window" => "壓縮視窗",
+        "Enter edit · r reset" => "Enter 編輯 · r 重設",
+        "↑↓ move · Esc close" => "↑↓ 移動 · Esc 關閉",
+        "Compaction window: {error}" => "壓縮視窗：{error}",
+        "Enter save the saved preference · Esc cancel" => "Enter 儲存已存偏好 · Esc 取消",
+        "set at startup" => "啟動時設定",
+        "raised to the floor" => "已抬升至下限",
+        "over capacity" => "超出容量",
+        "{effective} · saved {literal} ({reason})" => "{effective} · 已存 {literal}（{reason}）",
+        "Compaction settings are not available" => "壓縮設定無法使用",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "壓縮視窗 {configured} 已被抬升至當前模型的塑形下限 {tokens}"
+        }
         "files changed  {count}" => "已變更檔案  {count}",
         "active session" => "目前工作階段",
         "new-session draft" => "新工作階段草稿",
@@ -265,7 +368,9 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "檔案",
         "Searching…" => "正在搜尋…",
-        "type filter · enter select · esc clear/close" => "輸入篩選 · enter 選擇 · esc 清除/關閉",
+        "type filter · enter select · esc back · closes at /" => {
+            "輸入篩選 · enter 選擇 · esc 返回 · 在 / 關閉"
+        }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 選擇 · enter/tab 插入 · esc 關閉",
         "not sent to the model" => "未傳送給模型",
         "… {count} more lines" => "… 還有 {count} 行",
@@ -286,7 +391,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Only in fullscreen (/tui)" => "僅限全螢幕模式（/tui）",
         "new session" => "新工作階段",
         "resumed {id} · {count} messages" => "已繼續 {id} · {count} 則訊息",
-        " · earlier history: /timeline" => " · 較早歷程：/timeline",
+        "Earlier messages · {key}" => "還有更早的訊息 · {key}",
+        "Clears terminal output from before Dim started" => "會清除啟動 Dim 前的終端輸出",
         "Error: {message}" => "錯誤：{message}",
         "working…  {elapsed}" => "處理中…  {elapsed}",
         "thinking…  {elapsed}" => "思考中…  {elapsed}",
@@ -388,7 +494,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thinking details" => "思考詳情",
         "expanded" => "展開",
         "collapsed" => "收合",
-        "Mouse (fullscreen)" => "滑鼠（全螢幕）",
+        "Mouse" => "滑鼠",
         "Permissions" => "權限",
         "Tool approvals" => "工具核准",
         "Execution" => "執行",
@@ -409,6 +515,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "工作階段",
+        "Recent sessions unavailable: {error}" => "無法讀取最近工作階段：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在準備中；請等待或取消後再切換電腦。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有兩份草稿；請先清空一份再開啟命令面板。"
+        }
         "Sessions · This workspace" => "工作階段 · 目前工作區",
         "Sessions · This repository" => "工作階段 · 目前儲存庫",
         "Sessions · All workspaces" => "工作階段 · 所有工作區",
@@ -863,6 +976,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "{field}: {error}" => "{field}：{error}",
         "Prompts: {error}" => "提示詞：{error}",
+        "Tools" => "工具",
+        "Tool mode" => "工具模式",
+        "Normal" => "一般",
+        "Code Mode" => "程式碼模式",
+        "Shell" => "Shell",
         _ => return None,
     })
 }

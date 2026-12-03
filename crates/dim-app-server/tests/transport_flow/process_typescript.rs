@@ -1272,7 +1272,7 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
         reply,
         json!({
             "execution": server.service::<ExecutionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
-            "toolchains": server.service::<ToolchainSourceHost>().unwrap().list().unwrap(),
+            "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
             "suggestions": server.service::<PromptSuggestionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
             "models": models.selectable_models(cancel.clone()).await.unwrap(),
             "modalities": models.selectable_for_modality(cancel).await.unwrap()
@@ -1440,11 +1440,12 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
         cwd: workspace.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let protected = server
+    let exec_root = server
         .service::<dim_agent_capabilities::host_platform::HostPlatform>()
         .unwrap()
         .exec_root()
-        .join("store-face-protected");
+        .unwrap();
+    let protected = PathBuf::from(exec_root).join("store-face-protected");
     std::fs::create_dir_all(&protected).unwrap();
     let marker = protected.join("keep");
     std::fs::write(&marker, "untouched").unwrap();
@@ -1589,9 +1590,19 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
         );
         raw.rollback_session(session).await.unwrap();
     }
-    raw.create_session(protected.to_str().unwrap(), &config)
-        .await
-        .unwrap();
+    {
+        let seeding = rusqlite::Connection::open(home.join("rust/dimcode.sqlite")).unwrap();
+        seeding
+            .execute(
+                "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) \
+                 VALUES (?1, ?2, 0, 'client')",
+                rusqlite::params![
+                    protected.to_str().unwrap(),
+                    serde_json::to_string(&SessionConfig::default()).unwrap()
+                ],
+            )
+            .unwrap();
+    }
     let refused = client
         .rpc(
             "storefixture.invalid_id",
@@ -1615,14 +1626,16 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
     let created = client.rpc("storefixture.create", json!({"create": {
         "sessionId":"wire-source", "config":config, "agentId":agent_id, "protocolVersion":3,
         "leaderSessionId":null, "origin":"client",
-        "worktree":{"repository":directory.repository,"root":directory.root,"subtree":workspace}
+        "worktree":{"repository":directory.repository,"root":directory.root,"subtree":workspace,"source":workspace}
     }})).await;
     assert_ok(&created);
     assert!(store.has_records("wire-source").await.unwrap());
-    let output = server
+    let exec_root = server
         .service::<dim_agent_capabilities::host_platform::HostPlatform>()
         .unwrap()
         .exec_root()
+        .unwrap();
+    let output = PathBuf::from(exec_root)
         .join("fixture-owned-output")
         .join("stdout");
     std::fs::create_dir_all(output.parent().unwrap()).unwrap();
@@ -1806,7 +1819,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
         cwd: held.to_string_lossy().into_owned(),
         ..Default::default()
     };
-    let mut concurrent_creation = {
+    let concurrent_creation = {
         let store = store.clone();
         let agent_id = agent_id.clone();
         tokio::spawn(async move {
@@ -1823,20 +1836,19 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
                 .await
         })
     };
+    let refused = tokio::time::timeout(Duration::from_secs(10), concurrent_creation)
+        .await
+        .expect("the path being removed is refused without waiting")
+        .unwrap()
+        .expect_err("the path being removed is refused");
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut concurrent_creation)
-            .await
-            .is_err(),
-        "creation must remain excluded until the unregistered removal settles"
+        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        "{refused:?}"
     );
     assert_ok(&client.rpc("storefixture.release", json!({})).await);
     let removed = client.response(removal).await;
     assert_ok(&removed);
     assert_eq!(removed["result"], json!({"removed":true}));
-    assert!(matches!(
-        concurrent_creation.await.unwrap(),
-        Err(AgentError::InvalidInput(_))
-    ));
     assert!(!held.exists());
     let refused = client
         .rpc(
@@ -1862,7 +1874,7 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
         std::fs::read_to_string(&ready).unwrap(),
         workspace.to_string_lossy()
     );
-    let mut concurrent_creation = {
+    let concurrent_creation = {
         let store = store.clone();
         tokio::spawn(async move {
             store
@@ -1878,20 +1890,19 @@ async fn node_store_preserves_repository_results_and_worktree_removal_exclusion(
                 .await
         })
     };
+    let refused = tokio::time::timeout(Duration::from_secs(10), concurrent_creation)
+        .await
+        .expect("the path being removed is refused without waiting")
+        .unwrap()
+        .expect_err("the path being removed is refused");
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut concurrent_creation)
-            .await
-            .is_err(),
-        "creation must remain excluded until the foreign removal settles"
+        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        "{refused:?}"
     );
     assert_ok(&client.rpc("storefixture.release", json!({})).await);
     let removed = client.response(removal).await;
     assert_ok(&removed);
     assert_eq!(removed["result"], json!({"removed":true}));
-    assert!(matches!(
-        concurrent_creation.await.unwrap(),
-        Err(AgentError::InvalidInput(_))
-    ));
     assert!(!workspace.exists());
     assert!(store.worktree_directories().await.unwrap().is_empty());
     assert!(!store.has_records("late").await.unwrap());

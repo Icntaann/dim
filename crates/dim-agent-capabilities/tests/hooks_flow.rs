@@ -11,8 +11,10 @@ use dim_agent_capabilities::{
     },
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus, testing,
     },
+    input_queue::{Withdrawal, WithdrawalOutcome},
     methods::{RpcError, SessionMethods},
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, ReadCommandRules},
@@ -31,7 +33,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -76,7 +78,7 @@ impl CompactionStrategy for Small {
     fn name(&self) -> &str {
         "test"
     }
-    fn replacement_size(&self, model: &dyn ContextModel) -> f64 {
+    fn replacement_size(&self, model: &dyn ContextModel, _: f64) -> f64 {
         model.count_tokens(&ModelRequest::new(
             "",
             "",
@@ -545,15 +547,16 @@ impl Env {
         std::fs::create_dir_all(dir.join("work")).unwrap();
         std::fs::create_dir_all(dir.join("home")).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
             executable_path: "/bin/sh".into(),
             edition: ShellEdition::Sh,
             source: ShellSource::Fallback,
             output_encoding: OutputEncoding::Utf8,
         }))
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(Default::default()));
-        platform.home = dir.join("home");
+        .unwrap();
+        facts.home = dir.join("home");
+        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));
         let rules = Arc::new(TestRules::default());
@@ -718,13 +721,16 @@ impl Env {
 
     async fn session_with(&self, preset: PermissionPreset) -> Session {
         self.agent
-            .create_session(SessionConfig {
-                permission_policy: PermissionPolicy {
-                    preset,
-                    ..Default::default()
+            .create_session(
+                SessionConfig {
+                    permission_policy: PermissionPolicy {
+                        preset,
+                        ..Default::default()
+                    },
+                    ..self.session_config()
                 },
-                ..self.session_config()
-            })
+                Default::default(),
+            )
             .await
             .unwrap()
     }
@@ -934,17 +940,30 @@ async fn wait_file(path: &Path, message: &str) {
 }
 
 async fn wait_blocks(session: &Session, kind: &str, count: usize) -> Vec<String> {
-    for _ in 0..500 {
+    let mut published = session
+        .publication("main")
+        .expect("main is published")
+        .watch();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
         let found = hook_blocks(session, kind).await;
         if found.len() >= count {
             return found;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "{count} {kind} blocks were not written: {:?}",
+            hook_blocks(session, kind).await
+        );
+        match tokio::time::timeout(remaining, published.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => panic!(
+                "{count} {kind} blocks were not written: {:?}",
+                hook_blocks(session, kind).await
+            ),
+        }
     }
-    panic!(
-        "{count} {kind} blocks were not written: {:?}",
-        hook_blocks(session, kind).await
-    );
 }
 
 /// The text of the last model request.
@@ -964,7 +983,12 @@ fn marker_command(path: &Path, text: &str) -> String {
 
 /// Waits for an event matching `find` on `main`.
 async fn wait_event<T>(session: &Session, find: impl Fn(&EventKind) -> Option<T>) -> T {
-    for _ in 0..500 {
+    let mut published = session
+        .publication("main")
+        .expect("main is published")
+        .watch();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
         if let Some(found) = branch_events(session, "main", ..)
             .await
             .unwrap()
@@ -973,9 +997,13 @@ async fn wait_event<T>(session: &Session, find: impl Fn(&EventKind) -> Option<T>
         {
             return found;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "the event was not committed");
+        match tokio::time::timeout(remaining, published.changed()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) | Err(_) => panic!("the event was not committed"),
+        }
     }
-    panic!("the event was not committed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1663,11 +1691,18 @@ async fn an_async_handler_does_not_delay_the_turn_or_the_next_point() {
     let late = env.path("late");
     let now = env.path("now");
     let done = env.path("now.done");
+    let gate = env.path("gate");
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [
             command(serde_json::json!({
                 "type": "command", "async": true,
-                "command": format!("{}; printf 'late' > {}", sleep(1500), late.display()),
+                "command": format!(
+                    "while [ ! -f {} ]; do sleep 0.01; done; printf 'late' > {}.tmp && mv {}.tmp {}; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"async context\"}}}}'",
+                    gate.display(),
+                    late.display(),
+                    late.display(),
+                    late.display(),
+                ),
             })),
             command(serde_json::json!({
                 "type": "command",
@@ -1682,28 +1717,18 @@ async fn an_async_handler_does_not_delay_the_turn_or_the_next_point() {
     let session = env.session().await;
     let note = env.path("work/note.txt");
     std::fs::write(&note, "note\n").unwrap();
-    let started = std::time::Instant::now();
     turn(
         &session,
         &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
     )
     .await;
-    assert!(started.elapsed() < Duration::from_millis(1200));
-    for _ in 0..100 {
-        if done.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(
-        done.exists(),
-        "the PostToolUse hook did not write its marker"
-    );
+    wait_file(&done, "the PostToolUse hook did not write its marker").await;
     assert_eq!(std::fs::read_to_string(&now).unwrap(), "now");
     assert!(!late.exists(), "the async handler is still running");
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert_eq!(blocks.len(), 1, "the async handler writes no context");
-    tokio::time::sleep(Duration::from_millis(2000)).await;
+    std::fs::write(&gate, "").unwrap();
+    wait_file(&late, "the async handler did not finish").await;
     assert_eq!(std::fs::read_to_string(&late).unwrap(), "late");
     assert_eq!(hook_blocks(&session, "post-tool").await.len(), 1);
     env.close().await;
@@ -2035,6 +2060,7 @@ async fn notification_runs_on_an_approval_and_writes_nothing() {
         _ => None,
     })
     .await;
+    wait_file(&seen, "Notification did not run").await;
     session
         .service::<dim_agent_capabilities::approval::Approval>("main")
         .unwrap()
@@ -2138,16 +2164,19 @@ async fn member_session_payloads_carry_collaboration_role() {
     })));
     let member = env
         .agent
-        .create_session(SessionConfig {
-            cwd: env.dir.join("work").to_string_lossy().into_owned(),
-            tools: Some(env.mounted.clone()),
-            permission_policy: PermissionPolicy {
-                preset: PermissionPreset::FullAccess,
+        .create_session(
+            SessionConfig {
+                cwd: env.dir.join("work").to_string_lossy().into_owned(),
+                tools: Some(env.mounted.clone()),
+                permission_policy: PermissionPolicy {
+                    preset: PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                collaboration_role: CollaborationRole::Member,
                 ..Default::default()
             },
-            collaboration_role: CollaborationRole::Member,
-            ..Default::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     let leader = env.session().await;
@@ -2321,19 +2350,14 @@ async fn hook_output_is_dropped_after_an_interrupt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
     let env = Env::new().await;
-    let (entered, gate, finished) = (
-        env.path("queued-entered"),
-        env.path("queued-gate"),
-        env.path("queued-finished"),
-    );
+    let (entered, gate) = (env.path("queued-entered"), env.path("queued-gate"));
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
+                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
                 entered.display(),
                 gate.display(),
-                finished.display(),
             ),
         }))],
     })));
@@ -2355,7 +2379,6 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
         .await
         .unwrap();
     std::fs::write(&gate, "").unwrap();
-    wait_file(&finished, "the PostToolUse hook did not end").await;
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     let _ = release.send(());
@@ -2369,19 +2392,14 @@ async fn a_queued_operator_input_does_not_drop_the_turns_post_tool_output() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_input_with_user_content_does_not_drop_the_output() {
     let env = Env::new().await;
-    let (entered, gate, finished) = (
-        env.path("source-entered"),
-        env.path("source-gate"),
-        env.path("source-finished"),
-    );
+    let (entered, gate) = (env.path("source-entered"), env.path("source-gate"));
     env.sources.set(document(serde_json::json!({
         "PostToolUse": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
+                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf '{{\"hookSpecificOutput\":{{\"additionalContext\":\"post-tool context\"}}}}'",
                 entered.display(),
                 gate.display(),
-                finished.display(),
             ),
         }))],
     })));
@@ -2419,7 +2437,6 @@ async fn a_source_input_with_user_content_does_not_drop_the_output() {
         .await
         .unwrap();
     std::fs::write(&gate, "").unwrap();
-    wait_file(&finished, "the PostToolUse hook did not end").await;
     let blocks = wait_blocks(&session, "post-tool", 1).await;
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     let _ = release.send(());
@@ -2441,7 +2458,11 @@ async fn a_second_session_start_does_not_run_the_hooks_again() {
     wait_blocks(&session, "session-start", 1).await;
     let id = session.id().to_owned();
     session.close().await.unwrap();
-    let restored = env.agent.restore_session(id).await.unwrap();
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(std::fs::read_to_string(&runs).unwrap(), "start\n");
     assert_eq!(hook_blocks(&restored, "session-start").await.len(), 1);
@@ -2793,19 +2814,23 @@ async fn withdraw(
     session: &Session,
     params: serde_json::Value,
 ) -> std::result::Result<serde_json::Value, RpcError> {
+    withdraw_in(session.clone(), params, CancellationToken::new()).await
+}
+
+/// As [`withdraw`], with the Rpc load's own token: cancelling it interrupts
+/// the entry's call, as the load's unload does.
+async fn withdraw_in(
+    session: Session,
+    params: serde_json::Value,
+    entry: CancellationToken,
+) -> std::result::Result<serde_json::Value, RpcError> {
     let methods = session
         .session_service::<SessionMethods>()
         .unwrap()
         .provider("session.input.withdraw")
         .unwrap();
     let accepted = methods
-        .accept(
-            "session.input.withdraw".into(),
-            params,
-            None,
-            CancellationToken::new(),
-            |_| {},
-        )
+        .accept("session.input.withdraw".into(), params, None, entry, |_| {})
         .unwrap();
     accepted.reply.await.unwrap()
 }
@@ -2898,6 +2923,408 @@ async fn a_blocked_steer_writes_nothing_and_the_old_input_still_applies() {
         last_request(&env.model).contains("old"),
         "the model did not see the old input"
     );
+    env.close().await;
+}
+
+/// A.6.2: an interruption of the entry's own call ends the check it asked
+/// for, so the hook stops and neither the withdrawal nor the replacement is
+/// written. A caller's disconnect cancels nothing and is covered by the
+/// transport flow (`a_client_that_disconnects_during_a_check_still_gets_its_input_written`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_entry_ends_the_check_and_writes_nothing() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let entered = env.path("entered");
+    let gate = env.path("gate");
+    let hook = format!(
+        "touch {}; while [ ! -f {} ]; do sleep 0.05; done",
+        entered.display(),
+        gate.display()
+    );
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": hook}))],
+    })));
+
+    let stop = CancellationToken::new();
+    let caller = tokio::spawn(withdraw_in(
+        session.clone(),
+        serde_json::json!({"sessionId": session.id(), "branchId": "main",
+            "inputId": old.id, "steer": {"content": [{"type": "text", "text": "checked replacement"}]}}),
+        stop.clone(),
+    ));
+    wait_file(&entered, "the check started").await;
+    stop.cancel();
+    let interrupted = caller
+        .await
+        .unwrap()
+        .expect_err("an interrupted entry answers interrupted");
+    assert_eq!(app_error(&interrupted), "operation_interrupted");
+
+    // A hook still running would finish now and write its withdrawal.
+    std::fs::write(&gate, "").unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let local = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == old.id
+        )),
+        "an interrupted entry wrote the withdrawal"
+    );
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputDeleted(data) if data.input_id == old.id
+        )),
+        "an interrupted entry deleted the old input"
+    );
+    assert!(
+        local.iter().all(|event| !matches!(&event.kind,
+            EventKind::InputMessage(data)
+                if data.user.as_ref().is_some_and(|user| user.content
+                    == vec![ContentBlock::Text { text: "checked replacement".into() }]))),
+        "an interrupted entry wrote the replacement input"
+    );
+
+    let _ = release.send(());
+    let mut applied = false;
+    for _ in 0..500 {
+        applied = branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| {
+                matches!(&event.kind,
+                EventKind::InputApplied(data) if data.input_id == old.id)
+            });
+        if applied {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        applied,
+        "the interrupted entry left the old input held and unapplied"
+    );
+    env.close().await;
+}
+
+/// A reloaded `InputMethods` serves the check table its own generation owns:
+/// the branch's `submitChecksFace` is not the unloaded generation's, so a
+/// check the Session registered since the reload still decides a Steer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reloaded_entry_serves_the_current_check_table() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({"type": "command", "command": "exit 2"}))],
+    })));
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let request = serde_json::json!({"entry": "steer", "branchId": "main",
+        "user": {"content": [{"type": "text", "text": "checked replacement"}]},
+        "mode": "steer"});
+    let decision = |request: serde_json::Value| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .call(SessionCall::new("submitChecksFace", "check", vec![request]))
+                .await
+        }
+    };
+    let blocked = |reply: &Option<serde_json::Value>| {
+        reply
+            .as_ref()
+            .is_some_and(|decision| decision["kind"] == "block")
+    };
+    let before = decision(request.clone()).await.expect("the check runs");
+    assert!(
+        blocked(&before),
+        "the check blocks before the reload: {before:?}"
+    );
+
+    let diagnostics = session.diagnostics().expect("the Session scope");
+    let hooks = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "HooksSession")
+        .expect("the part that registers the check")
+        .id;
+    let before_generation = env
+        .agent
+        .root()
+        .view(hooks)
+        .expect("its view")
+        .state()
+        .generation;
+    let id = diagnostics
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == "InputMethods")
+        .expect("the InputMethods part")
+        .id;
+    env.agent
+        .root()
+        .view(id)
+        .expect("the part's view")
+        .restart()
+        .await
+        .expect("the part restarts");
+
+    // The parts that register checks reload behind the entry; once they are
+    // back, the face the branch resolves must see them.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let after = loop {
+        if let Ok(Some(decision)) = decision(request.clone()).await
+            && blocked(&Some(decision.clone()))
+        {
+            break decision;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the reloaded entry never served the current check table"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(blocked(&Some(after.clone())), "{after:?}");
+    // The part that registered the check reloaded behind the entry, so the
+    // answer above can only come from the table this generation provides.
+    let after_generation = env
+        .agent
+        .root()
+        .view(hooks)
+        .expect("its view")
+        .state()
+        .generation;
+    assert_ne!(
+        before_generation, after_generation,
+        "the checks did not re-register, so this case proves nothing"
+    );
+
+    let refused = withdraw(
+        &session,
+        serde_json::json!({"sessionId": session.id(), "branchId": "main",
+            "inputId": old.id, "steer": {"content": [{"type": "text", "text": "checked replacement"}]}}),
+    )
+    .await
+    .expect_err("the current checks refuse the candidate");
+    assert_eq!(app_error(&refused), "input_blocked");
+    let local = branch_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !local.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == old.id
+        )),
+        "a refused candidate after the reload wrote the withdrawal"
+    );
+    let _ = release.send(());
+    env.close().await;
+}
+
+/// A part that reaches the queue's operation directly meets the Session's
+/// submit checks: a blocked Steer candidate answers `input_blocked` and writes
+/// nothing, and one the checks pass writes its replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_routed_steer_withdrawal_runs_the_session_checks() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let withdrawal = |input_id: &str| InputWithdrawData {
+        input_id: input_id.into(),
+        reason: None,
+        steer: Some(InputMessageData {
+            user: Some(UserInput {
+                content: vec![ContentBlock::Text {
+                    text: "checked replacement".into(),
+                }],
+            }),
+            mode: Some(InputMode::Steer),
+            ..Default::default()
+        }),
+    };
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![
+                        serde_json::to_value(withdrawal(&input_id)).expect("a withdrawal is data"),
+                    ],
+                ))
+                .await
+        }
+    };
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({
+            "type": "command", "command": "exit 2",
+        }))],
+    })));
+    let refused = call(old.id.clone()).await;
+    assert!(
+        matches!(&refused, Err(RouteError::Owner { code: Some(code), .. }) if code == "InputBlocked"),
+        "a blocked Steer candidate is refused by the checks: {refused:?}"
+    );
+    assert!(
+        !events(&session)
+            .await
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::InputWithdraw(_))),
+        "a refused candidate writes no withdrawal"
+    );
+    env.sources.set(document(serde_json::json!({})));
+    let reply = call(old.id.clone())
+        .await
+        .expect("the checks pass")
+        .unwrap_or_default();
+    assert_eq!(reply["status"], "deleted", "{reply}");
+    assert!(
+        reply.get("withdrawal").is_none(),
+        "the withdrawal's own fields stay at the top level: {reply}"
+    );
+    assert!(reply.get("replacement").is_some(), "{reply}");
+    let accepted: WithdrawalOutcome =
+        serde_json::from_value(reply).expect("the owner answers a withdrawal outcome");
+    assert!(
+        matches!(accepted.withdrawal, Withdrawal::Deleted { .. }),
+        "an accepted candidate deletes the held input: {accepted:?}"
+    );
+    assert!(accepted.replacement.is_some(), "and writes its replacement");
+    drop(release);
+    env.close().await;
+}
+
+/// A routed plain withdrawal answers the base shape: `status` at the top
+/// level and nothing a checked Steer added, so a caller built against the
+/// base `Withdrawal` reply reads the same field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_routed_withdrawal_answers_the_base_shape() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![serde_json::json!({"input_id": input_id})],
+                ))
+                .await
+        }
+    };
+    let deleted = call(old.id.clone())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(deleted["status"], "deleted", "{deleted}");
+    assert!(deleted["sequence"].is_u64(), "{deleted}");
+    let keys: std::collections::BTreeSet<&str> = deleted
+        .as_object()
+        .expect("a withdrawal is an object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["sequence", "status"].into_iter().collect(),
+        "a plain withdrawal answers exactly the base fields: {deleted}"
+    );
+    let not_held = call(old.id.clone())
+        .await
+        .expect("the answer")
+        .unwrap_or_default();
+    assert_eq!(
+        not_held,
+        serde_json::json!({"status": "notHeld"}),
+        "{not_held}"
+    );
+    let _ = release.send(());
+    env.close().await;
+}
+
+/// A.6.2 and A.4: warnings describe the replacement the call wrote. A Steer
+/// candidate for an input the queue does not hold answers `notHeld` and
+/// carries neither the replacement nor a warning a check raised for it, while
+/// the same check's warning rides with a candidate the queue did hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_not_held_steer_withdrawal_carries_no_warnings() {
+    let env = Env::new().await;
+    let session = env.session().await;
+    let (old, release) = held_input(&env, &session).await;
+    env.sources.set(document(serde_json::json!({
+        "UserPromptSubmit": [command(serde_json::json!({
+            "type": "command", "onFailure": "continue", "command": "exit 1",
+        }))],
+    })));
+    let scope = env
+        .agent
+        .routed_session(session.id())
+        .expect("the Session is loaded")
+        .scope()
+        .clone();
+    let call = |input_id: String| {
+        let scope = scope.clone();
+        async move {
+            scope
+                .line_call(LineCall::new(
+                    "main",
+                    "inputQueue",
+                    "withdraw",
+                    vec![serde_json::json!({
+                        "input_id": input_id,
+                        "steer": {
+                            "user": {"content": [{"type": "text", "text": "checked replacement"}]},
+                            "mode": "steer",
+                        },
+                    })],
+                ))
+                .await
+        }
+    };
+    let not_held = call("not-held".into())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(
+        not_held,
+        serde_json::json!({"status": "notHeld"}),
+        "a withdrawal that wrote no replacement carries no warnings: {not_held}"
+    );
+    let held = call(old.id.clone())
+        .await
+        .expect("the withdrawal answers")
+        .unwrap_or_default();
+    assert_eq!(held["status"], "deleted", "{held}");
+    assert!(
+        held["warnings"]
+            .as_array()
+            .is_some_and(|warnings| !warnings.is_empty()),
+        "the same check's warning rides with the replacement it wrote: {held}"
+    );
+    let _ = release.send(());
     env.close().await;
 }
 
@@ -4106,7 +4533,11 @@ async fn matchers_keep_selecting_tools_with_an_adopted_tool_part() {
     assert_eq!(last_result(&session).await.is_error, None);
     let id = session.id().to_owned();
     session.close().await.unwrap();
-    let restored = env.agent.restore_session(id).await.unwrap();
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
     std::fs::remove_file(&bash).unwrap();
     std::fs::remove_file(&mcp).unwrap();
     turn(&restored, "tool:exec {\"command\":\"true\"}").await;
@@ -4581,7 +5012,11 @@ async fn a_queued_follow_up_keeps_its_round_after_session_restore() {
         "Stop": [command(serde_json::json!({"type":"command", "command":format!("{{ cat; echo; }} >> {}; echo again >&2; exit 2",payloads.display())}))]
     })));
     stored_session(&env, "follow-up", vec![queued_follow_up(Some(2))]).await;
-    let session = env.agent.restore_session("follow-up".into()).await.unwrap();
+    let session = env
+        .agent
+        .restore_session("follow-up".into(), Default::default())
+        .await
+        .unwrap();
     wait_blocks(&session, "follow-up", 2).await;
     wait_event(&session, |kind| match kind {
         EventKind::InputMessage(data)
@@ -4639,7 +5074,7 @@ async fn a_legacy_queued_follow_up_finishes_without_starting_another_hook() {
     stored_session(&env, "legacy-follow-up", vec![queued_follow_up(None)]).await;
     let session = env
         .agent
-        .restore_session("legacy-follow-up".into())
+        .restore_session("legacy-follow-up".into(), Default::default())
         .await
         .unwrap();
     wait_event(&session, |kind| {
@@ -4702,7 +5137,7 @@ async fn recovery_settlements_start_no_hook_but_new_tool_failures_do() {
     stored_session(&env, "unfinished-tool", prefix).await;
     let session = env
         .agent
-        .restore_session("unfinished-tool".into())
+        .restore_session("unfinished-tool".into(), Default::default())
         .await
         .unwrap();
     wait_event(&session, |kind| matches!(kind, EventKind::ToolResult(data) if data.call_event_id.as_deref() == Some(batch.id.as_str())).then_some(())).await;

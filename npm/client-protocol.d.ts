@@ -27,8 +27,24 @@ export type HelloResult = {
   features: string[]
 }
 
+/** Counts of live, answerable requests. Times are Unix milliseconds. */
+export type SessionAttention = {
+  pendingApprovalCount: number
+  pendingQuestionCount: number
+  lastAttentionAt?: number
+}
+
+/** Params of session.attention.changed on a subscribed control connection. */
+export type SessionAttentionChanged = SessionAttention & { sessionId: string }
+
+export type AttentionCursor = { sessionId: string; branchId: string }
+export type AttentionPage = {
+  branches: (AttentionCursor & SessionAttention)[]
+  nextCursor?: AttentionCursor
+}
+
 /** `session.summaries`: SessionInfo flattened with the summary fields. */
-export type SessionSummary = SessionTitle & {
+export type SessionSummary = SessionTitle & Partial<SessionAttention> & {
   sessionId: string
   cwd: string
   model: ModelId
@@ -43,6 +59,8 @@ export type SessionSummary = SessionTitle & {
   updatedAt: number
   /** Whether this daemon closed the Session, reported by a read that asked for closed rows. */
   closed?: boolean
+  /** The canonical source workspace of the managed worktree this Session was created in; absent outside one. */
+  sourceCwd?: string
 }
 
 export type CreateResult = { sessionId: string; model: ModelId; sequence: number }
@@ -136,6 +154,12 @@ export type PermissionPolicy = {
 /** `session.permission.get`: the policy of `main` and the version a change must expect. */
 export type PermissionState = { version: number; policy: PermissionPolicy }
 
+/** The Session tool modes, named as the server's `ToolMode` serializes them. */
+export type ToolMode = "normal" | "codemode" | "shell"
+
+/** `session.tool_mode.get` and `.update`: the chosen mode and the mode in force. */
+export type ToolModeState = { mode: ToolMode; effective: ToolMode }
+
 /** A message the server holds in the queue of a running branch: the operator's own blocks in order, one line of them, its Skills and its stored images. */
 export type QueuedInput = { id: string; text: string; skills?: string[]; hooks?: number; content: OperatorBlock[]; user: UserInput }
 
@@ -170,7 +194,7 @@ export type EventContent =
   | { kind: "tool-call"; requestId: string; asks: AskCall[] }
   | { kind: "tool-completed"; requestId: string; callId: string; result: ToolResult }
   | { kind: "tool-result"; requestId: string; results: Array<{ callId: string; result: ToolResult }> }
-  | { kind: "model-end"; requestId: string; error?: string; presentation?: ProviderPresentation; failure?: ModelFailure }
+  | { kind: "model-end"; requestId: string; error?: string; presentation?: ProviderPresentation; failure?: ModelFailure; cancelled?: string }
   | { kind: "context-configured"; model: ModelId }
   | { kind: "other" }
 
@@ -194,6 +218,10 @@ export type ModelFailure = {
   attempts: number
   waitedMs: number
   retryAfterMs?: number
+  /** A retry replaced an earlier attempt of this request; absent otherwise. */
+  retried?: boolean
+  /** The thinking block the final attempt left open, when it showed one; written only with `retried`. */
+  thinkingPartId?: string
 }
 
 export type SessionEvent = {
@@ -222,6 +250,8 @@ export type ModelProgress = {
   sessionId: string
   branchId: string
   requestId?: string
+  /** Stable identity of the open thinking block, when one exists. */
+  thinkingPartId?: string
   text: string
   /** Unicode scalar values of the request's `step/text` deltas before `text`. */
   textOffset: number
@@ -326,6 +356,8 @@ export type SubmitResult = { event: AgentEvent; warnings?: SubmitWarning[] }
 export type InterruptResult = { sequence: number }
 
 export type Notification =
+  | ({ method: "session.attention.changed" } & SessionAttentionChanged)
+  | { method: "session.attention.reset" }
   | { method: "ui.extensions.changed"; revision: number }
   | { method: "session.event" | "session.display"; sessionId: string; branchId: string; event: SessionEvent }
   | ({ method: "session.state" } & StateNotice)

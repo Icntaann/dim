@@ -13,6 +13,7 @@ use dim_agent_capabilities::{
     prompt_state::PromptSnapshot,
     summary_strategy::ProductSummaryStrategyConfig,
 };
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use std::{path::Path, sync::Mutex as StdMutex};
 
@@ -625,6 +626,9 @@ async fn startup_admission_rejects_unsafe_connections_and_ambiguous_models_witho
         ("/contextWindow", json!(9_007_199_254_740_992u64)),
         ("/autoCompactWindow", json!(64001)),
         ("/autoCompactWindow", json!(0)),
+        ("/autoCompactWindow", json!("0%")),
+        ("/autoCompactWindow", json!("101%")),
+        ("/autoCompactWindow", json!("garbage")),
     ] {
         let mut invalid = input.clone();
         let (parent, field) = pointer.rsplit_once('/').unwrap();
@@ -1287,6 +1291,121 @@ async fn an_output_limit_above_the_window_is_adopted_with_the_derived_allowance(
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A compaction window below the floor of 32,000 or 10% of the capacity,
+/// when that is smaller, rises to the floor; a percentage resolves against
+/// the declared context window (ContextCompaction §5.1, #2235).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_compaction_window_resolves_percentages_and_floors() {
+    let home = std::env::temp_dir().join(format!("dim-window-resolve-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let seen = Seen::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(endpoint).with_state(seen.clone()),
+        )
+        .into_future(),
+    );
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    for (window, expected) in [
+        (json!("40%"), 25_600),
+        (json!("100%"), 64_000),
+        (json!(1000), 6_400),
+        (json!(48000), 48_000),
+    ] {
+        let mut input = startup(&base, "openai-compatible", "private-window");
+        input["autoCompactWindow"] = window.clone();
+        let created = client
+            .rpc(
+                "session.create",
+                json!({"cwd":home,"model":{"modelId":"startup-fixture"},"startup":input}),
+            )
+            .await;
+        assert_ok(&created);
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        submit(&mut client, &sid, "main").await;
+        let session = server.agent().unwrap().get_session(&sid).unwrap();
+        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        assert_eq!(
+            state
+                .configuration
+                .unwrap()
+                .metadata
+                .unwrap()
+                .startup
+                .unwrap()
+                .auto_compact_window,
+            Some(expected),
+            "{window}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    fixture.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A large model window raises the floor to 32,000, and a window small enough
+/// that 10% of it is the floor resolves a small percentage against it
+/// (ContextCompaction §5.1, #2235).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_compaction_window_floor_scales_with_the_model_window() {
+    let home = std::env::temp_dir().join(format!("dim-window-floor-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let seen = Seen::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(endpoint).with_state(seen.clone()),
+        )
+        .into_future(),
+    );
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    for (window, max_output, percentage, expected) in [
+        (1_000_000, 1_000, "1%", 32_000),
+        (10_000, 1_000, "5%", 1_000),
+        (1_000_000, 1_000, "50%", 500_000),
+    ] {
+        let mut input = startup(&base, "openai-compatible", "private-window");
+        input["contextWindow"] = json!(window);
+        input["maxOutputTokens"] = json!(max_output);
+        input["autoCompactWindow"] = json!(percentage);
+        let created = client
+            .rpc(
+                "session.create",
+                json!({"cwd":home,"model":{"modelId":"startup-fixture"},"startup":input}),
+            )
+            .await;
+        assert_ok(&created);
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        submit(&mut client, &sid, "main").await;
+        let session = server.agent().unwrap().get_session(&sid).unwrap();
+        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        assert_eq!(
+            state
+                .configuration
+                .unwrap()
+                .metadata
+                .unwrap()
+                .startup
+                .unwrap()
+                .auto_compact_window,
+            Some(expected),
+            "{window} x {percentage}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    fixture.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// A temporary route on the built-in `xai` provider is still an xAI
 /// destination: the route connection names the `xai` vendor package, so a GIF in
 /// the conversation becomes its reference while the PNG stays pixels.
@@ -1411,5 +1530,760 @@ async fn a_temporary_route_on_the_builtin_xai_takes_only_the_native_xai_image_fo
     server.shutdown();
     server.join().await.unwrap();
     fixture.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// Asserts that both environment snapshots and the `input/applied` events the
+/// queue writes for them are published in `(after, through]`, once each, and
+/// returns the facts of that segment.
+async fn opening_snapshots(
+    session: &dim_agent_runtime::Session,
+    after: u64,
+    through: u64,
+) -> Vec<Arc<dim_agent_types::AgentEvent>> {
+    use dim_agent_capabilities::environment_clients::CLIENTS;
+    use dim_agent_capabilities::execution_settings::prompt::SNAPSHOT_SOURCE;
+
+    let events = branch_events(session, "main", after + 1..=through)
+        .await
+        .unwrap();
+    let seen: Vec<_> = events.iter().map(|event| event.kind.key()).collect();
+    for (source, label) in [
+        (CLIENTS, "the client presence snapshot"),
+        (SNAPSHOT_SOURCE, "the execution settings snapshot"),
+    ] {
+        let marker = format!("<dim-state source=\"{source}\">");
+        let snapshots: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                matches!(&event.kind, EventKind::InputMessage(data)
+                    if data.user.is_none()
+                        && data.blocks.iter().any(|block| matches!(block,
+                            dim_agent_types::InputBlock::Raw { text, .. }
+                                if text.starts_with(&marker))))
+            })
+            .collect();
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "{label} is published once after {after} through {through}: {seen:?}"
+        );
+        let snapshot = snapshots[0];
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+                EventKind::InputApplied(data) if data.input_id == snapshot.id)),
+            "the input queue applied {label} after {after} through {through}: {seen:?}"
+        );
+    }
+    events
+}
+
+/// The presence snapshots written on `main`.
+async fn presence_snapshots(session: &dim_agent_runtime::Session) -> usize {
+    use dim_agent_capabilities::environment_clients::CLIENTS;
+
+    let marker = format!("<dim-state source=\"{CLIENTS}\">");
+    branch_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputMessage(data)
+                if data.user.is_none()
+                    && data.blocks.iter().any(|block| matches!(block,
+                        dim_agent_types::InputBlock::Raw { text, .. }
+                            if text.starts_with(&marker))))
+        })
+        .count()
+}
+
+/// A child line's own history carries TimelineTree's identity input, and both
+/// environment snapshots follow it: they append once the line is published,
+/// after the input that opens it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_line_opens_with_its_identity_input_before_its_environment_snapshots() {
+    use dim_agent_capabilities::environment_clients::CLIENTS;
+    use dim_agent_capabilities::execution_settings::prompt::SNAPSHOT_SOURCE;
+
+    let home = std::env::temp_dir().join(format!("dim-opening-line-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let provider = uuid::Uuid::new_v4().to_string();
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":provider,"displayName":"Line fixture","enabled":true,
+        "connection":{"driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"}},
+        "models":[{"modelId":"line-model","displayName":"line","status":"active",
+            "capabilities":dim_agent_types::CatalogCapabilities::with_limits(64000,2048)}]
+    })).await);
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":provider,"modelId":"line-model"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let at = session.sequence("main").unwrap();
+    let opened = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":sid,"parentBranchId":"main","at":at,"prompt":"line work"}),
+        )
+        .await;
+    assert_ok(&opened);
+    let child = opened["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let events = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let events = branch_events(&session, &child, ..).await.unwrap();
+            let applied = |source: &str| {
+                let marker = format!("<dim-state source=\"{source}\">");
+                events.iter().any(|event| {
+                    matches!(&event.kind, EventKind::InputMessage(data)
+                        if data.blocks.iter().any(|block| matches!(block,
+                            dim_agent_types::InputBlock::Raw { text, .. } if text.starts_with(&marker)))
+                        && events.iter().any(|applied| matches!(&applied.kind,
+                            EventKind::InputApplied(applied) if applied.input_id == event.id)))
+                })
+            };
+            if applied(CLIENTS) && applied(SNAPSHOT_SOURCE) {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both environment snapshots follow the line's identity input");
+    let seen: Vec<_> = events.iter().map(|event| event.kind.key()).collect();
+    let inputs: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::InputMessage(_)))
+        .collect();
+    let identity_marker =
+        format!(r#"<dim-branch-line branch="{child}" parent="main" source="user">"#);
+    let identity = inputs
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::InputMessage(data)
+                if data.blocks.first().is_some_and(|block| matches!(block,
+                    dim_agent_types::InputBlock::Raw { text, .. } if text.starts_with(&identity_marker))))
+        })
+        .unwrap_or_else(|| panic!("the line's identity input: {seen:?}"));
+    let identity_sequence = identity.sequence;
+    for (source, label) in [
+        (CLIENTS, "the client presence snapshot"),
+        (SNAPSHOT_SOURCE, "the execution settings snapshot"),
+    ] {
+        let marker = format!("<dim-state source=\"{source}\">");
+        let snapshot = inputs
+            .iter()
+            .find(|event| {
+                matches!(&event.kind, EventKind::InputMessage(data)
+                    if data.blocks.iter().any(|block| matches!(block,
+                        dim_agent_types::InputBlock::Raw { text, .. } if text.starts_with(&marker))))
+            })
+            .unwrap_or_else(|| panic!("{label} opens with the line: {seen:?}"));
+        assert!(
+            snapshot.sequence > identity_sequence,
+            "{label} follows the identity input: {seen:?}"
+        );
+        assert!(
+            events.iter().any(|event| matches!(&event.kind,
+                EventKind::InputApplied(data) if data.input_id == snapshot.id)),
+            "the queue applies {label}: {seen:?}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The environment snapshots are facts of the branch opening: `session.create`
+/// and a restore return only after both snapshots and the `input/applied`
+/// events the queue writes for them are committed and dispatched, so a
+/// temporary route is admitted without a `session.idle` in between (#2165).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_opened_branch_returns_its_environment_snapshots_and_admits_a_temporary_route() {
+    let home = std::env::temp_dir().join(format!("dim-opening-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let view = client
+        .rpc("provider.management", json!({"providerId":"xai"}))
+        .await;
+    assert_ok(&view);
+    let version = view["result"]["providers"][0]["version"].as_u64().unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.update",
+                json!({"providerId":"xai","expectedVersion":version,
+                    "patch":{"credential":{"action":"set","value":"opening-route-key"},"enabled":true}}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "provider.routes.set",
+                json!({"providerId":"xai",
+                    "connection":{"apiFormat":"openai-compatible","baseUrl":"http://127.0.0.1:1/opening/v1"}}),
+            )
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"xai","modelId":"grok-4.7"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let through = created["result"]["sequence"].as_u64().unwrap();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    opening_snapshots(&session, 0, through).await;
+
+    let selected = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":sid,"branchId":"main",
+                "providerId":"xai","modelId":"grok-4.7"}),
+        )
+        .await;
+    assert_ok(&selected);
+    assert_ne!(
+        selected["result"]["model"]["providerId"],
+        json!("xai"),
+        "the temporary route is the execution identity: {selected}"
+    );
+    let before_restart = session.sequence("main").unwrap();
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let recovered = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":sid,"branchId":"main",
+                "providerId":"xai","modelId":"grok-4.7","requireExpiredRoute":true}),
+        )
+        .await;
+    assert_ok(&recovered);
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let through = session.sequence("main").unwrap();
+    let events = opening_snapshots(&session, before_restart, through).await;
+    let seen: Vec<_> = events.iter().map(|event| event.kind.key()).collect();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::InputMessage(_)))
+            .count(),
+        2,
+        "the restore's opening appends only the two environment snapshots: {seen:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(&event.kind, EventKind::InputApplied(_)))
+            .count(),
+        2,
+        "the queue applies both environment snapshots during the restore: {seen:?}"
+    );
+    let resume = events
+        .iter()
+        .position(|event| matches!(&event.kind, EventKind::BranchResume(_)));
+    assert!(
+        resume.is_some(),
+        "the restore publishes branch/resume: {seen:?}"
+    );
+    let opening = &events[resume.unwrap() + 1..];
+    assert_eq!(
+        opening
+            .iter()
+            .take(4)
+            .filter(|event| matches!(&event.kind, EventKind::InputMessage(_)))
+            .count(),
+        2,
+        "both environment snapshots follow branch/resume: {seen:?}"
+    );
+    assert_eq!(
+        opening
+            .iter()
+            .take(4)
+            .filter(|event| matches!(&event.kind, EventKind::InputApplied(_)))
+            .count(),
+        2,
+        "both snapshots are applied right after branch/resume: {seen:?}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A restore returns with the opening snapshots dispatched, so a first attach
+/// adopts the connection's temporary route without a `session.idle` in between
+/// (#2165, `Connection::attach`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attached_restored_branch_adopts_its_temporary_route_without_an_idle() {
+    let home = std::env::temp_dir().join(format!("dim-attach-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let view = client
+        .rpc("provider.management", json!({"providerId":"xai"}))
+        .await;
+    assert_ok(&view);
+    let version = view["result"]["providers"][0]["version"].as_u64().unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.update",
+                json!({"providerId":"xai","expectedVersion":version,
+                    "patch":{"credential":{"action":"set","value":"attach-route-key"},"enabled":true}}),
+            )
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"xai","modelId":"grok-4.7"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    server.shutdown();
+    server.join().await.unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.routes.set",
+                json!({"providerId":"xai",
+                    "connection":{"apiFormat":"openai-compatible","baseUrl":"http://127.0.0.1:1/attach/v1"}}),
+            )
+            .await,
+    );
+    let attached = client.rpc("session.attach", json!({"sessionId":sid})).await;
+    assert_ok(&attached);
+    assert_eq!(
+        attached["result"]["catalogProviderId"],
+        json!("xai"),
+        "the attach adopts the temporary route: {attached}"
+    );
+    assert_ne!(
+        attached["result"]["model"]["providerId"],
+        json!("xai"),
+        "the temporary route is the execution identity: {attached}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A fork also opens its line with both environment snapshots and their
+/// `input/applied` events, so `session.fork` returns with them published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forked_line_opens_with_its_environment_snapshots() {
+    let home = std::env::temp_dir().join(format!("dim-fork-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let provider = uuid::Uuid::new_v4().to_string();
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":provider,"displayName":"Fork fixture","enabled":true,
+        "connection":{"driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"}},
+        "models":[{"modelId":"fork-model","displayName":"fork","status":"active",
+            "capabilities":dim_agent_types::CatalogCapabilities::with_limits(64000,2048)}]
+    })).await);
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":provider,"modelId":"fork-model"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let forked = client
+        .rpc("session.fork", json!({"sessionId":sid,"at":0}))
+        .await;
+    assert_ok(&forked);
+    let fid = forked["result"]["sessionId"].as_str().unwrap().to_owned();
+    let through = forked["result"]["sequence"].as_u64().unwrap();
+    let session = server.agent().unwrap().get_session(&fid).unwrap();
+    opening_snapshots(&session, 0, through).await;
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A branch whose opening sealed before the part mounted, here a `Connection`
+/// reload onto a live branch, writes its presence snapshot once from the first
+/// pass after activation and not again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reloaded_connection_writes_the_presence_snapshot_once() {
+    let home = std::env::temp_dir().join(format!("dim-reload-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let provider = uuid::Uuid::new_v4().to_string();
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":provider,"displayName":"Reload fixture","enabled":true,
+        "connection":{"driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"}},
+        "models":[{"modelId":"reload-model","displayName":"reload","status":"active",
+            "capabilities":dim_agent_types::CatalogCapabilities::with_limits(64000,2048)}]
+    })).await);
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":provider,"modelId":"reload-model"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    let opened = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let count = presence_snapshots(&session).await;
+            if count > 0 {
+                return count;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(opened.is_ok(), "the opening writes the presence snapshot");
+    let before = opened.unwrap();
+
+    server.restart("Connection").await.unwrap();
+    let written = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if presence_snapshots(&session).await > before {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        written.is_ok(),
+        "the reloaded part writes the presence snapshot in its first pass"
+    );
+    let settled = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let publication = session.publication("main").unwrap();
+            let dispatched = session.dispatch_watch("main").unwrap().borrow().clone();
+            if !publication.has_pending() && dispatched.sequence >= publication.sequence() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(settled.is_ok(), "the reloaded part's writes settle");
+    assert_eq!(
+        presence_snapshots(&session).await,
+        before + 1,
+        "the reloaded part writes the presence snapshot exactly once"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The startup window's raise is one field with one spelling on every reply
+/// that carries it (#2235): the real admission and the real serialization of
+/// `session.model.preview`, `session.create` and `session.model.update` all
+/// answer `autoCompactWindowElevation`, the spelling the CLI's clients read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_startup_replies_share_one_elevation_spelling() {
+    let home = std::env::temp_dir().join(format!("dim-elevation-wire-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let seen = Seen::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().fallback(endpoint).with_state(seen.clone()),
+        )
+        .into_future(),
+    );
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let input = |window: Value| {
+        json!({"connection":{"baseUrl":base,"apiFormat":"openai-compatible","apiKey":"elevation-wire-secret"},
+            "contextWindow":1000000,"maxOutputTokens":1000,"autoCompactWindow":window})
+    };
+    let check = |reply: &Value, requested: Value, operation: &str| {
+        let result = &reply["result"];
+        let keys: Vec<&str> = result
+            .as_object()
+            .unwrap_or_else(|| panic!("{operation} returns an object: {reply}"))
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            !keys.contains(&"auto_compact_window_elevation"),
+            "{operation} answers the snake_case spelling: {keys:?} in {reply}"
+        );
+        let elevation = &result["autoCompactWindowElevation"];
+        assert_eq!(
+            elevation,
+            &json!({"requested":requested,"effectiveTokens":32000}),
+            "{operation}: 1% of one million is 10,000, below the 32,000 floor, and 12,000 rises to it: {reply}"
+        );
+    };
+    let preview = client
+        .rpc(
+            "session.model.preview",
+            json!({"cwd":home,"model":{"modelId":"startup-fixture"},"startup":input(json!("1%"))}),
+        )
+        .await;
+    assert_ok(&preview);
+    check(&preview, json!("1%"), "session.model.preview");
+    assert!(server.agent().unwrap().sessions().is_empty());
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":"startup-fixture"},"startup":input(json!(12000))}),
+        )
+        .await;
+    assert_ok(&created);
+    check(&created, json!(12000), "session.create");
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    submit(&mut client, &sid, "main").await;
+    let updated = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":sid,"branchId":"main","startup":input(json!(12000))}),
+        )
+        .await;
+    assert_ok(&updated);
+    check(&updated, json!(12000), "session.model.update");
+    server.shutdown();
+    server.join().await.unwrap();
+    fixture.abort();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A configured Fireworks route is admitted against the model ID the Session
+/// will use. The official URL with the bare Nemotron ID is still the bundled
+/// target and stays unavailable, while a deployment ID on that URL is a
+/// capable target. Ordinary create/model-change and startup use the same
+/// route, including a startup object that carries limits but no direct
+/// connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_availability_follows_the_configured_fireworks_route() {
+    const MODEL: &str = "accounts/fireworks/models/nemotron-3-ultra-nvfp4";
+    const DEFAULT: &str = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex";
+    const DEPLOYMENT: &str = "accounts/fireworks/deployments/nemotron-3-ultra";
+    const OFFICIAL: &str = "https://api.fireworks.ai/inference/v1";
+    let home = std::env::temp_dir().join(format!("dim-chat-route-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let server = start(&home).await;
+    let mut client = Client::new_version(&server, false, 4).await;
+
+    let management = client
+        .rpc("provider.management", json!({"providerId":"fireworks"}))
+        .await;
+    assert_ok(&management);
+    let version = management["result"]["providers"][0]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.update",
+                json!({"providerId":"fireworks","expectedVersion":version,
+                    "patch":{"enabled":true,"credential":{"action":"set","value":"fireworks-key"}}}),
+            )
+            .await,
+    );
+
+    // The deployment target is a user model of the saved Provider, on the
+    // official URL; only its deployment ID distinguishes it from the
+    // serverless model.
+    let management = client
+        .rpc("provider.management", json!({"providerId":"fireworks"}))
+        .await;
+    assert_ok(&management);
+    let version = management["result"]["providers"][0]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.models.create",
+                json!({"providerId":"fireworks","expectedVersion":version,
+                    "model":{"modelId":DEPLOYMENT,"displayName":DEPLOYMENT,"status":"active",
+                        "capabilities": dim_agent_types::CatalogCapabilities::with_limits(64000, 2048)},
+                    "reply":"summary"}),
+            )
+            .await,
+    );
+
+    // The supported default is selectable on the bundled route.
+    let ordinary = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":DEFAULT}}),
+        )
+        .await;
+    assert_ok(&ordinary);
+    let ordinary_id = ordinary["result"]["sessionId"].as_str().unwrap().to_owned();
+    let ordinary_session = server.agent().unwrap().get_session(&ordinary_id).unwrap();
+    let ordinary_state = ordinary_session
+        .get::<PromptSnapshot>("main")
+        .unwrap()
+        .unwrap();
+    assert!(
+        ordinary_state
+            .configuration
+            .as_ref()
+            .unwrap()
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.startup.as_ref())
+            .is_none(),
+        "an ordinary selection has no temporary route"
+    );
+
+    // No route: the marked deployment id stays unavailable.
+    let refused = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":MODEL}}),
+        )
+        .await;
+    assert!(refused.get("error").is_some(), "{refused}");
+
+    // A route on the official URL still names the bundled target: the bare
+    // Nemotron ID stays unavailable.
+    assert_ok(
+        &client
+            .rpc(
+                "provider.routes.set",
+                json!({"providerId":"fireworks","connection":{"baseUrl":OFFICIAL,
+                    "apiFormat":"openai-compatible","apiKey":"fireworks-key"}}),
+            )
+            .await,
+    );
+    let bare_route = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":MODEL}}),
+        )
+        .await;
+    assert!(bare_route.get("error").is_some(), "{bare_route}");
+
+    // The deployment ID on the same URL is the configured target.
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":DEPLOYMENT}}),
+        )
+        .await;
+    assert_ok(&created);
+    let created_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let bound = |id: &str, expected: &str| {
+        let session = server.agent().unwrap().get_session(id).unwrap();
+        let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+        let model = &state.configuration.as_ref().unwrap();
+        assert_eq!(model.model_id, expected);
+        assert_ne!(model.provider_id, "fireworks");
+        let metadata = model.metadata.as_ref().unwrap();
+        assert_eq!(metadata.extensions["scopedRouteProvider"], "fireworks");
+        assert_eq!(
+            metadata
+                .startup
+                .as_ref()
+                .unwrap()
+                .connection
+                .as_ref()
+                .unwrap()
+                .base_url,
+            OFFICIAL
+        );
+    };
+    bound(&created_id, DEPLOYMENT);
+
+    // Model change on an ordinary Session uses the same route and target.
+    assert_ok(
+        &client
+            .rpc(
+                "session.model.update",
+                json!({"sessionId":ordinary_id,"branchId":"main",
+                    "providerId":"fireworks","modelId":DEPLOYMENT}),
+            )
+            .await,
+    );
+    bound(&ordinary_id, DEPLOYMENT);
+
+    // Startup options without a direct connection are admitted on the same
+    // route and bind it for the first request.
+    let startup = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":DEPLOYMENT},
+                "startup":{"contextWindow":64000,"maxOutputTokens":2048}}),
+        )
+        .await;
+    assert_ok(&startup);
+    let startup_id = startup["result"]["sessionId"].as_str().unwrap().to_owned();
+    bound(&startup_id, DEPLOYMENT);
+
+    // The same startup options do not turn the bare ID into a deployment.
+    let bare_startup = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"provider":"fireworks","modelId":MODEL},
+                "startup":{"contextWindow":64000,"maxOutputTokens":2048}}),
+        )
+        .await;
+    assert!(bare_startup.get("error").is_some(), "{bare_startup}");
+
+    // A standalone startup connection does not inherit the bundled marker.
+    let direct = client
+        .rpc(
+            "session.create",
+            json!({"cwd":home,"model":{"modelId":MODEL},"startup":{"connection":{
+                "baseUrl":OFFICIAL,"apiFormat":"openai-compatible","apiKey":"startup-key"}}}),
+        )
+        .await;
+    assert_ok(&direct);
+    let direct_id = direct["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&direct_id).unwrap();
+    let state = session.get::<PromptSnapshot>("main").unwrap().unwrap();
+    let model = state.configuration.as_ref().unwrap();
+    assert_eq!(model.model_id, MODEL);
+    assert!(
+        model
+            .metadata
+            .as_ref()
+            .is_none_or(|metadata| { !metadata.extensions.contains_key("scopedRouteProvider") })
+    );
+    assert_eq!(
+        model
+            .metadata
+            .as_ref()
+            .unwrap()
+            .startup
+            .as_ref()
+            .unwrap()
+            .connection
+            .as_ref()
+            .unwrap()
+            .base_url,
+        OFFICIAL
+    );
+    server.shutdown();
+    server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }

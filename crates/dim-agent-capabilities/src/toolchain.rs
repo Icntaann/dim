@@ -4,11 +4,8 @@
 //! HostPlatform appends to the PATH of the processes it starts and grants to a
 //! confined one read-only. A host without it starts every process with the
 //! PATH it would have without any runtime.
-use crate::port_faces::{self, Empty};
 use rutis::Ctx;
 use rutis::host::{CtxHost, Key};
-use rutis_bridge::session::{HostDispatch, Reply, Value as BridgeValue};
-use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -74,9 +71,15 @@ impl ToolchainSourceHost {
     pub fn fixed(toolchains: Vec<InstalledToolchain>) -> Self {
         Self::new(Arc::new(move || toolchains.clone()))
     }
+}
 
+#[rutis::service]
+impl ToolchainSourceHost {
     /// The installed runtimes, in order.
-    pub fn list(&self) -> std::result::Result<ToolchainSourceReply, ToolchainSourceError> {
+    pub fn list(
+        &self,
+        _request: crate::port_faces::Empty,
+    ) -> std::result::Result<ToolchainSourceReply, ToolchainSourceError> {
         let toolchains = (self.0)().iter().filter_map(view).collect();
         Ok(ToolchainSourceReply { toolchains })
     }
@@ -86,28 +89,8 @@ impl ToolchainSourceHost {
 /// hold and the face any other language calls by name.
 pub fn provide(ctx: &Ctx, host: &ToolchainSourceHost) -> rutis::Result<()> {
     let host = Arc::new(host.clone());
-    ctx.provide_at(Key::<ToolchainSourceHost>::of(), host.clone())?;
-    ctx.provide_at(port_faces::face_key::<ToolchainSourceHost>(), host)?;
+    ctx.provide_at(Key::<ToolchainSourceHost>::of(), host)?;
     Ok(())
-}
-
-const NAME: &str = "toolchainSourceHost";
-
-impl HostDispatch for ToolchainSourceHost {
-    fn methods(&self) -> Option<serde_json::Value> {
-        Some(json!({"list": "sync"}))
-    }
-
-    fn invoke(&self, method: &str, args: BridgeValue) -> Reply {
-        if method != "list" {
-            return Err(port_faces::unknown_method(NAME, method));
-        }
-        let Empty {} = port_faces::request(NAME, args)?;
-        let reply = self
-            .list()
-            .map_err(|error| port_faces::failure(NAME, error))?;
-        rutis_bridge::session::arg(&reply)
-    }
 }
 
 fn view(toolchain: &InstalledToolchain) -> Option<ToolchainView> {

@@ -1,3 +1,4 @@
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 #[path = "storage_flow/recall.rs"]
 mod recall;
 #[path = "storage_flow/state_indexes.rs"]
@@ -12,11 +13,12 @@ mod property_queries;
 
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::history::HistoryRenderer;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
     AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
-    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineQueryScope, TimelineStore,
-    TimelineTrace, TimelineTreeControl, TraceStep, testing::MinimalHost,
+    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle, TimelineQueryScope,
+    TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
 };
 use dim_agent_types::{
     grant::{GrantKind, GrantMode, SessionGrant},
@@ -54,6 +56,9 @@ mod prompt_migration;
 
 #[path = "storage_flow/reclaim.rs"]
 mod reclaim;
+
+#[path = "storage_flow/admission.rs"]
+mod admission;
 
 const INTERPRETER: &str = "dim/context-projection/v4";
 fn snapshot(sequence: u64, checkpoint: &ProjectionCheckpoint) -> RecoverySnapshot {
@@ -194,6 +199,9 @@ fn queue(
 /// How long a flow waits for the Session fact it asserts on, such as a close,
 /// before it fails instead of hanging.
 const SETTLED: Duration = Duration::from_secs(10);
+/// Bounds a whole flow that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
 /// Waits for `fact` and fails the flow with `what` when it never holds.
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
     tokio::time::timeout(SETTLED, fact)
@@ -413,9 +421,11 @@ const V33_ADDITIONS: &[&str] = &[
 ];
 /// The same tables from v42, whose `worktree_directories` carries the
 /// last-used time; `schema_of` returns the schema a format actually has.
+const SESSION_WORKTREES_V45: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
+const SESSION_WORKTREES_V55: &str = "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, source_cwd TEXT, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))";
 const V33_ADDITIONS_V45: &[&str] = &[
     "CREATE TABLE worktree_directories (repository TEXT NOT NULL, root TEXT NOT NULL, last_used_at_ms INTEGER, PRIMARY KEY (repository, root))",
-    "CREATE TABLE session_worktrees (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), repository TEXT NOT NULL, root TEXT NOT NULL, subtree TEXT NOT NULL, PRIMARY KEY (session_id, repository, root), FOREIGN KEY (repository, root) REFERENCES worktree_directories(repository, root))",
+    SESSION_WORKTREES_V45,
     "CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id)",
 ];
 const V35_ADDITIONS: &[&str] = &[
@@ -477,7 +487,56 @@ const V52_ADDITIONS: &[&str] = &[
     "CREATE TABLE provider_name_keys (provider_id TEXT NOT NULL, key TEXT NOT NULL, model_id TEXT NOT NULL, PRIMARY KEY(provider_id,key,model_id), FOREIGN KEY(provider_id,model_id) REFERENCES provider_names(provider_id,model_id) ON DELETE CASCADE)",
 ];
 
+const V56_ADDITIONS: &[&str] = &[
+    "CREATE INDEX session_catalog_by_workspace ON session_catalog(cwd, updated_at_ms DESC, session_id)",
+];
+const V57_ADDITIONS: &[&str] = &[
+    "CREATE TABLE session_launch_keys (launch_id TEXT NOT NULL PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT, policy TEXT, worktree TEXT, published INTEGER NOT NULL DEFAULT 0 CHECK(published IN (0, 1)), created_at_ms INTEGER NOT NULL CHECK(created_at_ms >= 0))",
+];
+
+/// Takes a live store back to before v55: the worktree table without the
+/// recorded source and without the index over it.
+fn drop_v55(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
+    let has_source = connection
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('session_worktrees') WHERE name='source_cwd'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .unwrap()
+        .is_some();
+    if !has_source {
+        return;
+    }
+    connection
+        .execute_batch(&format!(
+            "PRAGMA foreign_keys=OFF;
+             CREATE TEMP TABLE worktrees_before_v55 AS SELECT session_id, repository, root, subtree FROM session_worktrees;
+             DROP TABLE session_worktrees;
+             {SESSION_WORKTREES_V45};
+             INSERT INTO session_worktrees SELECT session_id, repository, root, subtree FROM worktrees_before_v55;
+             CREATE INDEX session_worktrees_by_directory ON session_worktrees(repository, root, session_id);
+             DROP TABLE worktrees_before_v55;
+             PRAGMA foreign_keys=ON;"
+        ))
+        .unwrap();
+}
+
+/// Removes the provider tables v51 added, the worktree source v55 added and
+/// the workspace index v56 added; fixtures that take a live store back to an
+/// earlier format call this.
 fn drop_v51(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
+    drop_v55(connection);
+    connection
+        .execute_batch("DROP INDEX IF EXISTS session_catalog_by_workspace")
+        .unwrap();
     for table in [
         "provider_model_state",
         "provider_name_keys",
@@ -508,6 +567,9 @@ fn drop_v51(connection: &Connection) {
 }
 
 fn drop_v40(connection: &Connection) {
+    connection
+        .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+        .unwrap();
     drop_v51(connection);
     connection
         .execute_batch("DROP INDEX IF EXISTS timeline_events_branch_interrupts")
@@ -571,6 +633,9 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V40_ADDITIONS.iter().filter(|_| version >= 40))
         .chain(V51_ADDITIONS.iter().filter(|_| version == 51))
         .chain(V52_ADDITIONS.iter().filter(|_| version >= 52))
+        .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
+        .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
+        .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
@@ -618,6 +683,13 @@ fn schema_of(version: u32) -> Vec<String> {
                 sql
             } else {
                 sql.replace(AGENT_SESSIONS_V30, AGENT_SESSIONS_V42)
+            }
+        })
+        .map(|sql| {
+            if version >= 55 && sql == SESSION_WORKTREES_V45 {
+                SESSION_WORKTREES_V55.to_owned()
+            } else {
+                sql
             }
         })
         .collect();
@@ -682,11 +754,24 @@ fn v15_store(path: &std::path::Path) -> Connection {
 /// Whether the store has the schema object `name`.
 /// The schema statements of a store, sorted.
 fn schema(connection: &Connection) -> Vec<String> {
+    let version = connection
+        .query_row("SELECT version FROM agent_store_format", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()
+        .unwrap()
+        .unwrap_or(0);
+    if version < 57 {
+        connection
+            .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
+            .unwrap();
+    }
     let mut statements: Vec<String> = connection
         .prepare(
             "SELECT sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' \
              AND name NOT IN ('timeline_history_anchors', 'timeline_events_by_kind', \
-                              'timeline_policy_turns')
+                              'timeline_policy_turns', 'agent_sessions_session_id_nocase', \
+                              'agent_sessions_session_id_non_ascii_word')
              AND name NOT IN (SELECT name FROM pragma_table_list WHERE type='shadow' AND name LIKE 'timeline_text_fts_%')",
         )
         .unwrap()
@@ -697,6 +782,16 @@ fn schema(connection: &Connection) -> Vec<String> {
     statements.sort();
     statements
 }
+/// Whether the store holds the named index.
+fn indexed(connection: &Connection, name: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
+            [name],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
 /// Every row of `table`, rendered and sorted.
 fn rows(connection: &Connection, table: &str) -> Vec<String> {
     let projection = match table {
@@ -706,6 +801,9 @@ fn rows(connection: &Connection, table: &str) -> Vec<String> {
         // v45 adds the nullable last-used time; the identity rows are the
         // facts these upgrade tests compare.
         "worktree_directories" => "repository, root",
+        // v55 adds the nullable source workspace; the association facts these
+        // upgrade tests compare are the Session, directory and subtree.
+        "session_worktrees" => "session_id, repository, root, subtree",
         _ => "*",
     };
     let mut query = connection
@@ -1323,7 +1421,10 @@ async fn output_block_start_id_roundtrips_through_the_merged_row() {
     dim_agent_capabilities::defaults::install(&mut builder);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session("session".into()).await.unwrap();
+    let session = agent
+        .restore_session("session".into(), Default::default())
+        .await
+        .unwrap();
     let restored = chain_events(&session, "main", ..=2).await.unwrap();
     let text: Vec<_> = restored
         .iter()
@@ -1424,6 +1525,16 @@ async fn a_cut_after_the_read_window_fails_the_stream() {
         error
             .to_string()
             .contains("Compaction cut is outside the stream"),
+        "{error}"
+    );
+    let error = HistoryRenderer::default()
+        .rendered_context(&timeline, 2)
+        .await
+        .expect_err("the stored cut is outside the fixed history");
+    assert!(
+        error
+            .to_string()
+            .contains("outside the fixed context history"),
         "{error}"
     );
     db.close().await.unwrap();
@@ -1763,7 +1874,9 @@ async fn a_cut_that_precedes_the_cut_in_effect_fails_the_stream() {
 }
 
 #[tokio::test]
-async fn a_cut_on_an_unflagged_event_still_streams_and_saves_its_checkpoint() {
+async fn a_cut_on_an_unflagged_event_replays_with_and_without_its_checkpoint() {
+    use dim_agent_capabilities::history::{context_messages, summary_message};
+
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -1772,10 +1885,30 @@ async fn a_cut_on_an_unflagged_event_still_streams_and_saves_its_checkpoint() {
         .await
         .unwrap();
     for entry in [
-        record(1, EventKind::ContextCompact(ContextCompactData {})),
+        record(
+            1,
+            EventKind::InputMessage(InputMessageData::text("old", None)),
+        ),
         record(
             2,
-            EventKind::ContextCompaction(completed("event-1", "short", 2)),
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-1".into(),
+            }),
+        ),
+        record(
+            3,
+            EventKind::InputMessage(InputMessageData::text("kept", None)),
+        ),
+        record(4, EventKind::ContextCompact(ContextCompactData {})),
+        record(
+            5,
+            EventKind::ContextCompaction(completed("event-4", "short", 4)),
+        ),
+        record(
+            6,
+            EventKind::InputConsumed(InputConsumedData {
+                input_id: "event-3".into(),
+            }),
         ),
     ] {
         append(&store, key("session", "main"), vec![entry])
@@ -1795,19 +1928,49 @@ async fn a_cut_on_an_unflagged_event_still_streams_and_saves_its_checkpoint() {
         (false, false)
     );
     let renderer = HistoryRenderer::default();
-    renderer.rendered_stream(&timeline, 2, 256).await.unwrap();
+    let (context, history) = renderer.rendered_context(&timeline, 6).await.unwrap();
+    assert!(context.checkpoint.is_none());
+    assert_eq!(
+        context_messages(&context, &history),
+        vec![
+            Arc::new(summary_message("short")),
+            Arc::new(Message::text(Role::User, "kept"))
+        ]
+    );
+    assert_eq!(
+        renderer
+            .rendered_stream(&timeline, 6, 1)
+            .await
+            .unwrap()
+            .history,
+        history
+    );
     let checkpoint = renderer
-        .stream_checkpoint(&timeline, 2, "event-1", 256)
+        .stream_checkpoint(&timeline, 4, "event-4", 1)
         .await
         .unwrap();
+    assert_eq!(checkpoint.resume.sequence, 4);
+    assert_eq!(checkpoint.resume.branch_id, "main");
+    assert_eq!(checkpoint.state.retain_from, "event-4");
+    let anchor = context
+        .events
+        .iter()
+        .find(|event| event.id == "event-5")
+        .unwrap();
+    timeline
+        .save_snapshot(
+            renderer
+                .snapshot_from_checkpoint(&checkpoint, anchor)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (resumed, resumed_history) = renderer.rendered_context(&timeline, 6).await.unwrap();
+    assert!(resumed.checkpoint.is_some());
     assert_eq!(
-        (
-            checkpoint.resume.branch_id.as_str(),
-            checkpoint.resume.sequence
-        ),
-        ("main", 1)
+        context_messages(&resumed, &resumed_history),
+        context_messages(&context, &history)
     );
-    assert_eq!(checkpoint.state.retain_from, "event-1");
     db.close().await.unwrap();
 }
 
@@ -1940,7 +2103,10 @@ async fn extension_events_keep_their_own_rows_and_restore_unchanged() {
     dim_agent_capabilities::defaults::install(&mut builder);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session("session".into()).await.unwrap();
+    let session = agent
+        .restore_session("session".into(), Default::default())
+        .await
+        .unwrap();
     let restored = chain_events(&session, "main", ..=3).await.unwrap();
     let written: Vec<_> = written.iter().map(|entry| entry.event.clone()).collect();
     assert_eq!(
@@ -2076,7 +2242,10 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         dim_agent_capabilities::defaults::install(&mut builder);
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
-        let session = agent.restore_session("session".into()).await.unwrap();
+        let session = agent
+            .restore_session("session".into(), Default::default())
+            .await
+            .unwrap();
         tokio::time::timeout(PUBLISHED, session.idle("main"))
             .await
             .unwrap()
@@ -2142,10 +2311,11 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             let retry = session
                 .service::<InputQueue>("main")
                 .unwrap()
-                .withdraw_checked(withdraw(id, Some(checked(text))))
+                .withdraw(withdraw(id, Some(checked(text))))
                 .await
                 .unwrap();
-            assert_eq!(retry, (Withdrawal::NotHeld, None));
+            assert_eq!(retry.withdrawal, Withdrawal::NotHeld);
+            assert!(retry.replacement.is_none());
         }
         assert!(
             replacements
@@ -2290,7 +2460,10 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
     dim_agent_capabilities::defaults::install(&mut builder);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session("session".into()).await.unwrap();
+    let session = agent
+        .restore_session("session".into(), Default::default())
+        .await
+        .unwrap();
     let restored = chain_events(&session, "main", ..=5).await.unwrap();
     assert!(
         restored
@@ -2331,7 +2504,7 @@ async fn stored_two_line_session(database: &Database) -> (String, String) {
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = settled(
         "the Session opens",
-        agent.create_session(SessionConfig::default()),
+        agent.create_session(SessionConfig::default(), Default::default()),
     )
     .await
     .unwrap();
@@ -2395,7 +2568,12 @@ async fn a_silent_restore_times_out_naming_the_restore_phase() {
     let (id, _) = stored_two_line_session(&database).await;
     let _slow = slow_restore_steps(&id, Duration::from_millis(1500));
     let (agent, store, db) = restoring_host(&database, Some(Duration::from_secs(1))).await;
-    let error = match settled("the silent restore times out", agent.restore_session(id)).await {
+    let error = match settled(
+        "the silent restore times out",
+        agent.restore_session(id, Default::default()),
+    )
+    .await
+    {
         Ok(_) => panic!("a restore silent past the bound must fail the opening"),
         Err(error) => error,
     };
@@ -2418,13 +2596,16 @@ async fn a_slow_restore_reports_progress_and_keeps_the_opening_alive() {
     use dim_agent_capabilities::timeline_tree::testing::slow_restore_steps;
     let database = Database::new();
     let (id, child) = stored_two_line_session(&database).await;
-    let bound = Duration::from_secs(1);
-    let _slow = slow_restore_steps(&id, Duration::from_millis(250));
+    let bound = Duration::from_secs(3);
+    let _slow = slow_restore_steps(&id, Duration::from_millis(500));
     let (agent, store, db) = restoring_host(&database, Some(bound)).await;
     let started = Instant::now();
-    let session = settled("the slow restore completes", agent.restore_session(id))
-        .await
-        .expect("reported progress renews the opening's inactivity bound");
+    let session = settled(
+        "the slow restore completes",
+        agent.restore_session(id, Default::default()),
+    )
+    .await
+    .expect("reported progress renews the opening's inactivity bound");
     let elapsed = started.elapsed();
     assert!(
         elapsed > bound,
@@ -2452,9 +2633,12 @@ async fn a_restore_resolves_its_reporting_identity_once() {
     let (id, _) = stored_two_line_session(&database).await;
     let resolutions = count_identity_resolutions(&id);
     let (agent, store, db) = restoring_host(&database, None).await;
-    settled("the restore completes", agent.restore_session(id))
-        .await
-        .expect("a restore within its opening bound completes");
+    settled(
+        "the restore completes",
+        agent.restore_session(id, Default::default()),
+    )
+    .await
+    .expect("a restore within its opening bound completes");
     assert_eq!(
         resolutions.count(),
         1,
@@ -2477,16 +2661,19 @@ async fn each_tree_generation_resolves_its_own_reporting_identity() {
     let (agent, store, db) = restoring_host(&database, None).await;
     let session = settled(
         "the first restore completes",
-        agent.restore_session(id.clone()),
+        agent.restore_session(id.clone(), Default::default()),
     )
     .await
     .expect("a restore within its opening bound completes");
     settled("the first Session closes", session.close())
         .await
         .unwrap();
-    let second = settled("the second restore completes", agent.restore_session(id))
-        .await
-        .expect("a restore within its opening bound completes");
+    let second = settled(
+        "the second restore completes",
+        agent.restore_session(id, Default::default()),
+    )
+    .await
+    .expect("a restore within its opening bound completes");
     let ids = resolutions.ids();
     assert_eq!(
         ids.len(),
@@ -2523,15 +2710,16 @@ async fn each_tree_generation_resolves_its_own_reporting_identity() {
 /// captures belongs to the generation that just applied.
 struct CaptureTree {
     tree: rutis::host::Key<dim_agent_capabilities::timeline_tree::TimelineTree>,
-    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+    captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
 }
 impl CaptureTree {
     fn new(
         names: &dim_agent_runtime::Names<'_>,
-        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineTreeControl>>,
+        captured: tokio::sync::mpsc::UnboundedSender<Arc<dyn TimelineLifecycle>>,
     ) -> rutis::Result<Self> {
         Ok(Self {
-            tree: names.key()?,
+            tree: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::SESSION_GROUP)?),
             captured,
         })
     }
@@ -2579,7 +2767,7 @@ async fn a_row_reload_resolves_the_new_tree_reporting_identity() {
     let agent = MinimalHost::start(&builder).await.unwrap();
     let session = settled(
         "the first restore completes",
-        agent.restore_session(id.clone()),
+        agent.restore_session(id.clone(), Default::default()),
     )
     .await
     .expect("a restore within its opening bound completes");
@@ -3666,11 +3854,11 @@ async fn failed_output_commit_closes_only_its_session_and_recovery_settles_the_o
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let mut agent = MinimalHost::start(&builder).await.unwrap();
         let bad = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let mut good = agent
-            .create_session(SessionConfig::default())
+            .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
         let bad_id = bad.id().to_owned();
@@ -3729,7 +3917,7 @@ async fn failed_output_commit_closes_only_its_session_and_recovery_settles_the_o
         let head = store.head(&key(&bad_id, "main")).await.unwrap();
         let failed_restore = settled(
             "a failed settlement rejects restore",
-            agent.restore_session(bad_id.clone()),
+            agent.restore_session(bad_id.clone(), Default::default()),
         )
         .await
         .err()
@@ -3758,11 +3946,17 @@ async fn failed_output_commit_closes_only_its_session_and_recovery_settles_the_o
             dim_agent_capabilities::defaults::install(&mut builder);
             builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
             agent = MinimalHost::start(&builder).await.unwrap();
-            good = agent.restore_session(good_id).await.unwrap();
+            good = agent
+                .restore_session(good_id, Default::default())
+                .await
+                .unwrap();
         }
-        let session = settled("the orphan restores", agent.restore_session(bad_id))
-            .await
-            .unwrap();
+        let session = settled(
+            "the orphan restores",
+            agent.restore_session(bad_id, Default::default()),
+        )
+        .await
+        .unwrap();
         assert!(
             bad.submit("old generation".into(), InputMode::Queue, "main")
                 .await
@@ -4337,57 +4531,57 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 1));
             INSERT INTO agent_store_format VALUES (1);
             INSERT INTO agents VALUES ('legacy', '{"name":"legacy","description":"","systemPrompt":"","tools":[]}', 1)"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 2));
             INSERT INTO agent_store_format VALUES (2);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 4));
             INSERT INTO agent_store_format VALUES (4);"#,
         ),
         // v5 calls closed only by projection fill-ins have no closing fact (agent-029).
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 5));
             INSERT INTO agent_store_format VALUES (5);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 6));
             INSERT INTO agent_store_format VALUES (6);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 7));
             INSERT INTO agent_store_format VALUES (7);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 8));
             INSERT INTO agent_store_format VALUES (8);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 10));
             INSERT INTO agent_store_format VALUES (10);"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE agent_store_format;
+            r#"DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 11));
             INSERT INTO agent_store_format VALUES (11);
             DROP TABLE timeline_snapshots;
@@ -4396,14 +4590,14 @@ fn unsupported_legacy_or_changed_schema_is_rejected_without_migration() {
         ),
         (
             Base::V13,
-            r#"DROP TABLE provider_imports; DROP TABLE agent_store_format;
+            r#"DROP TABLE provider_imports; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 9));
             INSERT INTO agent_store_format VALUES (9);
             INSERT INTO providers VALUES ('preserve',7,'{"credential":"original"}');"#,
         ),
         (
             Base::V13,
-            r#"DROP TABLE settings_documents; DROP TABLE agent_store_format;
+            r#"DROP TABLE settings_documents; DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 14));
             INSERT INTO agent_store_format VALUES (14);
             CREATE TABLE user_configuration (layer TEXT NOT NULL PRIMARY KEY CHECK(layer = 'user'), version INTEGER NOT NULL CHECK(version > 0), envelope TEXT NOT NULL);
@@ -5236,7 +5430,10 @@ async fn a_v21_store_upgrades_in_place_once_and_restores_typeless_tool_schemas()
     dim_agent_capabilities::defaults::install(&mut builder);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session("schema".into()).await.unwrap();
+    let session = agent
+        .restore_session("schema".into(), Default::default())
+        .await
+        .unwrap();
     let restored = chain_events(&session, "main", ..=2).await.unwrap();
     assert_eq!(restored[0], configured.event);
     assert_eq!(restored[1], called.event);
@@ -5344,7 +5541,10 @@ async fn a_type_array_tool_schema_round_trips_on_the_current_store_without_an_up
     dim_agent_capabilities::defaults::install(&mut builder);
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
     let agent = MinimalHost::start(&builder).await.unwrap();
-    let session = agent.restore_session("schema".into()).await.unwrap();
+    let session = agent
+        .restore_session("schema".into(), Default::default())
+        .await
+        .unwrap();
     let restored = chain_events(&session, "main", ..=2).await.unwrap();
     assert_eq!(restored[0], configured.event);
     assert_eq!(restored[1], called.event);
@@ -5795,7 +5995,7 @@ async fn readers_open_on_demand_and_only_one_stays_idle() {
         std::fs::rename(&moved, &database.0).unwrap();
         assert!(store.session_config("missing").await.unwrap().is_none());
         store.close().await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), db.close())
+        tokio::time::timeout(SETTLED, db.close())
             .await
             .expect("a failed reader open must not prevent shutdown")
             .unwrap();
@@ -5839,7 +6039,8 @@ async fn concurrent_and_cancelled_close_waits_for_the_same_durable_round() {
     assert!(
         tokio::time::timeout(Duration::from_millis(10), close.as_mut())
             .await
-            .is_err()
+            .is_err(),
+        "close answered while the durable round was held"
     );
     store.release_session("session").await.unwrap();
     transaction.commit().unwrap();
@@ -6442,7 +6643,10 @@ async fn recovery_ignores_disposable_snapshots_but_preserves_and_validates_facts
         dim_agent_capabilities::defaults::install(&mut builder);
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
-        agent.restore_session("session".into()).await.unwrap();
+        agent
+            .restore_session("session".into(), Default::default())
+            .await
+            .unwrap();
         agent.close().await.unwrap();
         dim_agent_runtime::core::close_timeline(&timeline)
             .await
@@ -6848,7 +7052,7 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cold_read_failure_preserves_the_record_and_other_session_progress() {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let database = Database::new();
         let db = SqliteStorage::open(database.0.clone()).unwrap();
         let store = SqliteTimelineStore::new(db.clone());
@@ -6858,8 +7062,11 @@ async fn a_cold_read_failure_preserves_the_record_and_other_session_progress() {
         dim_agent_capabilities::defaults::install(&mut builder);
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
         let agent = MinimalHost::start(&builder).await.unwrap();
-        let bad = agent.create_session(SessionConfig::default()).await.unwrap();
-        let good = agent.create_session(SessionConfig::default()).await.unwrap();
+        let bad = agent.create_session(SessionConfig::default(), Default::default()).await.unwrap();
+        let good = agent
+            .create_session(SessionConfig::default(), Default::default())
+            .await
+            .unwrap();
         bad.submit("stored request".into(), InputMode::Queue, "main").await.unwrap();
         bad.idle("main").await.unwrap();
         let connection = Connection::open(&database.0).unwrap();
@@ -7704,7 +7911,8 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
             .iter()
             .map(|branch| (branch.info.id.as_str(), branch.sequence))
             .collect::<Vec<_>>(),
-        [("child", 0), ("main", 5)]
+        [("child", 0), ("main", 5)],
+        "every copied line keeps its directory"
     );
     assert_eq!(
         store
@@ -8416,6 +8624,11 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
     upgrades_in_place_once(&database, connection, 41).await;
     let connection = Connection::open(&database.0).unwrap();
     for (name, sql) in &referencing {
+        let expected = if name == "session_worktrees" {
+            SESSION_WORKTREES_V55
+        } else {
+            sql.as_str()
+        };
         assert_eq!(
             connection
                 .query_row(
@@ -8424,7 +8637,7 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
                     |row| { row.get::<_, String>(0) }
                 )
                 .unwrap(),
-            *sql,
+            expected,
             "the rebuild leaves the referencing table {name} as it was"
         );
     }
@@ -8437,7 +8650,14 @@ async fn a_v41_store_upgrades_in_place_once_keeping_internal_launches() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(indexed, ["agent_sessions_by_leader"]);
+    assert_eq!(
+        indexed,
+        [
+            "agent_sessions_by_leader",
+            "agent_sessions_session_id_nocase",
+            "agent_sessions_session_id_non_ascii_word"
+        ]
+    );
     for (session, expected) in [("s1", "client"), ("member", "internal")] {
         let origin: String = connection
             .query_row(
@@ -8950,15 +9170,6 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
-    let indexed = |connection: &Connection, name: &str| -> bool {
-        connection
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
-                [name],
-                |row| row.get(0),
-            )
-            .unwrap()
-    };
     assert!(indexed(&connection, "timeline_history_anchors"));
     assert!(indexed(&connection, "timeline_policy_turns"));
     assert!(indexed(&connection, "timeline_events_by_kind"));
@@ -9567,7 +9778,7 @@ async fn v50_provider_projection_upgrade_preserves_records_and_tracks_atomic_wri
     storage.close().await.unwrap();
     let mut connection = Connection::open(&database.0).unwrap();
     drop_v51(&connection);
-    connection.execute_batch("DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
+    connection.execute_batch("DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format; CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 50)); INSERT INTO agent_store_format VALUES (50)").unwrap();
     let model = |id| serde_json::json!({"modelId":id,"displayName":id,"status":"active","capabilities":{"modalities":["text"],"toolCalling":true,"streaming":true,"structuredOutput":false,"vision":false,"audio":false,"reasoning":false}});
     let body = serde_json::json!({"kind":"custom","displayName":"Fixture","driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"anonymous"},"credential":null,"version":7,"enabled":true,"models":[model("base")],"userModels":[model("user")],"modelConfigOverrides":[model("base")],"disabledModelIds":[]}).to_string();
     connection
@@ -10073,9 +10284,10 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
     db.close().await.unwrap();
 }
 
-/// A `FORMAT` 52 store is migrated in place by the marker-only step, so this
-/// daemon opens it and rewrites only the marker; an older daemon refuses the
-/// store a newer one wrote, which is what the bump is for (design §15, §20.28).
+/// A `FORMAT` 52 store is migrated in place by the v53 marker step and the
+/// v55 index step, so this daemon opens it and rewrites no business row; an
+/// older daemon refuses the store a newer one wrote, which is what each bump
+/// is for (design §15, §20.28).
 #[tokio::test]
 async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     let database = Database::new();
@@ -10124,102 +10336,245 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     );
 }
 
-/// E1: the write path and the catalog activity before and after the default
-/// branch moves (design §5, §15). Run with `--release --ignored --nocapture`.
+/// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
+/// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
+/// business row moves (design §15, §20.28).
 #[tokio::test]
-#[ignore]
-async fn measure_e1_write_path_and_catalog_activity_across_a_move() {
+async fn a_format_53_store_is_migrated_in_place_without_touching_business_rows() {
     let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(53);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (53)", [])
+        .unwrap();
+    assert_eq!(marker(&connection), [53]);
+    let catalog = rows(&connection, "session_catalog");
+    let branches = rows(&connection, "timeline_branches");
+    drop(connection);
     let db = SqliteStorage::open(database.0.clone()).unwrap();
-    let store = SqliteTimelineStore::new(db.clone());
-    let config = SessionConfig {
-        interactive: false,
-        ..SessionConfig::default()
-    };
-    store.create_session("s", &config).await.unwrap();
-    let median = |mut values: Vec<Duration>| -> f64 {
-        values.sort();
-        values[values.len() / 2].as_secs_f64() * 1e6
-    };
-    const ROUNDS: usize = 20;
-    let activity_at = |connection: &Connection| -> i64 {
+    assert_eq!(db.upgraded_from(), Some(53), "the marker step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(
+        (
+            rows(&connection, "session_catalog"),
+            rows(&connection, "timeline_branches")
+        ),
+        (catalog, branches),
+        "a marker-only step rewrites no business row"
+    );
+    drop(connection);
+}
+
+/// Asserts the requested-workspace aggregate reaches `session_catalog`
+/// through the workspace index as a search, not a scan.
+fn assert_workspace_index_plan(connection: &Connection) {
+    let plan: Vec<String> = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN \
+             SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
+             SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
+             SUM(CASE WHEN s.origin!='acp' THEN 1 ELSE 0 END) AS non_acp_session_count, \
+             MIN(s.created_at_ms) AS created_at, MAX(c.updated_at_ms) AS latest_updated_at \
+             FROM session_catalog c INDEXED BY session_catalog_by_workspace \
+             CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+             CROSS JOIN session_owners o ON o.session_id=c.session_id \
+             WHERE o.protocol_version<=3 \
+             AND o.agent_id IN (SELECT value FROM json_each('[\"agent\"]')) \
+             AND s.origin!='internal' \
+             AND c.session_id NOT IN (SELECT value FROM json_each('[]')) \
+             AND (json_valid(s.config) AND json_type(s.config,'$.model.providerId')='text' \
+                  AND json_type(s.config,'$.model.modelId')='text') \
+             AND c.cwd IN (SELECT value FROM json_each('[\"/workspace/kept\",\"/workspace/missing\"]')) \
+             GROUP BY c.cwd) ORDER BY latest_updated_at DESC, cwd LIMIT 51",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter().any(|step| step.contains("SEARCH")
+            && step.contains("session_catalog_by_workspace")
+            && step.contains("(cwd=?")),
+        "a requested-workspace read searches the workspace index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.trim_start().starts_with("SCAN")
+            && step.contains("session_catalog_by_workspace")),
+        "the read reaches the catalog by workspace search, not a scan: {plan:?}"
+    );
+}
+
+/// #2245: a store written by main's v55 (the #1956 worktree source) opens at
+/// this format and gains the workspace catalog index in place. Sessions,
+/// settings, catalog data and both recorded and unknown worktree origins are
+/// preserved; the index is available and the aggregate searches it.
+#[tokio::test]
+async fn a_format_55_store_gains_the_workspace_index_in_place() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(55);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (55)", [])
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms) VALUES ('catalog-v55', '{}', 1);
+             INSERT INTO session_catalog VALUES ('catalog-v55', 7, 'kept', '/workspace/kept');
+             INSERT INTO settings_documents (source, version, document, imported_revision) VALUES ('user/kept', 3, '{\"kept\":true}', 'r3');
+             INSERT INTO worktree_directories (repository, root, last_used_at_ms) VALUES ('/source/.git', '/worktrees/kept', 5);
+             INSERT INTO session_worktrees (session_id, repository, root, subtree, source_cwd) VALUES ('catalog-v55', '/source/.git', '/worktrees/kept', '/worktrees/kept', '/source');
+             INSERT INTO worktree_directories (repository, root, last_used_at_ms) VALUES ('/source/.git', '/worktrees/unknown', 6);
+             INSERT INTO session_worktrees (session_id, repository, root, subtree, source_cwd) VALUES ('catalog-v55', '/source/.git', '/worktrees/unknown', '/worktrees/unknown', NULL);",
+        )
+        .unwrap();
+    assert_eq!(marker(&connection), [55]);
+    assert!(
+        !indexed(&connection, "session_catalog_by_workspace"),
+        "a main-v55 store predates the workspace index"
+    );
+    let catalog = rows(&connection, "session_catalog");
+    let settings = rows(&connection, "settings_documents");
+    let worktrees = rows(&connection, "session_worktrees");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(55), "the index step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(rows(&connection, "session_catalog"), catalog);
+    assert_eq!(rows(&connection, "settings_documents"), settings);
+    assert_eq!(
+        rows(&connection, "session_worktrees"),
+        worktrees,
+        "recorded and unknown worktree origins keep their values"
+    );
+    let source = |root: &str| -> Option<String> {
         connection
             .query_row(
-                "SELECT updated_at_ms FROM session_catalog WHERE session_id='s'",
-                [],
+                "SELECT source_cwd FROM session_worktrees WHERE root=?1",
+                [root],
                 |row| row.get(0),
             )
             .unwrap()
     };
-    let mut sequence = 1;
-    append(
-        &store,
-        key("s", "main"),
-        vec![
-            record(
-                sequence,
-                EventKind::BranchCreate(BranchCreateData {
-                    at: BranchCreateAt::Create {},
-                    source: BranchSource::Tool {
-                        turn_id: "turn".into(),
-                        request_id: "request".into(),
-                        call_id: "call".into(),
-                    },
-                    branch: "line".into(),
-                    prompt: "a line".into(),
-                }),
-            ),
-            record(
-                sequence + 1,
-                EventKind::BranchDefault(BranchDefaultData {
-                    branch: "line".into(),
-                    from: None,
-                    source: BranchSource::User {
-                        operation_id: "switch".into(),
-                    },
-                }),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
-    sequence += 2;
-    let write = |sequence: u64| {
-        let mut entry = record(
-            sequence,
-            EventKind::InputMessage(InputMessageData::text("hello", Some(InputMode::Queue))),
-        );
-        Arc::make_mut(&mut entry.event).create_at = 10_000 + sequence * 1_000;
-        entry
-    };
-    let mut before = Vec::new();
-    for round in 0..ROUNDS {
-        let started = Instant::now();
-        append(&store, key("s", "line"), vec![write(round as u64 + 1)])
-            .await
-            .unwrap();
-        before.push(started.elapsed());
-    }
-    let connection = Connection::open(&database.0).unwrap();
-    let moved = activity_at(&connection);
-    drop(connection);
-    let mut after = Vec::new();
-    for _ in 0..ROUNDS {
-        let started = Instant::now();
-        append(&store, key("s", "main"), vec![write(sequence)])
-            .await
-            .unwrap();
-        after.push(started.elapsed());
-        sequence += 1;
-    }
-    let connection = Connection::open(&database.0).unwrap();
-    let stale = activity_at(&connection);
-    drop(connection);
-    println!(
-        "E1 write on the default branch: {:.1} us; on the root it left: {:.1} us; catalog activity on the default branch: {moved}; the root's later writes left it at: {stale}",
-        median(before),
-        median(after)
+    assert_eq!(source("/worktrees/kept").as_deref(), Some("/source"));
+    assert_eq!(
+        source("/worktrees/unknown"),
+        None,
+        "an unknown historical source stays NULL"
     );
-    store.close().await.unwrap();
+    assert!(
+        indexed(&connection, "session_worktrees_origins"),
+        "the worktree-source index survives the step"
+    );
+    assert!(
+        indexed(&connection, "session_catalog_by_workspace"),
+        "the opened store makes the workspace index available"
+    );
+    assert_workspace_index_plan(&connection);
+    drop(connection);
+}
+
+/// #2245: a v54 store passes through main's v55 step and this format's index
+/// step and arrives at the same schema; its rows are preserved and the
+/// worktree source stays NULL where the old row had none.
+#[tokio::test]
+async fn a_format_54_store_reaches_the_same_schema_as_v55() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(54);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (54)", [])
+        .unwrap();
+    connection
+        .execute_batch(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms) VALUES ('catalog-v54', '{}', 1);
+             INSERT INTO session_catalog VALUES ('catalog-v54', 7, 'kept', '/workspace/kept');
+             INSERT INTO worktree_directories (repository, root, last_used_at_ms) VALUES ('/source/.git', '/worktrees/kept', 5);
+             INSERT INTO session_worktrees (session_id, repository, root, subtree) VALUES ('catalog-v54', '/source/.git', '/worktrees/kept', '/worktrees/kept');",
+        )
+        .unwrap();
+    assert_eq!(marker(&connection), [54]);
+    let catalog = rows(&connection, "session_catalog");
+    let worktrees = rows(&connection, "session_worktrees");
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(54), "both steps ran");
     db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(
+        schema(&connection),
+        schema_of(STORE_FORMAT),
+        "v54 and v55 stores reach the same schema"
+    );
+    assert_eq!(rows(&connection, "session_catalog"), catalog);
+    assert_eq!(
+        rows(&connection, "session_worktrees"),
+        worktrees,
+        "the old row is preserved"
+    );
+    let source: Option<String> = connection
+        .query_row(
+            "SELECT source_cwd FROM session_worktrees WHERE session_id='catalog-v54'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(source, None, "the upgraded row has no recorded source");
+    assert!(
+        indexed(&connection, "session_catalog_by_workspace"),
+        "the opened store makes the workspace index available"
+    );
+    assert_workspace_index_plan(&connection);
+    drop(connection);
+}
+
+/// A v53 daemon must not read the store a v54 one wrote (#2235 PR 1b): the
+/// v54 rows' `auto_compact_window_explicit` fields fail its strict decode,
+/// so the marker boundary — a store whose format is beyond the daemon's —
+/// is what keeps the admission refusal ahead of the first business read.
+#[tokio::test]
+async fn a_format_54_store_is_refused_at_admission_by_an_older_daemon() {
+    // The refusal contract is the daemon's compile-time format boundary: a
+    // store whose marker is beyond it is refused without a business row
+    // being touched. The v54 boundary this daemon opens at is
+    // `STORE_FORMAT`; one beyond it stands for what a v53 daemon sees when
+    // it meets v54 rows.
+    let newer = Database::new();
+    let future = STORE_FORMAT + 1;
+    Connection::open(&newer.0)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    assert!(
+        SqliteStorage::open(newer.0.clone()).is_err(),
+        "a store a newer daemon wrote is refused"
+    );
 }

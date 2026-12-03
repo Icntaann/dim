@@ -74,17 +74,17 @@ dependencies = [
 
 [[package]]
 name = "aimux-core"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "afa641cecf2a70d9cd1e96eaf0aae4c7af4da15dbd7fb0b58f0c9f52379d0aa5"
+checksum = "0460e414dd98abf5a4f6883e313d907d8c8bb4cd36826ce0565a392b1cd62cdc"
 dependencies = [
  "async-stream",
  "async-trait",
  "base64 0.22.1",
- "chrono",
  "futures",
  "httpdate",
  "indexmap 2.14.1",
+ "jiff",
  "jsonschema",
  "rand 0.8.8",
  "regex",
@@ -101,9 +101,9 @@ dependencies = [
 
 [[package]]
 name = "aimux-provider-utils"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "902e4842e25b4e6b07dcd7ba5fe9a7e5a8caee52edc7512e3e6032e88b6d1441"
+checksum = "3dfc9f79e7792a011b7fdf8e273089c685a48f3eeee7f8a29152668bc9323817"
 dependencies = [
  "aimux-core",
  "aimux-stream",
@@ -111,12 +111,12 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "chrono",
  "futures",
  "hex",
  "hmac",
  "http",
  "indexmap 2.14.1",
+ "jiff",
  "reqwest 0.12.28",
  "rustls",
  "schemars 1.2.2",
@@ -134,9 +134,9 @@ dependencies = [
 
 [[package]]
 name = "aimux-providers"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e83a12b55088392e9963dcd7410ae129e54be0369fef0e89e371f30efed771e"
+checksum = "0f7fcb84629b94c6c035297a6e163f85d1bad46cdf6bed2a7f481f8418437fbc"
 dependencies = [
  "aimux-core",
  "aimux-provider-utils",
@@ -145,9 +145,9 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "chrono",
  "futures",
  "indexmap 2.14.1",
+ "jiff",
  "percent-encoding",
  "regex",
  "reqwest 0.12.28",
@@ -162,9 +162,9 @@ dependencies = [
 
 [[package]]
 name = "aimux-stream"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70177c3581792eec565226f4275b808f569c663884d8cc02d777ef077386e593"
+checksum = "7949cba0110ac681c285658a1e1648550b9cc1db75fc249e7f4586a492f4a4d4"
 dependencies = [
  "bytes",
  "futures",
@@ -229,6 +229,12 @@ name = "anyhow"
 version = "1.0.104"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
+
+[[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "arrayvec"
@@ -358,7 +364,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_urlencoded",
- "sha1",
+ "sha1 0.10.7",
  "sync_wrapper",
  "tokio",
  "tokio-tungstenite 0.29.0",
@@ -1007,7 +1013,7 @@ dependencies = [
 
 [[package]]
 name = "dim-acp"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "agent-client-protocol",
  "base64 0.22.1",
@@ -1026,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-aimux"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "aimux-core",
  "aimux-provider-utils",
@@ -1055,7 +1061,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-attachments"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1071,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-capabilities"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "base64 0.23.1",
  "dim-agent-capabilities",
@@ -1106,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-integration-tests"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1125,7 +1131,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-questions"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1140,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-runtime"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-runtime",
  "dim-agent-types",
@@ -1160,7 +1166,7 @@ dependencies = [
 
 [[package]]
 name = "dim-agent-scheduler"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "croner",
  "dim-agent-capabilities",
@@ -1194,7 +1200,7 @@ dependencies = [
 
 [[package]]
 name = "dim-app-server"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "async-trait",
  "axum",
@@ -1207,6 +1213,7 @@ dependencies = [
  "dim-agent-runtime",
  "dim-agent-types",
  "dim-app-server",
+ "dim-client",
  "dim-codemode",
  "dim-modality",
  "encoding_rs",
@@ -1257,7 +1264,7 @@ dependencies = [
 
 [[package]]
 name = "dim-cli"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "anstyle",
  "base64 0.22.1",
@@ -1276,6 +1283,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "portable-pty",
+ "qrcode",
  "ratatui",
  "reqwest 0.12.28",
  "rutis",
@@ -1299,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "dim-client"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-types",
  "libc",
@@ -1308,11 +1316,12 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "dim-codemode"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-questions",
@@ -1331,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "dim-event-hub"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-capabilities",
  "dim-agent-runtime",
@@ -1358,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "dim-goal"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-aimux",
  "dim-agent-capabilities",
@@ -1381,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "dim-image-understanding"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1400,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "dim-migration"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
@@ -1429,7 +1438,7 @@ dependencies = [
 
 [[package]]
 name = "dim-modality"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1455,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "dim-modality-aimux"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "aimux-core",
  "aimux-provider-utils",
@@ -1481,14 +1490,13 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.29.0",
  "tokio-util",
- "tungstenite 0.24.0",
  "url",
  "uuid",
 ]
 
 [[package]]
 name = "dim-oauth"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1499,15 +1507,18 @@ dependencies = [
  "dim-client",
  "dim-session-title",
  "getrandom 0.3.4",
+ "httpdate",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "rutis",
  "rutis-bridge",
  "rutis-loader",
+ "serde",
  "serde_jcs",
  "serde_json",
  "sha2 0.10.9",
+ "time",
  "tokio",
  "tokio-util",
  "url",
@@ -1516,7 +1527,7 @@ dependencies = [
 
 [[package]]
 name = "dim-ocr"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "libc",
  "objc2",
@@ -1533,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "dim-report"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "base64 0.22.1",
  "dim-agent-capabilities",
@@ -1560,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "dim-session-title"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "axum",
  "dim-agent-aimux",
@@ -1584,8 +1595,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "dim-terminal-transport"
+version = "0.1.0-alpha.32"
+dependencies = [
+ "base64 0.22.1",
+ "dim-client",
+ "libc",
+ "rutis",
+ "rutis-bridge",
+ "rutis-host",
+ "rutis-loader",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "dim-workflow"
+version = "0.1.0-alpha.32"
+dependencies = [
+ "dim-agent-capabilities",
+ "dim-agent-runtime",
+ "dim-agent-types",
+ "dim-app-server",
+ "dim-client",
+ "dim-workflow",
+ "futures-util",
+ "jiff",
+ "rquickjs",
+ "rutis",
+ "rutis-bridge",
+ "saphyr",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "dimcode"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "agent-client-protocol-schema",
  "base64 0.22.1",
@@ -1605,6 +1662,7 @@ dependencies = [
  "dim-ocr",
  "dim-report",
  "dim-session-title",
+ "dim-workflow",
  "futures-util",
  "http",
  "image",
@@ -1614,6 +1672,7 @@ dependencies = [
  "rutis-bridge",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-tungstenite 0.29.0",
  "tokio-util",
@@ -3365,6 +3424,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
+name = "ordered-float"
+version = "5.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
 name = "outref"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3570,6 +3638,12 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
+
+[[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
 
 [[package]]
 name = "quick-error"
@@ -4193,9 +4267,9 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rutis"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9108ed4d1074c48a674b17e44b4f02ed4a650f4f152370f588f50bee6bd655ee"
+checksum = "9e0ad003428b08826dec70e577483703c2af5b9fc971146123f89336404608fc"
 dependencies = [
  "erased-serde",
  "rutis-macros",
@@ -4209,28 +4283,53 @@ dependencies = [
 
 [[package]]
 name = "rutis-bridge"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc5b5671633d5054a4b4a1ba34d1560b98fd9e2b871383db314386824c811f0d"
+checksum = "54f7783e04ffdf3e1209fc98d561cc54d78be6849b6e7a3b4ffac18e6f0d0cae"
 dependencies = [
+ "futures-util",
  "getrandom 0.2.17",
  "libc",
+ "rustls",
+ "rustls-native-certs",
  "rutis",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "shuttle",
+ "socket2",
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "rutis-loader"
-version = "0.23.0"
+name = "rutis-host"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56d4db8006f9de93c7a86bf6c3346f2208dd827c64085638c0bc1e635c2bffb7"
+checksum = "19ec99265db920d39999d077a4a9c48d158dfda999ea6e9dd826b8f7b853b637"
+dependencies = [
+ "libc",
+ "rustls-pki-types",
+ "rutis",
+ "rutis-bridge",
+ "rutis-loader",
+ "rutis-types",
+ "serde",
+ "serde_json",
+ "shuttle",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "rutis-loader"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "455bceac4a0df42de62e421bed80d4f25457c479211f7c880ed4d8a132454d89"
 dependencies = [
  "libc",
  "rutis",
@@ -4245,9 +4344,9 @@ dependencies = [
 
 [[package]]
 name = "rutis-macros"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c291572eeef520ce82a5c99982618fab42053296a7e61f8edb05702473346f8e"
+checksum = "eb6410a4b51681c6fc65b855b194ec5f9e1b006cba83e121fb9b99c061ff6555"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4256,9 +4355,9 @@ dependencies = [
 
 [[package]]
 name = "rutis-types"
-version = "0.23.0"
+version = "0.25.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "101ff463b2d6d808df7a3f404bf8e8e1dfb9403ea841e054942543c7ab9defa4"
+checksum = "72982e82d2246ed56eef466c9d06c2b395da44683b2da220df1081ef4f6d49ec"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4285,6 +4384,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saphyr"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0f11167c67bce89a26f450f8621bcc6faff72d463a717db7c4f30d9c94a23b55"
+dependencies = [
+ "encoding_rs",
+ "hashlink",
+ "ordered-float",
+ "saphyr-parser",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8af5472a0fd13242ab1e30a2ae6290d5b875a095dd17b21c26d01d556cf766bd"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -4526,6 +4648,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.0",
+ "digest 0.11.3",
 ]
 
 [[package]]
@@ -4974,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "test-extension-a"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-runtime",
  "rutis",
@@ -4982,7 +5115,7 @@ dependencies = [
 
 [[package]]
 name = "test-extension-b"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "dim-agent-runtime",
  "rutis",
@@ -5197,6 +5330,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite 0.30.0",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5387,7 +5532,7 @@ dependencies = [
  "rand 0.8.8",
  "rustls",
  "rustls-pki-types",
- "sha1",
+ "sha1 0.10.7",
  "thiserror 1.0.69",
  "utf-8",
 ]
@@ -5404,7 +5549,23 @@ dependencies = [
  "httparse",
  "log",
  "rand 0.9.5",
- "sha1",
+ "sha1 0.10.7",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48ac77174b19c110a50ab2128b24215ac9cb40e0e12e093fb602d175c569d22"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "http",
+ "httparse",
+ "log",
+ "rand 0.10.2",
+ "sha1 0.11.0",
  "thiserror 2.0.20",
 ]
 
@@ -6079,7 +6240,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "axum",
  "dim-agent-aimux",
@@ -6097,6 +6258,7 @@ dependencies = [
  "dim-modality",
  "dim-report",
  "dim-session-title",
+ "dim-workflow",
  "futures-util",
  "libc",
  "rusqlite",
@@ -6112,10 +6274,11 @@ dependencies = [
 
 [[package]]
 name = "xtask-check"
-version = "0.1.0-alpha.28"
+version = "0.1.0-alpha.32"
 dependencies = [
  "proc-macro2",
  "rutis-types",
+ "serde",
  "serde_json",
  "syn 2.0.119",
 ]

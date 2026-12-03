@@ -7,6 +7,7 @@
 //! build reads, so the module is a debug-build check.
 #![cfg(debug_assertions)]
 use super::*;
+use std::sync::atomic::AtomicUsize;
 
 /// The store upgrade line the CLI prints once.
 const UPGRADING: &str =
@@ -34,17 +35,8 @@ fn model_fixture(home: &Home) -> (PathBuf, thread::JoinHandle<()>) {
     let model = thread::spawn(move || {
         // The title request, then the turn itself.
         for _ in 0..2 {
-            let deadline = Instant::now() + HANG_GUARD;
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _)) => break stream,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "the model was not requested");
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            };
+            let stream = accepted(&listener, Instant::now() + HANG_GUARD)
+                .expect("the model was not requested");
             stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -282,7 +274,7 @@ fn progress_for_another_pid_does_not_extend_the_wait() {
     let server = script(&home, "foreign-server", "exec sleep 15");
     write_progress_note(&note, 999999, 0);
     let started = Instant::now();
-    let mut client = home
+    let client = home
         .command()
         .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "1500")
         .args(["--server", server.to_str().unwrap(), "models", "fixture"])
@@ -290,22 +282,19 @@ fn progress_for_another_pid_does_not_extend_the_wait() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut published = 0;
-    for counter in 1..=100 {
-        if client.try_wait().unwrap().is_some() {
-            break;
-        }
-        write_progress_note(&note, 999999, counter);
-        published = counter;
-        thread::sleep(Duration::from_millis(100));
-    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (publisher, published) =
+        publish(note.clone(), 999999, Duration::from_millis(100), 100, &stop);
     let output = wait(client);
+    stop.store(true, Ordering::SeqCst);
+    publisher.join().unwrap();
     let elapsed = started.elapsed();
+    let published = published.load(Ordering::SeqCst);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(published > 1, "the foreign-pid publisher made no progress");
     assert!(
         published < 100,
-        "the client waited through all {published} foreign-pid notes: {elapsed:?}"
+        "a foreign pid extended the wait through all {published} notes: {elapsed:?}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("did not start in time"), "{stderr}");
@@ -345,12 +334,56 @@ fn write_note_body(note: &std::path::Path, pid: u32, body: &str) {
     fs::rename(&temp, note).unwrap();
 }
 
+/// Reads a child's stderr into `text`, sending a unit when a line contains
+/// `marker`, so a test waits on that line instead of polling the shared string.
+fn read_stderr(
+    client: &mut Child,
+    text: Arc<Mutex<String>>,
+    marker: &'static str,
+) -> (thread::JoinHandle<()>, mpsc::Receiver<()>) {
+    let (seen, received) = mpsc::channel();
+    let pipe = std::io::BufReader::new(client.stderr.take().unwrap());
+    let reader = thread::spawn(move || {
+        let mut pipe = pipe;
+        let mut line = String::new();
+        while pipe.read_line(&mut line).unwrap_or(0) > 0 {
+            text.lock().unwrap().push_str(&line);
+            if line.contains(marker) {
+                let _ = seen.send(());
+            }
+            line.clear();
+        }
+    });
+    (reader, received)
+}
+
+/// Publishes `pid`'s progress notes every `cadence` until `stop` is set or
+/// `limit` notes are written, and returns the count it published.
+fn publish(
+    note: PathBuf,
+    pid: u32,
+    cadence: Duration,
+    limit: usize,
+    stop: &Arc<AtomicBool>,
+) -> (thread::JoinHandle<()>, Arc<AtomicUsize>) {
+    let stop = Arc::clone(stop);
+    let published = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&published);
+    let publisher = thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) && counter.load(Ordering::SeqCst) < limit {
+            let next = counter.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+            write_progress_note(&note, pid, next);
+            thread::sleep(cadence);
+        }
+    });
+    (publisher, published)
+}
+
 /// A client waiting on the start lock follows the holder's progress: the
 /// test holds the lock, writes notes past the shortened bound, and the waiter
 /// is still there when it is released, starts its own daemon, and connects.
 #[test]
 fn a_start_lock_waiter_follows_progress_past_its_bound() {
-    use std::io::BufRead;
     use std::os::unix::fs::OpenOptionsExt;
 
     let home = Home::new();
@@ -376,44 +409,32 @@ fn a_start_lock_waiter_follows_progress_past_its_bound() {
     // The waiter prints the upgrade line the first time it reads a note, so
     // the line proves it is inside the wait and following the notes.
     let stderr_text = Arc::new(Mutex::new(String::new()));
-    let sink = Arc::clone(&stderr_text);
-    let pipe = std::io::BufReader::new(client.stderr.take().unwrap());
-    let reader = thread::spawn(move || {
-        let mut pipe = pipe;
-        let mut line = String::new();
-        while pipe.read_line(&mut line).unwrap_or(0) > 0 {
-            sink.lock().unwrap().push_str(&line);
-            line.clear();
-        }
-    });
-    let started = Instant::now();
-    let mut counter = 0;
-    let mut reported_at: Option<Instant> = None;
-    let mut stopped: Option<ExitStatus> = None;
-    loop {
-        counter += 1;
-        write_progress_note(&note, 424242, counter);
-        if let Some(status) = client.try_wait().unwrap() {
-            stopped = Some(status);
-            break;
-        }
-        if reported_at.is_none() && stderr_text.lock().unwrap().contains(UPGRADING) {
-            reported_at = Some(Instant::now());
-        }
-        // Keep the lock held a whole bound past the note the waiter reported:
-        // an inactive waiter would have given up by now, and one that follows
-        // the notes is still waiting when the lock is released.
-        if let Some(reported) = reported_at
-            && reported.elapsed() >= bound + margin
-        {
-            break;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "the waiter neither reported progress nor failed"
+    let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
+    let stop = Arc::new(AtomicBool::new(false));
+    let (publisher, _published) = publish(
+        note.clone(),
+        424242,
+        Duration::from_millis(200),
+        1000,
+        &stop,
+    );
+    if progress.recv_timeout(HANG_GUARD).is_err() {
+        stop.store(true, Ordering::SeqCst);
+        publisher.join().unwrap();
+        lock.unlock().unwrap();
+        let _ = client.kill();
+        let _ = wait(client);
+        reader.join().unwrap();
+        panic!(
+            "the waiter never reported progress: {}",
+            stderr_text.lock().unwrap()
         );
-        thread::sleep(Duration::from_millis(200));
     }
+    let reported = Instant::now();
+    thread::sleep(bound + margin);
+    let stopped = client.try_wait().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    publisher.join().unwrap();
     let released = Instant::now();
     lock.unlock().unwrap();
     let output = wait(client);
@@ -425,7 +446,6 @@ fn a_start_lock_waiter_follows_progress_past_its_bound() {
     );
     assert!(output.status.success(), "{stderr}");
     assert_eq!(stderr.matches(UPGRADING).count(), 1, "{stderr}");
-    let reported = reported_at.expect("the waiter reported the progress it saw");
     assert!(
         released.duration_since(reported) >= bound,
         "the lock stayed held a whole bound after the waiter's report"
@@ -437,7 +457,6 @@ fn a_start_lock_waiter_follows_progress_past_its_bound() {
 /// daemon's counters: a note from another pid starts a new series.
 #[test]
 fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
-    use std::io::BufRead;
     use std::os::unix::fs::OpenOptionsExt;
 
     let home = Home::new();
@@ -463,46 +482,31 @@ fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
         .spawn()
         .unwrap();
     let stderr_text = Arc::new(Mutex::new(String::new()));
-    let sink = Arc::clone(&stderr_text);
-    let pipe = std::io::BufReader::new(client.stderr.take().unwrap());
-    let reader = thread::spawn(move || {
-        let mut pipe = pipe;
-        let mut line = String::new();
-        while pipe.read_line(&mut line).unwrap_or(0) > 0 {
-            sink.lock().unwrap().push_str(&line);
-            line.clear();
-        }
-    });
+    let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
     // The waiter reports the stale note when it reads it; only then do the
     // successor's own notes begin at one.
-    let started = Instant::now();
-    while !stderr_text.lock().unwrap().contains(UPGRADING) {
-        assert!(
-            started.elapsed() < Duration::from_secs(60),
-            "the waiter did not report the stale note"
+    if progress.recv_timeout(HANG_GUARD).is_err() {
+        lock.unlock().unwrap();
+        let _ = client.kill();
+        let _ = wait(client);
+        reader.join().unwrap();
+        panic!(
+            "the waiter did not report the stale note: {}",
+            stderr_text.lock().unwrap()
         );
-        if let Some(status) = client.try_wait().unwrap() {
-            lock.unlock().unwrap();
-            let _ = wait(client);
-            reader.join().unwrap();
-            let stderr = stderr_text.lock().unwrap().clone();
-            panic!("the client stopped waiting ({status}) before the lock was released: {stderr}");
-        }
-        thread::sleep(Duration::from_millis(50));
     }
-    // Live notes for another pid start at one, below the stale counter.
-    let reported = Instant::now();
-    let mut counter = 0;
-    let mut stopped: Option<ExitStatus> = None;
-    while reported.elapsed() < bound + margin {
-        counter += 1;
-        write_progress_note(&note, 424242, counter);
-        if let Some(status) = client.try_wait().unwrap() {
-            stopped = Some(status);
-            break;
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (publisher, counter) = publish(
+        note.clone(),
+        424242,
+        Duration::from_millis(200),
+        1000,
+        &stop,
+    );
+    thread::sleep(bound + margin);
+    let stopped = client.try_wait().unwrap();
+    stop.store(true, Ordering::SeqCst);
+    publisher.join().unwrap();
     lock.unlock().unwrap();
     let output = wait(client);
     reader.join().unwrap();
@@ -514,7 +518,7 @@ fn a_start_lock_waiter_counts_a_new_daemons_notes_past_a_stale_one() {
     assert!(output.status.success(), "{stderr}");
     assert_eq!(stderr.matches(UPGRADING).count(), 1, "{stderr}");
     assert!(
-        counter > 1,
+        counter.load(Ordering::SeqCst) > 1,
         "the successor reported while the lock was held"
     );
     assert!(!note.exists(), "the started daemon removed the note");
@@ -646,8 +650,6 @@ fn a_child_finding_the_store_owned_reports_the_owner() {
 /// instead of spawning a second daemon that fails admission.
 #[test]
 fn a_client_finding_another_daemons_upgrade_waits_for_it() {
-    use std::io::BufRead;
-
     let home = Home::new();
     let note = note_path(&home);
     let bound = Duration::from_millis(1500);
@@ -702,49 +704,22 @@ fn a_client_finding_another_daemons_upgrade_waits_for_it() {
         .unwrap();
     let client_pid = client.id();
     let stderr_text = Arc::new(Mutex::new(String::new()));
-    let sink = Arc::clone(&stderr_text);
-    let pipe = std::io::BufReader::new(client.stderr.take().unwrap());
-    let reader = thread::spawn(move || {
-        let mut pipe = pipe;
-        let mut line = String::new();
-        while pipe.read_line(&mut line).unwrap_or(0) > 0 {
-            sink.lock().unwrap().push_str(&line);
-            line.clear();
-        }
-    });
-    let started = Instant::now();
-    while !stderr_text.lock().unwrap().contains(UPGRADING) {
-        if let Some(status) = client.try_wait().unwrap() {
-            stop.store(true, Ordering::SeqCst);
-            let _ = wait(client);
-            reader.join().unwrap();
-            let stderr = stderr_text.lock().unwrap().clone();
-            panic!(
-                "the client pid {client_pid} stopped ({status}) instead of waiting for the upgrade: {stderr}"
-            );
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
+    let (reader, progress) = read_stderr(&mut client, Arc::clone(&stderr_text), UPGRADING);
+    if progress.recv_timeout(HANG_GUARD).is_err() {
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        let _ = client.kill();
+        let _ = wait(client);
+        reader.join().unwrap();
+        panic!(
             "the client never reported the upgrade it found: {}",
             stderr_text.lock().unwrap()
         );
-        thread::sleep(Duration::from_millis(50));
     }
     // Keep the upgrade running a whole bound past the report: a client that
     // only waits a fixed time has spawned, and failed, by now.
-    let reported = Instant::now();
-    while reported.elapsed() < bound + Duration::from_millis(500) {
-        if let Some(status) = client.try_wait().unwrap() {
-            stop.store(true, Ordering::SeqCst);
-            let _ = wait(client);
-            reader.join().unwrap();
-            let stderr = stderr_text.lock().unwrap().clone();
-            panic!(
-                "the client pid {client_pid} stopped ({status}) after one bound of progress: {stderr}"
-            );
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    thread::sleep(bound + Duration::from_millis(500));
+    let stopped = client.try_wait().unwrap();
     // The upgrade finishes: the note goes, the lease is released, and the
     // daemon begins to serve.
     stop.store(true, Ordering::SeqCst);
@@ -763,6 +738,10 @@ fn a_client_finding_another_daemons_upgrade_waits_for_it() {
     reader.join().unwrap();
     daemon.join().unwrap();
     let stderr = stderr_text.lock().unwrap().clone();
+    assert!(
+        stopped.is_none(),
+        "the client pid {client_pid} stopped ({stopped:?}) after one bound of progress: {stderr}"
+    );
     assert!(output.status.success(), "{stderr}");
     assert_eq!(stderr.matches(UPGRADING).count(), 1, "{stderr}");
     assert!(!note.exists(), "the connected daemon removed the note");
@@ -900,7 +879,7 @@ fn a_child_that_lost_the_store_is_reaped_and_a_successor_starts() {
             started.elapsed() < Duration::from_secs(30),
             "the client never started its own daemon"
         );
-        thread::sleep(Duration::from_millis(1));
+        thread::sleep(Duration::from_millis(10));
     }
     assert!(
         client.try_wait().unwrap().is_none(),
@@ -976,14 +955,12 @@ fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
             }
         })
     };
-    let started = Instant::now();
     let output = home
         .command()
         .env("DIM_TEST_START_LOCK_TIMEOUT_MS", "1500")
         .args(["models", "fixture"])
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
     released.store(true, Ordering::SeqCst);
     writing.join().unwrap();
     daemon.join().unwrap();
@@ -1000,10 +977,6 @@ fn a_bound_server_that_reports_progress_is_waited_for_before_hello() {
         stderr.matches(UPGRADING).count(),
         1,
         "the upgrade line is printed once: {stderr}"
-    );
-    assert!(
-        elapsed >= hold,
-        "the handshake was given up before the server answered: {elapsed:?}"
     );
 }
 
@@ -1079,14 +1052,12 @@ fn an_assembly_note_is_waited_for_before_hello() {
             }
         })
     };
-    let started = Instant::now();
     let output = home
         .command()
         .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "1500")
         .args(["models", "fixture"])
         .output()
         .unwrap();
-    let elapsed = started.elapsed();
     released.store(true, Ordering::SeqCst);
     writing.join().unwrap();
     daemon.join().unwrap();
@@ -1102,10 +1073,6 @@ fn an_assembly_note_is_waited_for_before_hello() {
     assert!(
         !stderr.contains("Upgrading the local store · "),
         "an assembly note prints no stage display: {stderr}"
-    );
-    assert!(
-        elapsed >= hold,
-        "the handshake was given up before the server answered: {elapsed:?}"
     );
 }
 

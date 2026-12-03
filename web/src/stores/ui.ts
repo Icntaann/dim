@@ -79,6 +79,8 @@ export const useUiStore = defineStore("ui", () => {
   const detailFocused = ref(false)
   const lineTabs = ref<Record<string, string[]>>({})
   const activeLineTab = ref<Record<string, string | undefined>>({})
+  /** The branch composer that opened the lines list, so leaving it returns to that branch. */
+  const linesOrigin = ref<{ sessionId: string; branchId: string } | undefined>()
   const newLine = ref<NewLineRequest | undefined>()
   const endingLine = ref<EndLineRequest | undefined>()
 
@@ -118,22 +120,23 @@ export const useUiStore = defineStore("ui", () => {
     detailWidth.value = Math.min(DETAIL_MAX, Math.max(DETAIL_MIN, Math.round(width)))
   }
 
-  function openLines(sessionId: string): void {
+  function openLines(sessionId: string, branchId?: string): void {
     extension.value = undefined
     detailOpen.value = true
     detailFocused.value = true
+    linesOrigin.value = branchId === undefined ? undefined : { sessionId, branchId }
     activeLineTab.value = { ...activeLineTab.value, [sessionId]: undefined }
   }
 
   function toggleLines(sessionId: string): void {
     if (detailOpen.value && extension.value === undefined && activeLineTab.value[sessionId] === undefined) {
-      detailOpen.value = false
-      detailFocused.value = false
+      closeDetail()
     } else openLines(sessionId)
   }
 
   function openLine(sessionId: string, branchId: string): void {
     extension.value = undefined
+    linesOrigin.value = undefined
     const tabs = lineTabs.value[sessionId] ?? []
     if (!tabs.includes(branchId)) lineTabs.value = { ...lineTabs.value, [sessionId]: [...tabs, branchId] }
     activeLineTab.value = { ...activeLineTab.value, [sessionId]: branchId }
@@ -143,6 +146,7 @@ export const useUiStore = defineStore("ui", () => {
 
   function activateLine(sessionId: string, branchId: string): void {
     extension.value = undefined
+    linesOrigin.value = undefined
     if (!(lineTabs.value[sessionId] ?? []).includes(branchId)) {
       openLine(sessionId, branchId)
       return
@@ -156,11 +160,13 @@ export const useUiStore = defineStore("ui", () => {
   function followDefault(sessionId: string, branchId: string): void {
     lineTabs.value = { ...lineTabs.value, [sessionId]: (lineTabs.value[sessionId] ?? []).filter((id) => id !== branchId) }
     activeLineTab.value = { ...activeLineTab.value, [sessionId]: undefined }
+    if (linesOrigin.value?.branchId === branchId) linesOrigin.value = undefined
   }
 
   function closeLineTab(sessionId: string, branchId: string): void {
     const tabs = (lineTabs.value[sessionId] ?? []).filter((id) => id !== branchId)
     lineTabs.value = { ...lineTabs.value, [sessionId]: tabs }
+    if (linesOrigin.value?.branchId === branchId) linesOrigin.value = undefined
     if (activeLineTab.value[sessionId] === branchId) {
       activeLineTab.value = { ...activeLineTab.value, [sessionId]: tabs.at(-1) }
     }
@@ -170,6 +176,20 @@ export const useUiStore = defineStore("ui", () => {
     detailOpen.value = false
     detailExpanded.value = false
     detailFocused.value = false
+    linesOrigin.value = undefined
+  }
+
+  /** Escape in the lines list returns to the branch composer that opened it, or closes the pane. */
+  function leaveLines(sessionId: string): void {
+    const origin = linesOrigin.value
+    linesOrigin.value = undefined
+    if (origin?.sessionId === sessionId) {
+      activeLineTab.value = { ...activeLineTab.value, [sessionId]: origin.branchId }
+      detailOpen.value = true
+      detailFocused.value = true
+      return
+    }
+    closeDetail()
   }
 
   function approvalKeyboard(sessionId: string, branchId: string, defaultBranchId: string, approvals: readonly { branchId: string }[]): boolean {
@@ -203,6 +223,7 @@ export const useUiStore = defineStore("ui", () => {
   function resetSessionTabs(sessionId: string): void {
     lineTabs.value = { ...lineTabs.value, [sessionId]: [] }
     activeLineTab.value = { ...activeLineTab.value, [sessionId]: undefined }
+    if (linesOrigin.value?.sessionId === sessionId) linesOrigin.value = undefined
     if (newLine.value?.sessionId === sessionId) newLine.value = undefined
     if (endingLine.value?.sessionId === sessionId) endingLine.value = undefined
     if (detailOpen.value) detailOpen.value = false
@@ -213,7 +234,7 @@ export const useUiStore = defineStore("ui", () => {
     sidebarCollapsed, lastSessionId, drawerOpen, shellWidth, shellMode, setShellWidth,
     isWorkspaceExpanded, toggleWorkspace, sidebarSortBy,
     extension, detailOpen, detailWidth, detailExpanded, detailFocused, lineTabs, activeLineTab, newLine, endingLine,
-    setDetailWidth, openLines, toggleLines, openLine, activateLine, followDefault, closeLineTab, closeDetail,
+    setDetailWidth, openLines, toggleLines, openLine, activateLine, followDefault, closeLineTab, closeDetail, leaveLines,
     approvalKeyboard,
     requestNewLine, closeNewLine, requestEndLine, closeEndLine, resetSessionTabs,
   }

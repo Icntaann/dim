@@ -19,7 +19,8 @@ declaration splits into protocol and policy is ToolRegistry's
 | `S:ToolRegistry` | Current tools and their source-state watch (`sources_state()`). |
 | `B:Prompt` | Adopt tool configuration and await initial prompt completion. |
 | `B:Timeline` | Reconcile committed configuration/request pins. |
-| `B:BranchLifecycle` | Gate background refresh on activation/closing. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchOpening` | Register the opening receipt reconcile completes. |
 | `B:Dispatcher` | Handle branch opening. |
 
 ### Events and lifetime
@@ -36,7 +37,7 @@ initial model configuration, fixing the tools registered then before the first
 input. Every registry read, request preparation, `bind_current` and the adoption task's included,
 takes in what is registered at that moment, so a tool registered later is
 adopted for the next request. With a model configuration, opening reconciles its tools through Prompt before
-the existing BranchLifecycle receipt completes. Failed adoption retains pins and the prefix;
+its BranchOpening receipt completes. Failed adoption retains pins and the prefix;
 a later change retries. Pins are runtime handles, not persistent executable
 identities; missing tools cannot be recovered by replaying their old definitions.
 
@@ -88,15 +89,6 @@ task, mutex, lifecycle phase or protocol field is needed.
 `custom_preparation_keeps_none_empty_and_filtered_declarations`,
 `tool_updates_wait_for_branch_activation_and_do_not_run_after_failed_assembly`.
 
-<!-- generated:plugin ToolBinding — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:BranchLifecycle`、`B:Dispatcher`、`B:Prompt`、`B:Timeline`、`S:ToolRegistry` |
-| 提供 | `B:ToolBinding` |
-| 被注入于 | `Loop`、`ToolExecutor` |
-<!-- /generated -->
-
 ## ToolExecutor
 
 Owner: [tool_executor.rs](../../../../crates/dim-agent-capabilities/src/tool_executor.rs).
@@ -106,7 +98,7 @@ individual call failures and publishes correlated results.
 The claim of a call exists before its batch is published: Loop asks each
 handler for one immediately before appending `step/tool-call`
 ([Questions §2.1](../../../design/plugins/Questions.md#21-the-claim-before-the-fact)),
-and ToolBinding holds the claims with the request's tool snapshot. AgentLoop
+and ToolBinding holds the claims with the request's tool snapshot. A handler can track the batch's assigned sequence against its Timeline's published head. A Code Mode child can use the same publication when it executes after admission. AgentLoop
 drops them with that snapshot, so a batch that never dispatches releases every
 claim without a separate step; a claim that reaches execution is taken from the
 binding and consumed by `ToolClaim::dispatch`, which runs the call as resolved
@@ -124,7 +116,7 @@ contract](Permission.md#write-targets-without-the-facts) decides whether the tar
 | --- | --- |
 | `B:Approval` | Admit each call under permission/approval policy. |
 | `B:ToolBinding` | Resolve the request's pinned tools. |
-| `B:TimelineIdentity` | Construct the calling branch execution context; Session and branch ids of the `tool.execute` span. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:Dispatcher` | Register recovery/live handoff, receive batches/interrupts and report faults. |
 | `B:Timeline` | Commit progress/results. |
 
@@ -212,14 +204,6 @@ effect before it retries, and reports the work neither as done nor as never run.
 [review_flows.rs](../../../../crates/dim-agent-capabilities/tests/review_flows.rs):
 `one_tool_panic_does_not_abandon_other_native_cleanup_or_reorder_actual_results`.
 
-<!-- generated:plugin ToolExecutor — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:Approval`、`B:Dispatcher`、`B:Timeline`、`B:TimelineIdentity`、`B:ToolBinding` |
-| 提供 | `B:ToolExecutor` |
-| 被注入于 | — |
-<!-- /generated -->
 
 ToolBinding reads the latest `context/configured` settings at a fixed chain head
 when adopting tools; it does not project the conversation to find that configuration.

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -11,18 +11,57 @@ test('compiled Rust targets forward arguments, failures and reject missing or am
   t.after(() => rmSync(temporary, { recursive: true, force: true }));
   const artifacts = path.join(temporary, 'artifacts.jsonl');
   const record = { reason: 'compiler-artifact', profile: { test: true }, target: { name: 'flow' }, manifest_path: path.join(temporary, 'Cargo.toml'), executable: process.execPath };
+  const forward = path.join(temporary, 'forward.cjs');
+  writeFileSync(forward, 'console.log(JSON.stringify({args:process.argv.slice(2),cwd:process.cwd()}));\n');
+  const failing = path.join(temporary, 'failing.cjs');
+  writeFileSync(failing, 'process.exit(7);\n');
   const run = (...args) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, 'flow', ...args], { encoding: 'utf8' });
   writeFileSync(artifacts, [JSON.stringify({ reason: 'build-finished', success: true }), JSON.stringify(record)].join('\n')+'\n');
-  const result = run('--eval', 'console.log(JSON.stringify({args:process.argv.slice(1),cwd:process.cwd()}))', '--', 'node_', '--ignored');
+  const result = run(forward, '--ignored');
   assert.equal(result.status, 0, result.stderr);
-  assert.deepEqual(JSON.parse(result.stdout), {args:['node_', '--ignored'],cwd:realpathSync(temporary)});
-  assert.equal(run('--eval', 'process.exit(7)').status, 7);
+  assert.deepEqual(JSON.parse(result.stdout), {args:['--ignored', '--nocapture'],cwd:realpathSync(temporary)});
+  assert.equal(run(failing).status, 7);
   for (const records of [[], [{ ...record, profile: { test: false } }], [record, record]]) {
     writeFileSync(artifacts, records.map(value => JSON.stringify(value)).join('\n'));
     const rejected = run();
     assert.notEqual(rejected.status, 0);
     assert.match(rejected.stderr, /Expected one compiled test target named flow/);
   }
+});
+
+test('capture-off keeps the caller arguments and test selection in direct and workspace modes', (t) => {
+  const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim capture artifacts '));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const argv = path.join(temporary, 'argv.cjs');
+  writeFileSync(argv, 'console.log(JSON.stringify(process.argv.slice(2)));\n');
+  const artifacts = path.join(temporary, 'artifacts.jsonl');
+  const record = (name) => {
+    const directory = path.join(temporary, name);
+    mkdirSync(directory);
+    return { reason: 'compiler-artifact', profile: { test: true }, target: { name }, manifest_path: path.join(directory, 'Cargo.toml'), executable: process.execPath };
+  };
+  const run = (args) => spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, ...args], { encoding: 'utf8' });
+  writeFileSync(artifacts, `${JSON.stringify(record('flow'))}\n`);
+  const direct = (...args) => {
+    const result = run(['flow', argv, ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  assert.deepEqual(direct(), ['--nocapture']);
+  assert.deepEqual(direct('--test-threads=2', '--ignored'), ['--test-threads=2', '--ignored', '--nocapture']);
+  assert.deepEqual(direct('--nocapture', '--ignored'), ['--nocapture', '--ignored'], 'an option the caller passed is not repeated');
+  assert.deepEqual(direct('--', 'a_flow'), ['--nocapture', '--', 'a_flow'], 'the flag precedes a separator that carries a filter');
+  assert.deepEqual(direct('--ignored', '--', 'a_flow'), ['--ignored', '--nocapture', '--', 'a_flow']);
+  assert.deepEqual(direct('--', '--nocapture'), ['--nocapture', '--', '--nocapture'], 'a filter that reads like the flag stays a filter');
+  writeFileSync(artifacts, [record('first'), record('second')].map(value => JSON.stringify(value)).join('\n'));
+  const workspace = (...args) => {
+    const result = run(['--workspace', argv, ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim().split('\n').map(line => JSON.parse(line));
+  };
+  assert.deepEqual(workspace(), [['--nocapture'], ['--nocapture']]);
+  assert.deepEqual(workspace('--nocapture', '--test-threads=2'), [['--nocapture', '--test-threads=2'], ['--nocapture', '--test-threads=2']]);
+  assert.deepEqual(workspace('--ignored', '--', 'a_flow'), [['--ignored', '--nocapture', '--', 'a_flow'], ['--ignored', '--nocapture', '--', 'a_flow']]);
 });
 
 test('long workspace targets start first, overlap and drain the queue after a failure', (t) => {
@@ -38,12 +77,13 @@ test('long workspace targets start first, overlap and drain the queue after a fa
     return { reason: 'compiler-artifact', profile: { test: true }, target: { name }, manifest_path: path.join(directory, 'Cargo.toml'), executable: process.execPath };
   });
   writeFileSync(artifacts, records.map(record => JSON.stringify(record)).join('\n'));
-  const fixture = `
+  const fixture = path.join(temporary, 'parallel.cjs');
+  writeFileSync(fixture, `
     const fs = require('node:fs');
     const path = require('node:path');
     const name = path.basename(process.cwd());
     const root = path.dirname(process.cwd());
-    fs.writeFileSync('started', '');
+    fs.writeFileSync('started', JSON.stringify(process.argv.slice(2)));
     const initial = ${JSON.stringify(initial)};
     if (name === 'queued') {
       fs.writeFileSync('done', '');
@@ -60,8 +100,8 @@ test('long workspace targets start first, overlap and drain the queue after a fa
         }
       }, 10);
     }
-  `;
-  const result = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', '--eval', fixture], {
+  `);
+  const result = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', fixture], {
     encoding: 'utf8',
     env: { ...process.env, DIM_TEST_JOBS: '3' },
     timeout: 10_000,
@@ -71,13 +111,15 @@ test('long workspace targets start first, overlap and drain the queue after a fa
   assert.match(result.stderr, /\[test\] END .*\n\[test\] START fourth /);
   for (const record of records) {
     assert(existsSync(path.join(path.dirname(record.manifest_path), 'done')), result.stdout);
+    assert.equal(readFileSync(path.join(path.dirname(record.manifest_path), 'started'), 'utf8'), '["--nocapture"]', record.target.name);
     assert.match(result.stderr, new RegExp(`START ${record.target.name}`));
     assert.match(result.stderr, new RegExp(`END ${record.target.name}`));
   }
   for (const name of workers) {
     for (const marker of ['started', 'done']) rmSync(path.join(temporary, name, marker), { force: true });
   }
-  const raised = `
+  const raised = path.join(temporary, 'raised.cjs');
+  writeFileSync(raised, `
     const fs = require('node:fs');
     const path = require('node:path');
     const root = path.dirname(process.cwd());
@@ -93,8 +135,8 @@ test('long workspace targets start first, overlap and drain the queue after a fa
         process.exitCode = 9;
       }
     }, 10);
-  `;
-  const parallel = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', '--eval', raised], {
+  `);
+  const parallel = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, '--workspace', raised], {
     encoding: 'utf8',
     env: { ...process.env, DIM_TEST_JOBS: '4' },
     timeout: 10_000,
@@ -120,14 +162,15 @@ test('compiled targets stream output and stop descendants on timeout or cancella
     const artifacts = path.join(temporary, 'artifacts.jsonl');
     const pidFile = path.join(temporary, 'descendant');
     writeFileSync(artifacts, JSON.stringify({ reason: 'compiler-artifact', profile: { test: true }, target: { name: 'held' }, manifest_path: path.join(temporary, 'Cargo.toml'), executable: process.execPath }));
-    const fixture = `
+    const held = path.join(temporary, 'held.cjs');
+    writeFileSync(held, `
       const {spawn} = require('node:child_process');
       const child = spawn(process.execPath, ['--eval', 'setInterval(()=>{},1000)'], {stdio:'inherit', detached:true});
       require('node:fs').writeFileSync('descendant', JSON.stringify([process.pid, child.pid]));
       console.log('ready');
       setInterval(()=>{},1000);
-    `;
-    const child = spawn(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, 'held', '--eval', fixture], {
+    `);
+    const child = spawn(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, 'held', held], {
       env: { ...process.env, DIM_TEST_TIMEOUT_MS: cancel ? '10000' : '2000' }, stdio: ['ignore', 'pipe', 'pipe'],
     });
     t.after(() => {
@@ -364,7 +407,15 @@ test('a missing npm or a failed update runs without the default plugins', { skip
   const withoutNpm = path.join(checkout.temporary, 'without npm');
   mkdirSync(withoutNpm);
   for (const name of ['cargo', 'node']) cpSync(path.join(checkout.bin, name), path.join(withoutNpm, name));
-  const missing = checkout.run({ PATH: `${withoutNpm}:/usr/bin:/bin` });
+  const available = (name) => {
+    const found = spawnSync('bash', ['-c', `command -v ${name}`], { encoding: 'utf8' });
+    assert.equal(found.status, 0, `${name} is available`);
+    return found.stdout.trim();
+  };
+  for (const name of ['bash', 'dirname', 'git', 'mkdir']) {
+    symlinkSync(available(name), path.join(withoutNpm, name));
+  }
+  const missing = checkout.run({ PATH: withoutNpm });
   assert.equal(missing.status, 0, missing.stderr);
   assert.equal(JSON.parse(missing.stdout).defaultPlugins, null);
   assert.equal((missing.stderr.match(/Node or npm is missing; running without the default plugins\./g) ?? []).length, 1);

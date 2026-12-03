@@ -176,9 +176,7 @@ hand-written adapter layer.
 
 Each name is declared once. A service that crosses languages declares its name on its Rust type with
 `#[rutis::service]`. A Rust-only service, or a name a foreign part provides, is registered in the
-host's loader catalog. `xtask graph` writes the authoritative table from the real assembly, the
-[generated catalog](../architecture/rust-agent/generated/catalog.md), and `xtask check` fails when it is
-stale (R4). What each name Dim defines is for is in the [plugin contract §4](plugin-contract.md#4-dims-services).
+host's loader catalog. What each name Dim defines is for is in the [plugin contract §4](plugin-contract.md#4-dims-services).
 
 *Today:* every service that crosses languages is marked `#[rutis::service]`, the Session and branch
 ones included; rutis 0.17 removed the build script's service list (`Exports::service_in`), which
@@ -262,7 +260,7 @@ Since rutis 0.15.1 there is one flat bus per root.
 How Dim's parts consume bus events and which public bus events Dim defines are in the
 [plugin contract §5.3](plugin-contract.md#53-bus-events).
 
-*Today:* Dim is on rutis 0.23.0, and this section holds. The bus spans every rutis session: each end
+*Today:* Dim is on rutis 0.25.0, and this section holds. The bus spans every rutis session: each end
 announces its listener names, an event reaches the listeners of its name at either end, and every
 emit of a language runtime goes through the host.
 
@@ -283,9 +281,7 @@ These requirements concern how Dim uses rutis. They follow
   methods) and marks which parts are Capabilities, from the names they inject (`dispatcher`,
   `timeline`).
 - **Effect:** none at runtime.
-- **Owner:** `xtask`. Delivered ([#381](https://github.com/arcships/dim/issues/381)): `xtask graph`
-  writes the [generated catalog](../architecture/rust-agent/generated/catalog.md) from the App Server
-  product profile with one Session, and `xtask check` fails when it is stale.
+- **Owner:** `xtask` ([#381](https://github.com/arcships/dim/issues/381)).
 
 ### R5. Foreign plugins register their parts
 
@@ -338,8 +334,8 @@ These requirements concern how Dim uses rutis. They follow
     a Session with one declares those it names. Session creation does not refuse a named tool that
     nothing has registered; ToolRegistry reports it when the tools are read.
   - Pre-registration, the `toolContribution:*`, `sessionMethods:*` and `managementMethods:*` names,
-    the sidecar token and the App Server's translation of a foreign row's `provides` go. ExternalAgent's
-    designed `collaborationMembers:<kind>` registers with Collaboration the same way when it is built.
+    the sidecar token and the App Server's translation of a foreign row's `provides` go. The proposed [external member provider](plugins/ExternalAgent.md#92-collaboration-member-providers)
+    follows the same registration rule.
 - **Effect:** none on the Timeline. Tool sampling keeps ToolBinding's existing per-turn rule.
 - **Owner:** Dim runtime (ToolRegistry, PromptRegistry) and App Server (Rpc),
   [#382](https://github.com/arcships/dim/issues/382). Implemented: tools, tool sources and prompt
@@ -378,7 +374,7 @@ P3 deleted the old forms ([#375](https://github.com/arcships/dim/issues/375)); t
 | Old form | Replacement |
 | --- | --- |
 | `impl Capability for P { fn keys(&self) }` | No Dim trait. A part is a rutis `Plugin`, or a `host::DynPlugin` when it depends on names |
-| `SessionScope`, `BranchScope` passed to factories | `Names::instance(group)` when a factory needs an instance; identity from `sessionIdentity` or `timelineIdentity` |
+| `SessionScope`, `BranchScope` passed to factories | `Names::instance(group)` when a factory needs an instance; identity from `sessionScope` or `timelineContext` |
 | `InSession<T>`, `InBranch<T>` | The key `names.key::<T>()` kept by the part, listed in `injects` and read with `require_at`: a dependency on `T`'s name, keyed by the instance of the name's group in this copy's chain (§3.5) |
 | `SessionGate<T>`, `BranchGate<T>` | The name's key listed in `injects` and not read |
 | `scope.key::<T>()` when providing | `names.key::<T>()`, the same key a consumer of the name gets |
@@ -596,10 +592,10 @@ from rutis import define_plugin
 
 async def apply_branch(ctx, config):
     dispatcher = ctx.use("dispatcher")
-    identity = await ctx.use("timelineIdentity").get()
+    identity = await ctx.use("timelineContext").identity()
     ...
 
-branch = define_plugin(apply_branch, inject=["dispatcher", "timelineIdentity", "treeCommands"])
+branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "timelineTree"])
 
 inject = ["partRegistry"]
 provides = {}

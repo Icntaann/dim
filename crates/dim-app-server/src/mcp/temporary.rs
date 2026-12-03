@@ -12,7 +12,7 @@ use dim_agent_capabilities::{
         ToolProvider, ToolProviderChanged, ToolRegistry, ToolSourceSet, tool_provider_changes,
     },
 };
-use dim_agent_runtime::{Names, SESSION_GROUP, SessionConfig, SessionLifecycle};
+use dim_agent_runtime::{Names, SESSION_GROUP, SessionLifecycle, SessionScope};
 use futures_util::future::{select_all, try_join_all};
 use rutis::Ctx;
 use rutis::host::{
@@ -91,11 +91,11 @@ fn missing() -> RpcError {
 }
 
 pub(super) struct TemporaryMcp {
-    identity: Key<dim_agent_runtime::SessionIdentity>,
+    identity: Key<dim_agent_runtime::SessionScope>,
     files: Key<dim_agent_capabilities::host::SessionFiles>,
     session: InstanceId,
     methods: Key<SessionMethods>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     lifecycle: Key<SessionLifecycle>,
 }
@@ -128,7 +128,14 @@ impl DynPlugin for TemporaryMcp {
         Box::pin(async move {
             let methods = ctx.require_at(&self.methods)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let bindings: Bindings = Arc::default();
             let changed = Arc::new(Notify::new());
             let mutation = Arc::new(tokio::sync::Mutex::new(()));
@@ -196,7 +203,12 @@ impl DynPlugin for TemporaryMcp {
                     }
                 }
             });
-            let identity = ctx.require_at(&self.identity)?;
+            let identity = ctx
+                .require_at(&self.identity)?
+                .describe()
+                .map_err(|error| {
+                    rutis::Error::msg(format!("Session description unavailable: {error}"))
+                })?;
             let files = ctx.get_at(&self.files);
             let context = ctx.clone();
             let (session, tools, lifecycle) =

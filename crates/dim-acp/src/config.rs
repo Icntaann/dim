@@ -393,6 +393,8 @@ impl Config {
             model_id: result.model.model_id,
             capability_snapshot: None,
             model_preferences: None,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
         });
         Ok(())
     }

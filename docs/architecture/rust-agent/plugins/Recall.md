@@ -7,8 +7,13 @@ the model the history of its own branch. Design:
 ## Recall
 
 Owner: [recall.rs](../../../../crates/dim-agent-capabilities/src/recall.rs).
-Registers the Session `recall` tool. Each call pins the calling branch head and
-queries through `Branch::query`. The index selects the newest 21 turn positions
+Registers the Session `recall` tool, which reads its own line through the
+narrative projection,
+[narrative.rs](../../../../crates/dim-agent-capabilities/src/narrative.rs), in
+the second person. Collaboration's `agent read` reads a member's line through the
+same projection in the third person
+([Recall §3.8](../../../design/plugins/Recall.md#38-person-and-other-readers)).
+Each call pins the read branch head and queries through `Branch::query`. The index selects the newest 21 turn positions
 and streams their narrow control fields. It reads only opening input titles and
 counts tool starts; response bodies are not needed for turn summaries.
 
@@ -29,7 +34,7 @@ this is not a constant-time search guarantee.
 
 | Service | Purpose |
 | --- | --- |
-| `S:TreeCommands` | Resolve the calling branch and read its pinned history per call. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
 | `S:ToolRegistry` | Register `recall`, until this part unloads. |
 
 ### Events and lifetime
@@ -68,12 +73,3 @@ including a search term split across durable output deltas and fallback terms.
 [transport_flow/recall.rs](../../../../crates/dim-app-server/tests/transport_flow/recall.rs)
 finds `recall` in the tool table of both the product and the `--models`
 profile.
-
-<!-- generated:plugin Recall — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | `S:ToolRegistry`、`S:TreeCommands` |
-| 提供 | — |
-| 被注入于 | — |
-<!-- /generated -->

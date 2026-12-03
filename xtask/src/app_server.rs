@@ -1,5 +1,5 @@
 //! `graph` assembles the App Server product profile through `serve` and
-//! records its process plugins in `generated/app-server/`.
+//! records its process plugins in `target/architecture/app-server/`.
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
     context_model::ProductContextModel,
@@ -190,10 +190,10 @@ pub async fn serve_home(
     observe: impl FnOnce(&mut AgentBuilder),
 ) -> Result<RunningServer> {
     let home = home.to_path_buf();
-    // The product CLI creates `<root>/scheduler` and `<root>/eventhub` for the
-    // authorized file transactions (`crates/dim-app-server/src/cli.rs`); a
-    // served profile creates them too.
-    for name in ["scheduler", "eventhub"] {
+    // The product CLI creates `<root>/scheduler`, `<root>/eventhub` and
+    // `<root>/workflow` for the authorized file transactions
+    // (`crates/dim-app-server/src/cli.rs`); a served profile creates them too.
+    for name in ["scheduler", "eventhub", "workflow"] {
         let mut directory = std::fs::DirBuilder::new();
         directory.recursive(true);
         #[cfg(unix)]
@@ -221,6 +221,7 @@ pub async fn serve_home(
         startup_timeout: Duration::from_secs(60),
         ..Default::default()
     };
+    config.platform_home = Some(home.clone());
     config.session_defaults.cwd = cwd.to_string_lossy().into_owned();
     dim_app_server::cli::product_session_defaults(&mut config.session_defaults);
     if let Some(defaults) = &run.defaults {
@@ -254,6 +255,7 @@ pub async fn serve_home(
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_session_title::install(&mut builder);
+    config.output_root = Some(output_root.clone());
     defaults::install_local_execution_with(
         &mut builder,
         ModelProviderPlugin::process,
@@ -316,6 +318,10 @@ pub async fn serve_home(
         scheduler.description = description.to_string();
     }
     dim_agent_scheduler::install_with(&mut builder, scheduler)?;
+    // The product installs the native Workflow owner by default, so the
+    // served profile does too; its `workflow` tool and management namespace
+    // belong to the plugin graph and documentation checks.
+    dim_workflow::install(&mut builder);
     // The product installs EventHub (`crates/dimcode/src/main.rs`), so the
     // served profile installs it too; its entry text comes from the factory
     // configuration the product leaves at the shipped text (EventHub A.6).
@@ -407,8 +413,8 @@ pub fn process_layer(mut snapshot: RuntimeDiagnostics) -> RuntimeDiagnostics {
 }
 
 /// Writes the process graph of the product profile.
-pub fn write(root: &Path, graph: Value) -> Result<()> {
-    let out = root.join("docs/architecture/rust-agent/generated/app-server");
+pub fn write(out: &Path, graph: Value) -> Result<()> {
+    let out = out.join("app-server");
     std::fs::create_dir_all(&out)?;
     let graphs = BTreeMap::from([("process", graph)]);
     std::fs::write(

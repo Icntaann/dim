@@ -8,7 +8,7 @@ exposes loop state without itself executing model or tool effects.
 
 | Service | Purpose |
 | --- | --- |
-| `B:ContextPreparation` | Transfer the request-local projection without another history read. |
+| `B:ContextPreparationOwner` | Transfer the request-local projection without another history read. |
 | `S:HistoryRenderer` | Render supported context history for requests. |
 | `S:ContextModelHost` | Window facts; with the strategy, context recovery and manual compaction are available. |
 | `S:CompactionStrategyHost` | The compaction strategy its manual step calls through ContextPolicy. |
@@ -16,7 +16,7 @@ exposes loop state without itself executing model or tool effects.
 | `B:ToolBinding` | Pin and release request tool handlers. |
 | `B:Dispatcher` | Hand off restored state to live step outcomes, inputs and interrupts. |
 | `B:Timeline` | Commit turn/step transitions. |
-| `B:TimelineIdentity` | This branch's id selects the guide entries in force. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `S:GuideEntries` | Compose the System it places on a host-prepared request. |
 
 ## Events and lifetime
@@ -107,6 +107,13 @@ step's resumption starts. The turn accepts this automatic continuation at most
 once. An output-limit stop is not a failure of the turn:
 it ends Completed, and its `step/model-output-end` stays for diagnostics.
 
+### Tool mode
+
+A request declares the visible set of the Session's live effective mode at
+preparation. The mode is Session configuration, not a Timeline fact: a switch
+applies to the next request prepared after it, and a request already being
+prepared keeps the mode it read.
+
 ### The continuation's tool boundary
 
 This continuation declares tools because the failed request ran none of the
@@ -139,15 +146,6 @@ rules, not a replay of an executed operation.
 cover the failed-step settlements this page states, the continuation for calls
 that were never executed, the retry chain it shares, turn progression,
 interruption, pending-input restore and the manual compaction step.
-
-<!-- generated:plugin Loop — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:ContextPreparation`、`B:Dispatcher`、`B:Timeline`、`B:TimelineIdentity`、`B:ToolBinding`、`S:CompactionStrategyHost`、`S:ContextModelHost`、`S:GuideEntries`、`S:HistoryRenderer`、`S:PrepareModelHost` |
-| 提供 | `B:AgentLoop`、`B:StateCell<LoopSnapshot>`、`B:dyn LoopState` |
-| 被注入于 | — |
-<!-- /generated -->
 
 ## Request Session identity
 

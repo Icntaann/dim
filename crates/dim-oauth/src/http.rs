@@ -122,8 +122,17 @@ pub(super) async fn request(
     request: RequestBuilder,
     cancel: Option<&CancellationToken>,
 ) -> Result<(StatusCode, Body)> {
+    request_observing(request, cancel, |_| {}).await
+}
+
+pub(super) async fn request_observing(
+    request: RequestBuilder,
+    cancel: Option<&CancellationToken>,
+    observe: impl FnOnce(&reqwest::Response),
+) -> Result<(StatusCode, Body)> {
     let exchange = async {
         let mut response = request.send().await.ok()?;
+        observe(&response);
         let status = response.status();
         if status.is_redirection()
             || matches!(status.as_u16(), 408 | 429)
@@ -353,6 +362,7 @@ pub(super) async fn userinfo(
     Ok(Identity {
         issuer: tokens.str("issuer").to_owned(),
         subject: text(body.get("sub"), ManagedError::InvalidResponse)?,
+        uid: label("uid"),
         email: label("email"),
         name: label("name"),
     })

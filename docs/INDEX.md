@@ -8,13 +8,19 @@ This index is navigation. Delivery status lives in issues, not here.
 - [审批交接分析](design/examples/approval-handoff-analysis.md)（中文）：Permission、Approval 与 ToolExecutor 的准入边界和有限模型
 - [已知 Capability 与 Timeline 事件表](architecture/rust-agent/capability-event-inventory.md)（中文）：候选部件与事件导航，含作用域、职责、事件 key 和已知读写路径
 - [CLI feature list](feature-list.md)
+- [在两台电脑之间切换 Dim Alpha](design/research/native-terminal-targets.md)（中文，#2269）
+- [远程共享：连接方式、身份与凭据](design/remote-sharing.md)（中文，提案）：连接方式由 rutis 链路插件拥有、两层职责与连接安全、首次连接与凭据、迁移与分期
+- [手机会话与 App Server v4 的读写转换](design/research/mobile-appserver-protocol.md) · [手机远控的生命周期与网络恢复](design/research/mobile-remote-lifecycle.md)（中文，协议与接入需求）
 - [Model preferences and Agent configuration](design/model-configuration.md)
 - [Model startup](design/model-startup.md): temporary model, effort and multi-protocol connections with branch/member/compaction inheritance
+- [Agent tool modes](design/agent-tool-modes.md) (#2135): normal, codemode and shell as one choice per Session, the visible and delegated tool surfaces, and the shell tool's place in the product assembly
 - [Model failures](design/model-failures.md)（[中文](zh/design/model-failures.md)）: the failure kind, the fact on the terminal event, who words the line, and retry (#1197)
 - [模型请求重试与任务续接方案](design/research/model-retry-recovery.md)（中文，#1210）：请求重试的可见性、独立恢复能力的边界及所有者合同需求
-- [服务面：跨语言形状的策略、盘点与第一批改造](design/service-faces.md)（中文，Draft），装配现状见[生成的服务目录](architecture/rust-agent/generated/catalog.md)。
+- [服务面：跨语言形状的策略、盘点与第一批改造](design/service-faces.md)（中文，Draft）
 - [插件远程化：可行性与落地路径](design/research/remote-plugins.md)（中文，研究稿）：rutis 链路能跨什么、HostPlatform/exec/基础工具/存储各自能不能远程化、推荐拓扑与分阶段
-- [Resource and store data faces](design/resource-faces.md) (Draft): `execHost`, `fsHost` and `store` as the only public contracts for processes, files and Session state (#1295, #1296, #1297, #1298)
+- [HostPlatform 任务所有者重构](design/research/1295-host-platform-task-owner.md)（English research draft）：#1295 的单一 task record、状态机、输出/错误契约、事件流删除与迁移步骤
+- [Resource and store services](design/resource-faces.md) (Draft): `hostPlatform`, `fsHost` and `store` service methods as the public contracts for processes, files and Session state (#1295, #1296, #1297, #1298); no separate face object
+- [Execution endpoints: a server kernel with multiple execution environments](design/execution-environments.md): the endpoint object, context representation, module ownership and multi-endpoint rules; the kernel runs on a server while execution happens on the user's computer, VPSes and sandboxes (#2366)
 - [Watch：任务观察与 side branch](design/research/side-eval.md)（中文，设计提案）：Watch 与 Pursuit 的用户边界、分支切点、订阅与 prompt 的组合、管理与关注、采样开销
 - [Overall design for undesigned features](design/overview.md)（[中文](zh/design/overview.md)）
 - [Plugin designs index](design/plugins/README.md)（[中文](zh/design/plugins/README.md)）

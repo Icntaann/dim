@@ -231,7 +231,7 @@ ModelProvider 在构建对话模型请求时按所用模型的视觉能力和解
 
 目标的格式支持属于这条路由规则：按协议各是一张白名单，兼容协议还看连接上标出的厂商包。准备阶段产生的格式是 PNG、JPEG、WebP 和 GIF；Gemini 除了 GIF 都接受（其指南列的是 PNG、JPEG、WebP、HEIC 和 HEIF），因此 GIF 在那里变成引用；每个 xAI 目标只接受 JPEG 和 PNG（Chat Completions 与 Responses 的图片输入限制）——原生 xAI 路由按协议判断，走兼容协议服务 xAI 的内置条目按连接上标注的厂商包判断——因此 WebP 或 GIF 在那里变成引用；其他目标接受请求可携带的四种格式，协议未知的目标也一样。独立的图片提问按同一规则处理，不支持时直接失败而不发送（[ImageUnderstanding §3](../../../design/plugins/ImageUnderstanding.md#3-references)）。提供方的请求编码器按目标的放置能力处理：Bedrock 只在 Amazon Nova 和 Anthropic Claude 3、4 上把图片放进 `toolResult`，AWS 对同一批模型才支持该块的 `status` 字段；其他 Bedrock 模型的图片跟在结果之后的用户消息里，这条形式没有报告结论的字段，因此失败结果的文本以 `[Error: this tool result reports a failed tool call.]` 开头。
 
-只有真正按像素发送的图片在加入请求时计入编码后的图片预算：用户图片和工具结果图片合计最多 32 MiB。文件解析后变成引用的图片不占字节。超出的请求在适配阶段就失败，不再读取其余图片。
+当前轮次里最近一条操作者消息中的图片优先占用本次请求的张数和字节预算，其后插入的状态、规则和分支通知不改变优先级。当前轮次压缩后保留的输入在本轮重试时仍然优先。本轮结束后，后续后台轮次把这些图片作为历史处理。历史投影从输入记录识别操作者，因此用户直接引用通知文字也能正确处理。历史消息和工具结果按消息从新到旧使用剩余空间，超出的图片在原位置换成内容引用。Timeline 保留原始图片。提交时，App Server 检查当前 Session 拥有的文件长度，按实际发送像素的格式累计张数及 base64 编码后的字节数，重复出现的图片逐次计入。提交时从选中线路的配置读取协议和预设，旧会话缺少协议信息时，从已存的提供方模型目录读取，调用模型时才获取凭据。已知本批图片本身就超限时，在写入前拒绝。模型请求还受 32 MiB 编码图片预算约束，HTTP 编码器会计算含文字、工具和协议开销的完整请求体。
 
 | 图片块 | 请求内容 |
 | --- | --- |
@@ -372,7 +372,7 @@ A.2 映射的其余部分也有测试（Q11）。通过 RPC：存储失败（`<d
 1. 非视觉模型：请求中是占位，历史中的输入不变；能力未知：发送图片。原始客户端用 `session.submit` 发送无法解码的图片时，Rpc 接受，请求中换成占位（S11）。
 2. CLI：接受 PNG、JPEG、WebP 和 GIF 并使用嗅探出的媒体类型；标错类型的 JPEG 被纠正；BMP 和 URL 在发送前被拒绝；21 张图片、6 MiB 的图片和 9000 px 的边长在发送前被拒绝；保留草稿。
 
-验证：`./dev check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`，以及 `cargo run --locked -p xtask -- graph` 再 `check`，因为装配了新的 Capability。capability 页面是 [architecture/rust-agent/plugins/Attachments](../../../architecture/rust-agent/plugins/Attachments.md)（[roadmap §5.1](../../../design/roadmap.md#51-设计状态)）：xtask 生成本地执行图时按 `serve` 的方式安装 Attachments，`sessionFiles` 换成仅供生成图用、不存储任何文件的替身，因此 `check` 会校验该页面。
+验证：`./dev check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo test --workspace --locked`，以及 `cargo run --locked -p xtask -- check`。后者根据本地执行配置校验 [architecture/rust-agent/plugins/Attachments](../../../architecture/rust-agent/plugins/Attachments.md)。
 
 ## 附录 E. 假设
 
@@ -412,7 +412,7 @@ Attachments 用 Rust 实现，放在自己的 crate `dim-agent-attachments` 中�
 | 中立契约 | Rust 绑定 |
 | --- | --- |
 | 插件 | `TypedPlugin`；`Deps = (Keyed<SessionIdentity>, Keyed<SessionFiles>, Keyed<SessionMethods>)` |
-| 安装 | `dim_agent_attachments::install(builder)`：`builder.require_feature(Feature::new("Attachments").session("Attachments", |names| names.part(AttachmentsPlugin)))`，一个登记自己 Session 部件的插件，由装配配置要求。`serve` 在设置了 `native_home` 时调用它；xtask 生成本地执行图时也调用它 |
+| 安装 | `dim_agent_attachments::install(builder)`：`builder.require_feature(Feature::new("Attachments").session("Attachments", |names| names.part(AttachmentsPlugin)))`，一个登记自己 Session 部件的插件，由装配配置要求。`serve` 在设置了 `native_home` 时调用它 |
 | 命名空间 `attachment` | 在 `Keyed<SessionMethods>` 依赖上调用 `methods.register(ctx, "attachment", vec![MethodDecl::new("attachment.put", true, Interruption::Drain)], handler)`（`dim_agent_capabilities::methods`），在 `apply` 中、插件自己的 effect 之后调用。`Handler` 接受 `(method, params, CancellationToken, Progress)`；不使用 `Progress`（`progress: false`） |
 | 参数与回复 | `methods::params::<T>(params)`（形状错误时为 `invalid_params`，包括未知字段）和 `methods::reply(value)` |
 | `sessionFiles.put` | `SessionFiles(Arc<dyn SessionFilesService>)`：`put(session_id, name, content: Vec<u8>, cancel)` 返回 `StoredSessionFile {file_id, path, bytes}` 或 `SessionFileError {code: SessionFileErrorCode, message}`（[Session 文件附录 A](../appserver/session-files.md#附录-a-rust-绑定)）；`session_id` 来自 `SessionIdentity`，`cancel` 是处理函数的令牌 |

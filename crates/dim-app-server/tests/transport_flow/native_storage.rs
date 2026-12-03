@@ -1,4 +1,6 @@
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use rusqlite::Connection;
 
@@ -233,6 +235,21 @@ async fn product_submit_acknowledges_only_a_committed_input() {
             .await["result"]["status"],
         "accepted"
     );
+    let history = observer
+        .rpc(
+            "session.history",
+            json!({"sessionId":sid,"branchId":"main","after":before}),
+        )
+        .await;
+    assert_ok(&history);
+    assert_eq!(history["result"]["done"], true, "{history}");
+    let inputs = history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["data"]["submission_id"] == pending_id)
+        .count();
+    assert_eq!(inputs, 1, "{history}");
     server.shutdown();
     server.join().await.unwrap();
     drop(lock);
@@ -751,7 +768,11 @@ async fn damaged_native_records_do_not_hide_healthy_agents_or_sessions() {
         )
         .await;
     assert_eq!(
-        damaged_history["error"]["code"], -32603,
+        damaged_history["error"]["code"], -32000,
+        "{damaged_history}"
+    );
+    assert_eq!(
+        damaged_history["error"]["data"]["appError"], "session_read_failed",
         "{damaged_history}"
     );
     for id in [
@@ -761,6 +782,11 @@ async fn damaged_native_records_do_not_hide_healthy_agents_or_sessions() {
         "orphan-branch",
         "orphan-content",
     ] {
+        let attach = client.rpc("session.attach", json!({"sessionId":id})).await;
+        assert_eq!(
+            attach["error"]["data"]["appError"], "session_read_failed",
+            "{attach}"
+        );
         let result = client
             .rpc(
                 "session.submit",

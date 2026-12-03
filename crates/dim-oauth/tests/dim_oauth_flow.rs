@@ -23,8 +23,8 @@ use dim_agent_types::{
 use dim_app_server::{
     RunningServer, ServerConfig,
     managed_provider::{
-        AccountSnapshot, ManagedModel, ManagedProvider, ManagedProviderBinding, ManagedProviders,
-        ManagedProvidersPlugin,
+        AccountSnapshot, ManagedError, ManagedModel, ManagedProvider, ManagedProviderBinding,
+        ManagedProviders, ManagedProvidersPlugin,
         management::{
             BrowserLoginBegin, LoginBegin, LoginState, ManagedBrowserLoginComplete,
             ManagedLoginAttempt,
@@ -51,6 +51,14 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const PROVIDER: &str = "dimcode-api-oauth";
+
+/// Bounds a wait whose only failure is a deadlock: correct code returns in
+/// milliseconds once the held lease is released.
+const HANG: Duration = Duration::from_secs(30);
+
+/// The quiet window a negative observation assertion samples; a late leak is
+/// a false pass, not a false failure.
+const QUIET: Duration = Duration::from_secs(5);
 
 struct Capture(Arc<OnceLock<Arc<ManagedProviders>>>);
 impl DynPlugin for Capture {
@@ -414,6 +422,11 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     );
     let view = account.account.as_ref().unwrap();
     assert_eq!(view.subject, "fixture-subject");
+    assert_eq!(view.uid.as_deref(), Some("u_fixture"));
+    assert_eq!(
+        auth(&home)["dimAccountState"]["identity"]["uid"],
+        "u_fixture"
+    );
     assert_eq!(view.email.as_deref(), Some("fixture@example.com"));
     assert_eq!(view.name.as_deref(), Some("Fixture"));
     assert_eq!(view.granted_scopes.len(), 4);
@@ -533,9 +546,22 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
     assert_eq!(searched.results[1].snippet, "Fallback description");
     assert_eq!(fixture.service.calls("POST /v1/web-search dim query:5"), 1);
 
-    let out = providers.logout(PROVIDER, &cancel()).await.unwrap();
+    fixture.service.revoke_wait.store(true, Ordering::SeqCst);
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        providers.logout(PROVIDER, &cancel()),
+    )
+    .await
+    .expect("local sign-out must not wait for remote revocation")
+    .unwrap();
     assert!(out.account.is_none());
     assert_eq!(out.generation, account.generation + 1);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture.service.revoke_started.notified(),
+    )
+    .await
+    .expect("best-effort revocation still starts");
     assert_eq!(fixture.service.calls("POST /oauth/revoke refresh-0"), 1);
     let required = providers
         .credential(PROVIDER, "fixture-model", &cancel())
@@ -543,6 +569,7 @@ async fn device_login_publishes_identity_catalog_usage_and_leases() {
         .err()
         .unwrap();
     assert_eq!(required.code, "account_required");
+    fixture.service.revoke_release.notify_one();
     drop(lease);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -865,7 +892,7 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     let switched = Instant::now();
     assert!(providers.refresh_usable(&cancel()).await);
     assert!(
-        switched.elapsed() < Duration::from_secs(5),
+        switched.elapsed() < dim_app_server::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
         "a search switch waited for the renewal's account lease"
     );
 
@@ -876,7 +903,7 @@ async fn a_new_session_and_a_search_switch_do_not_wait_for_the_renewal_lease() {
     let id = create_web_session(&mut client, &home).await;
     let tools = submit_and_record(&mut client, &id, "unchanged account", &mut requests).await;
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < dim_app_server::managed_provider::ACCOUNT_OBSERVATION_TIMEOUT,
         "a new Session waited for the renewal's account lease"
     );
     assert!(
@@ -929,6 +956,254 @@ async fn client_for(server: &RunningServer) -> Client {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exhausted_preview_leaves_expiration_to_the_shared_account_read() {
+    let fixture = oauth::start().await;
+    let home = home();
+    *fixture.service.models.lock().unwrap() = Some(json!({"data": []}));
+    *fixture.service.usage_response.lock().unwrap() = Some((
+        reqwest::StatusCode::OK,
+        json!({"data":{"subscription":{"subscription":{"status":"canceled"},"last_term":{"status":"ended"}}}}),
+    ));
+    let capture = Arc::new(OnceLock::new());
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install(&mut builder);
+    defaults::mock_hosts(&mut builder);
+    let owner = capture.clone();
+    builder.plugin(move |_| Ok(Box::new(Capture(owner.clone())) as Box<dyn DynPlugin>));
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            database_path: Some(home.join("dimcode.sqlite")),
+            unix_path: Some(home.join("preview.sock")),
+            managed_provider: Some(dim_oauth::row(ClientIds {
+                global: "global-client".into(),
+                cn: "cn-client".into(),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut first = client_for(&server).await;
+    let mut second = client_for(&server).await;
+    let count = || fixture.service.calls("GET /api/me/usage");
+    let preview = json!({"cwd":home});
+    let startup_preview = json!({"cwd":home,"startup":{"autoCompactWindow":"auto"}});
+    let account_request = json!({"providerId":PROVIDER});
+    let expiring_request = || {
+        let deadline = std::time::SystemTime::now() + Duration::from_secs(5);
+        let millis = deadline
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        json!({"providerId":PROVIDER, "deadlineUnixMs":millis})
+    };
+    assert!(first.offers("account.plan.expiration"));
+    let signed_out = first
+        .rpc("session.model.preview", preview.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(dim_client::app_error(&signed_out), Some("provider_failed"));
+    assert_eq!(
+        first
+            .rpc("account.plan.expiration", expiring_request())
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(count(), 0);
+    let provider = capture.get().unwrap();
+    login(provider, &fixture.base).await;
+    assert_eq!(
+        first
+            .rpc("account.plan.expiration", expiring_request())
+            .await
+            .unwrap(),
+        json!({}),
+        "sign-in without a directory snapshot does not establish exhaustion"
+    );
+    assert_eq!(count(), 0);
+    first
+        .rpc("provider.refresh", account_request.clone())
+        .await
+        .unwrap();
+    for (params, exhausted) in [
+        (preview, true),
+        (startup_preview.clone(), true),
+        (
+            json!({"cwd":home,"model":{"provider":PROVIDER,"modelId":"missing"},
+                "startup":{"autoCompactWindow":"auto"}}),
+            false,
+        ),
+        (
+            json!({"cwd":home,"startup":{"autoCompactWindow":"auto","connection":{
+                "apiFormat":"openai-compatible","baseUrl":fixture.base}}}),
+            false,
+        ),
+    ] {
+        let error = first
+            .rpc("session.model.preview", params.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            dim_client::app_error(&error),
+            Some("provider_failed"),
+            "{params}"
+        );
+        let marker = error
+            .downcast_ref::<dim_client::RpcError>()
+            .unwrap()
+            .data
+            .as_ref()
+            .and_then(|data| data.get("defaultCandidatesExhausted"));
+        assert_eq!(marker, exhausted.then_some(&Value::Bool(true)), "{params}");
+    }
+    assert_eq!(count(), 0, "preview must not wait for or request usage");
+    assert_eq!(
+        first
+            .rpc(
+                "account.plan.expiration",
+                json!({"providerId":PROVIDER,"deadlineUnixMs":1})
+            )
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(count(), 0, "an elapsed deadline cannot start a usage read");
+    fixture
+        .service
+        .rejected
+        .lock()
+        .unwrap()
+        .push("access-0".into());
+    let (left, right) = tokio::join!(
+        first.rpc("account.plan.expiration", expiring_request()),
+        second.rpc("account.plan.expiration", expiring_request()),
+    );
+    let confirmed = left.unwrap();
+    assert_eq!(right.unwrap(), confirmed);
+    assert_eq!(
+        confirmed["expiration"]["subscriptionUrl"],
+        format!("{}/console/subscription", fixture.base)
+    );
+    let account = first
+        .rpc("account.status", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    for field in ["credentialEpoch", "generation"] {
+        assert_eq!(confirmed["expiration"][field], account[field]);
+    }
+    assert_eq!(count(), 2, "one shared usage read and one 401 replay");
+    assert_eq!(fixture.service.calls("POST /oauth/token refresh_token"), 1);
+    let expired = first
+        .rpc("account.usage", json!({"providerId":PROVIDER}))
+        .await
+        .unwrap();
+    assert_eq!(expired["planExpired"], true);
+    assert_eq!(expired["plan"]["status"], "canceled");
+
+    for current_term in [json!({}), json!({"end_at":"2099-01-01T00:00:00Z"})] {
+        *fixture.service.usage_response.lock().unwrap() = Some((
+            reqwest::StatusCode::OK,
+            json!({"data":{"subscription":{"current_term": current_term,"last_term":{"status":"ended"}}}}),
+        ));
+        let usage = first
+            .rpc("account.usage", json!({"providerId":PROVIDER}))
+            .await
+            .unwrap();
+        assert_eq!(usage["planExpired"], false);
+        assert_eq!(
+            second
+                .rpc("account.plan.expiration", expiring_request())
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
+    assert_eq!(
+        count(),
+        5,
+        "explicit refreshes replaced the earlier confirmed expiry"
+    );
+
+    provider.logout(PROVIDER, &cancel()).await.unwrap();
+    login(provider, &fixture.base).await;
+    assert_eq!(
+        second
+            .rpc("account.plan.expiration", expiring_request())
+            .await
+            .unwrap(),
+        json!({}),
+        "an old login's catalog cannot establish exhaustion for the new login"
+    );
+    assert_eq!(count(), 5);
+    second
+        .rpc("provider.refresh", account_request.clone())
+        .await
+        .unwrap();
+    *fixture.service.usage_response.lock().unwrap() =
+        Some((reqwest::StatusCode::TOO_MANY_REQUESTS, json!({})));
+    for _ in 0..2 {
+        assert_eq!(
+            second
+                .rpc("account.plan.expiration", expiring_request())
+                .await
+                .unwrap(),
+            json!({})
+        );
+    }
+    assert_eq!(
+        count(),
+        6,
+        "new login has its own budget and throttling is not retried"
+    );
+    select_model(&mut first).await;
+    let ready = first
+        .rpc("session.model.preview", startup_preview)
+        .await
+        .unwrap();
+    assert_eq!(ready["model"]["modelId"], "fixture");
+    assert_eq!(count(), 6, "a successful startup preview never reads usage");
+    drop((first, second));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiration_diagnostic_does_not_send_usage_after_credential_resolution_crosses_deadline() {
+    let fixture = oauth::start().await;
+    let home = home();
+    let Process { root, providers } = process(&home).await;
+    *fixture.service.expires_in.lock().unwrap() = Some(json!(0));
+    fixture.service.refresh_wait.store(true, Ordering::SeqCst);
+    let account = login(&providers, &fixture.base).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        fixture.service.refresh_started.notified(),
+    )
+    .await
+    .expect("renewal must hold the credential lease before diagnosis starts");
+
+    let owner = root.get::<dyn ManagedProvider>().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let lookup = owner.expired_subscription(account, deadline, cancel());
+    let (answer, ()) = tokio::join!(lookup, async {
+        tokio::time::sleep_until(deadline).await;
+        assert_eq!(fixture.service.calls("GET /api/me/usage"), 0);
+        fixture.service.refresh_wait.store(false, Ordering::SeqCst);
+        fixture.service.refresh_release.notify_one();
+    });
+    assert!(matches!(answer, Err(ManagedError::Cancelled)));
+    assert_eq!(fixture.service.calls("GET /api/me/usage"), 0);
+    owner.usage(PROVIDER).await.unwrap();
+    assert_eq!(fixture.service.calls("GET /api/me/usage"), 1);
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 async fn select_model(client: &mut Client) {
@@ -1223,6 +1498,95 @@ async fn a_relay_model_without_declared_limits_is_published_as_undeclared() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// The relay's own descriptors, projected through the account catalog's
+/// boundary: an empty `modalities` array states nothing, so the bundled row's
+/// set applies and `vision` decides only for a model no row declares (#1980).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_empty_relay_modalities_array_is_the_undeclared_value() {
+    let fixture = oauth::start().await;
+    *fixture.service.models.lock().unwrap() = Some(json!({"data":[
+        {"id":"deepseek-v4.1-flash","dim":{"id":"deepseek-v4.1-flash","endpoint_type":"openai",
+            "vision":true,"modalities":[],"contextWindow":1048576,"maxOutputTokens":65536}},
+        {"id":"gemini-2.5-flash","dim":{"id":"gemini-2.5-flash","endpoint_type":"openai",
+            "vision":true,"modalities":[],"contextWindow":1048576,"maxOutputTokens":65536}},
+        {"id":"zzzz-relay-vision","dim":{"id":"zzzz-relay-vision","endpoint_type":"openai",
+            "vision":true,"modalities":[],"contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-text","dim":{"id":"zzzz-relay-text","endpoint_type":"openai",
+            "vision":false,"modalities":[],"contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-declared","dim":{"id":"zzzz-relay-declared","endpoint_type":"openai",
+            "vision":true,"modalities":["text"],"contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-nested","dim":{"id":"zzzz-relay-nested","endpoint_type":"openai",
+            "modalities":[],"capabilities":{"modalities":["text","image"]},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"zzzz-relay-nested-vision","dim":{"id":"zzzz-relay-nested-vision",
+            "endpoint_type":"openai","capabilities":{"vision":true},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"deepseek-flash","dim":{"id":"deepseek-flash","endpoint_type":"openai",
+            "vision":false,"modalities":[],"contextWindow":1000000,"maxOutputTokens":1000000}},
+        {"id":"google/gemini-2.5-flash","dim":{"id":"google/gemini-2.5-flash",
+            "endpoint_type":"openai","vision":false,
+            "contextWindow":1048576,"maxOutputTokens":65536}},
+        {"id":"zzzz-relay-null-nested","dim":{"id":"zzzz-relay-null-nested",
+            "endpoint_type":"openai","vision":null,"capabilities":{"vision":true},
+            "contextWindow":64000,"maxOutputTokens":8000}},
+        {"id":"google/gemini-2.5-pro","dim":{"id":"google/gemini-2.5-pro",
+            "endpoint_type":"openai","vision":null,"capabilities":{"vision":false},
+            "contextWindow":1048576,"maxOutputTokens":65536}}
+    ]}));
+    let home = home();
+    let Process { root, providers } = process(&home).await;
+    login(&providers, &fixture.base).await;
+    let catalog = providers.catalog(PROVIDER, &cancel()).await.unwrap();
+    let modalities = |id: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|model| model.entry.model_id == id)
+            .unwrap()
+            .entry
+            .capabilities
+            .modalities
+            .clone()
+    };
+    let vision = |id: &str| {
+        catalog
+            .models
+            .iter()
+            .find(|model| model.entry.model_id == id)
+            .unwrap()
+            .entry
+            .capabilities
+            .vision
+    };
+    // The relay's empty array does not overwrite the shipped declaration.
+    assert_eq!(modalities("deepseek-v4.1-flash"), ["text", "image"]);
+    assert_eq!(
+        modalities("gemini-2.5-flash"),
+        ["text", "image", "audio", "video"]
+    );
+    // No row declares these, so `vision` is the statement that decides.
+    assert_eq!(modalities("zzzz-relay-vision"), ["text", "image"]);
+    assert_eq!(modalities("zzzz-relay-text"), ["text"]);
+    // An explicit non-empty array stays authoritative.
+    assert_eq!(modalities("zzzz-relay-declared"), ["text"]);
+    // An empty top-level array hides neither the nested declaration nor the
+    // nested `vision` flag (#1980).
+    assert_eq!(modalities("zzzz-relay-nested"), ["text", "image"]);
+    assert_eq!(modalities("zzzz-relay-nested-vision"), ["text", "image"]);
+    // An explicit `vision: false` denies image input, so neither an empty nor
+    // an absent array takes the row's set (#1980).
+    assert_eq!(modalities("deepseek-flash"), ["text"]);
+    assert_eq!(modalities("google/gemini-2.5-flash"), ["text"]);
+    // A null top-level flag leaves the nested boolean as the effective one for
+    // the published capability and the modalities alike (#1980).
+    assert!(vision("zzzz-relay-null-nested"));
+    assert_eq!(modalities("zzzz-relay-null-nested"), ["text", "image"]);
+    assert!(!vision("google/gemini-2.5-pro"));
+    assert_eq!(modalities("google/gemini-2.5-pro"), ["text"]);
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The distinct model ids the shipped catalog lists, in catalog order. A case
 /// picks the id it asserts on from here by property, never by name.
 fn listed_ids(catalog: &BundledCatalog) -> Vec<String> {
@@ -1483,7 +1847,7 @@ async fn an_idle_process_renews_its_grant_before_it_expires() {
     assert_eq!(fixture.service.refreshes.load(Ordering::SeqCst), 1);
     drop(lease);
     // Shutdown ends the refresher instead of waiting out the hour.
-    tokio::time::timeout(Duration::from_secs(5), root.shutdown())
+    tokio::time::timeout(HANG, root.shutdown())
         .await
         .unwrap()
         .unwrap();
@@ -1537,9 +1901,11 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
         "0b6f9a52-7e4b-4a59-9d0c-9a0c1c2f7e11"
     );
     assert_eq!(account.generation, 3);
+    let legacy = account.account.unwrap();
+    assert_eq!(legacy.email.as_deref(), Some("legacy@example.com"));
     assert_eq!(
-        account.account.unwrap().email.as_deref(),
-        Some("legacy@example.com")
+        legacy.uid, None,
+        "an identity stored without uid stays valid"
     );
     // Another owner's field beside the Dim record is kept on the next write.
     let mut doc = auth(&home);
@@ -1570,7 +1936,9 @@ async fn typescript_account_files_load_and_other_owners_fields_survive() {
         .unwrap();
     assert_eq!(recovered.generation, 1);
     assert_ne!(recovered.credential_epoch, account.credential_epoch);
-    assert_eq!(recovered.account.unwrap().subject, "fixture-subject");
+    let recovered_view = recovered.account.unwrap();
+    assert_eq!(recovered_view.subject, "fixture-subject");
+    assert_eq!(recovered_view.uid.as_deref(), Some("u_fixture"));
     assert_eq!(fixture.service.calls("GET /oauth/userinfo"), 1);
     root.shutdown().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -1809,7 +2177,7 @@ async fn an_unchanged_account_observation_does_not_wait_for_the_renewal_lease() 
     )
     .await
     .expect("the background renewal did not start");
-    tokio::time::timeout(Duration::from_secs(5), provider.observe_account(PROVIDER))
+    tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an unchanged observation waited for the renewal's account lease")
         .unwrap();
@@ -1872,7 +2240,7 @@ async fn a_record_with_a_client_secret_is_observed_without_the_lease() {
     .await
     .expect("the startup observation did not publish the signed-in record");
     let (_holding, held) = hold_account_lease(&home).await;
-    tokio::time::timeout(Duration::from_secs(5), provider.observe_account(PROVIDER))
+    tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an unchanged observation of a record with a client secret took the account lease")
         .unwrap();
@@ -1897,7 +2265,7 @@ async fn an_empty_home_observes_signed_out_without_the_account_lease() {
     .await
     .expect("the store never published its initialized observation");
     let (_holding, held) = hold_account_lease(&home).await;
-    tokio::time::timeout(Duration::from_secs(5), provider.observe_account(PROVIDER))
+    tokio::time::timeout(HANG, provider.observe_account(PROVIDER))
         .await
         .expect("an empty home took the account lease to observe its signed-out state")
         .unwrap();
@@ -1927,7 +2295,7 @@ async fn a_timed_out_observation_leaves_no_lease_retry() {
     // The observation stays blocked on the held lease until this wait ends.
     assert!(providers.refresh_usable(&cancel()).await);
     drop(held);
-    let published = tokio::time::timeout(Duration::from_secs(5), account.changed()).await;
+    let published = tokio::time::timeout(QUIET, account.changed()).await;
     assert!(
         published.is_err(),
         "a timed-out observation kept polling the account lease and published after it was released"
@@ -1954,7 +2322,7 @@ async fn a_dropped_observation_ends_its_lease_wait() {
     tokio::task::yield_now().await;
     drop(observation);
     drop(held);
-    let published = tokio::time::timeout(Duration::from_secs(5), account.changed()).await;
+    let published = tokio::time::timeout(QUIET, account.changed()).await;
     assert!(
         published.is_err(),
         "an observation its caller dropped kept polling the account lease and published after it was released"
@@ -2067,7 +2435,7 @@ async fn a_fresh_grant_is_read_without_the_account_lease() {
     assert!(!holder.is_empty());
     for providers in [&first.providers, &second.providers] {
         let lease = tokio::time::timeout(
-            Duration::from_secs(5),
+            HANG,
             providers.credential(PROVIDER, "fixture-model", &cancel()),
         )
         .await

@@ -3,7 +3,10 @@ use super::{
     sqlite::error,
     timeline::{Row, read_sequence, stored_origin},
 };
-use crate::protocol::{Catalog, CatalogResult, SessionInfo, SessionSummary};
+use crate::protocol::{
+    Catalog, CatalogResult, SessionInfo, SessionSummary, WorkspaceSummaries,
+    WorkspaceSummariesResult, WorkspaceSummary,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_runtime::{AgentError, Result};
 use dim_agent_types::{
@@ -11,6 +14,30 @@ use dim_agent_types::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use tokio_util::sync::CancellationToken;
+
+/// The stored rows a catalog read decodes into a `SessionSummary`: its model id
+/// and provider are required fields, and a config that is not JSON yields
+/// neither. The catalog query and the workspace aggregate apply the same
+/// condition, so a row the catalog skips never moves a count, a time or a page
+/// position.
+const DECODABLE: &str = "json_valid(s.config) \
+     AND json_type(s.config, '$.model.providerId') = 'text' \
+     AND json_type(s.config, '$.model.modelId') = 'text'";
+
+/// The ordering a workspace cursor was taken under: every listed workspace's
+/// `(latestUpdatedAt, cwd)` in order. If activity, a default-branch move, a
+/// close or a delete changes it between pages, a returned workspace can fall
+/// behind the boundary; the continuation then asks the client to restart.
+fn ordering_digest(workspaces: &[WorkspaceSummary]) -> String {
+    let mut hasher = Sha256::new();
+    for workspace in workspaces {
+        hasher.update(workspace.latest_updated_at.to_le_bytes());
+        hasher.update(workspace.cwd.as_bytes());
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
 
 pub(super) fn create(connection: &Connection, session: &str) -> Result<()> {
     connection.execute(
@@ -283,6 +310,27 @@ pub(super) fn backfill(connection: &Connection) -> Result<()> {
 }
 
 impl SessionStore {
+    /// The Session's last activity from the catalog projection, when its row
+    /// exists. One indexed read; the active picker uses it as the Session's
+    /// sort time beside the catalog's Recent rows.
+    pub(crate) async fn catalog_updated_at(&self, session: &str) -> Result<Option<u64>> {
+        let session = session.to_owned();
+        self.timeline
+            .db
+            .run_read(move |connection| {
+                connection
+                    .query_row(
+                        "SELECT updated_at_ms FROM session_catalog WHERE session_id=?1",
+                        [session],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .optional()
+                    .map_err(error)
+                    .map(|value| value.map(|value| value as u64))
+            })
+            .await
+    }
+
     pub(crate) async fn catalog(
         &self,
         request: Catalog,
@@ -298,6 +346,7 @@ impl SessionStore {
                 serde_json::to_vec(&(
                     &request.query,
                     &request.cwd,
+                    &request.session_ids,
                     request.with_preview,
                     request.with_internal,
                     request.with_acp_sessions,
@@ -324,19 +373,28 @@ impl SessionStore {
             .transpose()?;
         self.timeline.db.run_read_cancellable(cancel, move |connection| {
             let acp_history = request.with_acp_sessions && request.with_acp_history;
-            let index = if request.with_preview && !acp_history { "session_catalog_with_preview" } else { "session_catalog_by_activity" };
+            // A named set is sought by the catalog's primary key and only its rows are sorted, so the
+            // read costs the set and the page rather than the catalog (#2246). Every other read walks
+            // the activity or preview index in page order.
+            let preview_order = request.with_preview && !acp_history;
+            let forced_index = match (request.session_ids.is_some(), preview_order) {
+                (true, _) => "".to_owned(),
+                (false, true) => " INDEXED BY session_catalog_with_preview".to_owned(),
+                (false, false) => " INDEXED BY session_catalog_by_activity".to_owned(),
+            };
             let mut sql = format!(
                 "SELECT c.session_id AS session_id, c.cwd, s.created_at_ms, b.sequence, o.agent_id, \
                  m.revision, m.title, m.title_source, c.preview, c.updated_at_ms AS updated_at_ms, \
                  CASE WHEN json_valid(s.config) THEN json_extract(s.config, '$.model.providerId') END, \
                  CASE WHEN json_valid(s.config) THEN json_extract(s.config, '$.model.modelId') END, \
                  s.origin, s.leader_session_id \
-                 FROM session_catalog c INDEXED BY {index} CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+                 FROM session_catalog c{forced_index} CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
                  CROSS JOIN session_owners o ON o.session_id=c.session_id \
                  CROSS JOIN timeline_branches b ON b.session_id=c.session_id AND b.branch_id='main' \
                  LEFT JOIN session_metadata m ON m.session_id=c.session_id \
                  WHERE o.protocol_version<=?1 AND o.agent_id IN (SELECT value FROM json_each(?2)) \
-                 AND (c.session_id NOT IN (SELECT value FROM json_each(?3)){})",
+                 AND (c.session_id NOT IN (SELECT value FROM json_each(?3)){}) \
+                 AND ({DECODABLE})",
                 if acp_history { " OR s.origin = 'acp'" } else { "" }
             );
             let hosts = serde_json::to_string(&hosts).map_err(error)?.into();
@@ -351,6 +409,7 @@ impl SessionStore {
             if !request.with_automation_sessions { sql.push_str(" AND s.origin != 'automation'"); }
             if let Some(agent) = agent { values.push(agent.into()); sql.push_str(&format!(" AND o.agent_id=?{}", values.len())); }
             if let Some(cwd) = request.cwd { values.push(serde_json::to_string(&cwd).map_err(error)?.into()); sql.push_str(&format!(" AND c.cwd IN (SELECT value FROM json_each(?{}))", values.len())); }
+            if let Some(session_ids) = request.session_ids { values.push(serde_json::to_string(&session_ids).map_err(error)?.into()); sql.push_str(&format!(" AND c.session_id IN (SELECT value FROM json_each(?{}))", values.len())); }
             if let Some(query) = request.query {
                 values.push(query.to_lowercase().into()); let p = values.len();
                 sql.push_str(&format!(" AND (instr(catalog_fold(c.session_id),?{p})>0 OR instr(catalog_fold(c.cwd),?{p})>0 OR instr(catalog_fold(c.preview),?{p})>0 OR instr(catalog_fold(m.title),?{p})>0 OR instr(catalog_fold(CASE WHEN json_valid(s.config) THEN json_extract(s.config,'$.model.providerId') END),?{p})>0 OR instr(catalog_fold(CASE WHEN json_valid(s.config) THEN json_extract(s.config,'$.model.modelId') END),?{p})>0)"));
@@ -383,6 +442,7 @@ impl SessionStore {
                 }
                 let parsed = (|| -> Result<SessionSummary> {
                     Ok(SessionSummary {
+                        attention: None,
                         session: SessionInfo {
                             session_id: id.clone(),
                             cwd: row.get(1).map_err(error)?,
@@ -404,6 +464,9 @@ impl SessionStore {
                         // Agents marks the rows this daemon closed; the query
                         // already leaves them out unless it asked for them.
                         closed: false,
+                        // Agents fills the source workspace of a managed
+                        // worktree once the page is read.
+                        source_cwd: None,
                     })
                 })();
                 match parsed {
@@ -443,6 +506,120 @@ impl SessionStore {
             };
             Ok(CatalogResult { sessions, next_cursor })
         }).await
+    }
+
+    /// One page of the workspace aggregate (session catalog §3.7): per
+    /// workspace the counted Sessions, their non-ACP split, the earliest
+    /// creation and the newest activity time, ordered by activity and then
+    /// workspace path.
+    pub(crate) async fn workspace_summaries(
+        &self,
+        request: WorkspaceSummaries,
+        version: u32,
+        hosts: Vec<String>,
+        closed: Vec<String>,
+        cancel: CancellationToken,
+    ) -> Result<WorkspaceSummariesResult> {
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(&request.cwds,)).map_err(error)?)
+        );
+        let cursor = request
+            .cursor
+            .as_ref()
+            .map(|cursor| {
+                let invalid = || AgentError::InvalidInput("invalid workspace cursor".into());
+                let bytes = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
+                let (time, cwd, filters, ordering): (u64, String, String, String) =
+                    serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+                if filters != digest || time > i64::MAX as u64 {
+                    return Err(invalid());
+                }
+                Ok((time, cwd, ordering))
+            })
+            .transpose()?;
+        let limit = request.limit.unwrap_or(50);
+        self.timeline.db.run_read_cancellable(cancel, move |connection| {
+            let mut sql = String::from(
+                "SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
+                 SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
+                 SUM(CASE WHEN s.origin!='acp' THEN 1 ELSE 0 END) AS non_acp_session_count, \
+                 MIN(s.created_at_ms) AS created_at, MAX(c.updated_at_ms) AS latest_updated_at \
+                 FROM session_catalog c INDEXED BY session_catalog_by_workspace \
+                 CROSS JOIN agent_sessions s ON s.session_id=c.session_id \
+                 CROSS JOIN session_owners o ON o.session_id=c.session_id \
+                 WHERE o.protocol_version<=?1 \
+                 AND o.agent_id IN (SELECT value FROM json_each(?2)) \
+                 AND s.origin!='internal' \
+                 AND c.session_id NOT IN (SELECT value FROM json_each(?3))");
+            sql.push_str(" AND (");
+            sql.push_str(DECODABLE);
+            sql.push(')');
+            let hosts = serde_json::to_string(&hosts).map_err(error)?.into();
+            let closed = serde_json::to_string(&closed).map_err(error)?.into();
+            let mut values: Vec<rusqlite::types::Value> =
+                vec![i64::from(version).into(), hosts, closed];
+            if let Some(cwds) = request.cwds {
+                values.push(serde_json::to_string(&cwds).map_err(error)?.into());
+                sql.push_str(&format!(
+                    " AND c.cwd IN (SELECT value FROM json_each(?{}))",
+                    values.len()
+                ));
+            }
+            sql.push_str(" GROUP BY c.cwd) ORDER BY latest_updated_at DESC, cwd");
+            let mut statement = connection.prepare_cached(&sql).map_err(error)?;
+            let mut rows = statement.query(rusqlite::params_from_iter(values)).map_err(error)?;
+            let mut workspaces = Vec::new();
+            while let Some(row) = rows.next().map_err(error)? {
+                workspaces.push(WorkspaceSummary {
+                    cwd: row.get(0).map_err(error)?,
+                    session_count: read_sequence(row, 1).map_err(error)?,
+                    non_acp_session_count: read_sequence(row, 2).map_err(error)?,
+                    created_at: read_sequence(row, 3).map_err(error)?,
+                    latest_updated_at: read_sequence(row, 4).map_err(error)?,
+                });
+            }
+            let ordering = ordering_digest(&workspaces);
+            if let Some((_, _, stored)) = &cursor
+                && *stored != ordering
+            {
+                return Err(AgentError::InvalidInput(
+                    "workspace cursor is stale; restart from the first page".into(),
+                ));
+            }
+            let start = match &cursor {
+                Some((time, cwd, _)) => workspaces
+                    .iter()
+                    .position(|workspace| {
+                        workspace.latest_updated_at < *time
+                            || (workspace.latest_updated_at == *time && workspace.cwd > *cwd)
+                    })
+                    .unwrap_or(workspaces.len()),
+                None => 0,
+            };
+            let end = (start + limit).min(workspaces.len());
+            let next_cursor = if workspaces.len() > end {
+                let last = &workspaces[end - 1];
+                Some(URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&(
+                        last.latest_updated_at,
+                        &last.cwd,
+                        &digest,
+                        ordering,
+                    ))
+                    .map_err(error)?,
+                ))
+            } else {
+                None
+            };
+            workspaces.truncate(end);
+            workspaces.drain(..start);
+            Ok(WorkspaceSummariesResult {
+                workspaces,
+                next_cursor,
+            })
+        })
+        .await
     }
 }
 

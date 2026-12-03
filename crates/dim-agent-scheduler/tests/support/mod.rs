@@ -276,32 +276,43 @@ pub async fn create_session_with(
 }
 
 /// The job's run with `run_id`, once `done` accepts it.
+///
+/// This stays a bounded `schedule.history` poll: an open `schedule.watch` keeps
+/// its request's activity hold, so `daemon.shutdown {ifIdle:true}` would answer
+/// `daemon_busy` (#2305, #2309, #2313).
 pub async fn run_where(
     client: &mut Client,
     job_id: &str,
     run_id: &str,
     done: impl Fn(&Value) -> bool,
 ) -> Value {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    let mut last = String::from("the run is not in the history yet");
+    let waited = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
             let history: Value = client
                 .typed("schedule.history", json!({"job_id": job_id}))
                 .await
                 .unwrap();
-            if let Some(run) = history["runs"]
+            match history["runs"]
                 .as_array()
-                .unwrap()
-                .iter()
-                .find(|run| run["run_id"] == run_id)
-                && done(run)
+                .and_then(|runs| runs.iter().find(|run| run["run_id"] == run_id))
             {
-                return run.clone();
+                Some(run) if done(run) => return run.clone(),
+                Some(run) => last = format!("its state is {}", run["state"]),
+                None => {
+                    last = format!(
+                        "it is not among the {} runs of the job",
+                        history["runs"].as_array().map(Vec::len).unwrap_or(0)
+                    )
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
-    .await
-    .expect("the run reaches the expected state")
+    .await;
+    waited.unwrap_or_else(|_| {
+        panic!("run {run_id} of job {job_id} never reached the expected state: {last}")
+    })
 }
 
 /// The job's run with `run_id`, once it is terminal.

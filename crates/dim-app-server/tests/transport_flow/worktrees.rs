@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
-use dim_agent_capabilities::shell_session::{CallContext, ShellSession};
+use dim_agent_capabilities::shell_session::{CallContext, ShellCommandRequest, ShellSession};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     file_access::WorktreeDirectory,
     model_provider::ModelProviderPlugin,
@@ -8,11 +9,13 @@ use dim_agent_capabilities::{
     shell_session::ShellSessionPlugin,
     workspace_tools::WorkspaceToolsConfig,
 };
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentError, Session, SessionConfig};
 use dim_agent_types::{ApprovalCallData, InputMode, PermissionPolicy, PermissionPreset};
 use dim_app_server::protocol::SessionOrigin;
 use dim_app_server::storage::SessionStore;
+use std::ffi::OsStr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -524,17 +527,16 @@ async fn shell(session: &Session, command: String) -> ToolResult {
     session
         .service::<ShellSession>("main")
         .unwrap()
-        .run(
+        .run_command(ShellCommandRequest {
             command,
-            CallContext {
+            context: CallContext {
                 turn_id: identity.clone(),
                 request_id: identity.clone(),
                 call_id: identity,
             },
-            10_000,
-            false,
-            CancellationToken::new(),
-        )
+            timeout_ms: 10_000,
+            run_in_background: false,
+        })
         .await
         .unwrap()
 }
@@ -768,6 +770,57 @@ async fn managed_worktree_ownership_and_tool_workspace_survive_host_restart() {
         server.shutdown();
         server.join().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_repository_scope_reads_git_worktrees_on_the_server() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let method = "workspace.files.worktrees";
+    assert!(client.features.as_array().unwrap().contains(&json!(method)));
+
+    let one = client.rpc(method, json!({"cwd": work.repo})).await;
+    assert_eq!(one["result"], json!([work.repo]), "{one}");
+    let sibling = work.tree("linked checkout").join("packages/a");
+    let several = client.rpc(method, json!({"cwd": sibling})).await;
+    assert_eq!(
+        several["result"],
+        json!([sibling, work.repo.join("packages/a")]),
+        "{several}"
+    );
+    let outside = client.rpc(method, json!({"cwd": work.home})).await;
+    assert_eq!(outside["result"], json!([]), "{outside}");
+    let invalid = client.rpc(method, json!({"cwd": "relative"})).await;
+    assert_eq!(
+        invalid["error"]["data"]["appError"], "invalid_params",
+        "{invalid}"
+    );
+
+    let bare = work.home.join("bare");
+    git(
+        &work.home,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            work.repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let checkout = work.home.join("checkout");
+    git(
+        &bare,
+        &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+    );
+    let only_checkout = client.rpc(method, json!({"cwd": checkout})).await;
+    assert_eq!(
+        only_checkout["result"],
+        json!([checkout]),
+        "{only_checkout}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 /// A home that never created a worktree has no root directory; listing and
@@ -1354,8 +1407,8 @@ async fn unregistered_removal_refuses_a_recorded_directory_before_the_callback()
 }
 
 /// A `.git` entry that appears after the content check refuses the removal:
-/// the store re-checks the unregistered facts under the ownership lock before
-/// it deletes anything.
+/// the removal re-checks the unregistered facts in its own task, after its
+/// path is registered as being deleted, before it deletes anything.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unregistered_remove_refuses_a_git_entry_added_after_the_content_check() {
     let work = Work::new();
@@ -1393,9 +1446,9 @@ async fn unregistered_remove_refuses_a_git_entry_added_after_the_content_check()
     server.join().await.unwrap();
 }
 
-/// A removal that holds the ownership lock first deletes the directory, so a
-/// creation queued behind it fails its own cwd check instead of leaving a
-/// Session that points at a deleted workspace.
+/// A removal registers its path under the ownership lock before it deletes
+/// the directory, so a creation on that path is refused without waiting;
+/// after the removal the deleted workspace fails the creation's own check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_creation_after_an_unregistered_removal_fails_its_workspace_check() {
     let work = Work::new();
@@ -1426,7 +1479,7 @@ async fn session_creation_after_an_unregistered_removal_fails_its_workspace_chec
     });
     tokio::time::timeout(Duration::from_secs(30), reached.notified())
         .await
-        .expect("the removal holds the ownership lock");
+        .expect("the removal reaches its deletion step");
     let config = SessionConfig {
         cwd: task.to_string_lossy().into_owned(),
         ..Default::default()
@@ -1447,13 +1500,33 @@ async fn session_creation_after_an_unregistered_removal_fails_its_workspace_chec
                 .await
         }
     });
-    release.notify_one();
-    let error = creation
+    let refused = tokio::time::timeout(Duration::from_secs(10), creation)
         .await
+        .expect("the path being removed is refused without waiting")
         .unwrap()
-        .expect_err("the removed workspace fails the creation check");
-    assert!(error.to_string().contains("no longer exists"), "{error}");
+        .expect_err("the path being removed is refused");
+    assert!(
+        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        "{refused:?}"
+    );
+    release.notify_one();
     removal.await.unwrap().unwrap();
+    let after = store
+        .create_owned_session(
+            "fixture-session-after",
+            &SessionConfig {
+                cwd: task.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            "fixture-agent",
+            4,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .expect_err("the removed workspace fails the creation check");
+    assert!(after.to_string().contains("no longer exists"), "{after}");
     assert!(!task.exists());
     assert!(!store.has_records("fixture-session").await.unwrap());
     server.shutdown();
@@ -1534,10 +1607,10 @@ async fn unregistered_remove_reports_not_found_when_another_removal_won() {
     server.join().await.unwrap();
 }
 
-/// Dropping the caller of an unregistered removal must not release the
-/// ownership lock while the deletion is still running.
+/// Dropping the caller of an unregistered removal stops neither the deletion
+/// nor the path's registration, which ends only when the deletion returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_the_caller_keeps_the_removal_lock_until_the_deletion_finishes() {
+async fn dropping_the_caller_keeps_the_removal_until_the_deletion_finishes() {
     let work = Work::new();
     let server = host(&work).await;
     let store = server.service::<SessionStore>().unwrap();
@@ -1549,11 +1622,13 @@ async fn dropping_the_caller_keeps_the_removal_lock_until_the_deletion_finishes(
     let agent_id = listed["result"][0]["agentId"].as_str().unwrap().to_owned();
     let reached = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(tokio::sync::Notify::new());
     let removal = tokio::spawn({
         let store = store.clone();
         let task = task.clone();
         let reached = reached.clone();
         let release = release.clone();
+        let finished = finished.clone();
         async move {
             store
                 .remove_unregistered_directory(task, move |path| {
@@ -1562,7 +1637,9 @@ async fn dropping_the_caller_keeps_the_removal_lock_until_the_deletion_finishes(
                         release.notified().await;
                         tokio::fs::remove_dir_all(&path)
                             .await
-                            .map_err(|error| AgentError::Storage(error.to_string()))
+                            .map_err(|error| AgentError::Storage(error.to_string()))?;
+                        finished.notify_one();
+                        Ok(())
                     })
                 })
                 .await
@@ -1570,7 +1647,7 @@ async fn dropping_the_caller_keeps_the_removal_lock_until_the_deletion_finishes(
     });
     tokio::time::timeout(Duration::from_secs(30), reached.notified())
         .await
-        .expect("the removal holds the ownership lock");
+        .expect("the removal reaches its deletion step");
     removal.abort();
     assert!(removal.await.unwrap_err().is_cancelled());
     let config = SessionConfig {
@@ -1593,12 +1670,19 @@ async fn dropping_the_caller_keeps_the_removal_lock_until_the_deletion_finishes(
                 .await
         }
     });
-    release.notify_one();
-    let error = creation
+    let refused = tokio::time::timeout(Duration::from_secs(10), creation)
         .await
+        .expect("the path being removed is refused after its caller is dropped")
         .unwrap()
-        .expect_err("the removed workspace fails the creation check");
-    assert!(error.to_string().contains("no longer exists"), "{error}");
+        .expect_err("the path being removed is refused");
+    assert!(
+        matches!(&refused, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        "{refused:?}"
+    );
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), finished.notified())
+        .await
+        .expect("the deletion finishes after its caller is gone");
     assert!(!task.exists());
     server.shutdown();
     server.join().await.unwrap();
@@ -1623,17 +1707,16 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
         session
             .service::<ShellSession>("main")
             .unwrap()
-            .run(
-                "echo executed >> execution-count".into(),
-                CallContext {
+            .run_command(ShellCommandRequest {
+                command: "echo executed >> execution-count".into(),
+                context: CallContext {
                     turn_id: "fixture-turn".into(),
                     request_id: "fixture-request".into(),
                     call_id: "fixture-call".into(),
                 },
-                10_000,
-                true,
-                CancellationToken::new(),
-            )
+                timeout_ms: 10_000,
+                run_in_background: true,
+            })
             .await
             .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(30), session.closed())
@@ -1720,7 +1803,7 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
         let session = server
             .agent()
             .unwrap()
-            .restore_session(id.clone())
+            .restore_session(id.clone(), Default::default())
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(30), session.idle("main"))
@@ -1799,4 +1882,1204 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
         server.shutdown();
         server.join().await.unwrap();
     }
+}
+
+/// An unregistered removal refuses its own path, its parent and its children
+/// for the whole deletion and does not hold the ownership lock while it
+/// deletes, so an unrelated creation completes while the deletion runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unregistered_removal_refuses_its_path_without_holding_the_lock() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let task = unregistered_task(&work, "aaaaaa");
+    std::fs::create_dir_all(task.join("repo")).unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let removal = tokio::spawn({
+        let store = store.clone();
+        let task = task.clone();
+        let reached = reached.clone();
+        let release = release.clone();
+        async move {
+            store
+                .remove_unregistered_directory(task, move |path| {
+                    Box::pin(async move {
+                        reached.notify_one();
+                        release.notified().await;
+                        tokio::fs::remove_dir_all(&path)
+                            .await
+                            .map_err(|error| AgentError::Storage(error.to_string()))
+                    })
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the removal reaches its deletion step");
+
+    let mut client = Client::new_version(&server, false, 3).await;
+    let unrelated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc("session.create", json!({"cwd": work.repo})),
+    )
+    .await
+    .expect("an unrelated creation does not wait for the removal");
+    assert_ok(&unrelated);
+    for path in [task.clone(), task.join("repo"), work.home.join("worktrees")] {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.rpc("session.create", json!({"cwd": path})),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a creation on {} waits for the removal", path.display()));
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("is being removed")),
+            "{refused}"
+        );
+    }
+    let repeated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc("worktree.remove", json!({"taskId": "aaaaaa"})),
+    )
+    .await
+    .expect("a repeated removal does not wait for the first");
+    assert_eq!(repeated["error"]["data"]["appError"], "worktree_in_use");
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd": work.repo.join("packages/a")}),
+        )
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let associated = tokio::time::timeout(
+        Duration::from_secs(10),
+        store.associate_worktree(
+            &session_id,
+            WorktreeDirectory {
+                repository: work.repo.clone(),
+                root: task.clone(),
+            },
+            task.clone(),
+        ),
+    )
+    .await
+    .expect("an association does not wait for the removal")
+    .expect_err("the path being removed cannot be associated");
+    assert!(
+        matches!(&associated, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        "{associated:?}"
+    );
+
+    release.notify_one();
+    assert!(removal.await.unwrap().unwrap());
+    assert!(!task.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A recorded removal runs its Git removal outside the ownership lock: the
+/// recorded root and its task directory stay refused while it runs, and an
+/// unrelated creation completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recorded_removal_refuses_its_path_without_holding_the_lock() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    let repository = PathBuf::from(
+        created["result"]["worktree"]["repository"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let removal = tokio::spawn({
+        let store = store.clone();
+        let root = root.clone();
+        let reached = reached.clone();
+        let release = release.clone();
+        async move {
+            store
+                .remove_worktree(WorktreeDirectory { repository, root }, move |path| {
+                    Box::pin(async move {
+                        reached.notify_one();
+                        release.notified().await;
+                        tokio::fs::remove_dir_all(&path)
+                            .await
+                            .map_err(|error| AgentError::Storage(error.to_string()))
+                    })
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the removal reaches its Git removal");
+
+    let unrelated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc(
+            "session.create",
+            json!({"cwd": work.repo.join("packages/a")}),
+        ),
+    )
+    .await
+    .expect("an unrelated creation does not wait for the removal");
+    assert_ok(&unrelated);
+    let parent = root.parent().unwrap().to_path_buf();
+    for path in [root.clone(), parent] {
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.rpc("session.create", json!({"cwd": path})),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("a creation on {} waits for the removal", path.display()));
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("is being removed")),
+            "{refused}"
+        );
+    }
+    let repeated = client
+        .rpc("worktree.remove", json!({"taskId": task_id, "force": true}))
+        .await;
+    assert_eq!(repeated["error"]["data"]["appError"], "worktree_in_use");
+
+    release.notify_one();
+    assert!(removal.await.unwrap().unwrap());
+    assert!(!root.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A removal that fails reports the error to its caller and keeps no
+/// registration: the workspace is usable again as soon as the failure returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_removal_reports_the_error_and_keeps_no_registration() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let task = unregistered_task(&work, "aaaaaa");
+    std::fs::create_dir_all(task.join("repo")).unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let removal = tokio::spawn({
+        let store = store.clone();
+        let task = task.clone();
+        let reached = reached.clone();
+        let release = release.clone();
+        async move {
+            store
+                .remove_unregistered_directory(task, move |_| {
+                    Box::pin(async move {
+                        reached.notify_one();
+                        release.notified().await;
+                        Err(AgentError::Storage("the deletion failed".into()))
+                    })
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the removal reaches its deletion step");
+    let mut client = Client::new_version(&server, false, 3).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc("session.create", json!({"cwd": task})),
+    )
+    .await
+    .expect("the path being removed is refused without waiting");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is being removed")),
+        "{refused}"
+    );
+    release.notify_one();
+    let error = removal
+        .await
+        .unwrap()
+        .expect_err("the failed deletion reports its error");
+    assert!(error.to_string().contains("the deletion failed"), "{error}");
+    let created = client.rpc("session.create", json!({"cwd": task})).await;
+    assert_ok(&created);
+    assert!(task.join("repo").is_dir());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A stored configuration that names no workspace has nothing to compare, so
+/// a removal elsewhere does not refuse its fork.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fork_without_a_workspace_is_not_refused_by_an_unrelated_removal() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let listed = client.rpc("agent.list", json!({})).await;
+    assert_ok(&listed);
+    let agent_id = listed["result"][0]["agentId"].as_str().unwrap().to_owned();
+    let config = SessionConfig {
+        cwd: work.repo.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    store
+        .create_owned_session(
+            "fork-source",
+            &config,
+            &agent_id,
+            4,
+            None,
+            SessionOrigin::Client,
+            None,
+        )
+        .await
+        .unwrap();
+    let task = unregistered_task(&work, "aaaaaa");
+    std::fs::create_dir_all(task.join("repo")).unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let removal = tokio::spawn({
+        let store = store.clone();
+        let task = task.clone();
+        let reached = reached.clone();
+        let release = release.clone();
+        async move {
+            store
+                .remove_unregistered_directory(task, move |path| {
+                    Box::pin(async move {
+                        reached.notify_one();
+                        release.notified().await;
+                        tokio::fs::remove_dir_all(&path)
+                            .await
+                            .map_err(|error| AgentError::Storage(error.to_string()))
+                    })
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the removal reaches its deletion step");
+    store
+        .fork_session("fork-source", "fork-no-workspace", 0, r#"{"cwd":""}"#)
+        .await
+        .expect("a stored configuration without a workspace is not refused");
+    release.notify_one();
+    assert!(removal.await.unwrap().unwrap());
+    assert!(store.has_records("fork-no-workspace").await.unwrap());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A creation that would pick the task id of a directory a removal registered
+/// moves to another id instead: it never builds at, under or above the path
+/// being deleted, so the removed path keeps no directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creation_does_not_build_at_a_path_a_removal_is_deleting() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    let repository = PathBuf::from(
+        created["result"]["worktree"]["repository"]
+            .as_str()
+            .unwrap(),
+    );
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    let removed = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let removal = tokio::spawn({
+        let store = store.clone();
+        let root = root.clone();
+        let removed = removed.clone();
+        let release = release.clone();
+        let removal_repository = repository.clone();
+        async move {
+            store
+                .remove_worktree(WorktreeDirectory { repository, root }, move |path| {
+                    Box::pin(async move {
+                        tokio::task::spawn_blocking(move || {
+                            git(
+                                &removal_repository,
+                                &["worktree", "remove", path.to_str().unwrap()],
+                            );
+                        })
+                        .await
+                        .map_err(|error| AgentError::Storage(error.to_string()))?;
+                        removed.notify_one();
+                        release.notified().await;
+                        Ok(())
+                    })
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), removed.notified())
+        .await
+        .expect("the removal deletes the directory");
+    assert!(
+        server.prefer_next_worktree_task_id(&task_id),
+        "the ManagedWorktrees part exists"
+    );
+
+    let created = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc(
+            "session.create",
+            json!({"cwd": work.repo, "worktree": {"branch": "reused"}}),
+        ),
+    )
+    .await
+    .expect("a creation does not wait for the removal");
+    assert_ok(&created);
+    let replacement = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    assert_ne!(
+        replacement, root,
+        "a creation must not build at the path a removal is deleting"
+    );
+    assert!(!root.exists(), "the removed path keeps no directory");
+
+    release.notify_one();
+    assert!(removal.await.unwrap().unwrap());
+    assert!(!root.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A removal of the task directory a creation is building in is refused: the
+/// creation registers the directory it chose under the ownership lock before it
+/// builds there and holds the registration until its Session row is written, so
+/// the removal cannot delete the worktree in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_does_not_delete_a_path_a_creation_is_building() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let task = unregistered_task(&work, "aaaaaa");
+    let hold = server
+        .hold_next_worktree_creation()
+        .expect("the ManagedWorktrees part exists");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut creator = Client::new_version(&server, false, 3).await;
+    let repo = work.repo.clone();
+    let creation = tokio::spawn(async move {
+        creator
+            .rpc("session.create", json!({"cwd": repo, "worktree": {}}))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the creation checks its directory before it builds");
+    let mut remover = Client::new_version(&server, false, 3).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        remover.rpc("worktree.remove", json!({"taskId": "aaaaaa"})),
+    )
+    .await
+    .expect("a removal of a path being created does not wait");
+    assert_eq!(refused["error"]["data"]["appError"], "worktree_in_use");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is being created")),
+        "{refused}"
+    );
+    hold.release.notify_one();
+    let created = creation.await.unwrap();
+    assert_ok(&created);
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    assert_eq!(
+        root,
+        task.join("repo"),
+        "the creation builds where it registered"
+    );
+    assert!(
+        root.is_dir(),
+        "the creation keeps the directory it registered"
+    );
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &remover
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    let removed = tokio::time::timeout(
+        Duration::from_secs(10),
+        remover.rpc("worktree.remove", json!({"taskId": "aaaaaa"})),
+    )
+    .await
+    .expect("the path is removable after its creation finishes");
+    assert_ok(&removed);
+    assert_eq!(removed["result"], json!({"removed": true}));
+    assert!(!root.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A creation that fails after it built its worktree still removes it: the
+/// rollback ends the creation's own registration first, so the path it holds
+/// does not refuse the removal the rollback needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_creation_removes_the_worktree_it_registered() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let repo = work.repo.clone();
+    git(&repo, &["rm", "--cached", "-r", "-q", "packages/b"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "drop the subtree",
+        ],
+    );
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut client = Client::new_version(&server, false, 3).await;
+    let failed = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.rpc(
+            "session.create",
+            json!({"cwd": repo.join("packages/b"), "worktree": {}}),
+        ),
+    )
+    .await
+    .expect("a creation that cannot map its subtree does not hang");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("packages/b")),
+        "{failed}"
+    );
+    let task = work.home.join("worktrees/aaaaaa");
+    assert!(!task.exists(), "the failed creation keeps no directory");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let created = client
+        .rpc("session.create", json!({"cwd": repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    assert_eq!(
+        created["result"]["worktree"]["taskId"], "aaaaaa",
+        "the failed creation kept neither its directory nor its branch"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// Dropping the caller of a recorded removal keeps the spawned deletion
+/// running, the path refused and its record undeletable until it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_the_caller_keeps_the_removal_and_its_path_refused() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let store = server.service::<SessionStore>().unwrap();
+    let task = unregistered_task(&work, "aaaaaa");
+    std::fs::create_dir_all(task.join("repo")).unwrap();
+    let directory = WorktreeDirectory {
+        repository: work.repo.clone(),
+        root: task.clone(),
+    };
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(tokio::sync::Notify::new());
+    let removal = tokio::spawn({
+        let store = store.clone();
+        let directory = directory.clone();
+        let reached = reached.clone();
+        let release = release.clone();
+        let finished = finished.clone();
+        async move {
+            store
+                .remove_worktree(directory, move |path| {
+                    Box::pin(async move {
+                        reached.notify_one();
+                        release.notified().await;
+                        tokio::fs::remove_dir_all(&path)
+                            .await
+                            .map_err(|error| AgentError::Storage(error.to_string()))?;
+                        finished.notify_one();
+                        Ok(())
+                    })
+                })
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the removal reaches its deletion step");
+    removal.abort();
+    assert!(removal.await.unwrap_err().is_cancelled());
+    let record = store
+        .remove_worktree_directory(directory)
+        .await
+        .expect_err("the record of a path being removed cannot be deleted");
+    assert!(
+        matches!(&record, AgentError::InvalidInput(message) if message.contains("is being removed")),
+        "{record:?}"
+    );
+    let mut client = Client::new_version(&server, false, 3).await;
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc("session.create", json!({"cwd": task})),
+    )
+    .await
+    .expect("the path being removed is refused after its caller is dropped");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("is being removed")),
+        "{refused}"
+    );
+    release.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), finished.notified())
+        .await
+        .expect("the deletion finishes after its caller is gone");
+    assert!(!task.exists());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// Two creations that reach the same task id do not share it: the one that
+/// meets the other's registration of the path moves to another id, and the one
+/// that registered it still builds there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_creation_moves_off_the_path_a_creation_registered() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let hold = server
+        .hold_next_worktree_creation()
+        .expect("the ManagedWorktrees part exists");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut first_client = Client::new_version(&server, false, 3).await;
+    let repo = work.repo.clone();
+    let first = tokio::spawn(async move {
+        first_client
+            .rpc("session.create", json!({"cwd": repo, "worktree": {}}))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the first creation registers its directory before it builds");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut second_client = Client::new_version(&server, false, 3).await;
+    let second_repo = work.repo.clone();
+    let second = tokio::spawn(async move {
+        second_client
+            .rpc(
+                "session.create",
+                json!({"cwd": second_repo, "worktree": {}}),
+            )
+            .await
+    });
+    let built = tokio::time::timeout(Duration::from_secs(30), second)
+        .await
+        .expect("the second creation does not wait for the first")
+        .unwrap();
+    assert_ok(&built);
+    assert_ne!(
+        built["result"]["worktree"]["taskId"], "aaaaaa",
+        "the second creation does not build at the path the first registered"
+    );
+    hold.release.notify_one();
+    let created = tokio::time::timeout(Duration::from_secs(30), first)
+        .await
+        .expect("the first creation builds where it registered")
+        .unwrap();
+    assert_ok(&created);
+    let root = work.home.join("worktrees/aaaaaa/repo");
+    assert_eq!(created["result"]["worktree"]["taskId"], "aaaaaa");
+    assert_eq!(
+        PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap()),
+        root
+    );
+    assert!(root.is_dir());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A failed creation's rollback removes the worktree and the branch it built
+/// even though a creation that found the path free before the failure meets it:
+/// the rollback's registration of the path keeps the second creation off it
+/// until the removal ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creation_cannot_take_the_path_a_failed_creation_rolls_back() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let repo = work.repo.clone();
+    git(&repo, &["rm", "--cached", "-r", "-q", "packages/b"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "drop the subtree",
+        ],
+    );
+    let building = server
+        .hold_next_worktree_creation()
+        .expect("the ManagedWorktrees part exists");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut failing_client = Client::new_version(&server, false, 3).await;
+    let failing_cwd = repo.join("packages/b");
+    let failed = tokio::spawn(async move {
+        failing_client
+            .rpc(
+                "session.create",
+                json!({"cwd": failing_cwd, "worktree": {}}),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), building.reached.notified())
+        .await
+        .expect("the failed creation registers its directory before it builds");
+    let checking = server
+        .hold_next_worktree_creation_check()
+        .expect("the ManagedWorktrees part exists");
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut second_client = Client::new_version(&server, false, 3).await;
+    let second_repo = repo.clone();
+    let second = tokio::spawn(async move {
+        second_client
+            .rpc(
+                "session.create",
+                json!({"cwd": second_repo, "worktree": {}}),
+            )
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(30), checking.reached.notified())
+        .await
+        .expect("the second creation finds the path free before it registers it");
+    let rollback = server
+        .hold_next_worktree_rollback()
+        .expect("the ManagedWorktrees part exists");
+    let registered = server
+        .hold_next_worktree_creation()
+        .expect("the ManagedWorktrees part exists");
+    building.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), rollback.reached.notified())
+        .await
+        .expect("the failed creation reaches its rollback");
+    checking.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), registered.reached.notified())
+        .await
+        .expect("the second creation registers a directory of its own");
+    rollback.release.notify_one();
+    let failed = tokio::time::timeout(Duration::from_secs(30), failed)
+        .await
+        .expect("the rollback finishes")
+        .unwrap();
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("packages/b")),
+        "{failed}"
+    );
+    let path = work.home.join("worktrees/aaaaaa/repo");
+    assert!(
+        !path.exists(),
+        "the failed creation removes the worktree the rollback holds"
+    );
+    registered.release.notify_one();
+    let built = tokio::time::timeout(Duration::from_secs(30), second)
+        .await
+        .expect("the second creation does not wait for the rollback")
+        .unwrap();
+    assert_ok(&built);
+    assert_ne!(
+        built["result"]["worktree"]["taskId"], "aaaaaa",
+        "the second creation does not build at the path the rollback holds"
+    );
+    assert!(
+        server.prefer_next_worktree_task_id("aaaaaa"),
+        "the ManagedWorktrees part exists"
+    );
+    let mut client = Client::new_version(&server, false, 3).await;
+    let reused = client
+        .rpc("session.create", json!({"cwd": repo, "worktree": {}}))
+        .await;
+    assert_ok(&reused);
+    assert_eq!(
+        reused["result"]["worktree"]["taskId"], "aaaaaa",
+        "the failed creation kept neither its directory nor its branch"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// The element of `rows` whose `key` names `value`.
+fn row<'a>(rows: &'a Value, key: &str, value: &str) -> &'a Value {
+    rows.as_array()
+        .unwrap_or_else(|| panic!("not an array: {rows}"))
+        .iter()
+        .find(|row| row[key] == json!(value))
+        .unwrap_or_else(|| panic!("no row with {key} {value}: {rows}"))
+}
+
+async fn worktree_row(client: &mut Client, task_id: &str) -> Value {
+    let listed = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&listed);
+    row(&listed["result"]["worktrees"], "taskId", task_id).clone()
+}
+
+async fn catalog_row(client: &mut Client, session_id: &str) -> Value {
+    let page = client.rpc("session.catalog", json!({})).await;
+    assert_ok(&page);
+    row(&page["result"]["sessions"], "sessionId", session_id).clone()
+}
+
+async fn summary_row(client: &mut Client, session_id: &str) -> Value {
+    let page = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&page);
+    row(&page["result"], "sessionId", session_id).clone()
+}
+
+fn session_ids(row: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = row["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_worktree_reports_its_source_workspace_on_every_read() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let plain = client
+        .rpc("session.create", json!({"cwd": work.repo}))
+        .await;
+    assert_ok(&plain);
+    let plain_id = plain["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let mut cases = vec![(work.repo.clone(), work.repo.clone())];
+    cases.push((work.repo.join("packages/a"), work.repo.join("packages/a")));
+    #[cfg(unix)]
+    {
+        let link = work.home.join("source-link");
+        std::os::unix::fs::symlink(work.repo.join("packages/b"), &link).unwrap();
+        cases.push((link, work.repo.join("packages/b")));
+    }
+
+    let mut created = Vec::new();
+    for (source, source_cwd) in cases {
+        let reply = client
+            .rpc("session.create", json!({"cwd": source, "worktree": {}}))
+            .await;
+        assert_ok(&reply);
+        let session_id = reply["result"]["sessionId"].as_str().unwrap().to_owned();
+        let task_id = reply["result"]["worktree"]["taskId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            reply["result"]["worktree"]["sourceCwd"],
+            json!(source_cwd),
+            "{reply}"
+        );
+        let listed = worktree_row(&mut client, &task_id).await;
+        assert_eq!(listed["sourceCwd"], json!(source_cwd), "{listed}");
+        assert_eq!(listed["sessions"], json!([session_id]));
+        assert_eq!(
+            catalog_row(&mut client, &session_id).await["sourceCwd"],
+            json!(source_cwd)
+        );
+        assert_eq!(
+            summary_row(&mut client, &session_id).await["sourceCwd"],
+            json!(source_cwd)
+        );
+        created.push((task_id, session_id, source_cwd));
+    }
+
+    let plain_catalog = catalog_row(&mut client, &plain_id).await;
+    assert!(plain_catalog.get("sourceCwd").is_none(), "{plain_catalog}");
+    let plain_summary = summary_row(&mut client, &plain_id).await;
+    assert!(plain_summary.get("sourceCwd").is_none(), "{plain_summary}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    for (task_id, session_id, source_cwd) in &created {
+        assert_eq!(
+            worktree_row(&mut client, task_id).await["sourceCwd"],
+            json!(source_cwd),
+            "the association and its source workspace survive a restart"
+        );
+        assert_ok(
+            &client
+                .rpc("session.attach", json!({"sessionId": session_id}))
+                .await,
+        );
+        assert_eq!(
+            catalog_row(&mut client, session_id).await["sourceCwd"],
+            json!(source_cwd),
+            "the field survives a restart and a reattach"
+        );
+        assert_ok(
+            &client
+                .rpc("session.detach", json!({"sessionId": session_id}))
+                .await,
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worktree_row_names_the_session_it_was_created_for() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let source = work.repo.join("packages/a");
+    let mut created = Vec::new();
+    for _ in 0..2 {
+        let reply = client
+            .rpc("session.create", json!({"cwd": source, "worktree": {}}))
+            .await;
+        assert_ok(&reply);
+        created.push((
+            reply["result"]["worktree"]["taskId"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            reply["result"]["worktree"]["root"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            reply["result"]["sessionId"].as_str().unwrap().to_owned(),
+        ));
+    }
+    for (task_id, _, session_id) in &created {
+        assert_eq!(
+            worktree_row(&mut client, task_id).await["sourceCwd"],
+            json!(source),
+            "one repository may own several managed worktrees"
+        );
+        assert_eq!(
+            catalog_row(&mut client, session_id).await["sourceCwd"],
+            json!(source)
+        );
+    }
+
+    let (task_id, root, session_id) = created.pop().unwrap();
+    std::fs::write(Path::new(&root).join("marker.txt"), "marker").unwrap();
+    let shared = session(&server, &work.repo).await;
+    succeeded(
+        run(
+            &shared,
+            "read",
+            json!({"path": Path::new(&root).join("marker.txt")}),
+        )
+        .await,
+    );
+    let listed = worktree_row(&mut client, &task_id).await;
+    let mut expected = vec![session_id.clone(), shared.id().to_owned()];
+    expected.sort();
+    assert_eq!(session_ids(&listed), expected, "{listed}");
+    assert_eq!(
+        listed["sourceCwd"],
+        json!(source),
+        "a discovery association maps the worktree root, not the source workspace"
+    );
+    assert!(
+        catalog_row(&mut client, shared.id())
+            .await
+            .get("sourceCwd")
+            .is_none(),
+        "a Session outside the managed worktree names no source workspace"
+    );
+
+    assert_ok(
+        &client
+            .rpc("session.delete", json!({"sessionId": session_id}))
+            .await,
+    );
+    let listed = worktree_row(&mut client, &task_id).await;
+    assert_eq!(
+        session_ids(&listed),
+        vec![shared.id().to_owned()],
+        "{listed}"
+    );
+    assert!(
+        listed.get("sourceCwd").is_none(),
+        "without the Session it was created for, a row names no source workspace: {listed}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A repository whose Git directory is a separate `.git` directory: the common
+/// directory's parent is not the source workspace, so the field names the real
+/// source instead of the path a derivation from the common directory would give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_separate_git_directory_worktree_reports_the_real_source_workspace() {
+    let home = PathBuf::from("/tmp").join(format!("dim-wt-separate-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let repo = home.join("work");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git_dir = home.join("backup/proj/.git");
+    std::fs::create_dir_all(git_dir.parent().unwrap()).unwrap();
+    git(
+        &repo,
+        &[
+            "init",
+            "-q",
+            "--separate-git-dir",
+            git_dir.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(repo.join("seed.txt"), "seed").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    );
+    assert_eq!(git_dir.file_name().and_then(OsStr::to_str), Some(".git"));
+    assert_ne!(git_dir.parent(), Some(repo.as_path()));
+    let work = Work {
+        home: home.clone(),
+        repo: repo.clone(),
+    };
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        created["result"]["worktree"]["repository"],
+        json!(git_dir),
+        "the association records the separate Git directory"
+    );
+    assert_eq!(
+        created["result"]["worktree"]["sourceCwd"],
+        json!(repo),
+        "the reply names the working tree, not the Git directory's parent"
+    );
+    assert_eq!(
+        worktree_row(&mut client, &task_id).await["sourceCwd"],
+        json!(repo)
+    );
+    assert_eq!(
+        catalog_row(&mut client, &session_id).await["sourceCwd"],
+        json!(repo)
+    );
+    assert_eq!(
+        summary_row(&mut client, &session_id).await["sourceCwd"],
+        json!(repo)
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A worktree path recorded for another repository: its row names no source
+/// workspace, because only the creation association of its own repository and
+/// root can establish one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reused_worktree_path_names_no_source_for_another_repository() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc("session.create", json!({"cwd": work.repo, "worktree": {}}))
+        .await;
+    assert_ok(&created);
+    let task_id = created["result"]["worktree"]["taskId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = PathBuf::from(created["result"]["worktree"]["root"].as_str().unwrap());
+    let shared = client.rpc("session.create", json!({"cwd": root})).await;
+    assert_ok(&shared);
+    let shared_id = shared["result"]["sessionId"].as_str().unwrap().to_owned();
+    let other = work.home.join("other/repo/.git");
+    std::fs::create_dir_all(&other).unwrap();
+    server
+        .service::<SessionStore>()
+        .unwrap()
+        .associate_worktree(
+            &shared_id,
+            WorktreeDirectory {
+                repository: other.clone(),
+                root: root.clone(),
+            },
+            root.clone(),
+        )
+        .await
+        .unwrap();
+    let listed = client.rpc("worktree.list", json!({})).await;
+    assert_ok(&listed);
+    let rows = listed["result"]["worktrees"].as_array().unwrap();
+    let own = rows
+        .iter()
+        .find(|row| {
+            row["taskId"] == json!(task_id) && row["repository"] == json!(work.repo.join(".git"))
+        })
+        .unwrap();
+    assert_eq!(own["sourceCwd"], json!(work.repo));
+    let reused = rows
+        .iter()
+        .find(|row| row["taskId"] == json!(task_id) && row["repository"] == json!(other))
+        .unwrap_or_else(|| panic!("the other repository's row: {listed}"));
+    assert_eq!(reused["sessions"], json!([shared_id]), "{reused}");
+    assert!(
+        reused.get("sourceCwd").is_none(),
+        "a row only inherits a source from its own repository's creation: {reused}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// An unavailable managed root must not fail a catalog read of ordinary
+/// Sessions; it only leaves the rows unenriched.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unavailable_managed_root_leaves_catalog_rows_listed() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let plain = client
+        .rpc("session.create", json!({"cwd": work.repo}))
+        .await;
+    assert_ok(&plain);
+    let session_id = plain["result"]["sessionId"].as_str().unwrap().to_owned();
+    let root = work.home.join("worktrees");
+    std::os::unix::fs::symlink("worktrees", &root).unwrap();
+    let catalog = client.rpc("session.catalog", json!({})).await;
+    assert_ok(&catalog);
+    let entry = row(&catalog["result"]["sessions"], "sessionId", &session_id);
+    assert!(entry.get("sourceCwd").is_none(), "{entry}");
+    let summaries = client.rpc("session.summaries", json!({})).await;
+    assert_ok(&summaries);
+    let entry = row(&summaries["result"], "sessionId", &session_id);
+    assert!(entry.get("sourceCwd").is_none(), "{entry}");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A cancelled read is answered without waiting for the managed-root lookup,
+/// while an active read still falls back when that root is unavailable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_catalog_read_does_not_wait_for_the_managed_root() {
+    let work = Work::new();
+    let server = host(&work).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(
+        &client
+            .rpc("session.create", json!({"cwd": work.repo}))
+            .await,
+    );
+    let hold = server
+        .hold_next_worktree_source()
+        .expect("the ManagedWorktrees part exists");
+    struct Release(std::sync::Arc<dim_app_server::WorktreeCreationHold>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release.notify_one();
+        }
+    }
+    let _release = Release(hold.clone());
+    let catalog = client.send("session.catalog", json!({})).await;
+    tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+        .await
+        .expect("the read reaches the managed-root lookup");
+    assert_ok(
+        &client
+            .rpc("session.catalog.cancel", json!({"requestId": catalog}))
+            .await,
+    );
+    let cancelled = client
+        .response_with_timeout(catalog, Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        cancelled["error"]["data"]["appError"], "cancelled",
+        "the read must not wait for the held lookup: {cancelled}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
 }

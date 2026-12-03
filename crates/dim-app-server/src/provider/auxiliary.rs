@@ -55,7 +55,12 @@ async fn run(
     cancel: CancellationToken,
 ) -> Result<AuxiliaryReply, AuxiliaryError> {
     let selectable = owner
-        .catalog_target(model.provider_id.clone(), model.model_id.clone(), &cancel)
+        .catalog_target(
+            model.provider_id.clone(),
+            model.model_id.clone(),
+            None,
+            &cancel,
+        )
         .await?
         .is_some_and(|catalog| catalog.selectable(&model.model_id).is_some());
     if !selectable {

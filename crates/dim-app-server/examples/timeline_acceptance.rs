@@ -15,7 +15,7 @@ use dim_agent_capabilities::{
     defaults,
     history::{HistoryRenderer, summary_message},
     host::*,
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{testing::MinimalHost, *};
 use dim_agent_types::*;
@@ -86,14 +86,14 @@ fn quantile(values: &mut [f64], p: f64) -> f64 {
 }
 
 struct CaptureTree {
-    captured: Arc<Mutex<Option<Arc<TreeCommands>>>>,
+    captured: Arc<Mutex<Option<Arc<TimelineTree>>>>,
 
-    tree: rutis::host::Key<TreeCommands>,
+    tree: rutis::host::Key<TimelineTree>,
 }
 impl CaptureTree {
     fn new(
         names: &dim_agent_runtime::Names<'_>,
-        captured: Arc<Mutex<Option<Arc<TreeCommands>>>>,
+        captured: Arc<Mutex<Option<Arc<TimelineTree>>>>,
     ) -> rutis::Result<Self> {
         Ok(Self {
             captured,
@@ -167,7 +167,7 @@ impl CompactionStrategy for FixedSummary {
     fn name(&self) -> &str {
         "fixed"
     }
-    fn replacement_size(&self, model: &dyn ContextModel) -> f64 {
+    fn replacement_size(&self, model: &dyn ContextModel, _: f64) -> f64 {
         model.count_tokens(&ModelRequest::new(
             "",
             "",
@@ -277,15 +277,21 @@ async fn memory(steps: usize) -> std::result::Result<(), Error> {
     defaults::install(&mut builder);
     let agent = MinimalHost::start(&builder).await?;
     let session = agent
-        .create_session(SessionConfig {
-            system_prompt: "s".repeat(800_000),
-            tools: Some(vec![]),
-            ..SessionConfig::default()
-        })
+        .create_session(
+            SessionConfig {
+                system_prompt: "s".repeat(800_000),
+                tools: Some(vec![]),
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
         .await?;
     session.idle("main").await?;
-    let tree = captured.lock().unwrap().clone().unwrap();
-    let timeline = tree.get("main")?;
+    let line = agent
+        .routed_session(session.id())
+        .and_then(|routed| routed.line("main").ok())
+        .ok_or_else(|| std::io::Error::other("no main line"))?;
+    let timeline = line.timeline().clone();
     let mut idle = Vec::with_capacity(steps / 100 + 2);
     let mut turn_warm = [0usize; 100];
     let mut turn_recent = [0usize; 100];
@@ -835,25 +841,35 @@ async fn reads() -> std::result::Result<(), Error> {
                 }),
             );
         let agent = MinimalHost::start(&builder).await?;
-        let session = agent.restore_session(name.into()).await?;
+        let session = agent
+            .restore_session(name.into(), Default::default())
+            .await?;
         session.idle("main").await?;
-        let active = captured.lock().unwrap().clone().unwrap().get("main")?;
+        let active = agent
+            .routed_session(session.id())
+            .and_then(|routed| routed.line("main").ok())
+            .ok_or_else(|| std::io::Error::other("no main line"))?;
         let mut dispatch = Vec::new();
         for _ in 0..20 {
             let reader = active.clone();
             let context = session.clone();
+            let line = agent
+                .routed_session(context.id())
+                .and_then(|routed| routed.line("main").ok())
+                .ok_or_else(|| AgentError::Closed(context.id().into()))?;
             let (started, running) = tokio::sync::oneshot::channel();
             let read = tokio::spawn(async move {
                 let through = reader.sequence();
+                let _ = &reader;
                 let _ = started.send(());
                 drop(
                     dim_agent_capabilities::history::HistoryRenderer::default()
-                        .context_in(&context, "main", through)
+                        .context(line.timeline(), through)
                         .await?,
                 );
                 drop(
                     dim_agent_capabilities::history::HistoryRenderer::default()
-                        .context_in(&context, "main", through)
+                        .context(line.timeline(), through)
                         .await?,
                 );
                 Ok::<_, AgentError>(())

@@ -786,13 +786,15 @@ impl SkillSettings for SlowFirstResponse {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_update_response_does_not_overwrite_a_newer_setting() {
     use dim_agent_capabilities::{
-        host_platform::HostPlatform, skill_settings::SkillSettingsHost, skills::SkillsCatalogPlugin,
+        host_platform::{HostPlatform, testing},
+        skill_settings::SkillSettingsHost,
+        skills::SkillsCatalogPlugin,
     };
     use std::sync::Arc;
     let dirs = Dirs::new();
     let layout = layout(&dirs);
     let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
-    root.provide_as::<HostPlatform>(Arc::new(platform(&dirs.home)))
+    root.provide_as::<HostPlatform>(Arc::new(testing::platform_with(platform(&dirs.home))))
         .unwrap();
     let settings = Arc::new(SlowFirstResponse {
         inner: Arc::default(),
@@ -1062,13 +1064,15 @@ async fn unavailable_settings_isolate_skills_and_refresh_recovers_existing_sessi
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_read_back_is_reported_and_recovered_by_the_next_query() {
     use dim_agent_capabilities::{
-        host_platform::HostPlatform, skill_settings::SkillSettingsHost, skills::SkillsCatalogPlugin,
+        host_platform::{HostPlatform, testing},
+        skill_settings::SkillSettingsHost,
+        skills::SkillsCatalogPlugin,
     };
     use std::sync::Arc;
     let dirs = Dirs::new();
     let layout = layout(&dirs);
     let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
-    root.provide_as::<HostPlatform>(Arc::new(platform(&dirs.home)))
+    root.provide_as::<HostPlatform>(Arc::new(testing::platform_with(platform(&dirs.home))))
         .unwrap();
     let settings = Arc::new(FailingReads {
         inner: Arc::default(),
@@ -1224,11 +1228,14 @@ async fn catalog_changes_during_assembly_wait_for_session_publication() {
     let cwd = layout.cwd.to_string_lossy().into_owned();
     let creating = tokio::spawn(async move {
         agent
-            .create_session(SessionConfig {
-                cwd,
-                tools: Some(vec!["skill".into(), "gate".into()]),
-                ..SessionConfig::default()
-            })
+            .create_session(
+                SessionConfig {
+                    cwd,
+                    tools: Some(vec!["skill".into(), "gate".into()]),
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
             .await
     });
     tokio::time::timeout(std::time::Duration::from_secs(10), hold.entered.notified())
@@ -1871,7 +1878,10 @@ async fn remove_deletes_only_what_the_record_owns() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_new_catalog_restores_installations_from_settings() {
-    use dim_agent_capabilities::{host_platform::HostPlatform, skill_settings::SkillSettingsHost};
+    use dim_agent_capabilities::{
+        host_platform::{HostPlatform, testing},
+        skill_settings::SkillSettingsHost,
+    };
 
     let dirs = Dirs::new();
     let source = installation_source(&dirs);
@@ -1894,7 +1904,7 @@ async fn a_new_catalog_restores_installations_from_settings() {
     env.agent.close().await.unwrap();
 
     let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
-    root.provide_as::<HostPlatform>(Arc::new(platform(&dirs.home)))
+    root.provide_as::<HostPlatform>(Arc::new(testing::platform_with(platform(&dirs.home))))
         .unwrap();
     let settings: Arc<dyn SkillSettings> = settings;
     root.provide_as::<SkillSettingsHost>(Arc::new(SkillSettingsHost(settings)))
@@ -2004,24 +2014,23 @@ async fn an_update_cannot_reinstall_an_installation_removed_or_replaced_meanwhil
     let record = catalog.installation("acme-skills").await.unwrap().unwrap();
     catalog.uninstall("acme-skills").await.unwrap();
 
-    let resurrect = catalog
-        .install(
-            "acme-skills",
-            path_source(&source),
-            &source,
-            &operation_dir(&dirs),
-            &[SelectedSkill {
-                path: "writing/review".into(),
-                revision: None,
-            }],
-            Replace::Expected(record),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(resurrect, SkillsError::UnknownInstallation(ref id) if id == "acme-skills"),
-        "{resurrect}"
-    );
+    for (replace, error) in [
+        (Replace::Expected(record.clone()), "skills_install_unknown"),
+        (Replace::Conditional(record), "skills_install_stale"),
+    ] {
+        let resurrect = catalog
+            .install(
+                "acme-skills",
+                path_source(&source),
+                &source,
+                &operation_dir(&dirs),
+                &[selected(&preview, "writing/review")],
+                replace,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(resurrect.code(), error);
+    }
     assert!(!user_root(&dirs).join("acme-skills").exists());
     assert!(recorded(&settings).await.is_empty());
 
@@ -2048,24 +2057,23 @@ async fn an_update_cannot_reinstall_an_installation_removed_or_replaced_meanwhil
         )
         .await
         .unwrap();
-    let refused = catalog
-        .install(
-            "acme-skills",
-            path_source(&source),
-            &source,
-            &dirs.dir("operation-3"),
-            &[SelectedSkill {
-                path: "writing/review".into(),
-                revision: None,
-            }],
-            Replace::Expected(stale),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(refused, SkillsError::UnknownInstallation(_)),
-        "{refused}"
-    );
+    for (replace, error) in [
+        (Replace::Expected(stale.clone()), "skills_install_unknown"),
+        (Replace::Conditional(stale), "skills_install_stale"),
+    ] {
+        let refused = catalog
+            .install(
+                "acme-skills",
+                path_source(&source),
+                &source,
+                &dirs.dir("operation-3"),
+                &[selected(&preview, "writing/review")],
+                replace,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), error);
+    }
     assert!(
         user_root(&dirs)
             .join("acme-skills/tooling/lint/SKILL.md")

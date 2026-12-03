@@ -1,6 +1,8 @@
 use crate::config::{ModelConfigFile, ProviderKind};
 use dim_agent_capabilities::context_model::{output_allowance, window_facts};
-use dim_agent_capabilities::host::{ContextModel, HostError, HostFuture, ResolveContextModel};
+use dim_agent_capabilities::host::{
+    ContextModel, HostError, HostFuture, ModelNetwork, ResolveContextModel,
+};
 use dim_agent_runtime::ModelId;
 use dim_agent_types::{ModelCapabilities, ModelCapabilitySnapshot, ModelConfig, ModelRequest};
 use std::collections::HashMap;
@@ -13,6 +15,7 @@ pub(crate) struct Model {
     pub api_key_env: Option<String>,
     pub defaults: ModelConfig,
     pub kind: ProviderKind,
+    pub network: ModelNetwork,
     pub preset: Option<String>,
     pub context_window: u64,
     pub max_output_tokens: u64,
@@ -23,6 +26,7 @@ pub(crate) struct Model {
 pub struct AimuxModels {
     default_model: ModelId,
     providers: HashMap<String, HashMap<String, Model>>,
+    compaction_settings: dim_agent_capabilities::compaction_settings::CompactionSettingsCell,
 }
 impl std::fmt::Debug for AimuxModels {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -47,6 +51,7 @@ impl AimuxModels {
                     "Provider IDs must be nonempty and unique",
                 ));
             }
+            validate_network(&provider.network, &provider.id)?;
             let url = url::Url::parse(&provider.base_url)
                 .map_err(|_| HostError::failed(format!("Invalid baseUrl for {}", provider.id)))?;
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
@@ -143,6 +148,7 @@ impl AimuxModels {
                         api_key_env: provider.api_key_env.clone(),
                         defaults,
                         kind: provider.kind,
+                        network: provider.network.clone(),
                         preset: preset.clone(),
                         context_window,
                         max_output_tokens,
@@ -153,6 +159,7 @@ impl AimuxModels {
             providers.insert(provider.id, models);
         }
         let models = Self {
+            compaction_settings: Default::default(),
             default_model: config.default_model,
             providers,
         };
@@ -209,6 +216,19 @@ impl AimuxModels {
             .collect()
     }
 
+    /// The image formats of a configured route are available before credentials are acquired.
+    pub fn image_destination(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<dim_agent_capabilities::images::ImageDestination<'_>> {
+        let model = self.providers.get(provider)?.get(model)?;
+        Some(dim_agent_capabilities::images::ImageDestination {
+            protocol: Some(model.kind),
+            preset: model.preset.as_deref(),
+        })
+    }
+
     pub(crate) fn get(&self, provider: &str, model: &str) -> Result<&Model, HostError> {
         self.providers
             .get(provider)
@@ -219,16 +239,84 @@ impl AimuxModels {
     }
 }
 
+/// The development file states the same connection facts a product record
+/// does, with the same rules: an HTTP or HTTPS root proxy URL, and a positive
+/// safe-integer timeout. A value the transport would refuse fails here, next to
+/// the provider that states it.
+fn validate_network(network: &ModelNetwork, provider: &str) -> Result<(), HostError> {
+    if let Some(proxy) = &network.proxy {
+        let root = url::Url::parse(proxy).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && matches!(url.path(), "" | "/")
+        });
+        if !root {
+            return Err(HostError::failed(format!(
+                "Invalid proxy for {provider}: an HTTP or HTTPS root URL is required"
+            )));
+        }
+    }
+    if network
+        .timeout_ms
+        .is_some_and(|value| value == 0 || value > dim_agent_types::JS_MAX_SAFE_INTEGER)
+    {
+        return Err(HostError::failed(format!(
+            "Invalid network timeout for {provider}: a positive safe integer is required"
+        )));
+    }
+    Ok(())
+}
+
 /// The model-file profile's window facts: the entry the request names, by
 /// provider and model id (ContextCompaction §5.1).
+impl AimuxModels {
+    /// The cell the model-file profile reads persisted compaction windows
+    /// through (#2235 PR 1b): the host process wires it into the Server's
+    /// configuration, so the `compaction` settings row and this resolver
+    /// share one port. A development catalog without the row keeps an empty
+    /// cell and resolves as before.
+    pub fn compaction_settings(
+        &self,
+    ) -> dim_agent_capabilities::compaction_settings::CompactionSettingsCell {
+        self.compaction_settings.clone()
+    }
+}
+
 impl ResolveContextModel for AimuxModels {
     fn resolve(
         &self,
         request: Arc<ModelRequest>,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
         Box::pin(async move {
             let model = self.get(&request.provider_id, &request.model_id)?;
+            if let Some(host) = self.compaction_settings.host()
+                && let Some((tokens, raised_from)) =
+                    dim_agent_capabilities::compaction_settings::overlay_window(
+                        &host,
+                        &request,
+                        model.context_window,
+                        cancel.clone(),
+                    )
+                    .await
+            {
+                if let Some(configured) = raised_from {
+                    tracing::warn!(
+                        provider = %request.provider_id,
+                        model = %request.model_id,
+                        configured,
+                        tokens,
+                        "persisted compaction window below the shaping floor; raised for this preparation"
+                    );
+                }
+                return Ok(window_facts(
+                    model.context_window,
+                    model.output_allowance as f64,
+                    &dim_agent_capabilities::compaction_settings::inject_window(&request, tokens),
+                ));
+            }
             Ok(window_facts(
                 model.context_window,
                 model.output_allowance as f64,

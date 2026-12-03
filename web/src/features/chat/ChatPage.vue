@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue"
+import { computed, onMounted, onUnmounted, ref, watch } from "vue"
 import { RouterLink, useRouter } from "vue-router"
 import { useI18n } from "vue-i18n"
 import BrandMark from "../../components/BrandMark.vue"
@@ -10,7 +10,7 @@ import QueuedInputs from "./QueuedInputs.vue"
 import QuestionPrompt from "./QuestionPrompt.vue"
 import { WebChatTimeline } from "../../chat-ui/timeline"
 import ExtensionMenu from "../extensions/ExtensionMenu.vue"
-import { ROOT_BRANCH_ID, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type QueuedInput, type SubmitMode, type WithdrawResult } from "../../rpc/protocol"
+import { ROOT_BRANCH_ID, type ContextUsage, type DraftAttachments, type ModelId, type PermissionPreset, type QueuedInput, type SubmitMode, type ToolMode, type WithdrawResult } from "../../rpc/protocol"
 import { goalCall, goalObjective, parseGoalRequest, type Goal, type GoalStatus } from "../../goal"
 import { intervalSeconds, loopReport, parseLoopRequest } from "../../loop"
 import { useChatStore } from "../../stores/chat"
@@ -34,6 +34,12 @@ const forkConfirm = ref<InstanceType<typeof ConfirmDialog>>()
 watch(() => props.sessionId, (id) => chat.open(id), { immediate: true })
 
 const view = computed(() => chat.views[props.sessionId])
+watch(() => view.value?.status, (status) => { if (status === "ready") void chat.loadToolMode(props.sessionId) }, { immediate: true })
+function refreshToolMode(): void {
+  if (view.value?.status === "ready") void chat.loadToolMode(props.sessionId)
+}
+onMounted(() => { if (typeof window !== "undefined") window.addEventListener("focus", refreshToolMode) })
+onUnmounted(() => { if (typeof window !== "undefined") window.removeEventListener("focus", refreshToolMode) })
 const summary = computed(() => sessions.byId.get(props.sessionId))
 const title = computed(() => summary.value?.title ?? summary.value?.preview ?? t("sidebar.untitled"))
 const parentId = computed(() => summary.value?.parentSessionId)
@@ -54,6 +60,17 @@ watch(() => [view.value?.status, view.value?.methods.includes("session.skills")]
   const found = await chat.sessionSkills(props.sessionId).catch((): Array<{ name: string; description: string; userInvocable: boolean }> => [])
   skills.value = found.filter((skill) => skill.userInvocable).map(({ name, description }) => ({ name, description }))
 }, { immediate: true })
+const toolModeControl = computed(() => {
+  const session = view.value
+  if (session?.status !== "ready" || !connection.supports("session.tool_mode")) return undefined
+  const available: ToolMode[] = []
+  if (connection.supports("session.tool_mode.codemode")) available.push("codemode")
+  if (connection.supports("session.tool_mode.shell")) available.push("shell")
+  return { state: session.toolMode, available, select: selectToolMode }
+})
+async function selectToolMode(mode: ToolMode): Promise<void> {
+  if (await chat.setToolMode(props.sessionId, mode) !== undefined) localStorage.setItem("dim.toolMode", mode)
+}
 const permissionControl = computed(() => {
   const session = view.value
   if (session?.status !== "ready" || !connection.supports("session.permission.get") || !connection.supports("session.permission.update")) return undefined
@@ -64,6 +81,7 @@ const composer = ref<InstanceType<typeof ComposerPanel>>()
 /** The centre as it is now, read by a composer a prompt has cached: its props keep the line it was hidden on. */
 const liveCentre = () => centred.value
 const lineCount = computed(() => view.value?.lines.filter((line) => line.id !== ROOT_BRANCH_ID).length ?? 0)
+const linePanelOpen = computed(() => ui.detailOpen && ui.extension === undefined && ui.activeLineTab[props.sessionId] === undefined)
 const linesBusy = computed(() => {
   const approvals = view.value?.approvals ?? []
   return view.value?.lines.some((line) => line.id !== ROOT_BRANCH_ID && (line.state.kind === "working" || approvals.some((request) => request.branchId === line.id))) ?? false
@@ -416,6 +434,7 @@ async function fork(): Promise<void> {
         :stores-pastes="storesPastes"
         :search-files="searchFiles"
         :permission="permissionControl"
+        :tool-mode="toolModeControl"
         :stop="stop"
         :held="view.queued"
         :withdraw-held="view.methods.includes('session.input.withdraw') ? withdrawHeld : undefined"
@@ -423,6 +442,7 @@ async function fork(): Promise<void> {
         :select-model="selectModel"
         :create-branch="canNewLine ? createBranch : undefined"
         :open-lines="branchable ? () => ui.openLines(sessionId) : undefined"
+        :lines-open="linePanelOpen"
         :session-commands="sessionCommands"
         :skills="skills"
         :centre="liveCentre"

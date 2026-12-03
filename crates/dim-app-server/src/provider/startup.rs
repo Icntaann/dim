@@ -1,4 +1,5 @@
 use super::*;
+use crate::session_tree::lines;
 use dim_agent_runtime::Session;
 use dim_agent_types::{ModelConfiguration, StartupAuth, StartupConnectionSource};
 
@@ -38,13 +39,77 @@ impl std::fmt::Debug for StartupConnectionInput {
 #[serde(untagged)]
 pub enum AutoCompactWindow {
     Auto(AutoWindow),
+    Percent(CompactPercent),
     Tokens(u64),
 }
 
-#[derive(Clone, Debug, Deserialize)]
+/// The shaping floor's effect on a startup's auto-compaction window, on the
+/// replies of the operations that adopted it (#2235): the startup parameter
+/// as it was requested — `auto`, a percentage or the resolved token count —
+/// and the tokens in force after the floor.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoCompactWindowElevation {
+    pub requested: AutoCompactWindow,
+    pub effective_tokens: u64,
+}
+
+impl Serialize for AutoCompactWindow {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Auto(auto) => auto.serialize(serializer),
+            Self::Percent(percent) => percent.serialize(serializer),
+            Self::Tokens(tokens) => tokens.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AutoWindow {
     Auto,
+}
+
+/// A compaction window given as a percentage of the model's adopted context
+/// capacity, such as `"40%"` (#2235). Zero and values above 100 are invalid.
+#[derive(Clone, Copy, Debug)]
+pub struct CompactPercent(f64);
+
+impl Serialize for CompactPercent {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let percent = self.0;
+        let text = if percent == percent.trunc() {
+            format!("{}%", percent as u64)
+        } else {
+            format!("{}%", percent)
+        };
+        serializer.serialize_str(&text)
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactPercent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        let percent = text
+            .strip_suffix('%')
+            .and_then(|number| number.parse::<f64>().ok())
+            .filter(|percent| *percent > 0.0 && *percent <= 100.0);
+        percent.map(Self).ok_or_else(|| {
+            serde::de::Error::custom(
+                "Auto-compaction percentage must be a positive number ending in %, at most 100",
+            )
+        })
+    }
+}
+
+use dim_agent_types::compaction_settings::{compact_window_floor, compact_window_percent_tokens};
+
+/// The tokens a compaction window of `percent` of the capacity is.
+fn compact_window_tokens(percent: CompactPercent, context_window: u64) -> u64 {
+    compact_window_percent_tokens(percent.0, context_window)
 }
 
 pub(super) struct Binding {
@@ -73,6 +138,10 @@ pub struct StartupSelection {
     pub model: ModelSelection,
     pub(super) owner: Arc<ProviderService>,
     pub(super) pending: Option<String>,
+    /// The shaping floor's raise of the startup's auto-compaction window,
+    /// when it applied; absent when the window was at or above the floor or
+    /// the startup carried none (#2235).
+    pub auto_compact_window_elevation: Option<AutoCompactWindowElevation>,
 }
 
 impl Drop for StartupSelection {
@@ -178,17 +247,26 @@ impl StartupConnectionInput {
 
 impl ProviderService {
     /// Resolves a startup model and validates its Session-only declarations.
-    /// No Provider, preference or credential record is written.
+    /// No Provider, preference or credential record is written. A startup
+    /// without a direct connection binds the connection's configured temporary
+    /// route, so the first request uses the route the selection was admitted
+    /// on.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a startup call carries its target, limits, current configuration and route together"
+    )]
     pub async fn startup_configuration(
         self: &Arc<Self>,
         target: crate::protocol::ModelSelection,
         cwd: &Path,
         preferences: ModelPreferences,
         input: StartupInput,
+        selection_scope: Option<&str>,
         current: Option<&ModelConfiguration>,
         cancel: &CancellationToken,
     ) -> Result<StartupSelection, HostError> {
         self.check(cancel)?;
+        let requested_window = input.auto_compact_window.clone();
         for value in [input.context_window, input.max_output_tokens]
             .into_iter()
             .flatten()
@@ -268,10 +346,11 @@ impl ProviderService {
                     .collect(),
                 ..Default::default()
             };
-            let entry = self
+            let mut entry = self
                 .bundled
                 .project(&projection, &descriptor)
                 .map_err(failure)?;
+            entry.resolve_service_tier(Some(source.api_format));
             let mut snapshot = match previous {
                 Some(model) => model.capability_snapshot.clone().ok_or_else(|| failure("Model capabilities are not adopted"))?,
                 None => ModelCapabilitySnapshot {
@@ -348,6 +427,7 @@ impl ProviderService {
                         &model_id,
                         cwd,
                         (input.context_window, input.max_output_tokens),
+                        selection_scope,
                         cancel,
                     )
                     .await?,
@@ -361,6 +441,7 @@ impl ProviderService {
                 preferences,
                 Saved::ALL,
                 (input.context_window, input.max_output_tokens),
+                selection_scope,
                 cancel,
             )
             .await?
@@ -389,8 +470,30 @@ impl ProviderService {
         model.config.get_or_insert_default().max_tokens = Some(allowance as f64);
         let metadata = model.metadata.get_or_insert_default();
         let startup = metadata.startup.get_or_insert_default();
+        let capacity = snapshot.capabilities.context_window;
+        // A resume or a model-only startup adoption names no window: the
+        // adopted configuration's own choice carries over (#2235 PR 1b), so
+        // `--resume <id> --model B` without `--autocompact` keeps the
+        // explicit value or explicit auto the session already ran with. A
+        // startup without either gains no fields here, and the window input
+        // below overwrites whatever carried over.
+        if input.auto_compact_window.is_none()
+            && let Some(adopted) = current
+                .and_then(|model| model.metadata.as_ref())
+                .and_then(|metadata| metadata.startup.as_ref())
+            && (adopted.auto_compact_window.is_some() || adopted.auto_compact_window_explicit)
+        {
+            startup.auto_compact_window = adopted.auto_compact_window;
+            startup.auto_compact_window_explicit = adopted.auto_compact_window_explicit;
+        }
         match input.auto_compact_window {
-            Some(AutoCompactWindow::Auto(_)) => startup.auto_compact_window = None,
+            Some(AutoCompactWindow::Auto(_)) => {
+                // An explicit `auto` holds no window, yet it is a choice: the
+                // explicit fact keeps persisted compaction settings off this
+                // session (#2235 PR 1b).
+                startup.auto_compact_window = None;
+                startup.auto_compact_window_explicit = true;
+            }
             Some(AutoCompactWindow::Tokens(tokens)) => {
                 if tokens == 0 || tokens > snapshot.capabilities.context_window {
                     return Err(failure(
@@ -398,6 +501,11 @@ impl ProviderService {
                     ));
                 }
                 startup.auto_compact_window = Some(tokens);
+                startup.auto_compact_window_explicit = false;
+            }
+            Some(AutoCompactWindow::Percent(percent)) => {
+                startup.auto_compact_window = Some(compact_window_tokens(percent, capacity));
+                startup.auto_compact_window_explicit = false;
             }
             None => {}
         }
@@ -409,6 +517,27 @@ impl ProviderService {
                 "Auto-compaction window exceeds the adopted context capacity",
             ));
         }
+        // The shaping floor keeps a narrow window off the resident parts
+        // (#2235): a window below min(32k, 10% of the capacity) rises to it,
+        // and the reply carries the raise (#2235).
+        let mut elevation = None;
+        if let Some(window) = startup.auto_compact_window {
+            let floor = compact_window_floor(capacity);
+            if window < floor {
+                startup.auto_compact_window = Some(floor);
+                tracing::warn!(
+                    capacity,
+                    floor,
+                    window,
+                    "Auto-compaction window raised to the shaping floor"
+                );
+                elevation = Some(AutoCompactWindowElevation {
+                    requested: requested_window.unwrap_or(AutoCompactWindow::Tokens(window)),
+                    effective_tokens: floor,
+                });
+            }
+        }
+        let direct_connection = admitted.is_some();
         let pending = if let Some((mut source, connection)) = admitted {
             if let Some(previous) = current
                 .and_then(|model| model.metadata.as_ref())
@@ -443,10 +572,24 @@ impl ProviderService {
             }
             None
         };
+        if !direct_connection
+            && pending.is_none()
+            && let Some(scope) = selection_scope
+            && self
+                .scoped_route_destination(scope, &model.provider_id)
+                .is_some()
+            && let Some(mut admission) = self.scoped_model(scope, &model).map_err(|_| {
+                failure("The configured model route does not match the selected model")
+            })?
+        {
+            admission.auto_compact_window_elevation = elevation;
+            return Ok(admission);
+        }
         Ok(StartupSelection {
             model,
             owner: self.clone(),
             pending,
+            auto_compact_window_elevation: elevation,
         })
     }
 
@@ -455,6 +598,7 @@ impl ProviderService {
         model_id: &str,
         cwd: &Path,
         limits: (Option<u64>, Option<u64>),
+        selection_scope: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelId, HostError> {
         let effective = self
@@ -464,6 +608,7 @@ impl ProviderService {
                 ModelPreferences::default(),
                 Saved::Withhold,
                 limits,
+                selection_scope,
                 cancel,
             )
             .await;
@@ -474,7 +619,14 @@ impl ProviderService {
         }
         if let Ok(effective) = effective {
             let catalog = self
-                .catalog_target(effective.provider_id.clone(), model_id.to_owned(), cancel)
+                .catalog_target(
+                    effective.provider_id.clone(),
+                    model_id.to_owned(),
+                    selection_scope.and_then(|scope| {
+                        self.scoped_route_destination(scope, &effective.provider_id)
+                    }),
+                    cancel,
+                )
                 .await;
             self.check(cancel)?;
             match catalog {
@@ -498,7 +650,13 @@ impl ProviderService {
             .await?;
         for provider_id in providers {
             let catalog = self
-                .catalog_target(provider_id.clone(), model_id.to_owned(), cancel)
+                .catalog_target(
+                    provider_id.clone(),
+                    model_id.to_owned(),
+                    selection_scope
+                        .and_then(|scope| self.scoped_route_destination(scope, &provider_id)),
+                    cancel,
+                )
                 .await;
             self.check(cancel)?;
             let mut catalog = match catalog {
@@ -570,7 +728,11 @@ impl ProviderService {
                 .entry(source.id.clone())
                 .or_default()
                 .insert(session.id().to_owned());
-            for branch in session.branches().into_iter().filter(|_| !scoped) {
+            for branch in lines(session)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|_| !scoped)
+            {
                 if let Ok(Some(state)) =
                     session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
                     && let Some(previous) = state
@@ -607,7 +769,7 @@ impl ProviderService {
 
     pub(super) fn restore_startup(self: &Arc<Self>, session: Session) {
         let mut bindings = self.startup.lock().unwrap();
-        for branch in session.branches() {
+        for branch in lines(&session).unwrap_or_default() {
             if let Ok(Some(state)) =
                 session.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>(&branch.id)
                 && let Some(source) = state

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use dim_agent_capabilities::defaults;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_agent_types::EventKind;
@@ -899,7 +900,12 @@ async fn migration_keeps_large_images_as_files_without_rejecting_session_history
         )
         .await
         .unwrap();
-        let session = server.agent().unwrap().restore_session(id).await.unwrap();
+        let session = server
+            .agent()
+            .unwrap()
+            .restore_session(id, Default::default())
+            .await
+            .unwrap();
         let history = chain_events(&session, "main", ..).await.unwrap();
         let replacement = history
             .iter()
@@ -968,6 +974,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
         .unwrap()
         .execute_batch(
             "PRAGMA foreign_keys=OFF;
+             DROP INDEX session_catalog_by_workspace;
              DROP TABLE provider_name_keys;
              DROP TABLE provider_names;
              DROP TABLE provider_model_state;
@@ -1015,7 +1022,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
              DROP TABLE timeline_member_origins;
              DROP TABLE timeline_member_terminals;
              DROP TABLE timeline_member_nodes;
-             DROP TABLE agent_store_format;
+             DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 23));
              INSERT INTO agent_store_format VALUES (23);",
         )
@@ -1113,7 +1120,7 @@ async fn offline_import_reopens_with_unchanged_native_consumers_and_preserves_co
         "listing must not restore imported Sessions"
     );
     let session = agent
-        .restore_session(id.clone())
+        .restore_session(id.clone(), Default::default())
         .await
         .expect("Native restore must accept imported data");
     assert_eq!(

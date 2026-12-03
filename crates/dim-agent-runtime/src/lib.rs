@@ -12,6 +12,7 @@ mod memory_timeline_store;
 pub mod names;
 mod parts;
 mod registrations;
+mod route;
 mod scope;
 mod state;
 #[cfg(feature = "testing")]
@@ -35,9 +36,15 @@ pub use memory_timeline_store::*;
 pub use names::Names;
 pub use parts::{Feature, Generator, Mount, PartRegistry, PartScope};
 pub use registrations::{Registration, Registrations};
+pub use route::{
+    Line, LineCall, LineSelection, RouteError, RoutedSession, SessionCall, SessionScope,
+    line_owner, line_selection, resolves,
+};
 pub use rutis::host::BoxFuture;
 pub use scope::*;
 pub use state::*;
+#[cfg(feature = "testing")]
+pub use testing::SessionLines;
 pub use timeline_context::*;
 pub use timeline_query::*;
 pub use timeline_store::*;

@@ -10,8 +10,9 @@
 //! management, usage, approval preferences) answer with an explicit "not
 //! available" update instead of failing silently.
 
+use rutis::host::CtxHost;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dim_agent_types::{
     ApprovalCallData, ApprovalDecision, DEFAULT_BRANCH_ID, ModelId, ModelPreferences,
@@ -20,17 +21,21 @@ use dim_agent_types::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::Instant;
 
 use crate::args::Options;
 use crate::client::{self, Client, Message};
+use crate::model::session::submission::{
+    Delivery, PreparedDraft, SubmissionKey, prepared_user, refused,
+};
 use crate::model::session::{
-    ACCOUNT_NAMESPACE, Account, AccountDescriptor, Command, CompactReply, ContextReading,
-    DIM_OAUTH_ID, DeleteOutcome, DeleteReply, DraftPart, EmptyProvider, EmptyReason,
-    ExecutionSnapshot, ManagementReply, ModelItem, ModelList, ModelOutcome, ModelPolicyUpdate,
-    NeedsLimitsProvider, OauthEvent, OauthStart, Origin, PluginItem, PluginReply, PromptField,
-    PromptSetting, ProviderAction, ProviderEntry, RuntimeAction, RuntimeItem, RuntimesError,
-    SandboxBackend, SessionItem, SessionPort, SessionsScope, SubagentModelPolicy,
-    SuggestionSetting, SwitchKind, Update, Usage, stored_title,
+    ACCOUNT_NAMESPACE, Account, AccountDescriptor, Command, CompactReply, CompactionSetting,
+    ContextReading, DIM_OAUTH_ID, DeleteOutcome, DeleteReply, DraftPart, EmptyProvider,
+    EmptyReason, ExecutionSnapshot, ManagementReply, ModelItem, ModelList, ModelOutcome,
+    ModelPolicyUpdate, NeedsLimitsProvider, OauthEvent, OauthStart, Origin, PluginItem,
+    PluginReply, PromptField, PromptSetting, ProviderAction, ProviderEntry, RuntimeAction,
+    RuntimeItem, RuntimesError, SandboxBackend, SessionItem, SessionPort, SessionsScope,
+    SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage, stored_title,
 };
 use crate::model::view::{
     Earlier, LineState, LineView, SideLine, TaskOutputState, TaskTarget, WorkflowInventory,
@@ -43,6 +48,8 @@ use crate::wire::{
 use crate::{
     configure, mcp, permission, session_create_from_options, session_create_params, update,
 };
+use dim_agent_capabilities::workspace_tools::repository::repository_workspaces;
+use dim_agent_types::native_files;
 
 mod compaction;
 mod inventory;
@@ -56,6 +63,7 @@ use workflow::WorkflowReads;
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(16);
 const OUTPUT_INTERVAL: Duration = Duration::from_secs(1);
+const STARTUP_PREVIEW_BUDGET: Duration = Duration::from_secs(5);
 /// The complete Provider editing interface, without legacy write fallbacks.
 const PROVIDER_METHODS: [&str; 5] = [
     "provider.management",
@@ -102,6 +110,20 @@ struct ManagementAccount {
 #[derive(Deserialize)]
 struct ManagementAccountState {
     account: Option<crate::model::session::Account>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct AccountGeneration {
+    credential_epoch: String,
+    generation: u64,
+}
+
+#[derive(Deserialize)]
+struct AccountStatus {
+    #[serde(flatten)]
+    generation: AccountGeneration,
+    account: Option<Account>,
 }
 /// `provider.update`'s answer to what it did with the record's models when
 /// the patch changed its connection.
@@ -151,6 +173,10 @@ const USAGE_MISSING: &str = "This account plugin does not report usage";
 const QUEUE_LEFT: &str = "That message has already left the queue.";
 
 pub struct SessionHost {
+    leaf_closed: std::cell::RefCell<tokio::sync::oneshot::Receiver<()>>,
+    root: rutis::Ctx,
+    runtime: tokio::runtime::Handle,
+    remote: bool,
     commands: UnboundedSender<Command>,
     updates: mpsc::Receiver<Update>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -161,11 +187,27 @@ impl SessionPort for SessionHost {
         let _ = self.commands.send(command);
     }
     fn drain(&self) -> Vec<Update> {
-        self.updates.try_iter().collect()
+        let mut updates: Vec<_> = self.updates.try_iter().collect();
+        if self.leaf_closed.borrow_mut().try_recv().is_ok() {
+            if self.remote {
+                updates.push(Update::Failed("Remote interface disconnected".into()));
+            } else {
+                updates.push(Update::Shutdown {
+                    reason: "Interface closed".into(),
+                });
+            }
+        }
+        updates
     }
     fn shutdown(self: Box<Self>) {
         SessionHost::shutdown(*self);
     }
+}
+
+#[derive(serde::Deserialize)]
+struct ToolModeState {
+    mode: String,
+    effective: String,
 }
 
 impl SessionHost {
@@ -178,9 +220,12 @@ impl SessionHost {
         client: Client,
         language: &'static str,
         notice: Option<String>,
-        ctx: rutis::Ctx,
-        leaf_end: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
+        let runtime = tokio::runtime::Handle::current();
+        let root = rutis::Ctx::root_with_sink(runtime.clone(), std::sync::Arc::new(|_| {}));
+        let ctx = root.clone();
+        let (leaf_end, leaf_closed) = tokio::sync::oneshot::channel();
+        let remote = options.endpoint.is_some();
         let (commands, command_rx) = unbounded_channel();
         let (update_tx, updates) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -203,6 +248,10 @@ impl SessionHost {
             })
             .expect("spawn session thread");
         Self {
+            root,
+            runtime,
+            remote,
+            leaf_closed: std::cell::RefCell::new(leaf_closed),
             commands,
             updates,
             thread: Some(thread),
@@ -223,6 +272,15 @@ impl SessionHost {
                 let _ = thread.join();
             }
         }
+    }
+}
+
+impl Drop for SessionHost {
+    fn drop(&mut self) {
+        let root = self.root.clone();
+        self.runtime.spawn(async move {
+            let _ = root.shutdown().await;
+        });
     }
 }
 
@@ -301,7 +359,10 @@ struct Worker {
     output: Option<OutputWatch>,
     /// The admitted read can outlive its detail; false discards that old reply.
     output_request: Option<(u64, bool)>,
+    repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
+    account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
+    expired_account: Option<AccountGeneration>,
     /// When the next snapshot goes out; set by the first unpublished change.
     publish_at: Option<tokio::time::Instant>,
     /// The `shell.run` in flight: its request id and run id.
@@ -323,6 +384,10 @@ struct Worker {
     unreadable_line: Option<String>,
     /// The model Home previews, which the first message's Session adopts.
     preview: Option<Configuration>,
+    /// The shaping-floor notice this client already showed (#2235): the Home
+    /// preview and the first Session's creation raise the same startup
+    /// window, and the one-time notice fires once for equal raises.
+    elevation_noticed: Option<crate::wire::AutoCompactWindowElevation>,
     /// The preference Home chose for that model: the members it named, which
     /// the server applies over the model's saved values. Dropped once Home
     /// shows another model or the Session starts.
@@ -439,6 +504,75 @@ struct McpCallback {
     callback: crate::Result<(String, tokio::net::TcpStream)>,
 }
 
+async fn prepare_draft(
+    client: &mut Client,
+    session: &str,
+    parts: &mut [DraftPart],
+    remote: bool,
+) -> crate::Result<()> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Put<'a> {
+        session_id: &'a str,
+        text: &'a str,
+    }
+    #[derive(Deserialize)]
+    struct Stored {
+        path: String,
+    }
+    let mut pastes = 0;
+    for part in parts {
+        match part {
+            DraftPart::Text(_) => {}
+            DraftPart::Paste(text) => {
+                pastes += 1;
+                let stored: Stored = client
+                    .typed(
+                        "attachment.put",
+                        serde_json::to_value(Put {
+                            session_id: session,
+                            text,
+                        })?,
+                    )
+                    .await
+                    .map_err(|error| format!("Paste {pastes}: {error}"))?;
+                let text = format!(
+                    "[Pasted text: {} ({} lines)]",
+                    stored.path,
+                    text.lines().count()
+                );
+                *part = if remote {
+                    DraftPart::Block(dim_agent_types::ContentBlock::Text { text })
+                } else {
+                    DraftPart::Text(text)
+                };
+            }
+            DraftPart::File {
+                path,
+                label,
+                target_image,
+            } => {
+                let block =
+                    crate::attachments::resolve_file(client, session, path, label, *target_image)
+                        .await?;
+                *part = DraftPart::Block(block);
+            }
+            DraftPart::Block(block) => {
+                crate::images::import(client, session, std::slice::from_mut(block), remote)
+                    .await
+                    .map_err(|error| {
+                        if remote {
+                            error
+                        } else {
+                            format!("Image import failed: {error}").into()
+                        }
+                    })?
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn run(
     options: Options,
     client: Client,
@@ -451,7 +585,7 @@ async fn run(
     if let Some(notice) = notice {
         let _ = updates.send(Update::Notice(notice));
     }
-    if update::enabled() {
+    if update::enabled() && options.endpoint.is_none() {
         let offers = updates.clone();
         let home = options.home.clone();
         let managed = options.server.is_none() && client.offers("daemon.shutdown.ifIdle");
@@ -477,6 +611,7 @@ async fn run(
         });
         return;
     }
+    let mut preparation = tokio::task::JoinSet::new();
     loop {
         if let Err(error) = worker.poll_member().await {
             worker.send(Update::Failed(error.to_string()));
@@ -548,15 +683,52 @@ async fn run(
                         .get(&worker.focus)
                         .is_some_and(|history| history.error.is_some())
                 {
-                    worker.send(Update::SubmitNotSent(
-                        "Conversation state could not be read; retry the read before submitting"
-                            .into(),
-                    ));
+                    let message = "Conversation state could not be read; retry the read before submitting".to_owned();
+                    worker.send(match command {
+                        Command::SubmitDraft { parts, preparation: None, .. } => {
+                            Update::DraftNotSent { parts, message }
+                        }
+                        _ => Update::SubmitNotSent(message),
+                    });
                     continue;
                 }
-                if let Err(error) = worker.command(command).await {
+                if let Command::SubmitDraft {mut parts,mode,preparation:Some(cancel),..} = command {
+                    let session = worker.session_id.clone();
+                    let line = worker.focus.clone();
+                    let config = worker.client.connection_config().clone();
+                    let instance = worker.client.instance_id().to_owned();
+                    preparation.spawn(async move {
+                        let prepare = async {
+                            if !parts.iter().any(DraftPart::needs_preparation) {
+                                return Ok(());
+                            }
+                            let mut client = Client::connect(&config).await?;
+                            if client.instance_id() != instance {
+                                return Err("Target changed during attachment preparation".into());
+                            }
+                            prepare_draft(&mut client, &session, &mut parts, true).await
+                        };
+                        let result = tokio::select! {
+                            result = prepare => result,
+                            _ = cancel.cancelled() => Err("Attachment preparation cancelled".into()),
+                        };
+                        Update::RemoteDraftPrepared {
+                            session,
+                            line,
+                            mode,
+                            parts,
+                            error: result.err().map(|error| error.to_string()),
+                        }
+                    });
+                } else if let Err(error) = worker.command(command).await {
                     let _ = updates.send(Update::Failed(error.to_string()));
                     break;
+                }
+            }
+            Some(result) = preparation.join_next(), if !preparation.is_empty() => {
+                match result {
+                    Ok(update) => worker.send(update),
+                    Err(error) => worker.send(Update::SubmitNotSent(error.to_string())),
                 }
             }
             message = worker.client.next() => {
@@ -728,6 +900,39 @@ struct CancelNotice {
 }
 
 impl Worker {
+    fn tool_modes(&self) -> Vec<String> {
+        let mut modes = vec!["normal".to_owned()];
+        if self.client.supports(&["session.tool_mode.codemode"]) {
+            modes.push("codemode".to_owned());
+        }
+        if self.client.supports(&["session.tool_mode.shell"]) {
+            modes.push("shell".to_owned());
+        }
+        modes
+    }
+
+    async fn read_tool_mode(&mut self) {
+        if self.session_id.is_empty() || !self.client.supports(&["session.tool_mode"]) {
+            return;
+        }
+        let params = json!({"sessionId": self.session_id});
+        match self
+            .client
+            .typed::<ToolModeState>("session.tool_mode.get", params)
+            .await
+        {
+            Ok(state) => self.send(Update::ToolMode {
+                mode: state.mode,
+                effective: state.effective,
+                available: self.tool_modes(),
+                saved: false,
+            }),
+            Err(error) => self.send(Update::Notice(format!("tool mode: {error}"))),
+        }
+    }
+}
+
+impl Worker {
     fn new(
         options: Options,
         client: Client,
@@ -771,7 +976,10 @@ impl Worker {
             compaction: Default::default(),
             output: None,
             output_request: None,
+            repository_request: None,
             catalog_request: None,
+            account_expiration_request: None,
+            expired_account: None,
             publish_at: None,
             shell: None,
             ui_id: None,
@@ -780,6 +988,7 @@ impl Worker {
             line_configurations: Default::default(),
             unreadable_line: None,
             preview: None,
+            elevation_noticed: None,
             pending: None,
             mcp_attempt: None,
             mcp_callbacks: unbounded_channel(),
@@ -846,35 +1055,96 @@ impl Worker {
                         client::resume_failure("Cannot set the permission preset", error)
                     })?;
             }
-            adopt_startup(&mut self.client, &self.options, &id, &self.default_branch).await?;
+            let elevation =
+                adopt_startup(&mut self.client, &self.options, &id, &self.default_branch).await?;
+            self.notice_elevation(elevation);
             if deferred {
                 self.register_ui().await?;
             }
             return Ok(());
         }
+        let deadline = Instant::now() + STARTUP_PREVIEW_BUDGET;
+        let wall_deadline = SystemTime::now() + STARTUP_PREVIEW_BUDGET;
         if self.client.offers("session.model.preview")
-            && let Err(error) = self.preview_model().await
+            && let Err(error) = self.preview_model(deadline).await
         {
-            self.send(Update::Notice(format!(
-                "Cannot preview startup model: {error}"
-            )));
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct ExpirationRequest {
+                provider_id: &'static str,
+                deadline_unix_ms: u64,
+            }
+            let notice = format!("Cannot preview startup model: {error}");
+            if self.client.offers("account.plan.expiration")
+                && error
+                    .downcast_ref::<client::RpcError>()
+                    .and_then(|rpc| rpc.data.as_ref())
+                    .and_then(|data| data["defaultCandidatesExhausted"].as_bool())
+                    == Some(true)
+                && let Ok(unix_deadline) = wall_deadline.duration_since(UNIX_EPOCH)
+                && Instant::now() < deadline
+                && let Ok(id) = self
+                    .client
+                    .send(
+                        "account.plan.expiration",
+                        serde_json::to_value(ExpirationRequest {
+                            provider_id: DIM_OAUTH_ID,
+                            deadline_unix_ms: unix_deadline.as_millis() as u64,
+                        })?,
+                    )
+                    .await
+            {
+                let (confirmed, confirmation) = tokio::sync::oneshot::channel();
+                self.account_expiration_request = Some((id, deadline, confirmed));
+                let updates = self.updates.clone();
+                tokio::spawn(async move {
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, confirmation).await,
+                        Ok(Ok(()))
+                    ) {
+                        let _ = updates.send(Update::Notice(notice));
+                    }
+                });
+            } else {
+                self.send(Update::Notice(notice));
+            }
         }
+        self.read_skills().await;
         Ok(())
     }
 
-    async fn preview_model(&mut self) -> crate::Result<()> {
+    /// Shows the shaping-floor notice once per distinct raise (#2235): the
+    /// Home preview and the creations that follow it carry the same startup
+    /// window, and only a different raise reports again.
+    fn notice_elevation(&mut self, elevation: Option<crate::wire::AutoCompactWindowElevation>) {
+        let Some(elevation) = elevation else {
+            return;
+        };
+        if self.elevation_noticed.as_ref() == Some(&elevation) {
+            return;
+        }
+        let notice = elevation.notice();
+        self.elevation_noticed = Some(elevation);
+        self.send(Update::Notice(notice));
+    }
+
+    async fn preview_model(&mut self, deadline: Instant) -> crate::Result<()> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Preview {
             model: ModelId,
             model_preferences: Option<dim_agent_types::ModelPreferences>,
+            #[serde(default)]
+            auto_compact_window_elevation: Option<crate::wire::AutoCompactWindowElevation>,
         }
-        let preview: Preview = tokio::time::timeout(Duration::from_secs(5), async {
+        let preview: Preview = tokio::time::timeout_at(deadline, async {
             let mut params = session_create_from_options(&mut self.client, &self.options).await?;
             let object = params.as_object_mut().expect("creation parameters");
             object.remove("permissionPolicy");
             // Creation-only member: `session.model.preview` denies it.
             object.remove("worktree");
+            // Creation-only member: `session.model.preview` denies it.
+            object.remove("toolMode");
             self.client.typed("session.model.preview", params).await
         })
         .await??;
@@ -884,7 +1154,10 @@ impl Worker {
             model_id: preview.model.model_id,
             capability_snapshot: None,
             model_preferences: preview.model_preferences,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
         };
+        self.notice_elevation(preview.auto_compact_window_elevation);
         self.preview = Some(configuration.clone());
         self.send(Update::Ready(configuration));
         Ok(())
@@ -899,6 +1172,7 @@ impl Worker {
             session_create_from_options(&mut self.client, &self.options).await?
         } else {
             let mut params = session_create_params(&self.options);
+            crate::add_creation_tool_mode(&self.client, &self.options, &mut params);
             // `session_create_params` contacts no daemon, so the member
             // `--worktree` asks for is added here; the initial path adds it
             // in `session_create_from_options`.
@@ -961,6 +1235,7 @@ impl Worker {
                         crate::sanitize::safe(&worktree.root)
                     )
                 });
+                self.notice_elevation(created.auto_compact_window_elevation.clone());
                 self.enter(
                     created.session_id,
                     Some(created.model),
@@ -976,6 +1251,7 @@ impl Worker {
             }
             Err(error) => {
                 self.parked = attached_session;
+                self.read_skills().await;
                 Err(error)
             }
         }
@@ -1014,6 +1290,7 @@ impl Worker {
                     kind,
                     cwd: None,
                 });
+                self.read_skills().await;
                 self.reportable(
                     crate::report::Captured::observed(
                         crate::report::Operation::SessionRead,
@@ -1039,6 +1316,8 @@ impl Worker {
             model_id: model.model_id.clone(),
             capability_snapshot: attached.capability_snapshot,
             model_preferences,
+            auto_compact_window: attached.auto_compact_window,
+            auto_compact_window_explicit: attached.auto_compact_window_explicit,
         };
         self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
         self.title_revision = attached.title_revision;
@@ -1169,25 +1448,36 @@ impl Worker {
                 },
             ));
         }
-        if self.client.offers("skills.catalog") {
-            match &self.session_cwd {
-                Some(cwd) => {
-                    reads.push(("skills.catalog", json!({"cwd":cwd}), OpeningRead::Skills))
-                }
-                None => self.send(Update::Notice(
-                    "Skills unavailable: the daemon did not report the Session workspace".into(),
-                )),
-            }
-        }
         for (method, params, kind) in reads {
             match self.client.send(method, params).await {
                 Ok(id) => self.opening_reads.push((id, kind)),
                 Err(error) => self.send(Update::Notice(format!("{method}: {error}"))),
             }
         }
+        self.read_skills().await;
         self.context_stale = true;
         self.publish();
         Ok(())
+    }
+
+    async fn read_skills(&mut self) {
+        if !self.client.offers("skills.catalog") {
+            return;
+        }
+        let cwd = if self.session_id.is_empty() {
+            self.options.workspace().as_str()
+        } else if let Some(cwd) = self.session_cwd.as_deref() {
+            cwd
+        } else {
+            self.send(Update::Notice(
+                "Skills unavailable: the daemon did not report the Session workspace".into(),
+            ));
+            return;
+        };
+        match self.client.send("skills.catalog", json!({"cwd":cwd})).await {
+            Ok(id) => self.opening_reads.push((id, OpeningRead::Skills)),
+            Err(error) => self.send(Update::Notice(format!("skills.catalog: {error}"))),
+        }
     }
 
     fn opening_reply(&mut self, kind: OpeningRead, result: Result<Value, client::RpcError>) {
@@ -1267,6 +1557,66 @@ impl Worker {
             .find(|entry| entry.id == model.model_id)
     }
 
+    /// The context window the model `provider_id`/`model_id` shapes its
+    /// compaction with, for the settings row's one-time floor report (#2235
+    /// PR 1b): the attached Session's adopted snapshot, then the provider
+    /// catalog — where DIM_MAX_CONTEXT_TOKENS declares the startup window
+    /// the launch's own value takes — then the usage fact of a session
+    /// whose configuration declares no snapshot.
+    async fn compaction_window(&mut self, provider_id: &str, model_id: &str) -> Option<u64> {
+        if let Some(model) = self
+            .model
+            .as_ref()
+            .filter(|model| model.provider_id == provider_id && model.model_id == model_id)
+            && let Some(window) = model
+                .capability_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.capabilities.context_window)
+        {
+            return Some(window);
+        }
+        if self.client.offers("provider.catalog") {
+            let model = ModelId {
+                provider_id: provider_id.to_owned(),
+                model_id: model_id.to_owned(),
+            };
+            if let Some(entry) = self.catalog_entry(&model).await {
+                let declared = entry.capabilities.context_window;
+                let window = match std::env::var("DIM_MAX_CONTEXT_TOKENS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|window| *window > 0)
+                {
+                    Some(startup) => Some(startup),
+                    None => declared,
+                };
+                if let Some(window) = window {
+                    return Some(window);
+                }
+            }
+        }
+        if !self.session_id.is_empty() {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct WindowUsage {
+                context_window: f64,
+            }
+            if let Ok(usage) = self
+                .client
+                .typed::<WindowUsage>(
+                    "session.context.usage",
+                    json!({"sessionId": self.session_id, "branchId": self.default_branch}),
+                )
+                .await
+                && usage.context_window.is_finite()
+                && usage.context_window > 0.
+            {
+                return Some(usage.context_window as u64);
+            }
+        }
+        None
+    }
+
     async fn attach(
         &mut self,
         session_id: String,
@@ -1342,85 +1692,81 @@ impl Worker {
         }
     }
 
-    /// Stores the draft's pastes as attachments, then submits its text
-    /// and blocks in order.
     async fn submit_draft(&mut self, mut parts: Vec<DraftPart>, mode: &str) {
-        use dim_agent_types::ContentBlock;
-        let mut content = Vec::new();
-        let mut text = String::new();
-        let mut pastes = 0;
-        for part in parts.clone() {
-            match part {
-                DraftPart::Text(value) => text.push_str(&value),
-                DraftPart::Paste(value) => {
-                    pastes += 1;
-                    #[derive(Deserialize)]
-                    struct Stored {
-                        path: String,
-                    }
-                    let lines = value.lines().count();
-                    let stored: crate::Result<Stored> = self
-                        .client
-                        .typed(
-                            "attachment.put",
-                            json!({"sessionId": self.session_id, "text": value}),
-                        )
-                        .await;
-                    match stored {
-                        Ok(stored) => text
-                            .push_str(&format!("[Pasted text: {} ({lines} lines)]", stored.path)),
-                        Err(error) => {
-                            self.send(Update::DraftNotSent {
-                                parts,
-                                message: format!("Paste {pastes}: {error}; not sent"),
-                            });
-                            return;
-                        }
-                    }
-                }
-                DraftPart::Block(block) => {
-                    if !text.is_empty() {
-                        content.push(ContentBlock::Text {
-                            text: std::mem::take(&mut text),
-                        });
-                    }
-                    content.push(block);
-                }
-            }
-        }
-        if !text.is_empty() {
-            content.push(ContentBlock::Text { text });
-        }
-        if let Err(error) =
-            crate::images::import(&mut self.client, &self.session_id, &mut content).await
+        if let Err(error) = prepare_draft(
+            &mut self.client,
+            &self.session_id,
+            &mut parts,
+            self.options.endpoint.is_some(),
+        )
+        .await
         {
-            let mut images = content
-                .iter()
-                .filter(|block| matches!(block, ContentBlock::Image { .. }));
-            for part in &mut parts {
-                if let DraftPart::Block(block @ ContentBlock::Image { .. }) = part {
-                    *block = images.next().expect("draft image order").clone();
-                }
-            }
             self.send(Update::DraftNotSent {
                 parts,
-                message: format!("Image import failed: {error}; not sent"),
+                message: format!("{error}; not sent"),
             });
             return;
         }
-        let mut params = json!({
-            "sessionId": self.session_id,
-            "branchId": self.focus,
-            "submissionId": uuid::Uuid::new_v4().to_string(),
-            "mode": mode,
-        });
-        match content.as_slice() {
-            [ContentBlock::Text { text }] => params["text"] = json!(text),
-            _ => params["user"] = json!(dim_agent_types::UserInput { content }),
+        let key = SubmissionKey::new(&self.session_id, &self.focus);
+        match self.send_prepared(&key, &parts, mode).await {
+            Delivery::Accepted => {}
+            Delivery::Refused(message) => self.send(Update::DraftNotSent { parts, message }),
+            Delivery::Unconfirmed(message) => self.report(message, true),
         }
-        let result = self.client.rpc("session.submit", params).await;
-        self.report_value_warnings(&result);
-        self.report_failure(result);
+    }
+
+    async fn send_prepared(
+        &mut self,
+        key: &SubmissionKey,
+        parts: &[DraftPart],
+        mode: &str,
+    ) -> Delivery {
+        let params = match key.params(&prepared_user(parts), mode) {
+            Ok(params) => params,
+            Err(error) => return Delivery::Refused(error.to_string()),
+        };
+        match self
+            .client
+            .typed::<crate::wire::SubmissionReceipt>("session.submit", params)
+            .await
+        {
+            Ok(reply) => {
+                self.report_warnings(&reply.warnings);
+                Delivery::Accepted
+            }
+            Err(error) if refused(error.as_ref()) => Delivery::Refused(error.to_string()),
+            Err(error) => Delivery::Unconfirmed(error.to_string()),
+        }
+    }
+
+    async fn deliver_draft(&mut self, draft: &PreparedDraft, reconcile: bool) -> Delivery {
+        let key = &draft.key;
+        if self.session_id != key.session_id || self.focus != key.branch_id {
+            let message = "The centre moved before the command ran; the draft was kept".to_owned();
+            return if reconcile {
+                Delivery::Unconfirmed(message)
+            } else {
+                Delivery::Refused(message)
+            };
+        }
+        if reconcile {
+            match key.accepted(&mut self.client).await {
+                Ok(true) => return Delivery::Accepted,
+                Ok(false) => {}
+                Err(error) => return Delivery::Unconfirmed(error.to_string()),
+            }
+        }
+        if self
+            .task_history
+            .get(&self.focus)
+            .is_some_and(|h| h.error.is_some())
+        {
+            return Delivery::Refused(
+                "Conversation state could not be read; retry the read before submitting".into(),
+            );
+        }
+        self.send_prepared(key, &draft.parts, draft.mode.as_str())
+            .await
     }
 
     /// A command typed for a Session and line only runs while it still names
@@ -1499,7 +1845,7 @@ impl Worker {
                 None,
                 "The centre moved before /usage ran; no report was printed",
             ),
-            Command::Earlier { line, session } => (
+            Command::Earlier { line, session, .. } => (
                 session,
                 Some(line),
                 None,
@@ -1536,6 +1882,21 @@ impl Worker {
             return Some(command);
         }
         match &command {
+            Command::SubmitDraft {
+                parts,
+                mode,
+                preparation: Some(_),
+                session: Origin::Session(session),
+                line,
+            } => {
+                self.send(Update::RemoteDraftPrepared {
+                    session: session.clone(),
+                    line: line.clone(),
+                    mode: *mode,
+                    parts: parts.clone(),
+                    error: Some(cancelled.into()),
+                });
+            }
             Command::SubmitNow { .. } => self.send(Update::Stopped {
                 error: Some(cancelled.into()),
             }),
@@ -1567,6 +1928,13 @@ impl Worker {
     async fn command(&mut self, command: Command) -> crate::Result<()> {
         match command {
             Command::Submit { text, mode, .. } => self.submit(text, mode.as_str()).await,
+            Command::DeliverDraft { draft, reconcile } => {
+                let result = self.deliver_draft(&draft, reconcile).await;
+                self.send(Update::DraftDelivery {
+                    id: draft.key.submission_id.clone(),
+                    result,
+                });
+            }
             Command::SubmitDraft { parts, mode, .. } => {
                 self.submit_draft(parts, mode.as_str()).await
             }
@@ -1814,7 +2182,7 @@ impl Worker {
             // Home, not a Session: the first message creates one. Every
             // `/new` ends here, including the one that was already Home.
             Command::NewSession => {
-                self.home();
+                self.home().await;
                 self.send(Update::NewSessionDone);
             }
             Command::DeleteSession { session_id, name } => {
@@ -1824,7 +2192,7 @@ impl Worker {
                 // behind the reply then match no Session and are ignored, so
                 // they raise no disconnect report.
                 if shown && outcome.ends_session() {
-                    self.home();
+                    self.home().await;
                 }
                 self.send(Update::Deleted(DeleteReply {
                     session_id,
@@ -1888,25 +2256,35 @@ impl Worker {
                     }),
                 }
             }
-            Command::FindRepository => {
+            Command::FindRepository { picker } => {
                 let usable = self.client.offers("session.catalog.workspaces")
                     || !self.client.offers("session.catalog");
                 if usable {
-                    let updates = self.updates.clone();
-                    let workspace = self.options.workspace().as_str().to_owned();
-                    tokio::spawn(async move {
-                        let workspaces = repository_workspaces(&workspace).await;
-                        // Any git success answers with the launch workspace at
-                        // least, one worktree or several; a failure answers
-                        // nothing, and the local scope keeps the exact launch
-                        // workspace.
-                        if !workspaces.is_empty() {
-                            let _ = updates.send(Update::RepositoryWorkspaces(workspaces));
-                        }
-                    });
+                    let cwd = self.options.workspace().as_str().to_owned();
+                    if self.client.offers(native_files::WORKTREES) {
+                        let params = serde_json::to_value(native_files::Worktrees { cwd })?;
+                        self.repository_request = self
+                            .client
+                            .send(native_files::WORKTREES, params)
+                            .await
+                            .ok()
+                            .map(|id| (id, picker));
+                    } else if self.options.endpoint.is_none() {
+                        let updates = self.updates.clone();
+                        tokio::spawn(async move {
+                            let workspaces = repository_workspaces(&cwd).await;
+                            if !workspaces.is_empty() {
+                                let _ = updates
+                                    .send(Update::RepositoryWorkspaces { picker, workspaces });
+                            }
+                        });
+                    }
                 }
             }
-            Command::CloseSessions => self.cancel_catalog().await?,
+            Command::CloseSessions => {
+                self.repository_request = None;
+                self.cancel_catalog().await?;
+            }
             Command::Usage { line, .. } => {
                 self.request_context(true, &line).await;
                 if self
@@ -1941,9 +2319,21 @@ impl Worker {
                 }
             }
             Command::Rename(title) => self.rename(title).await,
-            Command::Earlier { line, .. } => self.earlier(&line),
+            Command::Earlier {
+                line, report_start, ..
+            } => {
+                self.earlier(&line, report_start);
+                if self.earlier_view() == Earlier::Reading {
+                    self.publish();
+                }
+            }
             Command::Goal { request, .. } => self.goal(request).await,
             Command::Loop { request, .. } => self.loop_command(request).await,
+            Command::CheckUpdate if self.options.endpoint.is_some() => {
+                self.send(Update::UpgradeChecked(Err(crate::sharing::unavailable(
+                    "/update",
+                ))));
+            }
             Command::CheckUpdate => {
                 let updates = self.updates.clone();
                 let managed =
@@ -1955,6 +2345,9 @@ impl Worker {
                     }
                     let _ = updates.send(Update::UpgradeChecked(checked));
                 });
+            }
+            Command::ToggleWeb if self.options.endpoint.is_some() => {
+                self.report(crate::sharing::unavailable("/web"), true);
             }
             Command::ToggleWeb => {
                 let result: crate::Result<WebToggled> =
@@ -1994,6 +2387,28 @@ impl Worker {
             }
             Command::QueryModels { query, after } => {
                 self.send_models(query, after, 1).await;
+            }
+            Command::ReadToolMode => self.read_tool_mode().await,
+            Command::SetToolMode { mode } => {
+                if !self.session_id.is_empty() && self.client.supports(&["session.tool_mode"]) {
+                    let params = json!({"sessionId": self.session_id, "mode": mode});
+                    match self
+                        .client
+                        .typed::<ToolModeState>("session.tool_mode.update", params)
+                        .await
+                    {
+                        Ok(state) => self.send(Update::ToolMode {
+                            mode: state.mode,
+                            effective: state.effective,
+                            available: self.tool_modes(),
+                            saved: true,
+                        }),
+                        Err(error) => {
+                            self.send(Update::Notice(format!("tool mode: {error}")));
+                            self.read_tool_mode().await;
+                        }
+                    }
+                }
             }
             Command::ReadIsolation => {
                 if !self.client.supports(&["settings.read", "settings.update"]) {
@@ -2142,6 +2557,90 @@ impl Worker {
                     .map_err(|error| error.to_string())
                     .and_then(suggestion_setting);
                 self.send(Update::SuggestionSetting(result));
+            }
+            Command::ReadCompactionSetting => {
+                if !self.client.supports(&["settings.read", "settings.update"]) {
+                    self.send(Update::CompactionRead(Err(
+                        "This daemon does not support compaction settings".into(),
+                    )));
+                } else {
+                    let result = self
+                        .client
+                        .typed(
+                            "settings.read",
+                            json!({"source": "compaction", "scope": "user"}),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                        .and_then(compaction_setting);
+                    // The read resolves the row against the current model:
+                    // its capacity — the snapshot first, then the catalog
+                    // (#2235 PR 1b r4) — shapes the floor and capacity
+                    // labels before the row ever draws them.
+                    let result = match result {
+                        Ok(mut setting) => {
+                            if let Some(model) = self.model.as_ref() {
+                                let provider_id = model.provider_id.clone();
+                                let model_id = model.model_id.clone();
+                                setting.capacity =
+                                    self.compaction_window(&provider_id, &model_id).await;
+                            }
+                            Ok(setting)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    self.send(Update::CompactionRead(result));
+                }
+            }
+            Command::SaveCompactionSetting {
+                expected_revision,
+                document,
+                provider_id,
+                model_id,
+                entry,
+            } => {
+                // The model's window shapes the one-time floor raise report
+                // and the row the write answers with; one read serves both
+                // (#2235 PR 1b). Without a window the document writes as-is
+                // and shows its literal.
+                let capacity = self.compaction_window(&provider_id, &model_id).await;
+                let raised = match (entry, capacity) {
+                    (Some(spec), Some(context_window)) => {
+                        match dim_agent_types::compaction_settings::shape_compaction_window(
+                            spec,
+                            context_window,
+                        ) {
+                            dim_agent_types::compaction_settings::ShapedWindow::Shaped {
+                                tokens,
+                                raised_from: Some(configured),
+                            } => Some((configured, tokens)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                let result = self
+                    .client
+                    .typed(
+                        "settings.update",
+                        json!({
+                            "source": "compaction",
+                            "scope": "user",
+                            "expectedRevision": expected_revision,
+                            "document": document,
+                        }),
+                    )
+                    .await
+                    .map_err(|error| error.to_string())
+                    .and_then(compaction_setting);
+                let result = match result {
+                    Ok(mut setting) => {
+                        setting.capacity = capacity;
+                        Ok(setting)
+                    }
+                    Err(error) => Err(error),
+                };
+                self.send(Update::CompactionWrite { result, raised });
             }
             Command::ReadPromptSettings => {
                 let result = if self.client.supports(&["settings.read", "settings.update"]) {
@@ -2313,6 +2812,13 @@ impl Worker {
             }
             Command::LoginUsage(provider_id) => {
                 let usage = self.account_usage(&provider_id).await;
+                if provider_id == DIM_OAUTH_ID
+                    && usage
+                        .as_ref()
+                        .is_ok_and(|usage| usage.plan_expired == Some(false))
+                {
+                    self.clear_account_expiration();
+                }
                 self.send(Update::Usage(usage));
             }
             Command::Logout(target) => {
@@ -2324,6 +2830,9 @@ impl Worker {
                         crate::login::target(&target.namespace, &target.provider_id),
                     )
                     .await;
+                if target.provider_id == DIM_OAUTH_ID && result.is_ok() {
+                    self.clear_account_expiration();
+                }
                 self.send(Update::Notice(match result {
                     Ok(reply)
                         if target.namespace == crate::login::CHATGPT_NAMESPACE
@@ -2767,7 +3276,7 @@ impl Worker {
     /// Home, not a Session: the first message creates one. `/new`, and a
     /// delete of the shown Session, leave to it the same way, so the composer
     /// and the `─ new session ─` boundary are what `/new` leaves.
-    fn home(&mut self) {
+    async fn home(&mut self) {
         if self.session_id.is_empty() {
             return;
         }
@@ -2785,6 +3294,7 @@ impl Worker {
             kind: SwitchKind::New,
             cwd: None,
         });
+        self.read_skills().await;
     }
 
     /// `session.delete {sessionId}` for one row of `/resume`, without
@@ -2971,12 +3481,24 @@ impl Worker {
         }
         if self.ui_identity.is_none() && self.client.offers("ui.leaf.2") {
             let leaf = crate::leaf::Leaf::bind(&self.options)?;
-            let params = json!({
-                "sessionId": self.session_id,
-                "kind": "tui",
-                "peer": leaf.peer,
-                "address": leaf.address,
-            });
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "camelCase")]
+            struct OpenLeaf<'a> {
+                session_id: &'a str,
+                kind: &'static str,
+                peer: &'a str,
+                address: String,
+            }
+            let params = serde_json::to_value(OpenLeaf {
+                session_id: &self.session_id,
+                kind: "tui",
+                peer: &leaf.peer,
+                address: crate::sharing::leaf_address(
+                    self.options.endpoint.as_deref(),
+                    &leaf.address,
+                )
+                .await?,
+            })?;
             let end = self
                 .leaf_end
                 .take()
@@ -4326,6 +4848,8 @@ impl Worker {
         ));
         let configuration = Configuration {
             model_preferences: Some(preferences),
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
             ..shown
         };
         self.preview = Some(configuration.clone());
@@ -4374,6 +4898,8 @@ impl Worker {
                 model_id: model.model_id.clone(),
                 capability_snapshot: None,
                 model_preferences: None,
+                auto_compact_window: None,
+                auto_compact_window_explicit: false,
             };
             self.model = Some(configuration.clone());
             self.preview = Some(configuration.clone());
@@ -4406,6 +4932,16 @@ impl Worker {
                         && shown.model_id == updated.model.model_id
                 })
                 .and_then(|shown| shown.model_preferences.clone());
+            // The server carries the adopted startup compaction choice over
+            // a model-only switch (#2235 PR 1b), so the configuration it is
+            // about to be replaced by keeps it until the adopted fact reads
+            // the exact fields back.
+            let inherited = self.model.as_ref().map(|shown| {
+                (
+                    shown.auto_compact_window,
+                    shown.auto_compact_window_explicit,
+                )
+            });
             let configuration = Configuration {
                 catalog_provider_id: None,
                 provider_id: updated.model.provider_id.clone(),
@@ -4419,6 +4955,8 @@ impl Worker {
                     })
                     .and_then(|shown| shown.capability_snapshot.clone()),
                 model_preferences,
+                auto_compact_window: inherited.and_then(|(window, _)| window),
+                auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
             };
             self.model = Some(configuration.clone());
             self.send(Update::Ready(configuration));
@@ -4475,17 +5013,6 @@ impl Worker {
         struct Provider {
             provider_id: String,
         }
-        #[derive(Deserialize)]
-        struct Snapshot {
-            account: Option<Identity>,
-        }
-        #[derive(Deserialize)]
-        struct Identity {
-            issuer: String,
-            subject: String,
-            email: Option<String>,
-            name: Option<String>,
-        }
         let providers: Vec<Provider> = match self.client.typed("account.providers", json!({})).await
         {
             Err(error)
@@ -4502,16 +5029,38 @@ impl Worker {
         {
             return Err(PLUGIN_MISSING.into());
         }
-        let snapshot: Snapshot = self
-            .client
-            .typed("account.status", json!({"providerId": provider_id}))
-            .await?;
+        let snapshot = self.account_status(provider_id).await?;
+        if provider_id == DIM_OAUTH_ID
+            && (snapshot.account.is_none()
+                || self
+                    .expired_account
+                    .as_ref()
+                    .is_some_and(|expired| *expired != snapshot.generation))
+        {
+            self.clear_account_expiration();
+        }
         Ok(snapshot.account.map(|account| Account {
             issuer: account.issuer,
             subject: crate::sanitize::safe(&account.subject),
             email: account.email.as_deref().map(crate::sanitize::safe),
             name: account.name.as_deref().map(crate::sanitize::safe),
         }))
+    }
+
+    async fn account_status(&mut self, provider_id: &str) -> crate::Result<AccountStatus> {
+        self.client
+            .typed(
+                "account.status",
+                crate::login::target(ACCOUNT_NAMESPACE, provider_id),
+            )
+            .await
+    }
+
+    fn clear_account_expiration(&mut self) {
+        self.account_expiration_request = None;
+        if self.expired_account.take().is_some() {
+            self.send(Update::DimSubscriptionExpired(None));
+        }
     }
 
     async fn chatgpt_profiles(&mut self) {
@@ -4795,6 +5344,9 @@ impl Worker {
     }
 
     async fn login_done(&mut self, login: Login) {
+        if login.provider_id == DIM_OAUTH_ID && login.namespace == ACCOUNT_NAMESPACE {
+            self.clear_account_expiration();
+        }
         if login.migrate_legacy {
             let providers = self.providers().await;
             self.send(Update::Providers(providers));
@@ -4847,6 +5399,57 @@ impl Worker {
         id: u64,
         result: Result<serde_json::Value, client::RpcError>,
     ) -> crate::Result<()> {
+        if let Some((request, picker)) = self.repository_request
+            && request == id
+        {
+            self.repository_request = None;
+            if let Ok(value) = result
+                && let Ok(workspaces) = serde_json::from_value::<Vec<String>>(value)
+                && !workspaces.is_empty()
+            {
+                self.send(Update::RepositoryWorkspaces { picker, workspaces });
+            }
+            return Ok(());
+        }
+        if self
+            .account_expiration_request
+            .as_ref()
+            .is_some_and(|(request, _, _)| *request == id)
+        {
+            #[derive(Deserialize)]
+            struct Reply {
+                expiration: Option<Expiration>,
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Expiration {
+                #[serde(flatten)]
+                generation: AccountGeneration,
+                subscription_url: String,
+            }
+            let (_, deadline, confirmed) = self.account_expiration_request.take().unwrap();
+            if let Ok(value) = result
+                && let Ok(Reply {
+                    expiration: Some(expiration),
+                }) = serde_json::from_value(value)
+                && Instant::now() < deadline
+                && let Ok(Ok(current)) = tokio::time::timeout_at(
+                    deadline.min(Instant::now() + Duration::from_millis(200)),
+                    self.account_status(DIM_OAUTH_ID),
+                )
+                .await
+                && Instant::now() < deadline
+                && current.account.is_some()
+                && current.generation == expiration.generation
+                && confirmed.send(()).is_ok()
+            {
+                self.expired_account = Some(expiration.generation);
+                self.send(Update::DimSubscriptionExpired(Some(
+                    expiration.subscription_url,
+                )));
+            }
+            return Ok(());
+        }
         if let Some(index) = self
             .opening_reads
             .iter()
@@ -5482,14 +6085,7 @@ impl Worker {
                     .values()
                     .any(|line| line.projection.held_input(id).is_some())
         });
-        let mut snapshot = match self
-            .lines
-            .get(&self.focus)
-            .filter(|_| self.focus != ROOT_BRANCH_ID)
-        {
-            Some(line) => line.projection.snapshot(),
-            None => self.projection.snapshot(),
-        };
+        let mut snapshot = self.shown().snapshot();
         snapshot.lines = self.line_views();
         snapshot.unread_lines = snapshot
             .lines
@@ -5639,9 +6235,9 @@ pub(crate) async fn adopt_startup(
     options: &Options,
     session_id: &str,
     branch: &str,
-) -> crate::Result<()> {
+) -> crate::Result<Option<crate::wire::AutoCompactWindowElevation>> {
     if options.startup.is_none() && options.effort.is_none() && options.model.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     // The update names the line the attach reply named: a move between attach
     // and this write must not apply the startup configuration to another line
@@ -5659,8 +6255,14 @@ pub(crate) async fn adopt_startup(
     if let Some(preferences) = options.creation_preferences() {
         params["modelPreferences"] = preferences;
     }
-    client
-        .rpc("session.model.update", params)
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Updated {
+        #[serde(default)]
+        auto_compact_window_elevation: Option<crate::wire::AutoCompactWindowElevation>,
+    }
+    let updated: Updated = client
+        .typed("session.model.update", params)
         .await
         .map_err(|error| {
             client::resume_failure(
@@ -5668,7 +6270,7 @@ pub(crate) async fn adopt_startup(
                 error,
             )
         })?;
-    Ok(())
+    Ok(updated.auto_compact_window_elevation)
 }
 
 /// The version of a `provider.selection` reply's row, `None` when the scope
@@ -5866,79 +6468,6 @@ fn scope_cwd(workspace: &str, scope: &SessionsScope) -> Option<serde_json::Value
     }
 }
 
-/// The workspaces `/resume` offers as one repository: the launch workspace
-/// and the same relative directory in every worktree of its git repository,
-/// one worktree or several. Both reads share one two-second bound; a git that
-/// fails or does not answer leaves the set empty, and the local scope keeps
-/// the exact launch workspace.
-async fn repository_workspaces(workspace: &str) -> Vec<String> {
-    let read = async {
-        let path = std::path::Path::new(workspace);
-        let root = git_output(path, &["rev-parse", "--show-toplevel"]).await?;
-        let root = String::from_utf8(root).ok()?;
-        let root = std::path::PathBuf::from(root.trim());
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
-        let relative = path.strip_prefix(&root).ok()?;
-        let list = git_output(path, &["worktree", "list", "--porcelain", "-z"]).await?;
-        Some(worktree_workspaces(&list, relative, workspace))
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(2), read)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-}
-
-/// One git read from the workspace; a failed read is no answer.
-async fn git_output(workspace: &std::path::Path, args: &[&str]) -> Option<Vec<u8>> {
-    let output = tokio::process::Command::new("git")
-        .current_dir(workspace)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()?;
-    output.status.success().then_some(output.stdout)
-}
-
-/// The listed worktrees, each joined with the workspace's relative directory.
-fn worktree_workspaces(list: &[u8], relative: &std::path::Path, workspace: &str) -> Vec<String> {
-    let mut workspaces = vec![workspace.to_owned()];
-    let mut entry: Option<&[u8]> = None;
-    let mut bare = false;
-    for field in list.split(|byte| *byte == 0) {
-        if field.is_empty() {
-            if let Some(path) = entry.take().and_then(|path| std::str::from_utf8(path).ok())
-                && !bare
-            {
-                let path = std::path::Path::new(path);
-                let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                // A launch at the repository root keeps the worktree path
-                // as it is: `join` with an empty relative path would add a
-                // trailing separator and list the launch workspace twice.
-                let joined = if relative.as_os_str().is_empty() {
-                    path
-                } else {
-                    path.join(relative)
-                };
-                if let Some(joined) = joined.to_str()
-                    && !workspaces.iter().any(|workspace| workspace == joined)
-                {
-                    workspaces.push(joined.to_owned());
-                }
-            }
-            bare = false;
-        } else if let Some(path) = field.strip_prefix(b"worktree ") {
-            entry = Some(path);
-        } else if field == b"bare" {
-            bare = true;
-        }
-    }
-    workspaces
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionSummary {
@@ -5992,6 +6521,27 @@ fn suggestion_setting(value: serde_json::Value) -> Result<SuggestionSetting, Str
     let document = serde_json::from_value(document)
         .map_err(|error| format!("prompt suggestion settings: {error}"))?;
     Ok(SuggestionSetting { revision, document })
+}
+
+/// The `compaction` source as `settings.read` and `settings.update` answer
+/// it, in the source's own document type.
+fn compaction_setting(value: serde_json::Value) -> Result<CompactionSetting, String> {
+    let revision = value
+        .get("revision")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| "compaction settings response has no revision".to_string())?
+        .to_owned();
+    let document = value
+        .get("document")
+        .cloned()
+        .ok_or_else(|| "compaction settings response has no document".to_string())?;
+    let document = serde_json::from_value(document)
+        .map_err(|error| format!("compaction settings: {error}"))?;
+    Ok(CompactionSetting {
+        revision,
+        document,
+        capacity: None,
+    })
 }
 
 /// The `runtime.*` calls a change makes, in order: the configuration write
@@ -6164,6 +6714,146 @@ async fn test_worker_answering(
     (worker, receiver, sent)
 }
 
+/// A test daemon that serves the compaction settings surface: `settings`
+/// reads and writes against an in-memory document, `session.context.usage`
+/// reporting the window it was launched with, and — with a catalog window —
+/// `provider.catalog` declaring it for the queried model (#2235 PR 1b).
+#[cfg(all(test, unix))]
+async fn test_worker_compaction(
+    window: Option<f64>,
+    catalog_window: Option<f64>,
+) -> (
+    Worker,
+    mpsc::Receiver<Update>,
+    std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let options =
+        Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
+            .unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&sent);
+    tokio::spawn(async move {
+        let _home = home;
+        let mut revision = 1u64;
+        let mut document = json!({"default":"auto"});
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                return;
+            };
+            let reply = match request["method"].as_str().unwrap_or("") {
+                "hello" => {
+                    let mut features = vec![
+                        "session.create",
+                        "session.history",
+                        "settings.read",
+                        "settings.update",
+                    ];
+                    if catalog_window.is_some() {
+                        features.push("provider.catalog");
+                    }
+                    Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "instanceId":"compaction-test","serverVersion":"test","protocolVersion":4,
+                        "features":features,"daemonProfile":{"kind":"product"}
+                    }}))
+                }
+                method => {
+                    recorded.lock().unwrap().push(request.clone());
+                    match method {
+                        "settings.read" => {
+                            revision += 1;
+                            Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "revision":format!("r{revision}"),"document":document
+                            }}))
+                        }
+                        "settings.update" => {
+                            if request["params"]["expectedRevision"].as_str().unwrap_or("")
+                                == format!("r{revision}")
+                            {
+                                document = request["params"]["document"].clone();
+                                revision += 1;
+                                Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                    "revision":format!("r{revision}"),"document":document
+                                }}))
+                            } else {
+                                Some(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                                    "code":-32603,"message":"a stale revision conflicts"
+                                }}))
+                            }
+                        }
+                        "provider.catalog" => Some(json!({"jsonrpc":"2.0","id":request["id"],
+                            "result":{"catalog":{"version":1,"models":[
+                                {"id":request["params"]["modelId"],"name":"fixture",
+                                 "capabilities":{"modalities":["text"],"toolCalling":true,
+                                    "streaming":true,"structuredOutput":true,"vision":false,
+                                    "audio":false,"reasoning":false,
+                                    "contextWindow":catalog_window,"maxOutputTokens":8192}}
+                            ],"disabledModelIds":[]}}})),
+                        "session.context.usage" => Some(match window {
+                            Some(window) => json!({"jsonrpc":"2.0","id":request["id"],
+                                "result":{"contextWindow":window}}),
+                            None => json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                                "code":-32601,"message":"unknown method"}}),
+                        }),
+                        "session.attach" => {
+                            Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "sequence":1,"model":{"providerId":"test","modelId":"test"}
+                            }}))
+                        }
+                        "session.detach" => {
+                            Some(json!({"jsonrpc":"2.0","id":request["id"],"result":{}}))
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            let Some(reply) = reply else {
+                continue;
+            };
+            if writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let client = Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-cli-test",
+        protocol_version: 4,
+    })
+    .await
+    .unwrap();
+    let (updates, receiver) = mpsc::channel();
+    let worker = Worker::new(
+        options,
+        client,
+        updates,
+        rutis::Ctx::root().unwrap(),
+        tokio::sync::oneshot::channel().0,
+    );
+    (worker, receiver, sent)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6192,6 +6882,339 @@ mod tests {
         assert_eq!(setting.revision, "r1");
         assert!(setting.document.enabled);
         assert_eq!(setting.document.max_chars, 120);
+    }
+
+    /// The `compaction` document is the capability's own type: a missing or
+    /// malformed document, or an unknown member, is an error rather than an
+    /// invented value.
+    #[test]
+    fn a_malformed_compaction_setting_is_an_error_not_a_default() {
+        for value in [
+            json!({"revision": "r1", "document": {"default": "a malformed window"}}),
+            json!({"revision": "r1", "document": "not an object"}),
+            json!({"revision": "r1"}),
+            json!({"document": {"default": "15%"}}),
+            json!({"revision": "r1", "document": {"default": "15%", "extra": 1}}),
+        ] {
+            assert!(
+                compaction_setting(value.clone()).is_err(),
+                "{value} was accepted"
+            );
+        }
+        let setting = compaction_setting(
+            json!({"revision":"r1","document":{"default":"auto","models":{"prov/mod":"40%"}}}),
+        )
+        .unwrap();
+        assert_eq!(setting.revision, "r1");
+        assert_eq!(
+            setting.document.models["prov/mod"],
+            dim_agent_types::compaction_settings::CompactionWindowSpec::Percent(40.0)
+        );
+    }
+
+    /// A save answers the written document's revision and reports a floor
+    /// raise against the window `session.context.usage` publishes: the
+    /// host's only window source without an attached snapshot or a catalog
+    /// (#2235 PR 1b B3).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_compaction_save_writes_the_document_and_reports_a_floor_raise() {
+        use dim_agent_types::compaction_settings::{CompactionSettings, CompactionWindowSpec};
+
+        let (mut worker, receiver, sent) = test_worker_compaction(Some(512_000.), None).await;
+        worker.session_id = "s1".into();
+        let mut document = CompactionSettings::default();
+        document
+            .models
+            .insert("prov/mod".into(), CompactionWindowSpec::Percent(4.0));
+        worker
+            .command(Command::SaveCompactionSetting {
+                expected_revision: "r1".into(),
+                document,
+                provider_id: "prov".into(),
+                model_id: "mod".into(),
+                entry: Some(CompactionWindowSpec::Percent(4.0)),
+            })
+            .await
+            .expect("the save is handled");
+        let writes: Vec<_> = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request["method"] == "settings.update")
+            .cloned()
+            .collect();
+        assert_eq!(writes.len(), 1, "one write: {writes:?}");
+        assert_eq!(writes[0]["params"]["source"], "compaction");
+        assert_eq!(writes[0]["params"]["scope"], "user");
+        assert_eq!(writes[0]["params"]["document"]["models"]["prov/mod"], "4%");
+        let update = receiver
+            .try_iter()
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
+            .expect("the save answers");
+        let Update::CompactionWrite { result, raised } = update else {
+            unreachable!()
+        };
+        let Ok(setting) = result else {
+            panic!("the fixture accepts the write: {:?}", result.unwrap_err())
+        };
+        assert_eq!(
+            setting.document.models["prov/mod"],
+            CompactionWindowSpec::Percent(4.0)
+        );
+        // 4% of 512k is 20,480, below the 32,000 floor.
+        assert_eq!(raised, Some((20_480, 32_000)));
+    }
+
+    /// A value above the capacity is the soft cap: the write is not a raise,
+    /// it falls back to the model-derived window (#2235 PR 1b).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_compaction_save_above_the_capacity_reports_no_raise() {
+        use dim_agent_types::compaction_settings::{CompactionSettings, CompactionWindowSpec};
+
+        let (mut worker, receiver, _sent) = test_worker_compaction(Some(512_000.), None).await;
+        worker.session_id = "s1".into();
+        let mut document = CompactionSettings::default();
+        document
+            .models
+            .insert("prov/mod".into(), CompactionWindowSpec::Tokens(900_000));
+        worker
+            .command(Command::SaveCompactionSetting {
+                expected_revision: "r1".into(),
+                document,
+                provider_id: "prov".into(),
+                model_id: "mod".into(),
+                entry: Some(CompactionWindowSpec::Tokens(900_000)),
+            })
+            .await
+            .expect("the save is handled");
+        let update = receiver
+            .try_iter()
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
+            .expect("the save answers");
+        let Update::CompactionWrite { result, raised } = update else {
+            unreachable!()
+        };
+        assert!(result.is_ok());
+        assert_eq!(raised, None, "the soft cap is no raise");
+    }
+
+    /// Without any window source the document still writes as-is and no
+    /// raise is reported (#2235 PR 1b B3).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_compaction_save_without_a_window_writes_as_is() {
+        use dim_agent_types::compaction_settings::{CompactionSettings, CompactionWindowSpec};
+
+        let (mut worker, receiver, _sent) = test_worker_compaction(None, None).await;
+        worker.session_id = "s1".into();
+        let mut document = CompactionSettings::default();
+        document
+            .models
+            .insert("prov/mod".into(), CompactionWindowSpec::Percent(4.0));
+        worker
+            .command(Command::SaveCompactionSetting {
+                expected_revision: "r1".into(),
+                document,
+                provider_id: "prov".into(),
+                model_id: "mod".into(),
+                entry: Some(CompactionWindowSpec::Percent(4.0)),
+            })
+            .await
+            .expect("the save is handled");
+        let update = receiver
+            .try_iter()
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
+            .expect("the save answers");
+        let Update::CompactionWrite { result, raised } = update else {
+            unreachable!()
+        };
+        assert!(result.is_ok());
+        assert_eq!(raised, None, "no window, no raise report");
+    }
+
+    /// A floor raise is reported against the current model's adopted
+    /// snapshot, not another line's: the save names `prov`/`mod` while the
+    /// adopted configuration declares a snapshot for it, and a different
+    /// line's 128k window must not shape the report (#2235 PR 1b F4).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_compaction_save_shapes_against_the_current_models_snapshot() {
+        use dim_agent_types::compaction_settings::{CompactionSettings, CompactionWindowSpec};
+
+        let (mut worker, receiver, _sent) = test_worker_compaction(Some(512_000.), None).await;
+        worker.session_id = "s1".into();
+        worker.model = Some(crate::wire::Configuration {
+            provider_id: "prov".into(),
+            catalog_provider_id: None,
+            model_id: "mod".into(),
+            capability_snapshot: Some(Box::new(
+                serde_json::from_value(json!({
+                    "target": {"providerId": "prov", "modelId": "mod"},
+                    "capabilities": {"modalities": ["text"], "toolCalling": true,
+                        "streaming": true, "structuredOutput": true, "vision": false,
+                        "audio": false, "reasoning": false,
+                        "contextWindow": 64000, "maxOutputTokens": 8192}
+                }))
+                .unwrap(),
+            )),
+            model_preferences: None,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
+        });
+        // A different line's wider window is not the current model's: with a
+        // 128k line window 4% of it is 5,120 and the floor is 12,800; the
+        // adopted snapshot's 64k gives 2,560 raised to 6,400 instead.
+        worker.line_configurations.insert(
+            "main".into(),
+            LineConfiguration {
+                configuration: crate::wire::Configuration {
+                    provider_id: "prov".into(),
+                    catalog_provider_id: None,
+                    model_id: "mod".into(),
+                    capability_snapshot: Some(Box::new(
+                        serde_json::from_value(json!({
+                            "target": {"providerId": "prov", "modelId": "mod"},
+                            "capabilities": {"modalities": ["text"], "toolCalling": true,
+                                "streaming": true, "structuredOutput": true, "vision": false,
+                                "audio": false, "reasoning": false,
+                                "contextWindow": 128000, "maxOutputTokens": 8192}
+                        }))
+                        .unwrap(),
+                    )),
+                    model_preferences: None,
+                    auto_compact_window: None,
+                    auto_compact_window_explicit: false,
+                },
+                sequence: 0,
+            },
+        );
+        let mut document = CompactionSettings::default();
+        document
+            .models
+            .insert("prov/mod".into(), CompactionWindowSpec::Percent(4.0));
+        worker
+            .command(Command::SaveCompactionSetting {
+                expected_revision: "r1".into(),
+                document,
+                provider_id: "prov".into(),
+                model_id: "mod".into(),
+                entry: Some(CompactionWindowSpec::Percent(4.0)),
+            })
+            .await
+            .expect("the save is handled");
+        let update = receiver
+            .try_iter()
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
+            .expect("the save answers");
+        let Update::CompactionWrite { result, raised } = update else {
+            unreachable!()
+        };
+        assert!(result.is_ok());
+        assert_eq!(
+            raised,
+            Some((2_560, 6_400)),
+            "4% of the current model's 64k window is 2,560, raised to its 6,400 floor"
+        );
+    }
+
+    /// Without an adopted snapshot the catalog declares the window the raise
+    /// is measured against: 4% of the catalog's 512k is 20,480, below the
+    /// 32,000 floor (#2235 PR 1b).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_compaction_save_shapes_against_the_catalog_without_a_snapshot() {
+        use dim_agent_types::compaction_settings::{CompactionSettings, CompactionWindowSpec};
+
+        let (mut worker, receiver, _sent) =
+            test_worker_compaction(Some(512_000.), Some(512_000.)).await;
+        worker.session_id = "s1".into();
+        let mut document = CompactionSettings::default();
+        document
+            .models
+            .insert("prov/mod".into(), CompactionWindowSpec::Percent(4.0));
+        worker
+            .command(Command::SaveCompactionSetting {
+                expected_revision: "r1".into(),
+                document,
+                provider_id: "prov".into(),
+                model_id: "mod".into(),
+                entry: Some(CompactionWindowSpec::Percent(4.0)),
+            })
+            .await
+            .expect("the save is handled");
+        let update = receiver
+            .try_iter()
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
+            .expect("the save answers");
+        let Update::CompactionWrite { result, raised } = update else {
+            unreachable!()
+        };
+        assert!(result.is_ok());
+        assert_eq!(
+            raised,
+            Some((20_480, 32_000)),
+            "the catalog's declared window shapes the raise"
+        );
+    }
+
+    /// The adopted snapshot takes the catalog's place: a current model with
+    /// its own 64k snapshot does not read the catalog's 512k window (#2235
+    /// PR 1b).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_compaction_save_prefers_the_snapshot_over_the_catalog() {
+        use dim_agent_types::compaction_settings::{CompactionSettings, CompactionWindowSpec};
+
+        let (mut worker, receiver, _sent) =
+            test_worker_compaction(Some(512_000.), Some(512_000.)).await;
+        worker.session_id = "s1".into();
+        worker.model = Some(crate::wire::Configuration {
+            provider_id: "prov".into(),
+            catalog_provider_id: None,
+            model_id: "mod".into(),
+            capability_snapshot: Some(Box::new(
+                serde_json::from_value(json!({
+                    "target": {"providerId": "prov", "modelId": "mod"},
+                    "capabilities": {"modalities": ["text"], "toolCalling": true,
+                        "streaming": true, "structuredOutput": true, "vision": false,
+                        "audio": false, "reasoning": false,
+                        "contextWindow": 64000, "maxOutputTokens": 8192}
+                }))
+                .unwrap(),
+            )),
+            model_preferences: None,
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
+        });
+        let mut document = CompactionSettings::default();
+        document
+            .models
+            .insert("prov/mod".into(), CompactionWindowSpec::Percent(4.0));
+        worker
+            .command(Command::SaveCompactionSetting {
+                expected_revision: "r1".into(),
+                document,
+                provider_id: "prov".into(),
+                model_id: "mod".into(),
+                entry: Some(CompactionWindowSpec::Percent(4.0)),
+            })
+            .await
+            .expect("the save is handled");
+        let update = receiver
+            .try_iter()
+            .find(|update| matches!(update, Update::CompactionWrite { .. }))
+            .expect("the save answers");
+        let Update::CompactionWrite { result, raised } = update else {
+            unreachable!()
+        };
+        assert!(result.is_ok());
+        assert_eq!(
+            raised,
+            Some((2_560, 6_400)),
+            "the adopted snapshot's 64k shapes the raise, not the catalog's 512k"
+        );
     }
 
     #[test]
@@ -6866,85 +7889,5 @@ mod tests {
             Some(json!(["/repo/app"]))
         );
         assert_eq!(scope_cwd("/repo/app", &SessionsScope::All), None);
-    }
-
-    /// One worktree, several, a bare entry, and a launch in a subdirectory:
-    /// each worktree contributes the same relative directory, and the launch
-    /// workspace appears once.
-    #[test]
-    fn the_worktree_set_holds_the_launch_workspace_and_each_sibling() {
-        let one = b"worktree /repo\0HEAD 111\0branch refs/heads/main\0\0";
-        assert_eq!(
-            worktree_workspaces(one, std::path::Path::new(""), "/repo"),
-            ["/repo"]
-        );
-        let several = b"worktree /repo\0HEAD 111\0branch refs/heads/main\0\0\
-                        worktree /repo-fix\0HEAD 222\0branch refs/heads/fix\0\0";
-        assert_eq!(
-            worktree_workspaces(several, std::path::Path::new(""), "/repo"),
-            ["/repo", "/repo-fix"]
-        );
-        let bare = b"worktree /repo\0bare\0\0";
-        assert_eq!(
-            worktree_workspaces(bare, std::path::Path::new(""), "/repo"),
-            ["/repo"]
-        );
-        // The launch workspace is the first worktree joined with the relative
-        // directory, so it is built the same way: `Path::join` gives the
-        // platform's separator, and the launch workspace is listed once.
-        let launch = std::path::Path::new("/repo").join("app");
-        let sibling = std::path::Path::new("/repo-fix").join("app");
-        assert_eq!(
-            worktree_workspaces(
-                several,
-                std::path::Path::new("app"),
-                launch.to_str().unwrap()
-            ),
-            [launch.to_str().unwrap(), sibling.to_str().unwrap()]
-        );
-    }
-
-    /// The git read itself: one worktree answers one entry, a sibling
-    /// worktree joins, and a directory outside git answers nothing.
-    #[tokio::test]
-    async fn the_git_read_answers_one_worktree_several_and_nothing_outside_git() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = std::fs::canonicalize(root.path()).unwrap();
-        assert!(
-            repository_workspaces(repo.to_str().unwrap())
-                .await
-                .is_empty()
-        );
-        git(&repo, &["init", "-q"]);
-        git(&repo, &["config", "user.email", "test@example.com"]);
-        git(&repo, &["config", "user.name", "test"]);
-        std::fs::write(repo.join("file"), "one\n").unwrap();
-        git(&repo, &["add", "file"]);
-        git(&repo, &["commit", "-qm", "one"]);
-        assert_eq!(
-            repository_workspaces(repo.to_str().unwrap()).await,
-            [repo.to_str().unwrap().to_owned()]
-        );
-        let sibling_root = tempfile::tempdir().unwrap();
-        let sibling = sibling_root.path().join("worktree");
-        git(&repo, &["worktree", "add", sibling.to_str().unwrap()]);
-        let sibling = std::fs::canonicalize(sibling).unwrap();
-        assert_eq!(
-            repository_workspaces(repo.to_str().unwrap()).await,
-            [
-                repo.to_str().unwrap().to_owned(),
-                sibling.to_str().unwrap().to_owned()
-            ]
-        );
-    }
-
-    fn git(directory: &std::path::Path, args: &[&str]) {
-        let status = std::process::Command::new("git")
-            .current_dir(directory)
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {args:?} failed");
     }
 }

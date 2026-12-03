@@ -35,26 +35,31 @@ Skill 行补全 `/skill:<name> ` 标记。没有匹配项时草稿保持不变�
 菜单不列出运行、排队和 steer 的按键，它们只由按键触发。菜单列出斜杠命令与 Skill：选择较早消息、滚动到顶部或底部等视图操作也不列出；
 `Tab`、`Home`、`End` 在菜单之外保留各自的 fullscreen 消息选择和滚动绑定。
 
+`Esc` 一次后退一级。筛选后的列表先清除筛选并显示完整列表。从列表打开的面板在其根页按 `Esc`
+关闭面板并回到该列表，恢复列表的查询与选中行，命令栏不关闭。面板内的子页先回到上一页，
+连同该页的查询、选中项和列表位置一起恢复。命令稍后才打开的面板（如 `/update` 的对话框）
+也回到同一列表和选中行。只有未筛选列表根部的 `Esc` 关闭命令栏，并把
+打开命令栏前的草稿还回输入框；运行中按 `Esc` 仍是中断，不是由该列表打开的浮层保持自己的
+`Esc` 行为。Web 输入框遵循同样的层级
+（[Web 工作区 §4.2](../../design/web-workspace.md#42-model-discovery-and-slash-commands)）。
+
 Skill 行读作 `/skill:<name>`，带其描述。只列出已启用、未被其他来源遮蔽、且可被用户调用、名称可被 token 承载的 Skill：名称含 `A-Z`、`a-z`、`0-9`、`_`、`-`、`.` 之外字符，或以句点结尾的 Skill 无法被引用，因此也不列出。列表跟随会话的目录：
-客户端在挂载、切换会话、`/reload-skills` 之后以及 `/skills` 中的改动之后重新读取。不提供 `skills.catalog` 的守护进程只显示命令，不报错。
-用 `Enter` 或 `Tab` 选择 Skill 行只填入 `/skill:<name> `，绝不发送；该 token 随消息文本一起提交，草稿把它画成一个高亮单位，读作该 Skill 的名称。
+Home 在启动时和从会话返回时读取启动工作区的 Skill 目录。进入或切换会话则读取该会话工作区的目录；`/reload-skills` 和 `/skills` 的状态变更也会刷新目录。不提供 `skills.catalog` 的守护进程只显示命令，不报错。
+选中 Skill 行时，Tab 和 Enter 都只填入 `/skill:<name> ` 以便继续输入，不发送。
 输入 `/skill:` 会把菜单缩到只剩 Skill：`skill:` 命名空间之后的查询只匹配 Skill 名称。以 `/skill:` 开头的草稿作为消息发送，绝不当作命令执行；token 只要位于消息开头或空白之后，就可以出现在句中。Skill 排在命令之后；
 只有当查询是某个 Skill 名称的前缀、且不是任何命令名或别名的前缀时，Skill 才排在前面；因此与命令同名的 Skill 两行都保留，命令在前。
 `/` 是唯一的触发器：`@` 仍是文件选择器。
 
-草稿把从菜单填入的引用画成 Skill 的名称：选中 `status` 后输入框读作 `/status`，而不是解析器前缀 `/skill:status`。
+草稿和聊天记录都高亮同一个 `/skill:<name>` 引用，后续输入按普通文字显示：
 
 ```text
-› /stat|                 › /status |
-  ├─ /skill:status       ├─ 填入的 /skill:status
-  └─ /skill:staged       └─ 画作名称，发送 /skill:status
+› /stat|       Tab → › /skill:status |       输入 → › /skill:status 检查构建|
+  /skill:status
+  /skill:staged
 ```
 
-只有填入的引用才画作名称；操作者自己输入的文本按原样显示，半写或写错的引用仍然可见。
-草稿的文本仍是 `/skill:<name> `，提交和输入历史都保留它。终端原生选区复制的是显示出来的 `/status`，粘贴该标签不会恢复 Skill 引用；
-需重新选择 Skill，或粘贴完整 token。光标把引用当作一个单位跨过，一次删除整个引用，换行按显示名称计算。
-名称同时是输入框会派发的命令时（如 `/models`），草稿保留规范 token（`/skill:models`），因为裸名称会让草稿看起来像那条命令，而草稿仍是消息。
-两种模式下菜单行都读作 `/skill:<name>`，说明它填入哪个 token；对话记录保留提交的 token。
+光标把补全的引用当作一个单位跨过，一次删除整个引用。终端选区复制的文本与提交、历史记录中的文本相同。
+Skill 加载成功不在 TUI 消息里追加文字；提交错误照常显示。
 
 两种模式下，菜单都适应终端可用的列数和行数。命令名优先于描述和快捷键标签。
 快捷键标签会挤占命令名时省略标签，但不改变按键绑定。
@@ -215,6 +220,7 @@ shell 运行拦截，再是 steer 最早的排队消息，只有在没有排队�
 ### 队列条
 
 有消息排队时，输入框上方的队列条和 `/queue` 面板只显示尚未采用、仍可操作的消息，按排队顺序排列。
+`steer` 消息不进入界面上的队列，即使尚未采用也不显示。
 已采用的消息只保留在正文中，不再重复显示 `Incorporating`，也不计入队列数量。运行中，
 草稿为空时，`Shift+Left` 把最新排队的消息取回输入框编辑。队列条根据默认发送模式，
 提示草稿为空时 steer 最早排队消息的快捷键。`/queue` 打开队列面板。没有排队消息时，
@@ -621,6 +627,111 @@ Reset 要求确认后把两个布尔值都写为 false。Off 可保留无效的�
 获准写入该来源的模型可以像用户操作此控件一样改变下次进程的边界；写入不创建授权，也不改变运行中的
 进程（[ADR 011 D2](../../adr/011-execution-settings.md)）。File access 不是 shell 代码的 OS 隔离。
 
+## 压缩窗口设置
+
+`/settings` 在 Interface 行尾部、Prompts 分组之前提供 `Compaction window` 行（#2235 PR 1b）。
+行只有一条，主值是本会话当前模型生效的窗口。解析按运行时自己的顺序读取守护进程 `compaction`
+设置源——先精确的 `<provider>/<model>` 键，再裸 `<model>` 键，再 `default`；文档未设置 `default`
+时为 `auto`——并按模型容量塑形；启动的 `--autocompact` 采用优先于已保存偏好。生效窗口与已保存
+偏好不同时，同一行在主值后附上已保存的值与原因：`set at startup`（启动时显式给了值，包括显式
+auto）、`raised to the floor`（已保存窗口低于塑形下限）或 `over capacity`（已保存窗口超出模型容量，
+回退模型默认塑形）；两者相同则只显一个值。没有模型生效时，或守护进程不提供
+`settings.read`/`settings.update` 时，或读取本身失败时，行显示 `Not available`（与面板中其他读不出的行
+相同），提示行不再提供编辑键，编辑被拒绝；读取成功后行与编辑键恢复。生效窗口跟随会话默认分支的每一个
+configuration 事件，而不只是模型切换：另一客户端用不同的 `--autocompact` 恢复本会话就是其中之一，
+打开着的行立即随采用重绘并重读该源。默认分支的一个边界属于面板：`/lines` 上用 `p` 从此继续一条线，
+它就成为默认分支，行随之跟上；用 Enter 查看另一条线则不会，显示非默认线期间，行显示的仍是主线的事实。
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter 打开该行的行内单行编辑器，编辑的是精确键的已保存偏好——编辑器不改启动覆盖，启动优先级不变。
+草稿在详情列内横向滚动，光标停在草稿的编辑位置；编辑期间提示行为
+`Enter save the saved preference · Esc cancel`。文本为 `auto`、token 数（如 `128000`、`400k`）或
+百分比（如 `40%`）。Enter 先校验再保存：畸形值就地拒绝，草稿与光标原样保留，拒绝原因显示在列表下方，
+下一次击键时消失。合法时 Enter 保存到精确键，空提交在键存在时删除它，行上按 `r` 同样删除，Esc
+只退出编辑器回到面板列表而不关闭面板。编辑中途模型切换时草稿作废，行恢复为新模型的值：
+保存草稿会把一个模型的条目写进另一个模型的键。同一模型的 configuration 保留草稿，因为编辑器写入的
+精确键未变。删除从不动 `default` 或其他模型的条目。面板打开时、默认分支的 configuration 事件到达时，
+面板读取文档与其 revision。保存时用这次读到的 revision 调 `settings.update` 写回整份文档，
+所以并发修改是被报告的，而不是被覆盖的；写冲突只报告错误、绝不覆盖，且写被拒不会刷新这一行：
+只有重开面板或下一次 configuration 事件到达时才会重读该源，行保持其所读的值且仍可编辑，
+因为写被拒不等于读不出
+（[ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-持久化窗口2235-pr-1b)）。
+另一个边界属于整个面板：设置服务不向客户端推送，所以另一个客户端或外部编辑改动设置源，
+本身不会让打开着的行刷新，面板里其他设置行同样如此。
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    45▌
+  Prompts
+  ...
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
+```
+
+## Settings 文档
+
+声明式 Settings 文档装着操作者的服务器共享配置：进程隔离开关、压缩窗口、prompt 与
+prompt-suggestion 覆盖、提供方偏好以及 workflow、goal、model-log、web 与 session-title
+文档（#2235）。每份文档都存放在守护进程 settings 存储的用户范围，对守护进程的每个客户端
+生效；本界面不管理任何文件。`<home>/config.json` 里客户端本机的用户偏好——终端模式、语言、
+更新通道——不在其中：它们只管本机的客户端，没有 schema、revision 或存储，所以仍走各自的
+`/settings` 行与 `dimcode default-terminal-mode` 命令。这些文档也不是管理领域：命令只说
+settings 服务的 `settings.sources`、`settings.read` 与 `settings.update`——服务正是为这种
+发现与按 revision 写入而声明的接口，每份文档的校验仍属其所有者。
+
+`dimcode settings` 是这些文档的行命令界面：
+
+- `dimcode settings` 或 `dimcode settings list` 列出守护进程经 `settings.sources` 声明的
+  每个源，每源一行 `SOURCE STATE`，顺序与回复一致；STATE 在存储文档与源 schema 生成的默认
+  文档分歧时为 `custom`，否则为 `at defaults`。
+- `dimcode settings get SOURCE` 按服务器报告的原样打印存储文档，schema 默认值已经填入。
+- `dimcode settings edit SOURCE` 在 `$VISUAL` 或 `$EDITOR`（回退到 `vi` 或 `notepad`）中以
+  pretty-print 形式打开文档，写入编辑器留下的内容。
+- `dimcode settings set SOURCE PATH` 从 `PATH` 写入文档，`-` 表示标准输入。
+- `dimcode settings reset SOURCE` 写回源的 schema 生成的默认文档。
+
+写入永远是整份文档的比较并交换：随文档读到的 revision 作为 `expectedRevision` 传入，所以并发
+修改是命令报告的冲突，绝不静默覆盖。`edit` 在编辑器打开之前读取文档与其 revision，update 传入的
+仍是同一个 revision，所以编辑器运行期间别的客户端的写入是冲突；`set` 在读完输入之后读取 revision，
+`reset` 在 `settings.update` 紧邻之前读取。一切校验都在服务端：命令照原样发送文档，写入被拒时报告
+的是服务端的拒绝。与存储内容相同的文档什么都不写，回答 `No change.`；比较时把输入缺失的成员按
+schema 默认值填充——与服务端自己的填充同一条规则——所以只省略默认值的文档写回去不算改动。文档
+已是默认值的 reset 回答 `<source>: already at defaults`，什么都不写。
+
+`edit` 要求标准输入与输出都是终端；不满足时在读取任何东西之前拒绝，脚本应当用 `set`。用户已键入
+的内容在拒绝后存续：编辑的草稿，或 `set` 标准输入的草稿，留在错误指名的文件里；文件输入则无需
+副本。写入成功的草稿会被删除。对 `set` 的标准输入，草稿是输入遇到的第一件事：先本地再在
+`settings.sources` 里检查源，然后在读取一个字节之前以命令生成的名字在私有的 `<home>/edit` 里打开
+草稿，字节按原样先落进草稿再做解码。这之前的拒绝——名字不合法的源、未声明的源、建不出来的
+草稿——一个字节都不读；这之后的一切——不是 UTF-8 或 JSON 的输入、`settings.read` 失败、写入
+被拒或冲突——都报出输入逐字节所在的文件。有一种失败介于两者之间：为复制打开草稿，或把输入复制进草稿，
+都可能在草稿完整之前失败；不完整的草稿不是用户管道输入的文本，所以这种失败会删除草稿，而不是把它报成
+错误所保留的副本；删除被拒或者删后草稿仍在时，错误还会把留下的文件按其本来的样子报成部分写入的文件
+而不是可恢复的副本，并带上删除被拒时自己的错误。
+
+首次导入的死文件：native 用户范围导入只读取一次 `<home>/<source>.json`，之后再也不同步该文件
+（[settings 服务](appserver/settings-service.md)），所以导入之后文件说的东西存储里都有了。
+`settings.sources` 不暴露注册的文件名，所以读取文档的命令在三个事实同时成立时向标准错误写警告：
+客户端连的是本地守护进程而不是 sharing 端点、读到的 revision 是 native 的（`native:user/...`）、
+惯例文件名 `<home>/<source>.json`——每个内置源注册的都是这个名——的文件存在。缺任何一条，文件
+要么还活着，要么不是本机的，命令保持安静。
+
+不 serving `settings.sources`、`settings.read` 与 `settings.update` 的守护进程在任何输入被读取或
+编辑器打开之前拒绝每个 settings 命令：`This daemon does not provide settings management`。`edit`、
+`set` 与 `reset` 在读取存储文档之前先查 `settings.sources`，因为写入需要源的 schema：守护进程没有
+声明的源是 `unknown settings source: SOURCE`；不合法的源——小写字母、数字、`-` 与 `_` 以外的字符，
+存储对 namespace 的同一条规则——在查询之前就是 `invalid settings source: SOURCE`。`get` 则直接调
+`settings.read`，报的是服务自己的 `settings_unknown_source`。
+
 ## 管理界面
 
 一个管理领域就是一个所有者的一组管理方法。App Server 经各自的所有者提供每个领域，不向客户端提供跨领域的通用通路（[Settings 服务](appserver/settings-service.md#11-不做什么)）：Skills 是 `skills.*`，Hooks 是 `hooks.*`，MCP 是 `mcp.*`，Scheduler 是 `schedule.*`，Workflow 定义是 `workflow.*`，命令规则是 `permission.rules` 与 `permission.set_rules`，插件是 PluginManager 的方法，单个提供方的模型是 `provider.*`。它们的入口形态各不相同，并保持不变；本节只把客户端一侧做成同一个结构，使一个领域接入一次，而不是每个界面各接一次。
@@ -646,6 +757,11 @@ Reset 要求确认后把两个布尔值都写为 false。Off 可保留无效的�
 
 条目按所有者报告的分组归类——user、project、`plugin:<id>`、内置——顺序与所有者的报告顺序一致；一个 Hook 来源本身就是一个条目，归在 `sources` 分组下。每个条目有标签、详情、它的状态（已启用、已禁用、无效、不可用、被覆盖、只读）以及它提供的动作。所有者不允许客户端写入的条目（插件所有、已锁定）不提供写入动作，详情说明原因。所有者无法使用的东西作为 issue 列在条目之后。当 run 种类接受输入文档时，条目可以携带该操作的输入文档：Ctrl+T 先用外部编辑器打开它，run 随编辑器留下的文本发出。
 
+两种 TUI 模式下，`/skills` 都按来源列出名称和状态。选中 Skill 不显示其描述、文件路径或正文。
+在此面板中，Tab 切换所选 Skill 的启停状态并留在列表。Enter 使用可调用的选中项：关闭列表，
+把 `/skill:<name> ` 回填到聊天框。写完任务后再按 Enter 才发送。在已禁用或不可调用的条目上按 Enter，不发送，也不改变状态。
+补全斜杠命令、编辑命令参数或编写所选 Skill 的任务时，即使问题在编辑途中到达，焦点仍留在聊天框。发送或取消草稿后才回到问题。
+
 ```text
 ╭─ Skills ──────────────────────────────────────╮
 │ >                                             │
@@ -657,14 +773,12 @@ Reset 要求确认后把两个布尔值都写为 false。Off 可保留无效的�
 │   deploy      enabled                         │
 │   Issues                                      │
 │     /w/.agents/skills/old/SKILL.md: no name   │
-│   Writes commit messages from the staged diff.│
-│   /home/u/.agents/skills/commit/SKILL.md      │
-╰──── Enter toggle · Ctrl+R reload · Esc close ─╯
+╰─ Enter use · Tab toggle · Ctrl+R reload · Esc close ─╯
 ```
 
 ### 动作
 
-客户端有一组封闭的动作种类。每种在每个面板里都只有一个键，键提示按表格顺序列出该领域提供的种类，加上所选条目提供的种类。
+下表列出发给领域适配器的管理动作。使用 Skill 是输入框的本地动作：只要求目录条目可调用，不需要管理方法。除上面说明的 Skills 面板按键外，各动作使用下表中的键。键提示按表格顺序列出该领域提供的种类，加上所选条目提供的种类；所选 Skill 可用时，`Enter use` 排在 `Tab toggle` 前面。
 
 针对单个条目的动作同时携带条目 id 和其所在行报告的来源。同一个 id 出现在不同来源时是两行，各自可以被选中和操作；适配器按动作携带的来源执行，不在目录里按 id 找来源。所有者不报告来源的领域不带来源，其 id 本身唯一。
 
@@ -731,9 +845,10 @@ Esc 关闭面板。动作键要么是 Ctrl 组合键，要么是筛选从不接�
                           Update::Management ◄───────┴ 分组、条目、状态、动作、issues
 面板  ◄───────────────────{ area, view }◄──────────┘
    │
-   ├─ Enter ──► Command { area, Toggle { id, enabled } } ──► skills.set_enabled ──► skills.catalog
-   │                                                                                （再次给出视图）
-   └─ Ctrl+E ──► 外部编辑器 ──► Command { area, Save { id?, expectedRevision, document } }
+   ├─ Enter ──► UseSkill ──► 可编辑的任务草稿（不发送请求）
+   └─ Tab ──► Command { area, Toggle { id, enabled } } ──► skills.set_enabled ──► skills.catalog
+
+/hooks 面板 ── Ctrl+E ──► 外部编辑器 ──► Command { area, Save { id?, expectedRevision, document } }
                                 ──► hooks.save ──► hooks.catalog
 
 dimcode skills enable ID ──────────────────────────────► 同一个适配器，用自己的连接
@@ -1269,11 +1384,12 @@ git 回答前是 `Sessions · This workspace`，回答后是 `Sessions · This r
 ```
 
 - 切换范围像一次新的查询：取消尚未完成的读取、丢掉游标、重新读第一页；查询保留，并在新范围内生效。
-- 本地范围是启动工作区，以及它所在 git 仓库每个 worktree 中同一个相对目录；选择面板打开时在后台用
-  `git rev-parse` 与 `git worktree list --porcelain` 读取。第一页不等 git，两次读取共用一个两秒的时限。
-  git 成功时该范围名为 `This repository`；当面板正显示本地范围且集合多于一个条目时，标题改变并重新读
-  第一页；单条目集合只改变标题，因为目录的规范化 `cwd` 把这一个工作区当作同一个过滤条件。已经画出的行
-  会保留到更宽的一页替换它们，选择停在该行上，或停在读取更宽一页期间操作者移到的行上。git 失败或
+- 本地范围包含启动工作区，以及同一 Git 仓库各个 worktree 下对应的相对目录。打开面板时，TUI 向所选 App Server
+  查询这些目录。连接旧版远端时，面板保留 `This workspace`，仍可切换到 `All workspaces`。连接旧版本机守护进程时，
+  TUI 在本机读取 Git。第一页不等 Git，两次读取共用两秒时限。
+  Git 的结果只更新发起查询的面板。当前工作区范围变为 `This repository`，搜索和翻页都使用解析后的路径。
+  如果只返回一个路径，且与首次查询的路径字符串完全相同，保留当前页和游标。路径写法不同或存在其他 worktree 时，
+  保留搜索词，从第一页重新查询。新页返回前继续显示已有行，返回后保留用户所选会话。git 失败或
   不回答、守护进程既不读一组工作区（`session.catalog.workspaces`）也不经 `session.summaries` 列目录时，
   本地范围保持名为 `This workspace`，只列启动工作区，也不提示。bare worktree 不加入。
 - 在本地范围中，只有当它包含多于一个工作区时，每行才写明所属工作区，因此单 worktree 仓库不会给每行加

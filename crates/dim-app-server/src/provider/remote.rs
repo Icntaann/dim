@@ -183,9 +183,12 @@ impl ProviderService {
                 let expected = serde_json::to_value(&record).map_err(ProviderError::from)?;
                 let models = owner.discover(&provider_id, &record, &cancel).await?;
                 reject_user_model_conflicts(&record, &models)?;
+                let before = record.clone();
                 let version = record.version;
                 record.models = models;
                 record.remote_models = true;
+                record.model_config_overrides =
+                    normalize_static_overrides(&owner.bundled, &provider_id, &before, &record);
                 record.version = version
                     .checked_add(1)
                     .ok_or_else(|| failure("Provider version overflow"))?;
@@ -212,7 +215,7 @@ impl ProviderService {
                                 &serde_json::to_string(&record)?,
                             )?;
                             tx.commit()?;
-                            Ok(static_catalog(&bundled, &provider_id, &record, true))
+                            Ok(static_catalog(&bundled, &provider_id, &record, true, None))
                         })())
                     })
                     .await?
@@ -327,15 +330,17 @@ fn project(
     if let Some(value) = output.first() {
         descriptor.insert("maxOutputTokens".into(), (*value).clone());
     }
-    if let Some(modalities) = item.get("modalities").and_then(|value| value.get("input")) {
-        descriptor.insert("modalities".into(), modalities.clone());
+    // An empty `modalities.input` states nothing about the model's input, the
+    // same way an empty descriptor `modalities` array does (#1980), so the
+    // listing writes neither the set nor a `vision` flag it would infer.
+    if let Some(Value::Array(modalities)) =
+        item.get("modalities").and_then(|value| value.get("input"))
+        && !modalities.is_empty()
+    {
+        descriptor.insert("modalities".into(), Value::Array(modalities.clone()));
         descriptor.insert(
             "vision".into(),
-            Value::Bool(
-                modalities
-                    .as_array()
-                    .is_some_and(|values| values.iter().any(|v| v == "image")),
-            ),
+            Value::Bool(modalities.iter().any(|v| v == "image")),
         );
     }
     bundled

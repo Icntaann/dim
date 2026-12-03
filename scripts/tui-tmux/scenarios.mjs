@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import {rpc} from './native-rpc.mjs';
+import {draftDelivery} from './draft-delivery.mjs';
+import {waitUntil} from './harness.mjs';
 
 const ANSWER = 'The fixture answer is deterministic.';
 
@@ -33,10 +37,10 @@ function lastTurnText(model) {
   return userText(turn.body);
 }
 
-async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request'} = {}) {
+async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request', after = 0} = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const found = model.requests.find((entry) => predicate(entry.body));
+    const found = model.requests.find((entry) => entry.index >= after && predicate(entry.body));
     if (found) return found;
     if (Date.now() >= deadline) {
       throw new Error(
@@ -63,11 +67,26 @@ async function settleWithout(model, predicate, {timeout = 1500, after = 0} = {})
 
 async function exitWith(terminal, expected = 0) {
   terminal.send('/exit');
-  terminal.key('Enter');
+  for (let attempt = 0; attempt < 3; attempt++) {
+    terminal.key('Enter');
+    await sleep(100);
+    if (terminal.capture().includes('Bye!')) break;
+  }
   await terminal.waitFor('Bye!');
   const status = await terminal.waitForExit();
   assert.equal(status.status, expected, `the CLI exits with ${expected}`);
   return status;
+}
+
+/// A command selected from the palette can leave the palette restored after
+/// the prompt it opened: close it before a test reaches the composer again.
+async function closeCommandPalette(terminal) {
+  const open = () => terminal.capture().includes('closes at /');
+  for (let attempt = 0; attempt < 4 && open(); attempt++) {
+    terminal.key('Escape');
+    await sleep(50);
+  }
+  await terminal.waitForAbsent('closes at /');
 }
 
 /// The exit path's own output: everything the process wrote after its goodbye
@@ -180,7 +199,171 @@ async function unverifiedBuildNotice(tui) {
   await exitWith(terminal);
 }
 
+async function checkDeviceDraftDestination(terminal, devicesOverDraft) {
+  const switchBack = async () => {
+    await devicesOverDraft();
+    terminal.key('Home', 'Down', 'Enter');
+    await terminal.waitFor('OfficeFixture · Sessions');
+    terminal.key('Home', 'Enter');
+    await terminal.waitFor('OfficeFixture:');
+    await devicesOverDraft();
+    terminal.key('Home', 'Enter');
+    await terminal.waitForAbsent('OfficeFixture:');
+  };
+  terminal.send('request fixture approval');
+  terminal.key('Enter');
+  await terminal.waitFor('Permission required');
+  await switchBack();
+  await terminal.waitFor('Permission required');
+  await terminal.waitFor('echo decision-fixture');
+  terminal.key('y');
+  await terminal.waitFor('Ran 1 command');
+
+  terminal.send('/branch Side task');
+  terminal.key('Enter');
+  await terminal.waitFor('Side task');
+  terminal.send('/lines');
+  terminal.key('Enter');
+  await terminal.waitFor('Enter show');
+  await terminal.waitFor('Side task');
+  terminal.key('Home', 'Down', 'Enter');
+  await terminal.waitFor(/⑂.*Side task/);
+  terminal.send('Draft for the side task');
+  await switchBack();
+  await terminal.waitFor(/⑂.*Side task/);
+  await terminal.waitFor('Draft for the side task');
+  terminal.key('Enter');
+  await terminal.waitFor('Side draft delivered');
+
+  terminal.send('Typed before history');
+  terminal.key('Home', 'Up');
+  await terminal.waitFor('Draft for the side task');
+  await switchBack();
+  terminal.key('Down');
+  await terminal.waitFor('Typed before history');
+  terminal.key('C-c');
+  await terminal.waitForAbsent('Typed before history');
+
+  terminal.send('/timeline');
+  terminal.key('Enter');
+  await terminal.waitFor('Timeline');
+  terminal.key('b');
+  await terminal.waitFor(/new line from .*Side task/);
+  terminal.key('C-u');
+  terminal.send('Nested task draft');
+  await switchBack();
+  await terminal.waitFor(/new line from .*Side task/);
+  await terminal.waitFor('Nested task draft');
+  terminal.key('Enter');
+  await terminal.waitForAbsent('new line from');
+  terminal.send('/lines');
+  terminal.key('Enter');
+  await terminal.waitFor('Enter show');
+  await terminal.waitFor(/Nested task draft.*[0-9a-f]{8}/);
+  terminal.key('Escape');
+  await terminal.waitForAbsent('Enter show');
+}
+
 const scenarios = [
+  {
+    name: 'earlier_reveals_resumed_history_in_both_modes',
+    area: 'terminal-modes',
+    title: 'Redraw native scrollback oldest first and reveal the preceding page at the fullscreen join',
+    async run(tui) {
+      const thought = 'Check the first turn.';
+      await tui.setup({respond: (request) => userText(request).includes('history-turn-01')
+        ? {thinking: thought, text: ANSWER} : {text: ANSWER}});
+      let session;
+      for (let turn = 1; turn <= 16; turn++) {
+        const output = await tui.runCommandAsync([
+          '--home', tui.home, '--model-config', tui.modelFile, 'exec', ...(session ? ['resume', session] : []),
+          '--json', '-p', `history-turn-${String(turn).padStart(2, '0')}`,
+        ]);
+        session ??= output.trim().split('\n').map((line) => JSON.parse(line).params?.sessionId).find(Boolean);
+        assert(session, 'all turns belong to one Session');
+      }
+      const sentinel = 'pre-Dim shell output';
+      const warning = 'Clears terminal output from before Dim started';
+      for (const fullscreen of [true, false]) {
+        const terminal = await tui.launch(['--resume', session, ...(fullscreen ? ['--fullscreen'] : [])], {
+          rows: 40,
+          command: fullscreen ? undefined : ['/bin/sh', '-c', 'printf "%s" "$0"; exec "$@"',
+            sentinel + '\n'.repeat(41), tui.binary, '--home', tui.home, '--model-config', tui.modelFile],
+        });
+        const initial = await terminal.waitFor(/resumed .* messages/, {history: true});
+        assert(initial.includes('history-turn-16') && !initial.includes('history-turn-10'), initial);
+        const hint = 'Earlier messages · /earlier';
+        assert(initial.includes(hint) && initial.indexOf(hint) < initial.search(/┃ history-turn-/), initial);
+        assert.equal(initial.includes(warning), !fullscreen, initial);
+        if (!fullscreen) assert(initial.includes(sentinel), initial);
+        assert(!/earlier|\/timeline/i.test(initial.slice(initial.indexOf('resumed '))), initial);
+        if (fullscreen) {
+          terminal.key('Home');
+          await terminal.waitFor(hint);
+          terminal.key('PPage');
+        } else {
+          terminal.send('draft stays here');
+          terminal.key('C-o');
+          await terminal.waitFor('Suggestions');
+          terminal.send('earlier');
+          terminal.key('Enter');
+        }
+        if (!fullscreen) {
+          const turns = (text) => [...text.matchAll(/┃ history-turn-(\d+)/g)].map((m) => Number(m[1]));
+          let oldest = turns(initial)[0];
+          while (oldest > 1) {
+            const last = String(oldest - 1).padStart(2, '0');
+            const page = await terminal.waitFor(new RegExp(`┃ history-turn-${last}[\\s\\S]*┃ history-turn-16[\\s\\S]*draft stays here`), {history: true});
+            const first = turns(page)[0];
+            assert(!page.includes(sentinel), page);
+            assert(first >= 1 && first < oldest, page);
+            assert.deepEqual(page.match(/┃ history-turn-\d+|The fixture answer is deterministic\./g),
+              Array.from({length: 17 - first}, (_, i) => [`┃ history-turn-${String(first + i).padStart(2, '0')}`, ANSWER]).flat());
+            assert.equal(page.includes(hint), first > 1);
+            oldest = first;
+            terminal.key('C-o');
+            await terminal.waitFor('Suggestions');
+            terminal.send('earlier');
+            terminal.key('Enter');
+          }
+          const beginning = await terminal.waitFor('Beginning of conversation', {history: true});
+          assert.equal(beginning.split(thought).length, 2, beginning);
+          assert(!/\x1b\[\?(?:47|1047|1049)h/.test(terminal.raw()), 'no alternate screen');
+          terminal.key('Enter');
+          const live = await terminal.waitFor(/┃ draft stays here[\s\S]*The fixture answer is deterministic\./, {history: true});
+          assert.deepEqual(turns(live), Array.from({length: 16}, (_, i) => i + 1));
+          assert.equal(live.split('┃ draft stays here').length, 2);
+          await exitWith(terminal);
+          continue;
+        }
+        const join = await terminal.waitFor('history-turn-10');
+        assert(!join.includes('history-turn-01'), `the viewport lands at the join: ${join}`);
+        terminal.key('Home');
+        const oldest = await terminal.waitFor('history-turn-01');
+        assert(oldest.includes('Thought for ') && oldest.includes(thought), oldest);
+        terminal.key('End');
+        const newest = await terminal.waitFor('history-turn-16');
+        for (const page of [oldest, join, newest]) {
+          const turns = [...page.matchAll(/┃ history-turn-(\d+)/g)].map((m) => Number(m[1]));
+          assert(turns.length >= 2 && turns.every((n, i) => !i || n === turns[i - 1] + 1), page);
+        }
+        terminal.key('Home');
+        await terminal.waitFor('history-turn-01');
+        terminal.key('PPage');
+        await sleep(200);
+        assert(!terminal.capture().includes('Beginning of conversation'), terminal.capture());
+        terminal.bytes(Buffer.from('\x1b[<64;5;5M'));
+        await sleep(200);
+        assert(!terminal.capture().includes('Beginning of conversation'), terminal.capture());
+        terminal.key('NPage');
+        await terminal.waitForAbsent('history-turn-01');
+        terminal.send('/earlier');
+        terminal.key('Enter');
+        await terminal.waitFor('Beginning of conversation');
+        await exitWith(terminal);
+      }
+    },
+  },
   {
     name: 'scrollback_streams_and_exits_cleanly',
     area: 'terminal-modes',
@@ -504,6 +687,230 @@ const scenarios = [
     },
   },
   {
+    name: 'composer_caret_tracks_a_full_final_row',
+    area: 'composer',
+    title: 'An exactly full ASCII or Han row keeps the scrolled caret at the insertion point',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      for (const [cols, rows, width] of [[28, 18, 20], [80, 24, 72]]) {
+        for (const ending of ['ZZ', '界']) {
+          const terminal = await tui.launch(['--fullscreen'], {cols, rows, waitForComposer: true});
+          const prefix = Array.from({length: 9}, (_, i) => String(i).repeat(width)).join('\n') + '\n';
+          const final = 'BND' + 'Z'.repeat(width - 5) + ending;
+          const draft = prefix + final;
+          for (const [index, line] of draft.split('\n').entries()) {
+            if (index) terminal.key('C-j');
+            terminal.paste(line);
+          }
+          await terminal.waitFor(final);
+          const cursor = () => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, '#{cursor_x},#{cursor_y}']).trim().split(',').map(Number);
+          terminal.key('Left');
+          await sleep(150);
+          const before = cursor();
+          terminal.key('Right');
+          await sleep(150);
+          const after = cursor();
+          assert.deepEqual(after, [3, before[1] + 1], `end caret must occupy the next row: ${before} -> ${after}\n${terminal.capture()}`);
+          terminal.key('BSpace');
+          await sleep(150);
+          const beforeFullRow = tui.model.requests.length;
+          terminal.key('Enter');
+          await waitForRequest(tui.model, (request) => userText(request) === draft.slice(0, -1), {after: beforeFullRow});
+          await terminal.waitFor('deterministic.');
+          terminal.paste('0123456789\nab界cd\n0123456789');
+          await terminal.waitFor('ab界cd');
+          terminal.key('Home', 'Right', 'Right', 'Right');
+          await sleep(150);
+          const bottom = cursor();
+          terminal.key('Up');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1] - 1]);
+          terminal.key('Right');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] + 1, bottom[1] - 1]);
+          terminal.key('Left');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1] - 1]);
+          terminal.key('Down');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1]]);
+          terminal.key('Right', 'Up', 'Up');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0], bottom[1] - 2]);
+          terminal.key('Down', 'Down');
+          await sleep(150);
+          assert.deepEqual(cursor(), bottom);
+          terminal.send('X');
+          const beforeMixed = tui.model.requests.length;
+          terminal.key('Enter');
+          await waitForRequest(tui.model, (request) => userText(request) === '0123456789\nab界cd\n012X3456789', {after: beforeMixed});
+          await terminal.waitFor('deterministic.');
+          terminal.send('/exit');
+          terminal.key('Enter');
+          assert.equal((await terminal.waitForExit()).status, 0);
+        }
+      }
+    },
+  },
+  {
+    name: 'fullscreen_composer_click_places_the_cursor',
+    area: 'composer',
+    title: 'Clicking an editable cell inserts there in single-line and scrolled, wrapped drafts',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const terminal = await tui.launch(['--fullscreen'], {cols: 28, rows: 18, waitForComposer: true});
+      const cellOf = async (text, cellOffset) => {
+        await terminal.waitFor(text);
+        const lines = terminal.capture({join: false}).split('\n');
+        const row = lines.findIndex((line) => line.includes(text));
+        assert(row >= 0, lines.join('\n'));
+        return {column: lines[row].indexOf(text) + cellOffset + 1, row: row + 1};
+      };
+      const mouse = (button, {column, row}, release = false) =>
+        terminal.bytes(Buffer.from(`\x1b[<${button};${column};${row}${release ? 'm' : 'M'}`));
+      const click = (cell) => {
+        mouse(0, cell);
+        mouse(0, cell, true);
+      };
+
+      terminal.send('abcdef');
+      click(await cellOf('abcdef', 2));
+      terminal.send('X');
+      const first = await cellOf('abXcdef', 0);
+      const second = {...first, column: first.column + 1};
+
+      mouse(0, first);
+      mouse(0, second, true);
+      terminal.send('1');
+      await terminal.waitFor('abX1cdef');
+
+      mouse(0, first);
+      mouse(32, second);
+      mouse(0, first, true);
+      terminal.send('2');
+      await terminal.waitFor('abX12cdef');
+
+      mouse(0, first);
+      terminal.send('3');
+      mouse(0, first, true);
+      terminal.send('4');
+      await terminal.waitFor('abX1234cdef');
+
+      terminal.key('End', 'C-j');
+      terminal.paste('pad '.repeat(45) + '中界tail');
+      click(await cellOf('中界tail', 2));
+      assert(!terminal.capture().includes('abX1234cdef'), 'the first draft line has scrolled out of view');
+      terminal.send('Y');
+      await terminal.waitFor('中Y界tail');
+    },
+  },
+  {
+    name: 'scrollback_keeps_native_mouse_with_a_draft',
+    area: 'composer',
+    title: 'Scrollback leaves the wheel and drag selection to tmux with an empty composer and with an unsent draft',
+    async run(tui) {
+      const markers = Array.from({length: 60}, (_, i) => `history-marker-${String(i).padStart(2, '0')}`);
+      await tui.setup({respond: () => ({text: markers.join('\n\n')})});
+      const terminal = await tui.launch(['--scrollback'], {waitForComposer: true, cols: 70, rows: 24});
+      tui.tmuxRun(['set-option', '-g', 'mouse', 'on']);
+      terminal.send('fill history');
+      terminal.key('Enter');
+      await terminal.waitFor('history-marker-59');
+      const draft = 'keep this unsent draft';
+      const display = (format) => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, format]).trim();
+      const client = terminal.attachClient();
+      try {
+        await waitUntil(() => display('#{client_width}') !== '', {describe: 'the tmux client attached'});
+        const requests = turnRequests(tui.model).length;
+        for (const withDraft of [false, true]) {
+          if (withDraft) {
+            terminal.send(draft);
+            await terminal.waitFor(draft);
+          }
+          const label = withDraft ? 'unsent draft' : 'empty composer';
+          assert.equal(display('#{mouse_any_flag}'), '0', `${label}: scrollback does not request mouse reporting`);
+          client.write('\x1b[<64;5;5M'.repeat(3));
+          await waitUntil(() => Number(display('#{scroll_position}') || 0) > 0, {describe: `${label}: the wheel moved tmux history`});
+          terminal.key('q');
+          await waitUntil(() => display('#{pane_in_mode}') === '0', {describe: `${label}: back to the live view`});
+          tui.tmuxRun(['delete-buffer'], {allowFailure: true});
+          const rows = terminal.capture({join: false}).split('\n');
+          const row = rows.findIndex((line) => line.includes('history-marker-'));
+          assert(row >= 0, `${label}: a marker is on screen\n${rows.join('\n')}`);
+          const column = rows[row].indexOf('history-marker-');
+          const marker = rows[row].slice(column, column + 'history-marker-00'.length);
+          const press = `\x1b[<0;${column + 1};${row + 1}M`;
+          const drag = `\x1b[<32;${column + marker.length + 1};${row + 1}M`;
+          const release = `\x1b[<0;${column + marker.length + 1};${row + 1}m`;
+          for (const report of [press, drag, release]) {
+            client.write(report);
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+          await waitUntil(
+            () => tui.tmuxRun(['show-buffer'], {allowFailure: true}).includes(marker),
+            {describe: `${label}: dragging copied ${marker}`},
+          );
+          assert.equal(turnRequests(tui.model).length, requests, `${label}: no model request during the gestures`);
+        }
+        await terminal.waitFor(draft);
+        terminal.key('Enter');
+        await waitForRequest(tui.model, (request) => userText(request) === draft);
+      } finally {
+        client.close();
+      }
+      await exitWith(terminal);
+    },
+  },
+  {
+    name: 'fullscreen_composer_click_with_a_clipped_task_strip',
+    area: 'composer',
+    title: 'Clicking a wrapped draft uses the visible textarea when task rows squeeze the composer',
+    async run(tui) {
+      const tasks = ['A', 'B', 'C'];
+      await tui.setup({
+        respond: (request) => {
+          if ((request.tools ?? []).length === 0) return {text: ANSWER};
+          if (lastMessage(request).role === 'tool') return {text: 'Started the composer tasks.'};
+          return {
+            toolCalls: tasks.map((name) => ({
+              name: 'exec',
+              arguments: {
+                command: `sleep 60; echo composer-task-${name}`,
+                runInBackground: true,
+                title: `Composer task ${name}`,
+              },
+            })),
+          };
+        },
+      });
+      const terminal = await tui.launch(['--fullscreen'], {cols: 80, rows: 24, waitForComposer: true});
+      terminal.send('start three composer tasks');
+      terminal.key('Enter');
+      const pending = new Set(tasks);
+      while (pending.size > 0) {
+        const command = new RegExp(`composer-task-([${[...pending].join('')}])`);
+        const screen = await terminal.waitFor(new RegExp(`Permission required[\\s\\S]*${command.source}`));
+        pending.delete(screen.slice(screen.lastIndexOf('Permission required')).match(command)[1]);
+        terminal.key('y');
+      }
+      await terminal.waitFor('3 in background');
+      terminal.resize(80, 12);
+
+      const wrappedRowWidth = 72;
+      terminal.paste('first'.padEnd(wrappedRowWidth, '1') + 'target'.padEnd(wrappedRowWidth, '2') + 'tail');
+      await terminal.waitFor('target222');
+      const lines = terminal.capture({join: false}).split('\n');
+      const row = lines.findIndex((line) => line.includes('target222'));
+      assert(row >= 0 && lines[row + 1]?.includes('tail'), lines.join('\n'));
+      assert(!lines.some((line) => line.includes('first111')), lines.join('\n'));
+      const column = lines[row].indexOf('target') + 3;
+      const report = `\x1b[<0;${column};${row + 1}`;
+      terminal.bytes(Buffer.from(`${report}M${report}m`));
+      terminal.send('X');
+      await terminal.waitFor('taXrget');
+    },
+  },
+  {
     name: 'composer_edits_multiline_and_stores_a_large_paste',
     area: 'composer',
     title: 'The composer edits a newline draft and stores a multi-line paste as an attachment',
@@ -537,6 +944,131 @@ const scenarios = [
       assert(!userText(sent.body).includes('epsilon'), 'a stored paste is not inlined into the prompt');
 
       await exitWith(terminal);
+    },
+  },
+  {
+    name: 'remote_attachment_draft_survives_refusal_and_uncertain_delivery',
+    area: 'composer',
+    title: 'Recover confirmed attachments and reconcile a lost submission receipt on the original line',
+    run: draftDelivery,
+  },
+  {
+    name: 'remote_draft_uploads_local_bytes_and_mentions_target_files',
+    requiresSharing: true,
+    area: 'composer',
+    title: 'Both terminal layouts send dragged bytes and choose mentions on the selected computer',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const env = tui.environment({DIMCODE_SHARING_LISTEN: '127.0.0.1:0'});
+      const targetHome = path.join(tui.root, 'receiver');
+      const project = fs.realpathSync(path.join(tui.root, 'workspace'));
+      const name = 'notes.txt';
+      const source = path.join(tui.root, name);
+      fs.writeFileSync(source, 'keyboard-side notes');
+      fs.writeFileSync(path.join(project, name), 'workspace-side notes');
+      const server = (...args) => execFileSync(tui.binary, ['--home', targetHome, ...args],
+        {env, cwd: project, encoding: 'utf8', timeout: 20000});
+      const {addresses: [address]} = JSON.parse(server('share', 'enable'));
+      const {code} = JSON.parse(server('share', 'pair-code'));
+      try {
+        server('share', 'rename', 'ReviewOffice');
+        const owner = await rpc(path.join(targetHome, 'rust', 'daemon.sock'));
+        const providerId = '018ec73f-4d19-7f61-bc79-7130618bb455', modelId = 'fixture-model';
+        try {
+          const created = await owner.call('provider.create', {
+            providerId, displayName: 'Fixture', enabled: true,
+            connection: {driverKind: 'openai-compatible', auth: {type: 'anonymous'}, baseUrl: tui.model.url},
+            models: [modelId, 'fixture-text'].map(id => ({
+              modelId: id, displayName: id, status: 'active', capabilities: {
+                modalities: id === modelId ? ['text', 'image'] : ['text'], vision: id === modelId,
+                audio: false, toolCalling: true, streaming: true, structuredOutput: true, reasoning: false,
+                contextWindow: 128000, maxOutputTokens: 4096,
+              },
+            })),
+          });
+          assert.ok(created.result, JSON.stringify(created.error));
+          const selected = await owner.call('provider.select', {providerId,modelId});
+          assert.ok(selected.result, JSON.stringify(selected.error));
+        } finally {
+          owner.stream.destroy();
+        }
+        const localPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', targetPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC';
+        const photo = path.join(tui.root, 'photo.png');
+        fs.writeFileSync(photo, Buffer.from(localPng, 'base64'));
+        fs.writeFileSync(path.join(project, 'photo.png'), Buffer.from(targetPng, 'base64'));
+        const command = [tui.binary, '--home', tui.home, 'share', 'connect', address, '--'];
+        execFileSync(command[0], [...command.slice(1), 'mcp', 'list'], {input: code + '\n', env, cwd: project, timeout: 20000, stdio: ['pipe','pipe','pipe']});
+        for (const args of [[], ['--fullscreen']]) {
+          const terminal = await tui.launch([...args, '--cwd', project], {command, env, cols: 110, rows: 32, waitForComposer: true});
+          terminal.send('Compare ');
+          terminal.paste(source);
+          await terminal.waitFor('[notes.txt]');
+          terminal.send(' to @notes');
+          await terminal.waitFor('@notes.txt');
+          terminal.key('Tab', 'Enter');
+          await terminal.waitFor(ANSWER);
+          const sent = lastTurnText(tui.model);
+          assert.ok(sent.includes('[@notes.txt](' + path.join(project, name) + ')'), sent);
+          const ref = /\[notes\.txt\]\(<?([^)>]+)>?\)/.exec(sent);
+          assert.ok(ref, sent);
+          assert.ok(ref[1].startsWith(fs.realpathSync(targetHome) + path.sep), ref[1]);
+          assert.equal(fs.readFileSync(ref[1], 'utf8'), 'keyboard-side notes');
+          const prompt = 'Compare pictures ' + (args.length ? 'fullscreen' : 'scrollback');
+          terminal.send(prompt + ' ');
+          terminal.paste(photo);
+          await terminal.waitFor('[Image #1]');
+          terminal.send(' and @photo');
+          await terminal.waitFor('@photo.png');
+          terminal.key('Tab', 'Enter');
+          const pictures = await waitForRequest(tui.model, request => request.tools?.length && userText(request).includes(prompt) &&
+            (lastMessage(request).content ?? []).some?.(part => part.type === 'image_url'));
+          const urls = lastMessage(pictures.body).content.filter(part => part.type === 'image_url').map(part => part.image_url.url);
+          assert.deepEqual(urls, [localPng,targetPng].map(bytes => 'data:image/png;base64,' + bytes));
+          await terminal.waitFor(ANSWER);
+          await exitWith(terminal);
+        }
+        const line = await tui.launch(['--no-tui', '--cwd', project], {command, env, cols: 120, rows: 30});
+        await line.waitFor('Enter: send');
+        line.send('Line comparison ');
+        line.paste(source);
+        line.send(' and @photo');
+        await line.waitFor('* photo.png');
+        line.key('Tab', 'Enter');
+        const lineRequest = await waitForRequest(tui.model, request =>
+          request.tools?.length && userText(request).includes('Line comparison'));
+        const content = lastMessage(lineRequest.body).content;
+        assert.equal(content.find(part => part.type === 'image_url')?.image_url.url, 'data:image/png;base64,' + targetPng);
+        const uploaded = /\[notes\.txt\]\(<?([^)>]+)>?\)/.exec(content.filter(part => part.type === 'text').map(part => part.text).join(''));
+        assert.ok(uploaded);
+        assert.equal(fs.readFileSync(uploaded[1], 'utf8'), 'keyboard-side notes');
+        await line.waitFor('Enter: send');
+        line.send('/exit');
+        line.key('Enter');
+        assert.equal((await line.waitForExit()).status, 0);
+        await tui.runCommandAsync([...command.slice(1), '--cwd', project, 'exec', '-p', 'Inspect headless photo', '--image', photo], {env});
+        const headless = await waitForRequest(tui.model, request => request.tools?.length && userText(request).includes('Inspect headless photo'));
+        assert.ok(userText(headless.body).includes(localPng));
+        const plain = await tui.launch(['--no-tui', '--cwd', project, '--provider', providerId, '--model', 'fixture-text'], {command, env});
+        await plain.waitFor('Enter: send');
+        plain.send('Text model file ');
+        plain.paste(photo);
+        plain.send(' and @photo');
+        await plain.waitFor('* photo.png');
+        plain.key('Tab', 'Enter');
+        const textOnly = await waitForRequest(tui.model, request => request.tools?.length && userText(request).includes('Text model file'));
+        const text = userText(textOnly.body);
+        assert.ok(text.includes(path.join(project, 'photo.png')), text);
+        assert.ok(!text.includes('image_url'), text);
+        const storedPhoto = /\[photo\.png\]\(<?([^)>]+)>?\)/.exec(text);
+        assert.ok(storedPhoto, text);
+        assert.equal(fs.readFileSync(storedPhoto[1]).toString('base64'), localPng);
+        await plain.waitFor('Enter: send');
+        plain.send('/exit');
+        plain.key('Enter');
+        assert.equal((await plain.waitForExit()).status, 0);
+      } finally {
+        server('daemon', 'stop');
+      }
     },
   },
   {
@@ -590,7 +1122,7 @@ const scenarios = [
       // from the palette and the draft it restored is asserted after it.
       const runFromPalette = async (terminal, filter, expected) => {
         terminal.key('C-o');
-        await terminal.waitFor(/Commands|Command Palette/, {describe: 'the command palette'});
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
         terminal.send(filter);
         await terminal.waitFor(`/${filter}`, {describe: `the ${filter} entry`});
         terminal.key('Enter');
@@ -714,6 +1246,663 @@ const scenarios = [
     },
   },
   {
+    name: 'remote_resume_lists_sibling_worktree_sessions',
+    area: 'commands',
+    title: 'List sessions in sibling worktrees of the selected App Server',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const repo = fs.realpathSync(path.join(tui.root, 'workspace'));
+      const sibling = path.join(tui.root, 'linked checkout');
+      const single = path.join(tui.root, 'single checkout');
+      const targetHome = path.join(tui.root, 'receiver');
+      const target = ['--home', targetHome, '--model-config', tui.modelFile];
+      const git = (...args) => execFileSync('git', ['-C', repo, ...args], {env: tui.environment({}), stdio: 'pipe'});
+      git('init', '-q');
+      fs.mkdirSync(path.join(repo, 'sub'));
+      fs.writeFileSync(path.join(repo, 'sub', 'seed'), 'fixture');
+      git('add', 'sub/seed');
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'initial');
+      git('worktree', 'add', '--detach', sibling);
+      git('clone', '-q', repo, single);
+      const bin = path.join(tui.root, 'keyboard-bin');
+      fs.mkdirSync(bin);
+      const marker = path.join(bin, 'called');
+      fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\n: > ${quote(marker)}\nexit 1\n`, {mode: 0o700});
+      try {
+        for (const [cwd, title] of [[path.join(sibling, 'sub'), 'linked checkout session'], [path.join(single, 'sub'), 'single checkout session']]) {
+          const output = await tui.runCommandAsync([...target, '--cwd', cwd, 'exec', '--json', '-p', title]);
+          const id = output.trim().split('\n').map(line => JSON.parse(line).params?.sessionId).find(Boolean);
+          assert(id, 'the target created a session');
+          tui.runCommand([...target, 'session', 'rename', id, title]);
+        }
+        const env = {
+          DIMCODE_TERMINAL_PROXY: path.join(targetHome, 'rust', 'daemon.sock'),
+          DIMCODE_TERMINAL_NAME: 'Build host', DIMCODE_TERMINAL_ID: 'fixture', DIMCODE_TERMINAL_ADDRESS: '127.0.0.1:1',
+          PATH: bin + path.delimiter + process.env.PATH,
+        };
+        for (const mode of [[], ['--fullscreen']]) {
+          for (const [cwd, included, excluded] of [
+            [path.join(repo, 'sub'), 'linked checkout session', 'single checkout session'],
+            [path.join(single, 'sub') + '/', 'single checkout session', 'linked checkout session'],
+          ]) {
+            const terminal = await tui.launch(mode, {
+              command: [tui.binary, '--home', tui.home], env: {...env, DIMCODE_TERMINAL_WORKSPACE: cwd}, cols: 112, rows: 30,
+            });
+            await terminal.untilComposer();
+            terminal.send('/resume');
+            terminal.key('Enter');
+            await terminal.waitFor('Sessions · This repository');
+            const screen = await terminal.waitFor(included);
+            assert(!screen.includes(excluded));
+            terminal.key('C-s');
+            await terminal.waitFor(excluded);
+            terminal.key('Escape');
+            await terminal.waitForAbsent('Sessions · All workspaces');
+            terminal.key('Escape');
+            terminal.key('Escape');
+            await terminal.untilComposer();
+            await exitWith(terminal);
+          }
+        }
+        assert(!fs.existsSync(marker), 'the terminal must never run Git against target paths');
+      } finally {
+        tui.runCommand([...target, 'daemon', 'stop']);
+      }
+    },
+  },
+  {
+    name: 'devices_open_remote_directory_and_return_to_local',
+    area: 'commands',
+    title: 'Switch targets from Home, pair once, browse the target and return in both layouts',
+    async run(tui) {
+      let complete, waitingFor;
+      const includesInput = (request, text) => request.tools?.length && request.messages.some(message =>
+        message.role === 'user' && typeof message.content === 'string' && message.content.includes(text));
+      await tui.setup({respond: async request => {
+        if (waitingFor && includesInput(request, waitingFor)) {
+          waitingFor = undefined;
+          await new Promise(resolve => { complete = resolve; });
+          return {text: 'Remote work finished'};
+        }
+        if (request.tools?.length && userText(request).includes('request fixture approval') && lastMessage(request).role !== 'tool') {
+          return {toolCalls: [{name: 'exec', arguments: {command: 'echo decision-fixture'}}]};
+        }
+        if (userText(request).includes('Draft for the side task')) return {text: 'Side draft delivered'};
+        return {text: ANSWER};
+      }});
+      const env = tui.environment({DIMCODE_SHARING_LISTEN: '127.0.0.1:0'});
+      const tailnet = process.env.DIM_TEST_TAILNET_TMUX === '1';
+      if (tailnet) Object.assign(env, {
+        TS_CONTROL_URL: process.env.TS_CONTROL_URL, TS_AUTHKEY: 'test-only', TS_NO_LOGS_NO_SUPPORT: 'true',
+      });
+      if (!fs.existsSync(path.join(path.dirname(tui.binary), 'dim-sharing'))) {
+        const terminal = await tui.launch([], {env, waitForComposer: true});
+        terminal.send('/devices');
+        terminal.key('Enter');
+        await terminal.waitFor('This computer');
+        terminal.key('Home', 'Enter');
+        await terminal.waitFor('This computer · Sessions');
+        await terminal.waitFor('New session…');
+        return;
+      }
+      const remoteHome = path.join(tui.root, 'other');
+      const project = path.join(tui.root, 'remote-project');
+      fs.mkdirSync(project);
+      fs.mkdirSync(path.join(project, 'vendor'));
+      fs.mkdirSync(path.join(project, '.fixture-hidden'));
+      const remote = (...args) => execFileSync(tui.binary, ['--home', remoteHome, '--model-config', tui.modelFile, ...args],
+        {encoding: 'utf8', env, cwd: project, timeout: 20000});
+      if (tailnet) {
+        remote('share', 'tailscale', 'backend', 'office');
+        remote('share', 'tailscale', 'allow', 'keyboard-dial-1');
+        execFileSync(tui.binary, ['--home', tui.home, 'share', 'tailscale', 'backend', 'keyboard'], {env});
+        const keyboard = execFileSync(path.join(path.dirname(tui.binary), 'dim-sharing'),
+          ['--home', path.join(tui.home, 'rust'), 'known', '--picker'], {env, encoding: 'utf8'});
+        assert.equal(JSON.parse(keyboard).methods.includes('tailscale'), true, 'the keyboard node must be signed in before opening the picker');
+      }
+      const shared = JSON.parse(remote('share', 'enable'));
+      try {
+        remote('share', 'rename', 'OfficeFixture');
+        for (const [index, args] of [[], ['--fullscreen']].entries()) {
+          const terminal = await tui.launch([...args, '--cwd', project], {env, waitForComposer: true, cols: 120, rows: 36});
+          terminal.send('/devices');
+          terminal.key('Enter');
+          await terminal.waitFor('This computer');
+          terminal.key('Escape');
+          await terminal.waitForAbsent('Computers');
+          terminal.key('Escape');
+          terminal.key('Escape');
+          await terminal.untilComposer();
+          terminal.send('/devices');
+          terminal.key('Enter');
+          await terminal.waitFor('Add by address');
+          terminal.key('End', 'Enter');
+          await terminal.waitFor('Connection method');
+          terminal.key('Home', 'Enter');
+          await terminal.waitFor('Computer address');
+          terminal.send('127.0.0.1');
+          terminal.key('Enter');
+          if (!index) {
+            await terminal.waitFor('Pairing code');
+            const {code} = JSON.parse(remote('share', 'pair-code'));
+            terminal.send(code);
+            assert(!terminal.capture().includes(code));
+            terminal.key('Enter');
+          }
+          await terminal.waitFor('OfficeFixture · Sessions');
+          terminal.key('End', 'Enter');
+          await terminal.waitFor('Enter a path…');
+          terminal.key('End', 'Enter');
+          await terminal.waitFor('Directory path');
+          terminal.send(project);
+          terminal.key('Enter');
+          await terminal.waitFor('vendor');
+          assert(!terminal.capture().includes('.fixture-hidden'));
+          terminal.key('End', 'Up', 'Enter');
+          await terminal.waitFor('OfficeFixture:');
+          terminal.send('/devices');
+          terminal.key('Enter');
+          await terminal.waitFor('This computer');
+          terminal.key('Home', 'Enter');
+          await terminal.waitForAbsent('OfficeFixture:');
+          await closeCommandPalette(terminal);
+          await terminal.waitFor('Ask anything');
+          const owner = await tui.launch(['--cwd', project], {
+            command: [tui.binary, '--home', remoteHome, '--model-config', tui.modelFile],
+            env, waitForComposer: true,
+          });
+          const topic = `Work on remote fixture ${index}`;
+          await owner.sendPrompt(topic);
+          await owner.waitFor(ANSWER);
+          const devicesOverDraft = async () => {
+            terminal.key('C-o');
+            await terminal.waitFor(/Commands|Suggestions|Command Palette/);
+            terminal.send('devices');
+            terminal.key('Enter');
+            await terminal.waitFor('Remembered');
+          };
+          terminal.send('local draft ');
+          terminal.paste(['one', 'two', 'three', 'four', 'five'].join('\n'));
+          await terminal.waitFor('[... 5 lines]');
+          await devicesOverDraft();
+          terminal.key('Home', 'Down', 'Enter');
+          await terminal.waitFor('OfficeFixture · Sessions');
+          terminal.key('Home', 'Enter');
+          await terminal.waitFor('OfficeFixture:');
+          await terminal.waitFor(topic);
+          assert(!terminal.capture().includes('local draft'));
+          terminal.send('remote draft');
+          await devicesOverDraft();
+          terminal.key('End', 'Enter');
+          await terminal.waitFor('Connection method');
+          terminal.key('Home', 'Enter');
+          await terminal.waitFor('Computer address');
+          terminal.send('127.0.0.1:1');
+          terminal.key('Enter');
+          await terminal.waitFor(/refused/i);
+          terminal.key('Escape');
+          await terminal.waitFor('This computer');
+          terminal.key('Escape');
+          await terminal.waitForAbsent('Computers');
+          terminal.key('Escape');
+          terminal.key('Escape');
+          await terminal.waitFor('remote draft');
+          const calls = turnRequests(tui.model).length;
+          await devicesOverDraft();
+          remote('share', 'reset');
+          await terminal.waitFor('Reconnect OfficeFixture');
+          terminal.key('Home', 'Enter');
+          await terminal.waitFor('Pairing code');
+          terminal.send(JSON.parse(remote('share', 'pair-code')).code);
+          terminal.key('Enter');
+          await terminal.waitForAbsent('Computers');
+          await terminal.waitFor(topic);
+          await terminal.waitFor('remote draft');
+          assert.equal(turnRequests(tui.model).length, calls, 'reconnecting preserves unsent input');
+          const working = `keep working after switch ${index}`;
+          waitingFor = working;
+          await owner.sendPrompt(working);
+          await waitForRequest(tui.model, request => includesInput(request, working));
+          await terminal.waitFor(working);
+          await devicesOverDraft();
+          terminal.key('Home', 'Enter');
+          await terminal.waitForAbsent('OfficeFixture:');
+          await terminal.waitFor('local draft');
+          complete();
+          await owner.waitFor('Remote work finished');
+          complete = undefined;
+          terminal.key('Enter');
+          const local = await waitForRequest(tui.model, request => request.tools?.length
+            && userText(request).includes('local draft') && userText(request).includes('[Pasted text:'));
+          assert(!userText(local.body).includes('[... 5 lines]'), 'the draft retained its paste content');
+          await terminal.waitFor(ANSWER);
+          await checkDeviceDraftDestination(terminal, devicesOverDraft);
+          if (terminal.capture().includes('Esc close')) {
+            terminal.key('Escape');
+            await sleep(100);
+          }
+          await closeCommandPalette(terminal);
+          await terminal.waitFor('Ask anything');
+          await exitWith(terminal);
+          await exitWith(owner);
+        }
+        const switcher = await tui.launch(['--target', 'OfficeFixture', '--cwd', project], {env, waitForComposer: true});
+        await switcher.sendPrompt('History before switching routes');
+        await switcher.waitFor(ANSWER);
+        switcher.send('Draft across routes');
+        switcher.key('C-o');
+        await switcher.waitFor(/Commands|Suggestions|Command Palette/);
+        switcher.send('devices');
+        switcher.key('Enter');
+        await switcher.waitFor('Remembered');
+        switcher.key('End', 'Enter');
+        await switcher.waitFor('Connection method');
+        switcher.key(tailnet ? 'End' : 'Home', 'Enter');
+        await switcher.waitFor(tailnet ? 'MagicDNS' : 'Computer address');
+        const alternative = tailnet ? 'office' : shared.addresses[0].replace('127.0.0.1', 'localhost');
+        switcher.send(alternative);
+        switcher.key('Enter');
+        await switcher.waitForAbsent('Connection method');
+        await switcher.waitFor('Draft across routes');
+        await switcher.waitFor('History before switching routes');
+        const records = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'devices.json')));
+        assert.equal(Object.values(records.devices).length, 1);
+        assert.deepEqual(Object.values(records.devices)[0].routes[0], {
+          type: tailnet ? 'tailscale' : 'lan', endpoint: alternative,
+        });
+        if (tailnet) {
+          switcher.key('C-o');
+          await switcher.waitFor(/Commands|Suggestions|Command Palette/);
+          switcher.send('devices');
+          switcher.key('Enter');
+          await switcher.waitFor('Remembered');
+          remote('share', 'tailscale', 'allow', 'unlisted-client');
+          await switcher.waitFor('Reconnect OfficeFixture');
+          switcher.key('Home', 'Down', 'Down', 'Enter');
+          await switcher.waitFor('OfficeFixture · Addresses');
+          switcher.key('Home', 'Enter');
+          await switcher.waitForAbsent('OfficeFixture · Addresses', {timeout: 35000});
+          await switcher.waitFor('History before switching routes');
+          await switcher.waitFor('Draft across routes');
+          const reconnected = JSON.parse(fs.readFileSync(path.join(tui.home, 'rust', 'sharing', 'devices.json')));
+          assert.equal(Object.values(reconnected.devices)[0].preferred, 'lan');
+        }
+        switcher.key('C-c');
+        await switcher.waitForAbsent('Draft across routes');
+        await exitWith(switcher);
+        const named = await tui.launch(['--target', 'OfficeFixture'], {env});
+        await named.waitFor('OfficeFixture · Sessions');
+        named.key('Escape');
+        await named.waitFor('Computers');
+        named.key('Escape');
+        await named.waitForAbsent('Computers');
+        named.send('/devices');
+        await named.waitFor('closes at /');
+        named.key('Enter');
+        await named.waitFor('This computer');
+        named.key('C-c');
+        await named.waitFor('Press Ctrl+C again to exit');
+        named.key('C-c');
+        assert.equal((await named.waitForExit()).status, 130);
+        const alternate = shared.addresses[0].replace('127.0.0.1', 'localhost');
+        execFileSync(tui.binary, ['--home', tui.home, 'share', 'connect', alternate, '--', 'mcp', 'list'],
+          {env, timeout: 20000, stdio: ['ignore', 'pipe', 'pipe']});
+        const store = path.join(tui.home, 'rust', 'sharing', 'devices.json');
+        const saved = JSON.parse(fs.readFileSync(store));
+        const routes = Object.values(saved.devices)[0].routes;
+        const longAddress = '[fe80:1234:1234:1234:1234:1234:1234:1234%en0]:';
+        routes.push(...[7411, 7412].map(port => ({type: 'lan', endpoint: longAddress + port})));
+        for (const layout of [['--scrollback'], ['--fullscreen']]) {
+          fs.writeFileSync(store, JSON.stringify(saved));
+          const picker = await tui.launch(layout, {env, waitForComposer: true});
+          picker.send('/devices');
+          picker.key('Enter');
+          await picker.waitFor('Remembered');
+          picker.key('Home', 'Down', 'Enter');
+          await picker.waitFor('OfficeFixture · Addresses');
+          await picker.waitFor('127.0.0.1');
+          assert(!picker.capture().includes(shared.addresses[0]));
+          assert(!picker.capture().includes(alternate));
+          picker.resize(40, 28);
+          picker.key('End');
+          await picker.waitFor('%en0');
+          assert(!picker.capture().includes(':7412'));
+          picker.key('Up');
+          await picker.waitFor('%en0');
+          assert(!picker.capture().includes(':7411'));
+          picker.resize(110, 28);
+          picker.key('Home', 'Down', 'Enter');
+          await picker.waitFor('OfficeFixture · Sessions');
+          const remembered = JSON.parse(fs.readFileSync(store));
+          assert.equal(Object.values(remembered.devices)[0].routes[0].endpoint, shared.addresses[0]);
+          picker.key('C-c');
+          await picker.waitFor('Press Ctrl+C again to exit');
+          picker.key('C-c');
+          assert.equal((await picker.waitForExit()).status, 130);
+        }
+        const disconnected = await tui.launch(['--target', 'OfficeFixture'], {env});
+        await disconnected.waitFor('OfficeFixture · Sessions');
+        disconnected.key('End', 'Enter');
+        await disconnected.waitFor('Enter a path…');
+        disconnected.key('End', 'Up');
+        await disconnected.waitFor('Start a session here');
+        disconnected.key('Enter');
+        remote('share', 'disable');
+        await disconnected.waitFor('Disconnected · draft kept');
+        disconnected.key('C-d');
+        assert.equal((await disconnected.waitForExit()).status, 0);
+        const secondHome = path.join(tui.root, 'second-sharing-computer');
+        const second = (...args) => execFileSync(tui.binary,
+          ['--home', secondHome, '--model-config', tui.modelFile, ...args], {env, encoding: 'utf8'});
+        try {
+          second('share', 'rename', 'OfficeFixture');
+          const {addresses: [address]} = JSON.parse(second('share', 'enable'));
+          const {code} = JSON.parse(second('share', 'pair-code'));
+          execFileSync(tui.binary, ['--home', tui.home, 'share', 'connect', address, '--pair', '--', 'mcp', 'list'],
+            {env, input: code + '\n', timeout: 20000});
+        } finally {
+          second('daemon', 'stop');
+        }
+        const beforeForget = JSON.parse(fs.readFileSync(store)).devices;
+        const known = JSON.parse(execFileSync(path.join(path.dirname(tui.binary), 'dim-sharing'),
+          ['--home', path.join(tui.home, 'rust'), 'known'], {env, encoding: 'utf8'}));
+        const chosen = known.find(d => d.label === 'OfficeFixture-2');
+        assert.equal(known.length, 2);
+        const forget = await tui.launch([], {env, waitForComposer: true});
+        forget.send('/devices');
+        forget.key('Enter');
+        await forget.waitFor('OfficeFixture-1');
+        await forget.waitFor('OfficeFixture-2');
+        forget.key('Home', 'Down', 'Down', 'C-x');
+        await forget.waitFor('Forget the saved pairing for OfficeFixture-2?');
+        forget.key('Escape');
+        await forget.waitFor(/OfficeFixture-2[^\n]*Remembered/);
+        assert.deepEqual(JSON.parse(fs.readFileSync(store)).devices, beforeForget);
+        forget.key('Home', 'Down', 'Down', 'C-x');
+        await forget.waitFor('Forget the saved pairing for OfficeFixture-2?');
+        forget.key('y');
+        await forget.waitFor('Remembered');
+        delete beforeForget[chosen.identity];
+        assert.deepEqual(JSON.parse(fs.readFileSync(store)).devices, beforeForget);
+        forget.key('C-c');
+        await forget.waitFor('Press Ctrl+C again to exit');
+        forget.key('C-c');
+        assert.equal((await forget.waitForExit()).status, 130);
+      } finally {
+        complete?.();
+        remote('daemon', 'stop');
+      }
+    },
+  },
+  {
+    name: 'devices_list_active_and_recent_by_activity',
+    requiresSharing: true,
+    area: 'commands',
+    title: 'One activity-ordered Session list marks open Sessions with a dot and opens a recent one',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const env = tui.environment({DIMCODE_SHARING_LISTEN: '127.0.0.1:0'});
+      const targetHome = path.join(tui.root, 'target');
+      const olderDir = path.join(tui.root, 'older-project');
+      const newerDir = path.join(tui.root, 'newer-project');
+      fs.mkdirSync(olderDir, {recursive: true});
+      fs.mkdirSync(newerDir, {recursive: true});
+      const olderProject = fs.realpathSync(olderDir);
+      const newerProject = fs.realpathSync(newerDir);
+      const target = (...args) => execFileSync(
+        tui.binary,
+        ['--home', targetHome, '--model-config', tui.modelFile, ...args],
+        {encoding: 'utf8', env, cwd: olderProject, timeout: 20000},
+      );
+      const shared = JSON.parse(target('share', 'enable'));
+      const state = async () => {
+        const client = await rpc(path.join(targetHome, 'rust', 'daemon.sock'));
+        try {
+          const active = (await client.call('session.active', {})).result;
+          const page = (await client.call('session.catalog', {limit: 20, withPreview: true})).result;
+          return {active, sessions: page.sessions};
+        } finally {
+          client.stream.destroy();
+        }
+      };
+      const rename = async (sessionId, title) => {
+        const client = await rpc(path.join(targetHome, 'rust', 'daemon.sock'));
+        try {
+          const reply = await client.call('session.rename', {sessionId, title});
+          assert.ok(reply.result, JSON.stringify(reply.error));
+        } finally {
+          client.stream.destroy();
+        }
+      };
+      const startOwner = async (project, prompt, title) => {
+        const owner = await tui.launch(['--cwd', project], {
+          command: [tui.binary, '--home', targetHome, '--model-config', tui.modelFile],
+          env,
+          waitForComposer: true,
+        });
+        await owner.sendPrompt(prompt);
+        await owner.waitFor(ANSWER);
+        const running = await state();
+        const row = running.active.find(session => session.cwd === project);
+        assert.ok(row, `the owner Session is active: ${JSON.stringify(running.active)}`);
+        await rename(row.sessionId, title);
+        await exitWith(owner);
+        return row.sessionId;
+      };
+      try {
+        target('share', 'rename', 'OfficeFixture');
+        const terminal = await tui.launch([], {env, waitForComposer: true});
+        terminal.send('/devices');
+        terminal.key('Enter');
+        await terminal.waitFor('Computers');
+        terminal.key('End', 'Enter');
+        await terminal.waitFor('Connection method');
+        terminal.key('Home', 'Enter');
+        await terminal.waitFor('Computer address');
+        terminal.send(shared.addresses[0]);
+        terminal.key('Enter');
+        await terminal.waitFor('Pairing code');
+        terminal.send(JSON.parse(target('share', 'pair-code')).code);
+        terminal.key('Enter');
+        await terminal.waitFor('OfficeFixture · Sessions');
+        await terminal.waitFor('No saved sessions yet.');
+        terminal.key('Escape');
+        await terminal.waitFor('Computers');
+        terminal.key('Escape');
+        await terminal.waitForAbsent('Computers');
+        await closeCommandPalette(terminal);
+        await terminal.waitFor('Ask anything');
+
+        const olderId = await startOwner(olderProject, 'older fixture session', 'Older fixture');
+        await sleep(80);
+        const newerId = await startOwner(newerProject, 'newer fixture session', 'Newer fixture');
+        await sleep(120);
+        const idle = await state();
+        assert.deepEqual(idle.active, [], 'closing the owners leaves no active Session');
+        const older = idle.sessions.find(session => session.sessionId === olderId);
+        const newer = idle.sessions.find(session => session.sessionId === newerId);
+        assert.ok(older && newer);
+        assert.ok(newer.updatedAt > older.updatedAt, 'the second Session is newer');
+
+        terminal.send('/devices');
+        terminal.key('Enter');
+        await terminal.waitFor('Computers');
+        await terminal.waitFor('OfficeFixture');
+        terminal.key('Home', 'Down', 'Enter');
+        await terminal.waitFor('OfficeFixture · Sessions');
+        const recent = await terminal.waitFor('Older fixture');
+        assert.ok(recent.indexOf('Newer fixture') < recent.indexOf('Older fixture'));
+        assert.ok(!recent.includes('●'), 'a list with no open Session has no dot');
+        terminal.key('Down', 'Enter');
+        await terminal.waitFor('older fixture session', {history: true});
+        await terminal.waitFor('OfficeFixture:');
+        const opened = await state();
+        const open = opened.active.find(session => session.sessionId === olderId);
+        assert.ok(open, 'opening the recent row attaches the Session');
+        assert.equal(typeof open.updatedAt, 'number');
+
+        const observer = await tui.launch([], {env, waitForComposer: true});
+        observer.send('/devices');
+        observer.key('Enter');
+        await observer.waitFor('Computers');
+        await observer.waitFor('OfficeFixture');
+        observer.key('Home', 'Down', 'Enter');
+        await observer.waitFor('OfficeFixture · Sessions');
+        const observed = await observer.waitFor('Older fixture');
+        const lines = observed.split('\n');
+        const olderRow = lines.find(line => line.includes('Older fixture'));
+        const newerRow = lines.find(line => line.includes('Newer fixture'));
+        assert.ok(olderRow.includes('●'), 'the open Session carries the dot');
+        assert.ok(!newerRow.includes('●'), 'a recent Session has no dot');
+        assert.ok(observed.indexOf('Newer fixture') < observed.indexOf('Older fixture'));
+        assert.ok(!observed.includes('Running') && !observed.includes('Attached'));
+        assert.ok(observed.indexOf('Older fixture') < observed.indexOf('New session…'));
+        observer.key('Escape');
+        await observer.waitFor('Computers');
+        await observer.waitFor('OfficeFixture');
+        observer.key('Escape');
+        await observer.waitForAbsent('Computers');
+        await closeCommandPalette(observer);
+        await observer.waitFor('Ask anything');
+        await exitWith(observer);
+        await exitWith(terminal);
+      } finally {
+        try {
+          target('daemon', 'stop');
+        } catch {
+        }
+      }
+    },
+  },
+  {
+    name: 'settings_refresh_open_tailnet_addresses',
+    area: 'commands',
+    title: 'Open Tailscale address and pairing-code pages follow listener readiness',
+    requiresSharing: true,
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const terminal = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 90, rows: 36});
+      const share = (...args) => JSON.parse(tui.runCommand(['--home', tui.home, 'share', ...args]));
+      share('tailscale', 'backend', 'settings-test');
+      share('method', 'tailscale', 'on');
+      const file = path.join(tui.home, 'rust', 'sharing', 'listener.json');
+      const deadline = Date.now() + 15000;
+      while (share('status').types[0]?.state !== 'needs-config') {
+        assert.ok(Date.now() < deadline, 'the isolated listener settled');
+        await sleep(100);
+      }
+      const snapshot = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const address = '100.64.0.42';
+      const publish = ready => {
+        const link = {...snapshot.types[0], state: ready ? 'ready' : 'unavailable',
+          routes: ready ? [address] : [], error: ready ? undefined : 'node-key-expired'};
+        fs.writeFileSync(file + '.next', JSON.stringify({...snapshot, types: [link]}), {mode: 0o600});
+        fs.renameSync(file + '.next', file);
+      };
+      publish(true);
+      terminal.send('/settings');
+      terminal.key('Enter');
+      await terminal.waitFor('Language');
+      terminal.key('End', 'Enter');
+      await terminal.waitFor(/Tailscale\s+on/);
+      terminal.key('Home', 'Down', 'Enter');
+      await terminal.waitFor('Allowed node or tag');
+      terminal.key('End', 'Enter');
+      await terminal.waitFor(address);
+      publish(false);
+      await terminal.waitForAbsent(address);
+      await terminal.waitFor('Esc back');
+      publish(true);
+      await terminal.waitFor(address);
+      terminal.key('Escape', 'Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('End', 'Up', 'Enter');
+      await terminal.waitFor('Valid for five minutes');
+      await terminal.waitFor(address);
+      const code = /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){2,3}\b/.exec(terminal.capture())?.[0];
+      assert.ok(code, 'the pairing page displays a complete code');
+      publish(false);
+      await terminal.waitForAbsent(address);
+      assert.ok(terminal.capture().includes(code), 'expiry preserves the displayed invitation');
+      publish(true);
+      await terminal.waitFor(address);
+      assert.ok(terminal.capture().includes(code), 'renewal preserves the same invitation');
+    },
+  },
+  {
+    name: 'settings_manage_inbound_sharing',
+    area: 'commands',
+    title: 'Settings controls inbound access, issues a readable one-time code and revokes pairings',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const terminal = await tui.launch(['--fullscreen'], {
+        env: {DIMCODE_SHARING_LISTEN: '127.0.0.1:0'}, waitForComposer: true, cols: 90, rows: 36,
+      });
+      terminal.send('/settings');
+      terminal.key('Enter');
+      await terminal.waitFor('Language');
+      terminal.key('End');
+      if (!fs.existsSync(path.join(path.dirname(tui.binary), 'dim-sharing'))) {
+        assert(!terminal.capture().includes('Remote access'));
+        return;
+      }
+      const status = () => JSON.parse(execFileSync(tui.binary, ['--home', tui.home, 'share', 'status'], {
+        env: tui.environment({}), encoding: 'utf8',
+      }));
+      assert.equal(status().enabled, false);
+      await terminal.waitFor('Remote access');
+      terminal.key('Enter');
+      await terminal.waitFor('Dim account remote access');
+      await terminal.waitFor(/LAN\s+off/);
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+on/);
+      assert.equal(status().tailnetEnabled, false);
+      assert.ok(!('code' in status()) && !('token' in status()));
+      terminal.key('Enter', 'Down', 'Enter');
+      await terminal.waitFor('Enter save');
+      terminal.send('-fixture');
+      terminal.key('Enter');
+      await terminal.waitFor('-fixture');
+      await terminal.waitFor('Revoke all local pairings');
+      terminal.key('Escape', 'End', 'Up', 'Enter');
+      await terminal.waitFor('Valid for five minutes');
+      const pattern = /\b[0-9A-HJKMNP-TV-Z]{4}(?:-[0-9A-HJKMNP-TV-Z]{4}){3}\b/;
+      const code = pattern.exec(terminal.capture())?.[0];
+      assert.ok(code, 'a person can read the complete code from the settings page');
+      const clientHome = path.join(tui.home, 'pairing-client');
+      const address = /\b127\.0\.0\.1\b(?!:)/.exec(terminal.capture())?.[0];
+      assert.ok(address, 'the invitation shows an IP without a port');
+      assert.notEqual(status().addresses[0], address + ':7443');
+      const connectArgs = ['--home', clientHome, 'share', 'connect', address, '--', 'mcp', 'list'];
+      execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: code.toLowerCase() + '\n', timeout: 20000, stdio: 'pipe'});
+      execFileSync(tui.binary, connectArgs, {env: tui.environment({}), input: '', timeout: 20000, stdio: 'pipe'});
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Home', 'Enter', 'End', 'Enter');
+      await terminal.waitFor('Disconnect LAN and Tailscale');
+      terminal.key('y');
+      await terminal.waitFor('Allow connections');
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+off/);
+      assert.equal(status().enabled, false);
+      terminal.key('Enter', 'End', 'Enter');
+      await terminal.waitFor('Disconnect LAN and Tailscale');
+      terminal.key('y');
+      await terminal.waitFor('Allow connections');
+      assert.equal(status().enabled, false);
+      terminal.key('Escape');
+      await terminal.waitFor('Dim account remote access');
+      terminal.key('Space');
+      await terminal.waitFor(/LAN\s+on/);
+      terminal.key('End', 'Up', 'Enter');
+      await terminal.waitFor('five minutes');
+      const replacement = pattern.exec(terminal.capture())?.[0];
+      assert.ok(replacement && replacement !== code);
+    },
+  },
+  {
     name: 'slash_palette_lists_curated_commands_and_settings',
     area: 'commands',
     title: 'The command palette keeps its curated order and opens a settings panel',
@@ -722,7 +1911,7 @@ const scenarios = [
       const terminal = await tui.launch([], {waitForComposer: true});
 
       terminal.send('/');
-      await terminal.waitFor('Commands');
+      await terminal.waitFor(/Commands|Suggestions/);
       await terminal.waitFor('/new');
       const palette = terminal.capture();
       assert(palette.includes('type filter'), 'the palette names its keyboard actions');
@@ -736,7 +1925,10 @@ const scenarios = [
       await terminal.waitFor('Theme');
       await terminal.waitFor('Language');
       terminal.key('Escape');
-      await terminal.waitForAbsent('Settings');
+      await terminal.waitFor('/settings', {describe: 'the command list returns'});
+      terminal.key('Escape');
+      terminal.key('Escape');
+      await terminal.waitForAbsent('/settings');
 
       terminal.send('/keys');
       terminal.key('Enter');
@@ -744,6 +1936,38 @@ const scenarios = [
       await terminal.waitForAbsent('Commands');
 
       await exitWith(terminal);
+    },
+  },
+  {
+    name: 'command_panel_round_trip_restores_draft_and_paste',
+    area: 'commands',
+    title: 'A panel opened from / returns the draft, its paste token and the command list',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      for (const args of [[], ['--fullscreen']]) {
+        const terminal = await tui.launch(args, {waitForComposer: true});
+        terminal.send('remote draft');
+        terminal.paste('one\ntwo\nthree\nfour');
+        await terminal.waitFor('[... 4 lines]');
+
+        terminal.key('C-o');
+        await terminal.waitFor(/Commands|Suggestions|Command Palette/, {describe: 'the command palette'});
+        terminal.send('settings');
+        terminal.key('Enter');
+        await terminal.waitFor('Default send mode');
+
+        terminal.key('Escape');
+        await terminal.waitFor('/settings', {describe: 'the command list returns at the panel root'});
+        terminal.key('Escape');
+        await terminal.waitFor('/', {describe: 'the filter is cleared'});
+        terminal.key('Escape');
+        await terminal.waitFor('remote draft', {describe: 'the replaced draft returns'});
+        await terminal.waitFor('[... 4 lines]', {describe: 'the paste token returns with the draft'});
+
+        terminal.key('C-c');
+        await terminal.waitForAbsent('remote draft');
+        await exitWith(terminal);
+      }
     },
   },
   {
@@ -992,6 +2216,9 @@ const scenarios = [
       );
       terminal.key('Escape');
       await terminal.waitForAbsent('Queue');
+      terminal.key('Escape');
+      terminal.key('Escape');
+      await terminal.untilComposer();
 
       await terminal.waitForAbsent('esc interrupt', {timeout: 40_000});
       await exitWith(terminal);
@@ -1036,6 +2263,114 @@ const scenarios = [
       await exitWith(terminal);
     },
   },
+  ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_skill_draft_at_home_and_over_a_question`,
+    area: 'skills',
+    title: 'A Skill completes at Home and keeps the task draft in focus over a question',
+    async run(tui) {
+      await tui.setup({
+        files: {
+          '.agents/skills/review-demo/SKILL.md': '---\nname: review-demo\ndescription: Review a draft\n---\nUse the fixture reviewer.',
+        },
+        respond: (request) => {
+          if (lastMessage(request).role === 'user' && userText(request).includes('ask before review')) {
+            const question = {header: 'Review', question: 'Which draft?', options: [{label: 'First'}, {label: 'Second'}]};
+            return {toolCalls: [{name: 'ask_user', arguments: {questions: [question]}}]};
+          }
+          return {text: ANSWER};
+        },
+      });
+      const args = ['--cwd', path.join(tui.root, 'workspace')];
+      if (mode === 'fullscreen') args.push('--fullscreen');
+      const terminal = await tui.launch(args, {waitForComposer: true});
+      terminal.send('/review-de');
+      await terminal.waitFor('Tab / Enter complete');
+      terminal.key('Enter');
+      terminal.send('ask before review');
+      await terminal.waitFor('/skill:review-demo ask before review');
+      assert.equal(turnRequests(tui.model).length, 0);
+      terminal.key('Enter');
+      await terminal.waitFor('Which draft?');
+      for (const finish of ['Escape', 'Enter']) {
+        terminal.send('/skills');
+        terminal.key('Enter');
+        await terminal.waitFor('Enter use');
+        terminal.key('Enter');
+        terminal.key('Home');
+        terminal.send('check the draft ');
+        await terminal.waitFor('check the draft /skill:review-demo');
+        terminal.key('C-o');
+        await terminal.waitFor('/new');
+        terminal.key('Escape');
+        await terminal.waitFor('check the draft /skill:review-demo');
+        terminal.send('after restore');
+        await terminal.waitFor('check the draft /skill:review-demo after restore');
+        assert.equal(turnRequests(tui.model).length, 1);
+        terminal.key(finish);
+        await terminal.waitFor('Which draft?');
+      }
+      terminal.key('Down', 'Enter');
+      await terminal.waitFor('Review your answers');
+      terminal.key('Enter');
+      await waitForRequest(tui.model, (request) => request.messages?.some((m) => m.role === 'tool' && JSON.stringify(m.content).includes('Second')));
+      await waitForRequest(tui.model, (request) => request.messages?.some((m) => m.role === 'user' && JSON.stringify(m.content).includes('check the draft /skill:review-demo after restore')));
+      await terminal.waitFor(ANSWER);
+      terminal.send('/new');
+      terminal.key('Enter');
+      await terminal.waitFor('─ new session ─');
+      await terminal.untilComposer();
+      terminal.send('/review-de');
+      await terminal.waitFor('Tab / Enter complete');
+      terminal.key('Tab');
+      terminal.send('back at home');
+      await terminal.waitFor('/skill:review-demo back at home');
+    },
+  })),
+  ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_question_arrives_during_completion`,
+    area: 'skills',
+    title: 'A later question does not take the keys from a command or Skill draft',
+    async run(tui) {
+      let gate;
+      let turn;
+      await tui.setup({
+        files: {'.agents/skills/review-demo/SKILL.md': '---\nname: review-demo\ndescription: Review a draft\n---\nReview.'},
+        respond: async (request) => {
+          if (!request.tools?.length) return {text: ANSWER};
+          if (lastMessage(request).role === 'tool') return {text: `Recorded ${turn}`};
+          await gate.promise;
+          return {toolCalls: [{name: 'ask_user', arguments: {questions: [{header: 'Pick', question: `Choose for ${turn}`, options: [{label: 'One'}, {label: 'Two'}]}]}}]};
+        },
+      });
+      const args = ['--cwd', path.join(tui.root, 'workspace')];
+      if (mode === 'fullscreen') args.push('--fullscreen');
+      const terminal = await tui.launch(args, {waitForComposer: true});
+      for (turn of ['command', 'skill row', 'skill draft']) {
+        gate = Promise.withResolvers();
+        terminal.send(`ask about ${turn}`);
+        terminal.key('Enter');
+        await waitForRequest(tui.model, (r) => r.tools?.length && userText(r).includes(`ask about ${turn}`));
+        terminal.send(turn === 'command' ? '/goal' : '/review-de');
+        await terminal.waitFor(turn === 'command' ? 'follow or change' : 'Tab / Enter complete');
+        if (turn === 'skill draft') {
+          terminal.key('Enter', 'Home');
+          terminal.send('before ');
+          await terminal.waitFor('before /skill:review-demo');
+        }
+        gate.resolve();
+        await terminal.waitFor('answer required');
+        if (turn !== 'skill draft') terminal.key(turn === 'command' ? 'Tab' : 'Enter');
+        if (turn === 'skill row') terminal.key('Home');
+        terminal.send('keep typing');
+        await terminal.waitFor({command: '/goal keep typing', 'skill row': 'keep typing/skill:review-demo', 'skill draft': 'before keep typing/skill:review-demo'}[turn]);
+        terminal.key('Escape');
+        await terminal.waitFor(`Choose for ${turn}`);
+        terminal.key('Down', 'Enter', 'Enter');
+        await terminal.waitFor(`Recorded ${turn}`);
+        assert(userText(turnRequests(tui.model).at(-1).body).includes('Two'));
+      }
+    },
+  })),
   {
     name: 'question_panel_answer_reaches_the_next_request',
     area: 'approvals',
@@ -1122,17 +2457,21 @@ const scenarios = [
       await terminal.waitFor('Permission required');
       terminal.key('a');
       await terminal.waitFor('Ran 1 command');
-      await terminal.waitFor('Fixture background work');
+      await terminal.waitFor(/│ Background tasks[^\n]*\n[^\n]*│ ◐ Fixture background work/);
       await terminal.waitFor('1 in background');
 
       terminal.send('/tasks');
       terminal.key('Enter');
-      await terminal.waitFor('Background tasks');
+      await terminal.waitFor('╭─ Background tasks');
       await terminal.waitFor('command · Running');
       terminal.key('x');
       await terminal.waitForAbsent('1 in background');
       terminal.key('Escape');
-      await terminal.waitForAbsent('Background tasks');
+      await terminal.waitForAbsent('╭─ Background tasks');
+      await terminal.waitForAbsent('│ Background tasks');
+      assert(!terminal.capture({history: true}).includes('│ Background tasks'));
+      terminal.key('Escape');
+      terminal.key('Escape');
       await terminal.untilComposer();
 
       await exitWith(terminal);
@@ -1170,6 +2509,7 @@ const scenarios = [
         }
         await terminal.waitFor('Started both tickers.');
         await terminal.waitFor('2 in background');
+        await terminal.waitFor('│ Background tasks');
         assert(stripRows(terminal.capture()), `both task rows drawn\n${terminal.capture()}`);
       };
 
@@ -1214,16 +2554,18 @@ const scenarios = [
       await start(scroll);
       scroll.send('/tasks');
       scroll.key('Enter');
-      await scroll.waitFor('Background tasks');
+      await scroll.waitFor('╭─ Background tasks');
       assert(stripRows(scroll.capture()), `the strip stays under the list\n${scroll.capture()}`);
       scroll.key('Enter');
       await scroll.waitFor('x stop command · Esc back');
       await scroll.waitFor(/tick-[ab]-\d+/);
       assert(stripRows(scroll.capture()), `the strip stays under the detail\n${scroll.capture()}`);
       scroll.key('Escape');
-      await scroll.waitFor('Background tasks');
+      await scroll.waitFor('╭─ Background tasks');
       scroll.key('Escape');
-      await scroll.waitForAbsent('Background tasks');
+      await scroll.waitForAbsent('╭─ Background tasks');
+      scroll.key('Escape');
+      scroll.key('Escape');
       await scroll.untilComposer();
       await exitWith(scroll);
     },
@@ -1233,17 +2575,20 @@ const scenarios = [
     area: 'members',
     title: 'A delegated member draws a task row, opens its conversation and stop-all settles it',
     async run(tui) {
+      const assignment = 'MEMBER-TASK: inspect the fixture workspace';
+      const hasInput = (request, tag, text) => request.messages?.some((message) =>
+        message.role === 'user' && typeof message.content === 'string' &&
+        message.content.startsWith(`<${tag} `) && message.content.includes(text));
       await tui.setup({
         respond: (request) => {
-          const tools = (request.tools ?? []).length > 0;
-          const last = lastMessage(request);
-          const text = userText(request);
-          if (text.includes('MEMBER-TASK')) {
+          if (hasInput(request, 'dim-agent-report', 'Status: cancelled.')) {
+            return {text: 'Noted the cancellation.'};
+          }
+          if (hasInput(request, 'dim-agent-message', assignment)) {
             return {text: 'member working line. '.repeat(60), chunkSize: 6, chunkDelayMs: 250};
           }
-          if (!tools) return {text: ANSWER};
-          if (text.includes('resultId')) return {text: 'Noted the cancellation.'};
-          if (last.role === 'tool') return {text: 'The member was started.'};
+          if (lastMessage(request).role === 'tool') return {text: 'The member was started.'};
+          if (!request.tools?.length || userText(request) !== 'delegate-member-task') return {text: ANSWER};
           return {
             toolCalls: [
               {
@@ -1251,7 +2596,7 @@ const scenarios = [
                 arguments: {
                   action: 'request',
                   title: 'Fixture member task',
-                  prompt: 'MEMBER-TASK: inspect the fixture workspace',
+                  prompt: assignment,
                   profile: {
                     name: 'fixture-member',
                     description: 'A fixture member',
@@ -1277,20 +2622,27 @@ const scenarios = [
 
       terminal.send('/tasks');
       terminal.key('Enter');
-      await terminal.waitFor('Background tasks');
+      await terminal.waitFor('╭─ Background tasks');
       await terminal.waitFor('agent · fixture-member · Running');
       terminal.key('Enter');
       await terminal.waitFor('Member conversation');
       await terminal.waitFor('x interrupt member · Esc back');
-      await terminal.waitFor('MEMBER-TASK: inspect the fixture workspace');
       await terminal.waitFor('Member Session:');
+      await waitForRequest(tui.model, (request) => hasInput(request, 'dim-agent-message', assignment), {
+        describe: 'the assignment in the member model request',
+      });
+      await terminal.waitFor('│ ◦ member working line.');
       terminal.key('Escape');
-      await terminal.waitFor('Background tasks');
+      await terminal.waitFor('╭─ Background tasks');
       terminal.key('C-x');
       await terminal.waitFor('attempted 1, errors 0, unavailable');
       await terminal.waitFor('agent cancelled: stopped by the user');
       terminal.key('Escape');
-      await terminal.waitForAbsent('Background tasks');
+      await terminal.waitForAbsent('╭─ Background tasks');
+      if (terminal.capture().includes('│ › /tasks')) {
+        for (const _ of '/tasks') terminal.key('BSpace');
+      }
+      await terminal.untilComposer();
       await terminal.waitFor('Noted the cancellation.', {timeout: 30_000});
       await terminal.waitForAbsent('1 in background');
       await exitWith(terminal);
@@ -1321,6 +2673,9 @@ const scenarios = [
       await terminal.waitFor('302.AI');
       terminal.key('Escape');
       await terminal.waitForAbsent('Enter open');
+      terminal.key('Escape');
+      terminal.key('Escape');
+      await terminal.untilComposer();
       await exitWith(terminal);
     },
   },
@@ -1357,6 +2712,9 @@ const scenarios = [
       await terminal.waitFor('302.AI', {describe: 'the cleared provider filter'});
       terminal.key('Escape');
       await terminal.waitForAbsent('Providers');
+      terminal.key('Escape');
+      terminal.key('Escape');
+      await terminal.untilComposer();
 
       await terminal.sendPrompt('a turn through the added provider');
       await terminal.waitFor(ANSWER);
@@ -1379,6 +2737,9 @@ const scenarios = [
       restarted.key('Escape');
       restarted.key('Escape');
       await restarted.waitForAbsent('Providers');
+      restarted.key('Escape');
+      restarted.key('Escape');
+      await restarted.untilComposer();
       await exitWith(restarted);
     },
   },

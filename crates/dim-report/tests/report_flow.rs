@@ -9,6 +9,7 @@ use dim_agent_capabilities::{
         ModelStream,
     },
 };
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::{AgentBuilder, AgentConfig, ConfigureUpdate, testing::branch_events};
 use dim_agent_types::{
     ContentBlock, EventKind, InputMessageData, InputMode, ModelOutputOutcome, ModelRequest,
@@ -293,14 +294,17 @@ fn report_home() -> tempfile::TempDir {
 }
 
 fn report_builder(home: &std::path::Path) -> AgentBuilder {
-    use dim_agent_capabilities::host_platform::{HostPlatform, ShellStatus};
+    use dim_agent_capabilities::host_platform::{HostFacts, HostPlatform, ShellStatus};
     let mut builder = AgentBuilder::new(AgentConfig::default());
-    let mut platform = HostPlatform::current(ShellStatus::Unavailable {
-        code: "fixture",
-        reason: "No shell in the report fixture".into(),
-    })
+    let platform = HostPlatform::from_facts(
+        HostFacts::from_process(ShellStatus::Unavailable {
+            code: "fixture",
+            reason: "No shell in the report fixture".into(),
+        })
+        .unwrap()
+        .with_home(home),
+    )
     .unwrap();
-    platform.home = home.to_owned();
     builder.process_value(Arc::new(platform));
     defaults::install_with_prompt(
         &mut builder,
@@ -1014,17 +1018,23 @@ async fn conversation_modes_share_a_cutoff_and_only_attach_text_to_the_report_me
     assert!(included.to_string().contains(prompt));
     for options in [
         json!({"redact":true}),
-        json!({"redact":false}),
-        json!({"redact":false,"instructions":"keep timeline, keep conversation"}),
+        json!({"redact":false,"includeConversation":false}),
+        json!({"redact":false,"includeConversation":false,"instructions":"keep timeline, keep conversation"}),
         json!({"redact":true,"includeConversation":false}),
     ] {
         diagnostics_only(&plan(&mut owner, options).await);
     }
-    let plan = plan(
+    let explicit = plan(
         &mut owner,
         json!({"redact":false,"includeConversation":true}),
     )
     .await;
+    let plan = plan(&mut owner, json!({"redact":false})).await;
+    assert_eq!(
+        plan["evidence"]["conversation"],
+        explicit["evidence"]["conversation"]
+    );
+    assert_eq!(plan["files"], explicit["files"]);
     let excerpts = plan["evidence"]["conversation"].as_array().unwrap();
     assert!(
         excerpts

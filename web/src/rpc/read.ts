@@ -34,6 +34,8 @@ import type {
   SessionEvent,
   SessionSummary,
   SessionTitle,
+  ToolMode,
+  ToolModeState,
   ToolResult,
   UserInput,
   WithdrawResult,
@@ -123,6 +125,8 @@ function readModelFailure(value: unknown, at: string): ModelFailure | undefined 
   const requestId = optStr(source, "requestId", at)
   const reason = optStr(source, "reason", at)
   const retryAfterMs = source.retryAfterMs === undefined || source.retryAfterMs === null ? undefined : num(source, "retryAfterMs", at)
+  const retried = source.retried === undefined || source.retried === null ? undefined : bool(source, "retried", at)
+  const thinkingPartId = optStr(source, "thinkingPartId", at)
   const cause = source.cause === undefined || source.cause === null ? [] : arr(source.cause, `${at}.cause`).map((frame, index) => {
     if (typeof frame !== "string") fail(`${at}.cause[${index}]`, "a string")
     return frame
@@ -137,6 +141,8 @@ function readModelFailure(value: unknown, at: string): ModelFailure | undefined 
     attempts: num(source, "attempts", at),
     waitedMs: num(source, "waitedMs", at),
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+    ...(retried === undefined ? {} : { retried }),
+    ...(thinkingPartId === undefined ? {} : { thinkingPartId }),
   }
 }
 
@@ -232,11 +238,15 @@ export function readSummaries(value: unknown): SessionSummary[] {
     const at = `session.summaries[${index}]`
     const source = obj(item, at)
     const preview = optStr(source, "preview", at)
+    const pendingApprovalCount = optNum(source, "pendingApprovalCount", at)
+    const pendingQuestionCount = optNum(source, "pendingQuestionCount", at)
+    const lastAttentionAt = optNum(source, "lastAttentionAt", at)
     const origin = optStr(source, "origin", at)
     if (origin !== undefined && origin !== "client" && origin !== "acp" && origin !== "internal" && origin !== "unknown" && origin !== "automation") fail(`${at}.origin`, "client, acp, internal, unknown or automation")
     const parentSessionId = optStr(source, "parentSessionId", at)
     const closed = source.closed
     if (closed !== undefined && typeof closed !== "boolean") fail(`${at}.closed`, "a boolean")
+    const sourceCwd = optStr(source, "sourceCwd", at)
     return {
       ...readSessionTitle(source, at),
       sessionId: str(source, "sessionId", at),
@@ -246,9 +256,13 @@ export function readSummaries(value: unknown): SessionSummary[] {
       running: bool(source, "running", at),
       sequence: num(source, "sequence", at),
       ...(preview === undefined ? {} : { preview }),
+      ...(pendingApprovalCount === undefined ? {} : { pendingApprovalCount }),
+      ...(pendingQuestionCount === undefined ? {} : { pendingQuestionCount }),
+      ...(lastAttentionAt === undefined ? {} : { lastAttentionAt }),
       ...(origin === undefined ? {} : { origin }),
       ...(parentSessionId === undefined ? {} : { parentSessionId }),
       ...(closed === undefined ? {} : { closed: closed as boolean }),
+      ...(sourceCwd === undefined ? {} : { sourceCwd }),
       updatedAt: num(source, "updatedAt", at),
     }
   })
@@ -343,6 +357,19 @@ export function readPermissionState(value: unknown): PermissionState {
   const at = "session.permission.get"
   const source = obj(value, at)
   return { version: num(source, "version", at), policy: readPermissionPolicy(source.policy, `${at}.policy`) }
+}
+
+/** A tool mode as the server names it; anything else is a protocol error. */
+function readMode(value: unknown, at: string): ToolMode {
+  if (value === "normal" || value === "codemode" || value === "shell") return value
+  return fail(at, "a tool mode")
+}
+
+/** `session.tool_mode.get` and `.update`: the chosen mode and the mode in force. */
+export function readToolModeState(value: unknown): ToolModeState {
+  const at = "session.tool_mode"
+  const source = obj(value, at)
+  return { mode: readMode(source.mode, `${at}.mode`), effective: readMode(source.effective, `${at}.effective`) }
 }
 
 /** `session.permission.update`: the version the new policy is stored under. */
@@ -708,16 +735,19 @@ function content(type: string, name: string, data: Json, at: string): EventConte
         }),
       }
     case "step/model-output-end": {
-      const failed = str(data, "status", at) === "failed"
+      const status = str(data, "status", at)
+      const failed = status === "failed"
       const error = failed ? str(data, "error", at) : undefined
       const presentation = failed ? readPresentation(data.presentation, `${at}.presentation`) : undefined
       const failure = failed ? readModelFailure(data.failure, `${at}.failure`) : undefined
+      const cancelled = status === "cancelled" ? str(data, "reason", at) : undefined
       return {
         kind: "model-end",
         requestId: str(data, "request_id", at),
         ...(error === undefined ? {} : { error }),
         ...(presentation === undefined ? {} : { presentation }),
         ...(failure === undefined ? {} : { failure }),
+        ...(cancelled === undefined ? {} : { cancelled }),
       }
     }
     case "context/configured":
@@ -836,6 +866,18 @@ export function readMemberApproval(value: unknown): MemberApprovalDetail {
 export function readNotification(method: string, value: unknown): Notification | undefined {
   const params = obj(value ?? {}, method)
   switch (method) {
+    case "session.attention.changed": {
+      const lastAttentionAt = optNum(params, "lastAttentionAt", method)
+      return {
+        method,
+        sessionId: str(params, "sessionId", method),
+        pendingApprovalCount: num(params, "pendingApprovalCount", method),
+        pendingQuestionCount: num(params, "pendingQuestionCount", method),
+        ...(lastAttentionAt === undefined ? {} : { lastAttentionAt }),
+      }
+    }
+    case "session.attention.reset":
+      return { method }
     case "ui.extensions.changed":
       return { method, revision: num(params, "revision", method) }
     case "session.event":
@@ -862,6 +904,7 @@ export function readNotification(method: string, value: unknown): Notification |
       }
     case "session.model.progress": {
       const requestId = optStr(params, "requestId", method)
+      const thinkingPartId = optStr(params, "thinkingPartId", method)
       const retry = readRetryProgress(params.retry, `${method}.retry`)
       const thinkingStartedAt = optNum(params, "thinkingStartedAt", method)
       return {
@@ -870,6 +913,7 @@ export function readNotification(method: string, value: unknown): Notification |
           sessionId: str(params, "sessionId", method),
           branchId: str(params, "branchId", method),
           ...(requestId === undefined ? {} : { requestId }),
+          ...(thinkingPartId === undefined ? {} : { thinkingPartId }),
           text: str(params, "text", method),
           textOffset: num(params, "textOffset", method),
           thinking: str(params, "thinking", method),

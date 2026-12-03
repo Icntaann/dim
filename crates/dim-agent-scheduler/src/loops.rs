@@ -1,11 +1,11 @@
 //! The loop file `scheduler/loops.json`: one inner v1 JSON document inside the
 //! host's `{version, text}` envelope, kept by the same
 //! [`FileScope`](dim_app_server::plugin_files::FileScope) withLock and replace transactions as the run
-//! history and the wakeups (design §12). A loop is a session-scoped record
+//! history (design §12). A loop is a session-scoped record
 //! whose rounds are ordinary `input/message` inputs of one branch.
 //!
 //! A fixed cadence skips a due window while its previous round is still pending
-//! in the target branch, which it reads through `sessions.pending`; a skipped
+//! in the target branch, which it reads through `inputQueue.pending`; a skipped
 //! window writes nothing and the next one is computed again (design 12.2).
 use crate::{
     document::{MAX_PROMPT_BYTES, canonical_instant, format_instant},
@@ -162,7 +162,7 @@ pub struct Loop {
     pub created_at: String,
     /// The input id of the last delivered round, while it may still be
     /// pending in the target branch. Fixed cadence reads
-    /// `sessions.pending` for it before a window delivers again (§12.5).
+    /// `inputQueue.pending` for it before a window delivers again (§12.5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_input_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,9 +361,7 @@ const LOOP_NOT_FOUND: &str = "loop_not_found";
 /// `loop_limit` is the per-Session bound (§12.5).
 const LOOP_LIMIT: &str = "loop_limit";
 
-/// The process-side service the Session part forwards to: the same shape as
-/// [`Wakeups`](crate::wakeups::Wakeups), keyed by the Session part with
-/// `names.key()`.
+/// Process owner of the loop records used by the Session tool and methods.
 pub struct Loops {
     pub(crate) shared: Arc<Shared>,
 }
@@ -696,23 +694,28 @@ enum Pending {
 }
 
 /// Asks the owner whether a round's input is still pending, through the
-/// public `sessions.pending` read. Scheduler reads no Timeline (design §5), so
-/// the branch's own InputQueue answers (design 12.2).
+/// branch's own `inputQueue.pending` operation. Scheduler reads no Timeline
+/// (design §5), so the branch's InputQueue answers (design 12.2).
 async fn pending(service: &dyn HostDispatch, record: &Loop, input_id: &str) -> Pending {
     let request = json!({
         "sessionId": record.session_id,
-        "branchId": record.branch_id,
-        "inputId": input_id,
+        "lineId": record.branch_id,
+        "service": "inputQueue",
+        "method": "pending",
+        "args": [{"inputId": input_id}],
     });
-    match sessions(service, "pending", request).await {
-        Ok(Ok(reply)) => {
+    match sessions(service, "call", request).await {
+        Ok(Ok(Some(reply))) => {
             if reply.get("pending").and_then(|pending| pending.as_bool()) == Some(true) {
                 Pending::Held
             } else {
                 Pending::Consumed
             }
         }
-        Ok(Err(code)) if crate::engine::target_gone(&code) => Pending::Gone(code),
+        Ok(Ok(None)) => Pending::Unknown,
+        Ok(Err(refusal)) if crate::engine::target_gone(&refusal) => {
+            Pending::Gone(refusal.recorded().to_owned())
+        }
         Ok(Err(_)) | Err(_) => Pending::Unknown,
     }
 }
@@ -743,10 +746,12 @@ pub(crate) enum Lookup {
 /// is too. A target that is gone is a definite answer, because the pass settles
 /// the record `Stopped`. Any other code does not clear by itself and must not be
 /// retried at the tick rate.
-pub(crate) fn retry_for(answer: &Result<Result<serde_json::Value, String>, String>) -> Lookup {
+pub(crate) fn retry_for(
+    answer: &Result<Result<Option<serde_json::Value>, crate::engine::Refusal>, String>,
+) -> Lookup {
     match answer {
-        Ok(Err(code)) if crate::engine::uncertain(code) => Lookup::NextTick,
-        Ok(Err(code)) if crate::engine::target_gone(code) => Lookup::Settled,
+        Ok(Err(refusal)) if crate::engine::uncertain(refusal) => Lookup::NextTick,
+        Ok(Err(refusal)) if crate::engine::target_gone(refusal) => Lookup::Settled,
         Ok(Err(_)) => Lookup::NextMinute,
         // A reply that never arrived says nothing about the service, so it
         // cannot be a lasting refusal; the pass asks again at the next tick.
@@ -766,10 +771,10 @@ fn merge(left: Lookup, right: Lookup) -> Lookup {
 }
 
 impl Loops {
-    /// One pass of the timer over the loops, in the same one-second pass that
-    /// serves the jobs and the wakeups (design §12.3): a running loop whose
-    /// `next_at` is due delivers its round, a loop past `expires_at` settles
-    /// `expired`, and a settled record past the retention window is removed.
+    /// Evaluates loops on the same one-second timer as scheduled jobs (§12.3).
+    /// A running loop whose `next_at` is due delivers its round, a loop past
+    /// `expires_at` settles `expired`, and a settled record past the retention
+    /// window is removed.
     ///
     /// The pass reads the file once, takes one clock reading and writes at most
     /// once over the records it changed. It holds `shared.loops` across the
@@ -888,26 +893,29 @@ impl Loops {
                 continue;
             }
             let input = json!({
-                "sessionId": record.session_id,
-                "branchId": record.branch_id,
+                "submission_id": submission(&record.loop_id, round),
                 "mode": "queue",
-                "submissionId": submission(&record.loop_id, round),
-                "rawBlocks": [{"text": marker(&record.loop_id, round)}],
-                "content": [{"type": "text", "text": record.prompt}],
+                "blocks": [{"type": "raw", "text": marker(&record.loop_id, round)}],
+                "user": {"content": [{"type": "text", "text": record.prompt}]},
             });
-            match sessions(self.shared.sessions.as_ref(), "input", input).await {
-                Ok(Ok(receipt)) => {
-                    let input_id = receipt
-                        .get("inputId")
-                        .and_then(|id| id.as_str())
-                        .map(str::to_owned);
-                    changes.push(Change::delivered(&record, round, input_id, now));
+            match crate::engine::write_published(
+                self.shared.sessions.as_ref(),
+                &record.session_id,
+                &record.branch_id,
+                input,
+            )
+            .await
+            {
+                Ok(Ok((input_id, _sequence))) => {
+                    changes.push(Change::delivered(&record, round, Some(input_id), now));
                 }
-                Ok(Err(code)) if crate::engine::target_gone(&code) => changes.push(Change::settle(
-                    &record.loop_id,
-                    LoopState::Stopped,
-                    Some(code),
-                )),
+                Ok(Err(refusal)) if crate::engine::target_gone(&refusal) => {
+                    changes.push(Change::settle(
+                        &record.loop_id,
+                        LoopState::Stopped,
+                        Some(refusal.recorded().to_owned()),
+                    ))
+                }
                 // `reloading`, an uncertain reply and any other code leave the
                 // round `delivering`; a later pass settles it by lookup with
                 // the same submission id, which a branch accepts once.
@@ -962,11 +970,7 @@ impl Loops {
             let Some(round) = record.delivering_round else {
                 continue;
             };
-            let request = json!({
-                "sessionId": record.session_id,
-                "branchId": record.branch_id,
-                "submissionId": submission(&record.loop_id, round),
-            });
+            let submission_id = submission(&record.loop_id, round);
             // The flow tests' seam: an armed failure makes this lookup the one
             // that answers nothing.
             #[cfg(feature = "testing")]
@@ -978,21 +982,35 @@ impl Loops {
             {
                 Err("lookup reply lost".to_owned())
             } else {
-                sessions(self.shared.sessions.as_ref(), "lookup", request).await
+                crate::engine::line(
+                    self.shared.sessions.as_ref(),
+                    &record.session_id,
+                    &record.branch_id,
+                    "lookup",
+                    vec![json!(submission_id)],
+                )
+                .await
             };
             #[cfg(not(feature = "testing"))]
-            let answer = sessions(self.shared.sessions.as_ref(), "lookup", request).await;
+            let answer = crate::engine::line(
+                self.shared.sessions.as_ref(),
+                &record.session_id,
+                &record.branch_id,
+                "lookup",
+                vec![json!(submission_id)],
+            )
+            .await;
             let retry = retry_for(&answer);
             if retry != Lookup::Settled {
                 cadence = merge(cadence, retry);
             }
             match answer {
-                Ok(Ok(value)) => {
-                    if value.get("status").and_then(|s| s.as_str()) == Some("accepted") {
+                Ok(Ok(Some(value))) => {
+                    if let Some(event) = value.as_object() {
                         // The lookup names the round's input, so the settled
                         // record keeps the id a later window checks.
-                        let input_id = value
-                            .get("inputId")
+                        let input_id = event
+                            .get("id")
                             .and_then(|id| id.as_str())
                             .map(str::to_owned);
                         changes.push(Change::delivered(record, round, input_id, now));
@@ -1011,12 +1029,15 @@ impl Loops {
                         });
                     }
                 }
-                Ok(Err(code)) if crate::engine::target_gone(&code) => changes.push(Change::settle(
-                    &record.loop_id,
-                    LoopState::Stopped,
-                    Some(code),
-                )),
-                Ok(Err(code)) => {
+                Ok(Err(refusal)) if crate::engine::target_gone(&refusal) => {
+                    changes.push(Change::settle(
+                        &record.loop_id,
+                        LoopState::Stopped,
+                        Some(refusal.recorded().to_owned()),
+                    ))
+                }
+                Ok(Err(refusal)) => {
+                    let code = refusal.recorded();
                     // The record stays `delivering` and a later pass asks again
                     // with the same submission id. A service that is not ready
                     // yet is worth the next tick and is only a debug line; any
@@ -1037,6 +1058,10 @@ impl Loops {
                             "scheduler loop lookup left the round unsettled"
                         );
                     }
+                }
+                Ok(Ok(None)) => {
+                    // A lookup that answered nothing leaves the record
+                    // `delivering`: a later pass asks again.
                 }
                 Err(error) => {
                     // A reply that never arrived is what a restart meets first,

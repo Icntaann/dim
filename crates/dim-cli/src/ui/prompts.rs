@@ -103,6 +103,7 @@ pub enum Effect {
     None,
     /// The prompt wants to leave without answering anything.
     Close,
+    UseSkill(String),
     Fork,
     Exit,
     /// `Update now`: leave the interface and update.
@@ -226,6 +227,11 @@ pub enum Effect {
     },
     /// Open one prompt override in the external editor.
     EditPrompt(PromptField),
+    /// Submit the compaction row's inline editor text (#2235 PR 1b).
+    SaveCompaction(String),
+    /// Remove the exact `<provider>/<model>` key from the compaction
+    /// document, leaving the outer layers to govern.
+    ResetCompaction,
     /// Remove one prompt override.
     ResetPrompt(PromptField),
     /// Change a provider (`/connect`).
@@ -249,6 +255,7 @@ pub enum Effect {
     /// Sign this described account out; the host reports its state again.
     Logout(crate::model::session::AccountTarget),
     /// Read this account's state; the host reports it back.
+    RemoteAccessLogin,
     LoginStatus(String),
     ChatGptProfiles,
     SelectChatGptProfile {

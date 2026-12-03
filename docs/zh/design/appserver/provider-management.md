@@ -321,6 +321,15 @@ driver、auth、默认模型只读。custom 的 driverKind/auth 创建后同样�
 描述、路由编辑和刷新都不自动删除不再受支持的用户偏好。显式采用失败时标明保存的偏好，
 由用户分别设置或清除字段。
 
+serviceTier 声明是能力而非提示：`supported:true` 表示一套可用的档位，因此 `options` 非空，
+声明给出 `default` 时它必属于该集合。描述本身与为之识别出的行都无法枚举选项的声明为
+`supported:false`，且不带 `default` 与 `options`，此时偏好 patch 拒绝任何档位。选项即档位名，
+空串不构成选项。自行列出选项的声明保留该集合，且只在它自己声明了 `default` 时才给出默认；
+集合之外的 `default` 不予声明，采用这类模型时在偏好指定档位之前不发送档位。协议无法发送
+serviceTier 的路由、以及未声明上限因此无法采用（adopt）的模型同样不声明能力，因此回复通告
+的每个选项都是该路由接受的。probe 是该能力的预览：它隐藏的声明仍属于源，保存预览保留该声明，
+后续能发送档位的路由无需刷新即可提供它。
+
 已有 delete 保持内置禁用/自定义删除。models.edit 保留 `ModelEdit`，只为静态 New API
 模型增加 `endpoint:{action:"set",value:NewApiEndpoint}|{action:"clear"}`，限 §6 可执行子集。
 override 优先，clear 回到发现结果，不删除 metadata；未知上游字符串仅作描述。
@@ -427,6 +436,8 @@ Rpc 沿用 service_reloading/service_unavailable 和准入；调用由 owner 追
 现有内置及显式导入的非 UUID 身份继续通过既定的部分写入接口编辑。
 
 ### 3.5 声明的模型上限
+
+提供方模型可在 `capabilities.inputLimits` 中声明两个可选正整数，`maxImages` 限制图片张数，`maxRequestBytes` 限制完整 HTTP 请求体的字节数。模型编辑可以为当前路由指定 `inputLimits`。采纳后的能力快照在恢复与分叉时保留这些值。省略字段表示该项上限未知。
 
 模型的上下文窗口与最大输出是来源声明的事实，Provider 从不假定。每项上限的声明来源由目录
 已有机制记录：
@@ -564,6 +575,16 @@ Provider 记录还把列出的 id 映射到它所指的模型 id。该别名是�
 描述覆盖未自行声明的上限则来自其基础项。probe、refresh 与创建只保存声明的值；`models.reset`
 让模型回到发现结果，发现结果没有声明时它重新变为未声明。
 
+模型的输入 modalities 由同一套规则解析，无论描述来自清单、用户的描述覆盖还是托管账号目录自身
+的清单：空 `modalities` 数组表示未声明，空数组不会收窄已声明的内容。第一个非空数组才是声明
+（描述自身的数组优先，其次是嵌套的 `capabilities` 数组），因此空顶层数组不会遮住嵌套声明；
+显式非空数组保持原样。描述若声明 `vision: false`（自身的或嵌套 `capabilities` 的布尔值）即否认
+图像输入，识别出的行不得补上图像，自身也没有非空数组时取 `["text"]`。其余情形采用识别出的行的
+非空集合；两者都没有时，才按生效的 `vision` 标志决定：自身布尔值优先，否则取嵌套 `capabilities`
+的，为 true 取 `["text", "image"]`，否则取 `["text"]`。清单的 `modalities.input` 为空时同样
+不写入 `vision` 标志（#1980）。存储项若未声明 modalities，每次读取都按同一规则解析，因此在该
+规则之前写入的记录仍给出识别出的行或该项 `vision` 标志对应的集合，而不会是空数组。
+
 格式 v24 保存客户端给出的上限却不写标记，其探测也为每个缺失字段补上假定值（窗口 128000、输出
 16384）。因此格式升级与两个旧版导入器都通过同一个函数，对用户模型、静态记录的描述覆盖与自建
 Provider 自有模型的每项上限单独判定：已列入 `capabilityOverrideFields` 或由 `metadata.raw` 声明的
@@ -630,14 +651,28 @@ ModelCapabilities, reasoning?, serviceTier?}`——不是新的模型类型：�
 **第二个操作：`selectableForModality`。** 同一端口还提供一次面向非对话用途的进程读取
 （Modality §9.2）：操作 `selectableForModality`，异步，请求 `{}`，回复
 `{models: ModalityModelSnapshot[]}`，元素为
-`{target: {providerId, modelId}, operations: string[]}`。`operations` 是该模型目录条目声明的
+`{target: {providerId, modelId}, operations: string[], protocol: ModelProtocol}`。`protocol`
+是该模型的路由：消费方按它解析没有厂商行对应的提供方的适配器绑定（Modality A.2）。
+`operations` 是该模型目录条目声明的
 `<category>.<operation>` id，按条目中的顺序；未声明任何操作的模型被省略。条目在
 `metadata.raw.modalityCapabilities` 中声明操作，显式列表（包括空列表）就是全部答案。没有列表的
-条目会被识别为图像模型，因为中转与账号目录列出这类模型时不带媒体元数据：其 id 是已知图像模型之一
-（`arcship-image`、`gpt-image-2` 和 `grok-imagine-image` 系列中的已知 ID）或包含 `seedream`；或其 `type`
-为 `image`/`image-generation` 且输出包含图像或未说明；或 `imageGeneration` 为 true；或其唯一输出是
-`image`。这样的模型声明 `image.generate`，当它也读取图像或是已知模型时还声明 `image.edit`；`type`
-为 `image-edit` 时只声明 `image.edit`，`imageGeneration: false` 不识别任何操作。下面的连接规则读取
+条目按类型、输出或 id 分别识别各个操作，因为中转与账号目录列出这类模型时不带媒体元数据。类型的读法与目录读每个
+`type` 相同——小写、`_` 读作 `-`、`model` 与空值视为未指定——因此等价写法得到同样的答案。类型为
+`video` 或 `video-generation` 时声明 `video.generate`，为 `speech`、`speech-synthesis` 或 `tts` 时声明
+`speech.synthesize`，为 `transcription`、`speech-transcription` 或 `stt` 时声明 `speech.transcribe`，为
+`image` 或 `image-generation` 且输出包含图像或未说明时声明图像操作，为 `image-edit` 时只声明 `image.edit`。
+`imageGeneration: false` 是退出图像生成的声明，压住一切推断出的图像操作，已声明的图像类型也包括在内，所以
+携带它的 `image-edit` 条目不提供任何操作；它只否定图像操作，不否定视频、语音与转写。显式声明的类型只按
+它自己的规则回答，任何输出、id 或 `imageGeneration` 标记都不会为它加上与之矛盾的用途：带着陈旧图像标记的
+转写条目只做转写，类型为 `image-generation` 而输出为视频的网关条目在其声明修正之前不提供任何操作。只有
+会话型或未指定的类型（`chat`、`other` 或无 `type`）对生成用途是中性的，输出与 id 只在那里说话：唯一输出为
+`video`、或 id 属于 `seedance` 词族、或同时带有 `minimax` 与 `h3` 两个整词而不带 `image`——这套整词识别只服务于识别
+自己，不与适配器路由共用族表，两层可以不一致，被识别的 seedance 视频在路由一侧仍然被拒绝；`seedancechat`
+不属于任何词族，`minimax-h3-image` 是图像模型——时声明
+`video.generate`；唯一输出为 `audio` 时声明 `speech.synthesize`。中性类型下，id 是已知图像模型之一
+（`arcship-image`、`gpt-image-2` 和 `grok-imagine-image` 系列中的已知 ID）或包含 `seedream`、或 `imageGeneration`
+为 true、或唯一输出为 `image` 的条目被识别为图像模型，始终以退出声明为准。这样的模型声明
+`image.generate`，当它也读取图像或是已知模型时还声明 `image.edit`。下面的连接规则读取
 同一份声明。本次读取应用与 `selectableModels` 相同的 provider、账号、模型、
 路由、凭据与状态规则，但去掉其 text modality、chat 类型与已声明文本上限三项要求：没有
 `text` modality 的模型、非 chat 模型与 `limits_undeclared` 的模型只要声明了 modality 操作
@@ -810,7 +845,7 @@ owner，且不包含在持久化静态记录中；执行它需要该 owner 的�
 owner API、回调或 RPC。
 
 **兼容性。** 本合同是建立在已准入类型上的 Rust 模块边界，不是 rutis 服务、RPC 或管理方法。
-它不增加服务名、生成图条目、crate 依赖、持久化或 `PROTOCOL_VERSION` 变更。旧配置导入的结果和
+它不增加服务名、crate 依赖、持久化或 `PROTOCOL_VERSION` 变更。旧配置导入的结果和
 拒绝文本不变，因为选择转换把任何拒绝映射为既有原因，接受的选择写入相同的 provider/model ID。
 回复不包含凭据、header、代理或秘密引用；记录输入就是 Provider 解析器已持有的那一份。
 

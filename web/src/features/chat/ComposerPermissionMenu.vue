@@ -1,15 +1,24 @@
 <script setup lang="ts">
-import { ref } from "vue"
+import { ref, watch } from "vue"
 import { useI18n } from "vue-i18n"
 import ConfirmDialog from "../../components/ConfirmDialog.vue"
 import type { PermissionPolicy, PermissionPreset } from "../../rpc/protocol"
 
 /** Session permission preset; process isolation stays in Settings. */
 const props = defineProps<{ policy: PermissionPolicy | undefined }>()
-const emit = defineEmits<{ select: [preset: PermissionPreset] }>()
+const emit = defineEmits<{ select: [preset: PermissionPreset]; close: [reason: "escape" | "dismiss"] }>()
 const { t } = useI18n()
 const popoverOpen = ref(false)
+const closing = ref<"escape" | "dismiss" | undefined>()
+const triggerRef = ref<{ $el?: HTMLElement | null }>()
 const confirm = ref<InstanceType<typeof ConfirmDialog>>()
+watch(popoverOpen, (isOpen, wasOpen) => {
+  if (isOpen) { closing.value = undefined; return }
+  if (!wasOpen) return
+  const reason = closing.value ?? "dismiss"
+  closing.value = undefined
+  emit("close", reason)
+})
 
 const PRESETS: PermissionPreset[] = ["read-only", "workspace-write", "full-access"]
 
@@ -23,16 +32,22 @@ function open(): void {
   popoverOpen.value = true
 }
 
+function escape(): void {
+  closing.value = "escape"
+  popoverOpen.value = false
+  triggerRef.value?.$el?.focus()
+}
+
 defineExpose({ open })
 </script>
 
 <template>
   <UPopover v-model:open="popoverOpen" :content="{ side: 'top', align: 'start' }">
-    <UButton color="neutral" variant="ghost" size="sm" icon="i-lucide-shield" class="permission-trigger" :aria-label="t('composer.permission.label')">
+    <UButton ref="triggerRef" color="neutral" variant="ghost" size="sm" icon="i-lucide-shield" class="permission-trigger" :aria-label="t('composer.permission.label')" @keydown.esc.stop.prevent="escape">
       <span class="permission-trigger-label">{{ policy ? t(`composer.permission.preset.${policy.preset}`) : t("composer.permission.label") }}</span>
     </UButton>
     <template #content>
-      <div class="permission-content">
+      <div class="permission-content" @keydown.esc.stop.prevent="escape">
         <fieldset class="permission-group" :disabled="!policy">
           <legend>{{ t("composer.permission.label") }}</legend>
           <UButton

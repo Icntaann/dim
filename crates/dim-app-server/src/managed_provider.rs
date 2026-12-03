@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 /// own account observation. The provider publishes the read through its watch;
 /// the bound ends the caller's wait and the observation it started, so a
 /// timed-out read leaves the last observation in place and no work behind.
-const ACCOUNT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
+pub const ACCOUNT_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -43,11 +43,22 @@ pub struct AccountSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountView>,
 }
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionExpiration {
+    pub credential_epoch: String,
+    pub generation: u64,
+    pub subscription_url: String,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AccountView {
     pub issuer: String,
     pub subject: String,
+    /// The issuer's canonical account identifier, when it reports one.
+    /// Identity checks keep comparing `issuer` and `subject`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -283,6 +294,14 @@ pub trait ManagedProvider: Send + Sync + 'static {
     fn cancel_attempt(&self, attempt: ManagedLoginAttempt) -> ManagedFuture<()>;
     fn logout(&self, provider: &str) -> ManagedFuture<AccountSnapshot>;
     fn usage(&self, provider: &str) -> ManagedFuture<Usage>;
+    fn expired_subscription(
+        &self,
+        _expected: AccountSnapshot,
+        _deadline: tokio::time::Instant,
+        _cancel: CancellationToken,
+    ) -> ManagedFuture<Option<SubscriptionExpiration>> {
+        Box::pin(async { Ok(None) })
+    }
     fn referral(&self, _provider: &str) -> ManagedFuture<Referral> {
         Box::pin(async { Err(ManagedError::InvalidInput) })
     }
@@ -635,6 +654,19 @@ impl ManagedProviders {
         cancel: &CancellationToken,
     ) -> Result<Usage, ManagedProviderError> {
         Ok(self.provider(cancel)?.usage(id).await?)
+    }
+    pub(crate) async fn expired_subscription(
+        &self,
+        expected: AccountSnapshot,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> Option<SubscriptionExpiration> {
+        self.provider(cancel)
+            .ok()?
+            .expired_subscription(expected, deadline, cancel.clone())
+            .await
+            .ok()
+            .flatten()
     }
     pub async fn referral(
         &self,

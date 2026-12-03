@@ -8,15 +8,14 @@ export function observer(namespace: string, declaration: Record<string, Record<s
   return definePlugin({
     name: `SessionObserverFixture(${namespace})`,
     provides: declaration,
-    inject: ['sessionIdentity', 'sessionConfig', 'sessionLifecycle', 'sessionMethods'],
+    inject: ['sessionScope', 'sessionLifecycle', 'sessionMethods'],
     async apply(ctx, options: { lifecycleFile?: string }) {
       const generation = crypto.randomUUID()
       const records: any[] = []
       const changed = new Set<() => void>()
-      const identity = await ctx.use<Services['sessionIdentity']>('sessionIdentity').get()
-      const config = await ctx.use<Services['sessionConfig']>('sessionConfig').get()
+      const description = await ctx.use<Services['sessionScope']>('sessionScope').describe()
       const lifecycle = ctx.use<Services['sessionLifecycle']>('sessionLifecycle')
-      const binding = { ...identity, config }
+      const binding = description
       let closed = false
       let hold = false
       let entered = false

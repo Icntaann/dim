@@ -8,7 +8,7 @@ use dim_agent_types::{
     markup::runtime_context,
 };
 use regex::Regex;
-use std::{collections::HashMap, path::Path, sync::LazyLock};
+use std::{collections::HashMap, sync::LazyLock};
 
 const MAX_SOURCE: usize = 64 * 1024;
 const EXCERPT_LIMIT: usize = 2048;
@@ -82,9 +82,9 @@ fn number(facts: &mut Facts, value: &str, kind: &str) -> Option<()> {
     Some(())
 }
 
-pub(super) fn select(events: &[QueryEvent], session: &str, home: &Path) -> Conversation {
+pub(super) fn select(events: &[QueryEvent], session: &str, home: &str) -> Conversation {
     let mut facts = Facts {
-        homes: home.to_str().map(String::from).into_iter().collect(),
+        homes: vec![home.to_owned()],
         session: session.into(),
         ..Default::default()
     };

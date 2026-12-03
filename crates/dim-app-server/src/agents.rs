@@ -1,16 +1,21 @@
+use crate::session_tree::{default_line, ended_head};
 use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
-    protocol::{AgentInfo, CreateWorktree, SessionOrigin},
+    protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
-    storage::{PreparedWorktree, SessionMetadataService, SessionStore, SqliteStorage, Store},
+    storage::{
+        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
+        SqliteStorage, Store,
+    },
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
-use dim_agent_capabilities::{host::ModelSelectionHost, methods::RpcError};
+use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
 use dim_agent_runtime::{
-    AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, InUse, Modules, Names,
-    NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect,
-    QuerySpec, QueryValue, Session, SessionConfig, TimelineKey, TimelineQuery, TimelineQueryScope,
-    TimelineReadScope, TimelineReadSegment,
+    AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
+    Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
+    QueryRow, QuerySelect, QuerySpec, QueryValue, RestoreSessionOptions, RouteError, Session,
+    SessionConfig, TimelineKey, TimelineQuery, TimelineQueryScope, TimelineReadScope,
+    TimelineReadSegment,
 };
 pub use dim_agent_types::AgentProfile;
 use dim_agent_types::{ROOT_BRANCH_ID, TimelinePosition};
@@ -20,20 +25,21 @@ use rutis::host::{
 use rutis::{Ctx, Error, Event, Plugin};
 use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
-use rutis_loader::edit::InstanceResult;
+use rutis_loader::edit::{Instance, InstanceResult};
 use rutis_loader::resolve::Build;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     num::NonZeroU64,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
+mod attention;
 mod configuration;
 pub(crate) use configuration::check_configuration;
 mod fork;
@@ -58,6 +64,8 @@ impl From<CreateSessionError> for RpcError {
 /// The member a `sessions.launch` caller's title is stored under in a stored
 /// `SessionConfig`, whose serde form is camelCase.
 const INITIAL_TITLE: &str = "initialTitle";
+
+const ATTENTION_CHANGE_CAPACITY: usize = 128;
 
 /// The process default profile carries the process Session defaults.
 fn process_default(defaults: &SessionConfig) -> AgentProfile {
@@ -257,6 +265,13 @@ struct Entry {
     host: Arc<AgentHost>,
     view: FiberView,
 }
+/// The Agent a Session's project ownership belongs to, the cwd whose root this
+/// process holds for it, and the load that registered the ownership.
+struct Owner {
+    agent: String,
+    cwd: String,
+    load: u64,
+}
 #[derive(Default)]
 struct Inner {
     agents: BTreeMap<String, Entry>,
@@ -269,6 +284,14 @@ struct Inner {
     closing: HashMap<String, Arc<AgentHost>>,
     /// Session id -> owning agent id and negotiated protocol version.
     versions: HashMap<String, (String, u32)>,
+    /// Session id -> the Agent it belongs to and the cwd whose project root
+    /// this process holds for it. A Session is an owner from the load that
+    /// authorizes its project until its settlement, and the root is released
+    /// once the last owner of its cwd settles.
+    owners: HashMap<String, Owner>,
+    /// Counts the loads that registered an ownership, so one names the load
+    /// that registered it.
+    loads: u64,
     /// Loader instances of the Agents this index created, until they close.
     /// They outlive the index's entries: an unloading scope forgets its
     /// entry, and the index closes the instance when it unloads.
@@ -289,6 +312,35 @@ impl Inner {
         self.sessions
             .get(id)
             .map_or(0, |slot| slot.uses.load(Ordering::Acquire))
+    }
+    /// Ends Session `id`'s ownership and answers the cwd it owned. `load`
+    /// names whose ownership ends: `None` ends whoever owns the Session, as
+    /// the synchronous settlements do, and `Some` ends only the ownership that
+    /// load registered.
+    fn settle(&mut self, id: &str, load: Option<u64>) -> Option<String> {
+        let owner = self.owners.get(id)?;
+        if load.is_some_and(|load| owner.load != load) {
+            return None;
+        }
+        self.owners.remove(id).map(|owner| owner.cwd)
+    }
+    /// Records Session `id` as an owner of the cwd whose project root this
+    /// process holds for it, and answers the load that registered it.
+    fn own(&mut self, id: &str, agent: &str, cwd: &str) -> u64 {
+        self.loads += 1;
+        self.owners.insert(
+            id.to_owned(),
+            Owner {
+                agent: agent.to_owned(),
+                cwd: cwd.to_owned(),
+                load: self.loads,
+            },
+        );
+        self.loads
+    }
+    /// Whether a Session still owns `cwd`.
+    fn owns(&self, cwd: &str) -> bool {
+        self.owners.values().any(|owner| owner.cwd == cwd)
     }
     /// The Agent owning Session `id`: its recorded owner, live or closing,
     /// or the live Agent that has it loaded.
@@ -338,7 +390,12 @@ impl Inner {
 /// dependencies and is not restartable: Agents register here, so they and
 /// this state outlive a reload of the `Agents` directory logic.
 pub(crate) struct AgentDirectory {
+    pub(crate) attention_changes: tokio::sync::broadcast::Sender<String>,
     inner: Mutex<Inner>,
+    /// The Settings of the newest generation that provided one. An ownership
+    /// can settle after that generation reloaded, so the directory keeps the
+    /// weak reference rather than the service.
+    settings: Mutex<Weak<SettingsService>>,
     /// The first generation that loads a store removes unfinished delegations;
     /// later generations may run while a creation is in flight.
     finished: AtomicBool,
@@ -348,6 +405,18 @@ pub(crate) struct AgentDirectory {
     server_instance_id: String,
 }
 impl AgentDirectory {
+    /// The router of a Session an Agent in this directory still holds loaded.
+    /// The directory outlives an `Agents` reload and so do its Sessions, so a
+    /// call that only reads or waits is served here while the next generation
+    /// of the index loads ([`changes_nothing`]).
+    pub(crate) fn routed_session(&self, id: &str) -> Option<dim_agent_runtime::RoutedSession> {
+        let inner = self.inner.lock().expect("agent index");
+        inner
+            .agents
+            .values()
+            .find_map(|entry| entry.host.agent.get_session(id).map(|_| entry.host.clone()))
+            .and_then(|host| host.agent.routed_session(id))
+    }
     /// Registration of a scope that finished apply. A first load completes
     /// the entry with the instance it created; a scope that applies again
     /// in an existing instance enters directly.
@@ -372,6 +441,102 @@ impl AgentDirectory {
         inner.pending.remove(agent_id);
         inner.versions.retain(|_, (owner, _)| owner != agent_id);
     }
+    /// A loaded Session owns the cwd whose project root this process holds for
+    /// it, from the load that authorizes that project until its settlement.
+    /// The guard ends the ownership when it is dropped; a Session that reaches
+    /// the process hands it to its close instead.
+    fn own(self: &Arc<Self>, id: &str, agent: &str, cwd: &str) -> ProjectOwnership {
+        let load = self.inner.lock().expect("agent index").own(id, agent, cwd);
+        ProjectOwnership {
+            directory: self.clone(),
+            session: id.to_owned(),
+            load,
+        }
+    }
+    /// Ends a Session's ownership and releases the project's root once no
+    /// Session owns its cwd. Removing the owner and reading the owners that
+    /// remain happen under one index lock, so two settlements cannot both
+    /// release one project. `load` names whose ownership ends: `None` ends
+    /// whoever owns the Session, as the closes, deletes and idle unloads this
+    /// process starts do, and `Some` ends only the ownership that load
+    /// registered, so a guard dropped after a later load of the same Session
+    /// leaves that load's ownership. Idempotent: an ownership the settlement
+    /// does not name is unchanged.
+    fn settle(&self, id: &str, load: Option<u64>) {
+        let cwd = {
+            let mut inner = self.inner.lock().expect("agent index");
+            let Some(cwd) = inner.settle(id, load) else {
+                return;
+            };
+            if inner.owns(&cwd) {
+                return;
+            }
+            cwd
+        };
+        let settings = self.settings.lock().unwrap().upgrade();
+        if let Some(settings) = settings {
+            settings.release_project(Path::new(&cwd));
+        }
+    }
+    /// Ends every ownership `agent` registered. An Agent close settles the
+    /// Sessions the runtime closed, whether or not a snapshot listed them, and
+    /// a scope that unloads settles the ones its own close ended.
+    fn settle_agent(&self, agent: &str) {
+        let released = {
+            let mut inner = self.inner.lock().expect("agent index");
+            let removed: Vec<String> = inner
+                .owners
+                .values()
+                .filter(|owner| owner.agent == agent)
+                .map(|owner| owner.cwd.clone())
+                .collect();
+            inner.owners.retain(|_, owner| owner.agent != agent);
+            let mut released: Vec<String> =
+                removed.into_iter().filter(|cwd| !inner.owns(cwd)).collect();
+            released.sort();
+            released.dedup();
+            released
+        };
+        let settings = self.settings.lock().unwrap().upgrade();
+        let Some(settings) = settings else {
+            return;
+        };
+        for cwd in released {
+            settings.release_project(Path::new(&cwd));
+        }
+    }
+    /// Records the Settings of the newest generation that provides one. An
+    /// ownership that settles after a reload releases through it.
+    fn set_settings(&self, settings: Option<&Arc<SettingsService>>) {
+        *self.settings.lock().unwrap() = settings.map(Arc::downgrade).unwrap_or_default();
+    }
+}
+
+/// One Session's ownership of its project's root. Dropping the guard settles
+/// the ownership, so a load that fails, is refused, or whose caller gives up
+/// before the Session reaches the process leaves none behind. A Session that
+/// stays loaded hands the guard to its close, which settles it the same way
+/// whether this process or the runtime's fault supervisor closes it.
+pub(crate) struct ProjectOwnership {
+    directory: Arc<AgentDirectory>,
+    session: String,
+    /// The load that registered this ownership. The guard settles only it: a
+    /// close watcher can reach its close after a later load of the same
+    /// Session registered a new ownership, which this one must leave.
+    load: u64,
+}
+impl ProjectOwnership {
+    /// Ends the ownership once `closed`, the Session's close, completes.
+    /// Callers spawn this, so a close the process did not start releases the
+    /// project's root the same way an explicit settlement does.
+    async fn when_closed(self, closed: BoxFuture<'static, dim_agent_runtime::Result<()>>) {
+        let _ = closed.await;
+    }
+}
+impl Drop for ProjectOwnership {
+    fn drop(&mut self) {
+        self.directory.settle(&self.session, Some(self.load));
+    }
 }
 /// Provides the [`AgentDirectory`] and the `sessions` service. Neither
 /// reloads, so consumers of `sessions` never reload with the index.
@@ -382,8 +547,16 @@ impl Plugin for AgentDirectoryPlugin {
         "AgentDirectory"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let (attention_changes, _) = tokio::sync::broadcast::channel(ATTENTION_CHANGE_CAPACITY);
+        let changes = attention_changes.clone();
+        ctx.on::<dim_agent_capabilities::session_broadcast::AttentionChanged>(move |event, _| {
+            let _ = changes.send(event.session_id.clone());
+            async { Ok(None) }
+        })?;
         ctx.provide_as::<AgentDirectory>(Arc::new(AgentDirectory {
+            attention_changes,
             inner: Mutex::new(Inner::default()),
+            settings: Mutex::new(Weak::new()),
             finished: AtomicBool::new(false),
             default_agent_id: OnceLock::new(),
             server_instance_id: uuid::Uuid::new_v4().to_string(),
@@ -401,7 +574,7 @@ impl Plugin for AgentDirectoryPlugin {
 /// lookups, Session admission and creating and closing Agents through the
 /// loader. A reload of it is a reload of the directory logic only.
 pub struct AgentIndex {
-    directory: Arc<AgentDirectory>,
+    pub(crate) directory: Arc<AgentDirectory>,
     activity: Arc<ProcessActivity>,
     builder: AgentBuilder,
     session_defaults: SessionConfig,
@@ -421,25 +594,98 @@ pub struct AgentIndex {
     /// Notified once an `idle` call on this generation is admitted and
     /// waiting on its branch. Feature `testing` only.
     #[cfg(feature = "testing")]
-    idle_admitted: Arc<tokio::sync::Notify>,
     /// The hold the next business close of a Session takes. Feature
     /// `testing` only.
     #[cfg(feature = "testing")]
     close_hold: Arc<Mutex<Option<Arc<crate::CloseHold>>>>,
 }
+/// Whether a routed call only reads or waits: it changes nothing, so a caller
+/// may ask it again, and a Session that stays loaded across an Agents reload
+/// can serve it while the next generation loads ([#2227]). The methods are
+/// listed one by one: `timeline.append` and every write stay refused.
+///
+/// [#2227]: https://github.com/arcships/dim/pull/2227
+pub(crate) fn changes_nothing(request: &crate::agents::sessions::CallRequest) -> bool {
+    matches!(
+        (request.service.as_str(), request.method.as_str()),
+        (
+            "timelineContext",
+            "waitPublished" | "waitDispatched" | "idle" | "lookup" | "state"
+        ) | (
+            "timeline",
+            "branchId" | "ancestors" | "sequence" | "committed" | "hasPending" | "query"
+        )
+    )
+}
+
+/// Runs a routed call on the Session scope it was selected in.
+pub(crate) async fn route_call(
+    scope: &dim_agent_runtime::SessionScope,
+    request: crate::agents::sessions::CallRequest,
+) -> std::result::Result<Option<serde_json::Value>, RouteError> {
+    match request.line_id {
+        Some(line_id) => {
+            scope
+                .line_call(dim_agent_runtime::LineCall::new(
+                    line_id,
+                    request.service,
+                    request.method,
+                    request.args,
+                ))
+                .await
+        }
+        None => {
+            scope
+                .call(dim_agent_runtime::SessionCall::new(
+                    request.service,
+                    request.method,
+                    request.args,
+                ))
+                .await
+        }
+    }
+}
+
+/// The holder's line `line` of `routed`, answered as the Session facade
+/// answered it: a line that has left the tree with a recorded ended head is
+/// `BranchEnded`, so the callers' ended-line paths serve its fixed head; one the
+/// Session never had is `UnknownBranch`; a Session whose scope is gone is
+/// `Closed` ([#2227]).
+///
+/// [#2227]: https://github.com/arcships/dim/pull/2227
+fn held_line(
+    routed: &dim_agent_runtime::RoutedSession,
+    line: &str,
+) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
+    match routed.line(line) {
+        Ok(line) => Ok(line),
+        // The route's own classification decides: a line that ended answers
+        // `branch_ended`, an id this Session does not hold `unknown branch`.
+        Err(error) => Err(match routed.selection(line) {
+            dim_agent_runtime::LineSelection::Ended => AgentError::BranchEnded(line.to_owned()),
+            dim_agent_runtime::LineSelection::Absent => AgentError::UnknownBranch(line.to_owned()),
+            // A Session that is closing or gone closes its lines: the caller
+            // reads `Closed`, as the route answers.
+            dim_agent_runtime::LineSelection::Closing | dim_agent_runtime::LineSelection::Live => {
+                AgentError::Closed(error.to_string())
+            }
+        }),
+    }
+}
+
 /// One page of `branch`'s own facts after `after` through its Session's query:
 /// at most `limit`, never past `through`, ending on an atomic batch.
 async fn session_history_page(
-    session: &Session,
+    line: &dim_agent_runtime::Line,
     branch: &str,
     after: u64,
     limit: usize,
     through: u64,
 ) -> dim_agent_runtime::Result<Vec<Arc<dim_agent_types::AgentEvent>>> {
     if after > 0 {
-        session.batch_end(branch, after).await?;
+        line.batch_end(after).await?;
     }
-    session.batch_end(branch, through).await?;
+    line.batch_end(through).await?;
     if after >= through || limit == 0 {
         return Ok(vec![]);
     }
@@ -447,8 +693,8 @@ async fn session_history_page(
     let mut wanted = limit;
     let mut events = Vec::new();
     loop {
-        let reply = session
-            .query(branch, history_page_query(branch, from, through, wanted))
+        let reply = line
+            .query(history_page_query(branch, from, through, wanted))
             .await?;
         let QueryOutput::Events { events: rows } = reply.result else {
             unreachable!("event selection returns events")
@@ -461,7 +707,7 @@ async fn session_history_page(
         if sequence >= through {
             break;
         }
-        match session.batch_end(branch, sequence).await {
+        match line.batch_end(sequence).await {
             Ok(()) => break,
             Err(AgentError::InvalidInput(_)) => {}
             Err(error) => return Err(error),
@@ -482,10 +728,37 @@ async fn ended_page(
     limit: usize,
     through: u64,
 ) -> dim_agent_runtime::Result<Vec<Arc<dim_agent_types::AgentEvent>>> {
-    session
-        .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()?
-        .page(branch.to_owned(), after, limit, through)
-        .await
+    let events = session
+        .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+        .read(
+            branch.to_owned(),
+            TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                include_publishing: false,
+                from: Some(TimelinePosition {
+                    branch_id: branch.into(),
+                    sequence: after.saturating_add(1),
+                }),
+                through: Some(through),
+                query: QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: std::num::NonZeroU64::new(limit as u64)
+                        .unwrap_or(std::num::NonZeroU64::MIN),
+                    after: None,
+                }),
+            },
+        )
+        .await?;
+    let dim_agent_runtime::QueryOutput::Events { events } = events.result else {
+        unreachable!("an event read answers events")
+    };
+    Ok(events.into_iter().map(|row| row.event).collect())
 }
 
 /// The facts after `after` a page asks for, up to `limit`.
@@ -541,12 +814,6 @@ impl AgentIndex {
             .default_agent_id
             .get()
             .expect("AgentsPlugin apply fixed the default id")
-    }
-    /// The signal an `idle` admission notifies, so a test knows the wait is
-    /// in flight before it reloads or closes. Feature `testing` only.
-    #[cfg(feature = "testing")]
-    pub(crate) fn idle_admitted(&self) -> Arc<tokio::sync::Notify> {
-        self.idle_admitted.clone()
     }
     /// The hold the next business close of a Session takes. Feature `testing`
     /// only.
@@ -632,6 +899,39 @@ impl AgentIndex {
         }
         None
     }
+    /// The line router of Session `id`: the holder's entry to that Session's
+    /// lines ([ADR 027 D2](../../../docs/adr/027-cross-scope-access-by-id.md),
+    /// [#2027](https://github.com/arcships/dim/issues/2027)). Only the crate
+    /// that holds the Agent gets one, and a bare `Session` has no path to it.
+    pub(crate) fn routed_session(&self, id: &str) -> Option<dim_agent_runtime::RoutedSession> {
+        self.session(id)
+            .and_then(|(host, _)| host.agent.routed_session(id))
+    }
+    /// The line `line` of Session `id` held by `host`, for code that reached
+    /// the Session through [`Self::session`] and keeps its host.
+    pub(crate) fn host_line(
+        host: &AgentHost,
+        id: &str,
+        line: &str,
+    ) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
+        let routed = host
+            .agent
+            .routed_session(id)
+            .ok_or_else(|| AgentError::Closed(id.into()))?;
+        held_line(&routed, line)
+    }
+    /// The line `line` of Session `id`, resolved as the route resolves it: the
+    /// holder reads and drives the line through the returned handle.
+    pub(crate) fn line(
+        &self,
+        id: &str,
+        line: &str,
+    ) -> dim_agent_runtime::Result<dim_agent_runtime::Line> {
+        let routed = self
+            .routed_session(id)
+            .ok_or_else(|| AgentError::Closed(id.into()))?;
+        held_line(&routed, line)
+    }
     /// The Agent owning a Session, also after the Session itself closed and
     /// while its Agent is closing; its archives may still be finishing.
     pub fn host_by_session(&self, session_id: &str) -> Option<Arc<AgentHost>> {
@@ -703,6 +1003,7 @@ impl AgentIndex {
             hold.wait().await;
         }
         self.remove_version(id);
+        self.directory.settle(id, None);
         result
     }
     /// Sessions can also close through the runtime fault supervisor.
@@ -891,11 +1192,20 @@ impl AgentIndex {
         if session.is_unloading() {
             return Err(AgentError::Storage("Session is unloading".into()));
         }
-        if session.ended_head(branch).is_some() {
+        // The line is selected once: a line the user ended, one that leaves
+        // the tree before the selection, and one that ends during the read are
+        // all served from the archive at the fixed cutoff ([#2227]).
+        let line = match ended_head(&session, branch) {
+            Ok(Some(_)) => None,
+            _ => self.line(id, branch).ok(),
+        };
+        let Some(line) = line else {
             return ended_page(&session, branch, after, limit, through).await;
-        }
-        match session_history_page(&session, branch, after, limit, through).await {
-            Err(AgentError::BranchEnded(_)) => {
+        };
+        match session_history_page(&line, branch, after, limit, through).await {
+            // The line ended between the check above and the read: the tree
+            // serves it at its fixed head.
+            Err(AgentError::UnknownBranch(_) | AgentError::BranchEnded(_)) => {
                 ended_page(&session, branch, after, limit, through).await
             }
             page => page,
@@ -905,6 +1215,17 @@ impl AgentIndex {
     /// reads (session-history-window §5.3).
     pub(crate) fn has_session_store(&self) -> bool {
         self.session_store.is_some()
+    }
+    /// The Session's last activity from the catalog projection, when this
+    /// index has a native store. The active picker reads it without a lease.
+    pub(crate) async fn catalog_updated_at(
+        &self,
+        session: &str,
+    ) -> dim_agent_runtime::Result<Option<u64>> {
+        match &self.session_store {
+            Some(store) => store.catalog_updated_at(session).await,
+            None => Ok(None),
+        }
     }
     fn slot(&self, id: &str) -> Arc<SessionSlot> {
         self.directory
@@ -952,9 +1273,28 @@ impl AgentIndex {
             }
             return Err(AgentError::Closed(id.into()));
         };
-        let gate = slot.gate.clone().lock_owned().await;
-        if slot.closed.load(Ordering::Acquire) || self.stopping.is_cancelled() {
+        // The slot's gate is held for a whole operation and for a close, so
+        // waiting for it is waiting on the Session. A closed Session answers
+        // `Closed` as before; one that is still closing is admitted as before,
+        // so a concurrent close waits for that close's cleanup instead of
+        // answering first. An index that is stopping answers a reload the
+        // caller retries once the next generation holds the Session
+        // ([#2027]).
+        if self.stopping.is_cancelled() {
+            return Err(AgentError::Reloading("process admission".into()));
+        }
+        let gate = tokio::select! {
+            biased;
+            _ = self.stopping.cancelled() => {
+                return Err(AgentError::Reloading("process admission".into()));
+            }
+            gate = slot.gate.clone().lock_owned() => gate,
+        };
+        if slot.closed.load(Ordering::Acquire) {
             return Err(AgentError::Closed(id.into()));
+        }
+        if self.stopping.is_cancelled() {
+            return Err(AgentError::Reloading("process admission".into()));
         }
         let (session, _gate, activity) = match host.agent.get_session(id) {
             Some(session) => {
@@ -974,6 +1314,7 @@ impl AgentIndex {
                 if slot.closing.load(Ordering::Acquire) {
                     return Err(AgentError::Closed(id.into()));
                 }
+                let mut ownership = None;
                 if self.settings.is_some() || expected_cwd.is_some() {
                     let config = self
                         .session_store
@@ -994,11 +1335,12 @@ impl AgentIndex {
                     }
                     if let Some(settings) = &self.settings {
                         settings
-                            .authorize_project(config.cwd.into(), &self.stopping)
+                            .authorize_project(config.cwd.clone().into(), &self.stopping)
                             .await
                             .map_err(|error| {
                                 AgentError::fault("project authorization", error.to_string())
                             })?;
+                        ownership = Some(self.directory.own(id, &host.agent_id, &config.cwd));
                     }
                 }
                 let version = self
@@ -1006,7 +1348,7 @@ impl AgentIndex {
                     .unwrap_or(crate::protocol::PROTOCOL_VERSION);
                 let host = host.clone();
                 let slot = slot.clone();
-                let id = id.to_owned();
+                let restoring = id.to_owned();
                 let ctx = self
                     .ctx
                     .get()
@@ -1015,26 +1357,38 @@ impl AgentIndex {
                 tokio::spawn(async move {
                     let session = host
                         .agent
-                        .restore_session_for_version(id.clone(), version)
+                        .restore_session(
+                            restoring.clone(),
+                            RestoreSessionOptions::default().protocol_version(version),
+                        )
                         .await?;
                     if slot.closing.load(Ordering::Acquire) {
                         // The close stopped this Session's restoration while
-                        // this restore ran: release what it loaded and refuse
-                        // it.
+                        // this restore ran: release what it loaded and refuse it.
+                        // The ownership guard ends what the load registered.
                         if let Err(error) = session.close().await {
-                            tracing::warn!(%error, session_id = %id, "Restored Session close failed");
+                            tracing::warn!(%error, session_id = %restoring, "Restored Session close failed");
                         }
-                        return Err(AgentError::Closed(id));
+                        return Err(AgentError::Closed(restoring));
                     }
+                    // The Session is loaded: its ownership ends with its close,
+                    // including one this process did not start.
+                    if let Some(ownership) = ownership {
+                        tokio::spawn(ownership.when_closed(session.closed()));
+                    }
+                    // Announcing the load neither adds nor takes ownership away:
+                    // a refused announcement leaves the loaded Session owning
+                    // its project until it closes.
                     ctx.parallel(SessionRestored {
                         agent_id: host.agent_id.clone(),
-                        session_id: id,
+                        session_id: restoring,
                     })
                     .await?;
                     Ok::<_, AgentError>((session, gate, activity))
                 })
                 .await
-                .map_err(|error| AgentError::fault("Session restoration", error.to_string()))??
+                .map_err(|error| AgentError::fault("Session restoration", error.to_string()))
+                .and_then(|restored| restored)?
             }
             None => return Err(AgentError::Closed(id.into())),
         };
@@ -1086,6 +1440,7 @@ impl AgentIndex {
                     match session.unload_if_idle().await {
                         Ok(true) => {
                             tracing::debug!(session_id = id, "Idle Session unloaded");
+                            self.directory.settle(id, None);
                             continue;
                         }
                         Ok(false) => {}
@@ -1134,28 +1489,92 @@ impl AgentIndex {
             closed.iter().cloned().collect()
         };
         let mut page = store
-            .catalog(request, agent, version, hosts, excluded, cancel)
+            .catalog(request, agent, version, hosts, excluded, cancel.clone())
             .await?;
         for summary in &mut page.sessions {
             summary.closed = closed.contains(&summary.session.session_id);
-            if let Some((_, session)) = self.session(&summary.session.session_id) {
-                // The row's `sequence` stays the root's, as the persisted row
-                // stores it, so loading or unloading never changes it; the
-                // running state follows the line the conversation is on
-                // (design §14, §15).
-                match session
-                    .default_branch()
-                    .and_then(|default| session.state(&default))
-                {
-                    Ok(state) => summary.session.running = state.running,
-                    Err(_) if session.is_unloading() => {}
-                    Err(error) => {
-                        tracing::warn!(session_id=%summary.session.session_id, %error, "Session state was not read for the catalog");
+            let Some((_, session)) = self.session(&summary.session.session_id) else {
+                summary.attention = Some(SessionAttention::default());
+                continue;
+            };
+            summary.attention = Some(SessionAttention::read(&session));
+            // The row's `sequence` stays the root's, as the persisted row
+            // stores it, so loading or unloading never changes it; the
+            // running state follows the line the conversation is on
+            // (design §14, §15).
+            match default_line(&session).and_then(|default| {
+                self.line(&summary.session.session_id, &default)
+                    .and_then(|line| line.context().state())
+            }) {
+                Ok(state) => summary.session.running = state.running,
+                Err(_) if session.is_unloading() => {}
+                Err(error) => {
+                    tracing::warn!(session_id=%summary.session.session_id, %error, "Session state was not read for the catalog");
+                }
+            }
+        }
+        if !page.sessions.is_empty()
+            && let Some(managed) = self
+                .ctx
+                .get()
+                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>())
+        {
+            let sessions: Vec<String> = page
+                .sessions
+                .iter()
+                .map(|summary| summary.session.session_id.clone())
+                .collect();
+            match managed.session_sources(&sessions, &cancel).await {
+                Ok(sources) => {
+                    let sources: HashMap<_, _> = sources.into_iter().collect();
+                    for summary in &mut page.sessions {
+                        summary.source_cwd = sources.get(&summary.session.session_id).cloned();
                     }
+                }
+                Err(crate::worktrees::WorktreeError::Interrupted(reason)) => {
+                    return Err(AgentError::Cancelled(reason));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = error.message(),
+                        "worktree sources were not read for the catalog"
+                    );
                 }
             }
         }
         Ok(page)
+    }
+
+    /// The workspace aggregate (session catalog §3.7): the process's stored
+    /// catalog rows grouped by workspace, with the closed Sessions this
+    /// process holds left out, as the catalog read leaves them out.
+    pub(crate) async fn session_workspace_summaries(
+        &self,
+        request: crate::protocol::WorkspaceSummaries,
+        version: u32,
+        cancel: CancellationToken,
+    ) -> dim_agent_runtime::Result<crate::protocol::WorkspaceSummariesResult> {
+        let store = self.session_store.as_ref().ok_or_else(|| {
+            AgentError::InvalidInput("a workspace aggregate needs the native store".into())
+        })?;
+        let hosts = self
+            .hosts()
+            .into_iter()
+            .map(|host| host.agent_id.clone())
+            .collect();
+        let closed: Vec<String> = self
+            .directory
+            .inner
+            .lock()
+            .expect("agent index")
+            .sessions
+            .iter()
+            .filter(|(_, slot)| slot.closed.load(Ordering::Acquire))
+            .map(|(id, _)| id.clone())
+            .collect();
+        store
+            .workspace_summaries(request, version, hosts, closed, cancel)
+            .await
     }
 
     /// The directory record of one Session whose lease the caller holds, with
@@ -1196,7 +1615,8 @@ impl AgentIndex {
         // The running state and the cursor report the line the Session's
         // conversation is on, read once; the record's own sequence stays the
         // root's (design §14, §15).
-        let default = session.default_branch()?;
+        let default = default_line(session)?;
+        let line = self.line(session.id(), &default)?;
         Ok(crate::protocol::SessionRecord {
             info: crate::protocol::SessionInfo {
                 session_id: session.id().to_owned(),
@@ -1206,8 +1626,8 @@ impl AgentIndex {
                     model_id: session.config().model.model_id.clone(),
                 },
                 created_at: session.created_at(),
-                running: session.state(&default).is_ok_and(|state| state.running),
-                sequence: session.sequence(ROOT_BRANCH_ID)?,
+                running: line.context().state().is_ok_and(|state| state.running),
+                sequence: self.line(session.id(), ROOT_BRANCH_ID)?.sequence(),
                 attached_clients: 0,
                 agent_id: (version >= 3).then(|| host.agent_id.clone()),
                 origin,
@@ -1215,7 +1635,7 @@ impl AgentIndex {
                 title,
             },
             default_branch: crate::protocol::BranchCursor {
-                sequence: session.sequence(&default)?,
+                sequence: line.sequence(),
                 branch_id: default,
             },
         })
@@ -1417,8 +1837,12 @@ impl AgentIndex {
         query: TimelineQuery,
     ) -> dim_agent_runtime::Result<QueryOutput> {
         let loaded = match self.session(id) {
-            Some((_, session)) => match session.query(branch, query.clone()).await {
-                Ok(reply) => Some(reply.result),
+            Some((_, session)) => match self.line(id, branch) {
+                Ok(line) => match line.query(query.clone()).await {
+                    Ok(reply) => Some(reply.result),
+                    Err(_) if session.is_unloading() => None,
+                    Err(error) => return Err(error),
+                },
                 Err(_) if session.is_unloading() => None,
                 Err(error) => return Err(error),
             },
@@ -1460,6 +1884,10 @@ impl AgentIndex {
             .expect("event creation timestamp is unsigned")
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn prepare_session(
         &self,
         host: &AgentHost,
@@ -1468,41 +1896,53 @@ impl AgentIndex {
         leader: Option<&str>,
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
-    ) -> Option<(String, BoxFuture<'static, dim_agent_runtime::Result<()>>)> {
+        launch: Option<LaunchKeyInput>,
+    ) -> Option<(String, CreateSessionOptions, Option<ProjectOwnership>)> {
         let store = self.session_store.clone()?;
         let stored = config.clone();
         let agent_id = host.agent_id.clone();
         let leader = leader.map(str::to_owned);
-        Some(self.prepared(config.cwd.clone(), move |id| {
-            Box::pin(async move {
-                store
-                    .create_owned_session(
-                        &id,
-                        &stored,
-                        &agent_id,
-                        version,
-                        leader.as_deref(),
-                        origin,
-                        worktree,
-                    )
-                    .await
-            })
-        }))
+        Some(
+            self.prepared(config.cwd.clone(), &host.agent_id, move |id| {
+                Box::pin(async move {
+                    store
+                        .create_owned_session_with_launch(
+                            &id,
+                            &stored,
+                            &agent_id,
+                            version,
+                            leader.as_deref(),
+                            origin,
+                            worktree,
+                            launch,
+                        )
+                        .await
+                })
+            }),
+        )
     }
-    /// A new Session id and the prepare step of its prepared creation: the
-    /// project of `cwd` is authorized, then `step` writes the Session's rows.
-    /// Creation, `launch` and a fork share it (S5c §9).
-    fn prepared(
+    /// A new Session id, the options for its prepared creation, and the
+    /// ownership guard of the project its `cwd` names: the project is
+    /// authorized, then `step` writes the Session's rows. Creation, `launch`
+    /// and a fork share it (S5c §9). The guard ends the ownership if the load
+    /// fails or is abandoned before the Session reaches the process; a loaded
+    /// Session hands it to its close.
+    fn prepared<F>(
         &self,
         cwd: String,
-        step: impl FnOnce(String) -> BoxFuture<'static, dim_agent_runtime::Result<()>>,
-    ) -> (String, BoxFuture<'static, dim_agent_runtime::Result<()>>) {
+        agent: &str,
+        step: F,
+    ) -> (String, CreateSessionOptions, Option<ProjectOwnership>)
+    where
+        F: FnOnce(String) -> BoxFuture<'static, dim_agent_runtime::Result<()>> + Send + 'static,
+    {
         let id = uuid::Uuid::new_v4().to_string();
-        let step = step(id.clone());
         let settings = self.settings.clone();
         let stopping = self.stopping.clone();
-        (
-            id,
+        let ownership = settings
+            .as_ref()
+            .map(|_| self.directory.own(&id, agent, &cwd));
+        let options = CreateSessionOptions::default().prepare(id.clone(), move |id: String| {
             Box::pin(async move {
                 if let Some(settings) = settings {
                     settings
@@ -1512,11 +1952,16 @@ impl AgentIndex {
                             AgentError::fault("project authorization", error.to_string())
                         })?;
                 }
-                step.await
-            }),
-        )
+                step(id).await
+            })
+        });
+        (id, options, ownership)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
     pub(crate) async fn create_with_worktree(
         &self,
         host: &AgentHost,
@@ -1525,6 +1970,7 @@ impl AgentIndex {
         origin: SessionOrigin,
         request: Option<CreateWorktree>,
         cancel: &CancellationToken,
+        mut launch: Option<LaunchKeyInput>,
     ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
         let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
         let worktree = match (request, &managed) {
@@ -1549,14 +1995,20 @@ impl AgentIndex {
         if let Some(created) = &worktree {
             config.cwd = created.prepared.subtree.to_string_lossy().into_owned();
         }
+        if let Some(launch) = &mut launch {
+            launch.worktree = worktree
+                .as_ref()
+                .and_then(|created| serde_json::to_string(&created.reply()).ok());
+        }
         match self
-            .create_session(
+            .create_session_with_launch(
                 host,
                 config,
                 version,
                 None,
                 origin,
                 worktree.as_ref().map(|created| created.prepared.clone()),
+                launch,
             )
             .await
         {
@@ -1570,6 +2022,100 @@ impl AgentIndex {
         }
     }
 
+    pub(crate) async fn reclaim_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        expected_created_at_ms: i64,
+        now_ms: i64,
+        lease_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reclaim_launch_key(
+                launch_id,
+                fingerprint,
+                expected_created_at_ms,
+                now_ms,
+                lease_ms,
+            )
+            .await
+    }
+
+    pub(crate) fn launch_flights(&self) -> Option<Arc<Mutex<HashMap<String, u64>>>> {
+        self.records
+            .as_ref()
+            .map(|records| records.launch_flights())
+    }
+
+    pub(crate) async fn launch_key(
+        &self,
+        launch_id: String,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.launch_key(launch_id).await
+    }
+
+    pub(crate) async fn reserve_launch_key(
+        &self,
+        launch_id: String,
+        fingerprint: String,
+        now_ms: i64,
+    ) -> dim_agent_runtime::Result<Option<LaunchKeyRecord>> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .reserve_launch_key(launch_id, fingerprint, now_ms)
+            .await
+    }
+
+    pub(crate) async fn delete_launch_key(
+        &self,
+        launch_id: String,
+        session_id: String,
+        created_at_ms: i64,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store
+            .delete_launch_key(launch_id, session_id, created_at_ms)
+            .await
+    }
+
+    pub(crate) async fn set_launch_published(
+        &self,
+        launch_id: String,
+        session_id: String,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.set_launch_published(launch_id, session_id).await
+    }
+
+    pub(crate) async fn release_launch_key(
+        &self,
+        launch_id: String,
+        reserved_at_ms: i64,
+    ) -> dim_agent_runtime::Result<()> {
+        let store = self
+            .records
+            .as_ref()
+            .ok_or_else(|| AgentError::InvalidInput("launchId requires the native store".into()))?;
+        store.release_launch_key(launch_id, reserved_at_ms).await
+    }
+
     /// A new Session of `host` under protocol `version`, recorded for it.
     pub(crate) async fn create_session(
         &self,
@@ -1580,6 +2126,24 @@ impl AgentIndex {
         origin: SessionOrigin,
         worktree: Option<PreparedWorktree>,
     ) -> dim_agent_runtime::Result<Session> {
+        self.create_session_with_launch(host, config, version, leader, origin, worktree, None)
+            .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the owner signature mirrors the fields the Session is created with"
+    )]
+    pub(crate) async fn create_session_with_launch(
+        &self,
+        host: &AgentHost,
+        config: SessionConfig,
+        version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<LaunchKeyInput>,
+    ) -> dim_agent_runtime::Result<Session> {
         let _activity = self
             .activity
             .take_hold()
@@ -1587,17 +2151,19 @@ impl AgentIndex {
         let mut config = config;
         config.exclude_codemode_below(version);
         match self
-            .prepare_session(host, &config, version, leader, origin, worktree)
+            .prepare_session(host, &config, version, leader, origin, worktree, launch)
             .await
         {
-            Some((id, prepare)) => {
-                let creation = host
-                    .agent
-                    .create_prepared_session(id.clone(), config, prepare);
-                self.admit(&id, &host.agent_id, version, creation).await
+            Some((id, options, ownership)) => {
+                let creation = host.agent.create_session(config, options);
+                self.admit(&id, &host.agent_id, version, creation, ownership)
+                    .await
             }
             None => {
-                let session = host.agent.create_session(config).await?;
+                let session = host
+                    .agent
+                    .create_session(config, Default::default())
+                    .await?;
                 self.insert_version(session.id(), &host.agent_id, version);
                 Ok(session)
             }
@@ -1608,13 +2174,16 @@ impl AgentIndex {
     /// the rows, which `session.summaries` then shows, until the Session is
     /// published and its protocol version recorded. A delete of the id waits
     /// for the build and closes what it published. A failed creation keeps
-    /// no slot once nothing else holds it.
+    /// no slot once nothing else holds it. `ownership` is the project's guard
+    /// from the load that authorized it: a created Session hands it to its
+    /// close, and a failed one settles it here.
     pub(crate) async fn admit(
         &self,
         id: &str,
         agent_id: &str,
         version: u32,
         creation: impl Future<Output = dim_agent_runtime::Result<Session>>,
+        ownership: Option<ProjectOwnership>,
     ) -> dim_agent_runtime::Result<Session> {
         let _activity = self
             .activity
@@ -1624,14 +2193,92 @@ impl AgentIndex {
         let gate = slot.gate.lock().await;
         let created = creation.await;
         match &created {
-            Ok(_) => self.insert_version(id, agent_id, version),
+            Ok(session) => {
+                self.insert_version(id, agent_id, version);
+                if let Some(ownership) = ownership {
+                    tokio::spawn(ownership.when_closed(session.closed()));
+                }
+            }
             Err(_) => {
                 drop(gate);
                 drop(slot);
+                drop(ownership);
                 self.directory.inner.lock().expect("agent index").sweep();
             }
         }
         created
+    }
+    /// Calls a data face of the live Session `id`, or of one of its lines
+    /// ([#2127](https://github.com/arcships/dim/issues/2127),
+    /// [ADR 027](../../../docs/adr/027-cross-scope-access-by-id.md) D1, D5):
+    /// the Session is loaded for the call and held while it runs, its own scope
+    /// resolves a line, and the target's reply and error come back unchanged.
+    /// A target that cannot be selected answers `NoSession`,
+    /// `SessionClosing`, `SessionReloading`, `SessionUnavailable`, `NoLine` or
+    /// `NoService` before the target's operation runs.
+    ///
+    /// A call from a runtime row carries that row's cancellation `row`: an
+    /// input from a row that retires while the Session is acquired writes
+    /// nothing and answers `SessionReloading`, as `sessions.input` refused a
+    /// retired row before its handoff (S2 §6.2).
+    pub(crate) async fn call(
+        &self,
+        request: crate::agents::sessions::CallRequest,
+        row: Option<&tokio_util::sync::CancellationToken>,
+    ) -> std::result::Result<Option<serde_json::Value>, RouteError> {
+        let id = request.session_id.clone();
+        // A replaced or stopping index is transient: the caller retries the
+        // Session it knows against the next generation (#2127).
+        if self.stopping.is_cancelled() {
+            return Err(RouteError::SessionReloading(id));
+        }
+        let used = self.acquire(&id).await.map_err(|error| match error {
+            AgentError::Reloading(_) => RouteError::SessionReloading(id.clone()),
+            // The index stopped between the check above and the acquire: the
+            // same transient answer, not a missing Session.
+            AgentError::Closed(closed) if self.stopping.is_cancelled() => {
+                RouteError::SessionReloading(closed)
+            }
+            AgentError::Closed(_) => RouteError::NoSession(id.clone()),
+            error => RouteError::SessionUnavailable {
+                session: id.clone(),
+                reason: error.to_string(),
+            },
+        })?;
+        let session = &used.session;
+        if session.is_closing() {
+            return Err(RouteError::SessionClosing(id));
+        }
+        // The last admission check of a write before the target runs, with no
+        // await in between: an index that stopped or a calling row that retired
+        // while the Session was acquired writes nothing. Reads and waits are
+        // not refused, so a retiring row can still settle what it wrote.
+        let writes = request.service == "timelineContext"
+            && matches!(request.method.as_str(), "input" | "inputIfHead" | "inputs");
+        if writes
+            && (self.stopping.is_cancelled()
+                || row.is_some_and(tokio_util::sync::CancellationToken::is_cancelled))
+        {
+            return Err(RouteError::SessionReloading(id));
+        }
+        // The router comes from the owning instance: the runtime hands out a
+        // handle it alone can build, so a bare `Session` has no path to it.
+        let Some(routed) = used.host.agent.routed_session(&id) else {
+            // The scope goes away when the Session closes, so a close in this
+            // window is that answer rather than an unavailable Session.
+            return Err(if session.is_closing() {
+                RouteError::SessionClosing(id)
+            } else {
+                RouteError::SessionUnavailable {
+                    session: id,
+                    reason: "the Session's scope is not provided".into(),
+                }
+            });
+        };
+        let scope = routed.scope().clone();
+        // An admitted call runs to its own outcome: the reload replaces the
+        // index, not the Session the call holds.
+        route_call(&scope, request).await
     }
     /// `session.delete` ([S5c §3.2](../../../docs/design/appserver/session-deletion-and-fork.md#32-sequence)):
     /// holds S's admission gate, so nothing loads or builds S meanwhile,
@@ -1653,7 +2300,7 @@ impl AgentIndex {
             .activity
             .take_hold()
             .ok_or_else(|| AgentError::Reloading("process admission".into()))?;
-        crate::protocol::check_session_id(id)?;
+        dim_agent_runtime::check_session_id(id)?;
         let slot = self.slot(id);
         let gate = slot.gate.lock().await;
         let removed = self.remove_locked(id, &slot).await?;
@@ -1675,7 +2322,7 @@ impl AgentIndex {
         &self,
         id: &str,
     ) -> dim_agent_runtime::Result<DeleteOutcome> {
-        crate::protocol::check_session_id(id)?;
+        dim_agent_runtime::check_session_id(id)?;
         let slot = self.slot(id);
         let gate = slot.gate.lock().await;
         // One match yields both the outcome and what there is to announce, so
@@ -1723,6 +2370,7 @@ impl AgentIndex {
                 tracing::error!(%error, session_id = id, "Session cleanup failed before its delete");
             }
         }
+        self.directory.settle(id, None);
         let unloaded = loaded.is_none() && !slot.closed.load(Ordering::Acquire);
         // The delete notice names the Session's owner even when this process
         // never loaded it: `session_owners` still holds the row, and the
@@ -1957,14 +2605,13 @@ impl AgentIndex {
             );
         }
         let checked = async {
-            dim_agent_capabilities::history::validate_context_boundary_in(
-                session,
-                ROOT_BRANCH_ID,
+            dim_agent_capabilities::history::validate_context_boundary_at(
+                self.line(source, ROOT_BRANCH_ID)?.timeline(),
                 at,
             )
             .await?
             .map_err(AgentError::InvalidInput)?;
-            fork::validate_rest_point(session, at).await
+            fork::validate_rest_point(&self.line(source, ROOT_BRANCH_ID)?, at).await
         }
         .await;
         if session.is_closing() {
@@ -1990,13 +2637,14 @@ impl AgentIndex {
                 branch_id: ROOT_BRANCH_ID.into(),
                 sequence: at,
             };
-            check_configuration(session, &config, &line, expected).await?;
+            check_configuration(session, &config, &line, expected, RpcError::from).await?;
         }
         if let Some((provider, scope)) = scope {
-            let (adopted, _) = session
-                .session_service::<dim_agent_capabilities::timeline_tree::TreeCommands>()?
+            let adopted = session
+                .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
                 .adopted_configuration(ROOT_BRANCH_ID.into(), Some(at))
-                .await?;
+                .await?
+                .configuration;
             let (provider_id, metadata) = match &adopted {
                 Some(adopted) => (&adopted.provider_id, adopted.metadata.as_ref()),
                 None => (&config.model.provider_id, config.model.metadata.as_ref()),
@@ -2028,15 +2676,13 @@ impl AgentIndex {
                 .map_err(|error| AgentError::Storage(format!("the fork configuration: {error}")))?;
         }
         let source = source.to_owned();
-        let (id, prepare) = self.prepared(config.cwd.clone(), move |fork| {
-            Box::pin(async move { store.fork_session(&source, &fork, at, &record).await })
-        });
-        let creation = usage
-            .host
-            .agent
-            .create_prepared_session(id.clone(), config, prepare);
+        let (id, options, ownership) =
+            self.prepared(config.cwd.clone(), &usage.host.agent_id, move |fork| {
+                Box::pin(async move { store.fork_session(&source, &fork, at, &record).await })
+            });
+        let creation = usage.host.agent.create_session(config, options);
         let fork = self
-            .admit(&id, &usage.host.agent_id, version, creation)
+            .admit(&id, &usage.host.agent_id, version, creation, ownership)
             .await?;
         self.ctx
             .get()
@@ -2111,6 +2757,7 @@ impl AgentIndex {
             .expect("agent index")
             .closing
             .remove(agent_id);
+        self.directory.settle_agent(agent_id);
         unloaded.map_err(AgentOpError::Unload)?;
         closed.map_err(AgentOpError::Settle)
     }
@@ -2151,8 +2798,8 @@ impl AgentIndex {
         let (loader, root) = self
             .loader
             .get()
-            .expect("AgentsPlugin apply sets the loader")
-            .clone();
+            .expect("AgentsPlugin apply sets the loader");
+        let root = root.clone();
         let spec = AgentSpec {
             builder: self.builder.clone(),
             agent_id: agent_id.clone(),
@@ -2161,13 +2808,19 @@ impl AgentIndex {
             owner,
         };
         let creating = activity.clone();
+        let deadline = tokio::time::Instant::now() + self.startup_timeout;
+        let timed_out = || AgentError::Build(format!("agent {agent_id} initialization timed out"));
+        let creating_loader = loader.clone();
         let mut creation = tokio::spawn(async move {
             let _activity = creating;
             #[cfg(test)]
             tests::creation_held(&spec.agent_id, &root).await;
-            loader.create_instance(&root, AGENT_GROUP).with(spec).await
+            creating_loader
+                .create_instance(&root, AGENT_GROUP)
+                .with(spec)
+                .await
         });
-        let instance = match tokio::time::timeout(self.startup_timeout, &mut creation).await {
+        let instance = match tokio::time::timeout_at(deadline, &mut creation).await {
             Ok(Ok(Ok(instance))) => instance,
             Ok(Ok(Err(error))) => {
                 self.forget(&agent_id);
@@ -2188,49 +2841,33 @@ impl AgentIndex {
                         let _ = instance.view.shutdown().await;
                     }
                 });
-                return Err(AgentOpError::Build(AgentError::Build(format!(
-                    "agent {agent_id} initialization timed out"
-                ))));
+                return Err(timed_out().into());
             }
         };
+        let ready = tokio::time::timeout_at(
+            deadline,
+            wait_for_agent_rows(loader, &instance, &self.stopping),
+        )
+        .await
+        .unwrap_or_else(|_| Err(timed_out()));
         let view = instance.view;
-        self.directory
-            .inner
-            .lock()
-            .expect("agent index")
-            .instances
-            .insert(agent_id.clone(), view.clone());
-        let failed = instance
-            .report
-            .into_iter()
-            .find_map(|(row, result)| match result {
-                InstanceResult::Active => None,
-                InstanceResult::Failed(error) => Some(match error {
-                    rutis_loader::LoaderError::Rejected { error, .. } => AgentError::from(error),
-                    error => AgentError::Build(error.to_string()),
-                }),
-                result => Some(AgentError::Build(format!("{row}: {result:?}"))),
-            });
-        if let Some(error) = failed {
-            self.forget(&agent_id);
-            let _ = view.shutdown().await;
-            self.directory
-                .inner
-                .lock()
-                .expect("agent index")
-                .instances
-                .remove(&agent_id);
-            return Err(error.into());
-        }
-        let host = {
+        let host = ready.and_then(|()| {
             let mut inner = self.directory.inner.lock().expect("agent index");
-            inner.pending.remove(&agent_id)
-        }
-        .ok_or_else(|| {
-            AgentOpError::Build(AgentError::Build(format!(
-                "agent {agent_id} did not register"
-            )))
-        })?;
+            let host = inner
+                .pending
+                .remove(&agent_id)
+                .ok_or_else(|| AgentError::Build(format!("agent {agent_id} did not register")))?;
+            inner.instances.insert(agent_id.clone(), view.clone());
+            Ok(host)
+        });
+        let host = match host {
+            Ok(host) => host,
+            Err(error) => {
+                self.forget(&agent_id);
+                let _ = view.shutdown().await;
+                return Err(error.into());
+            }
+        };
         if let Some(records) = &self.records
             && let Err(error) = records
                 .save(&agent_id, &host.profile, default, host.owner.as_deref())
@@ -2362,6 +2999,7 @@ impl DynPlugin for AgentsPlugin {
             };
             let loader = ctx.require_at(&self.loader)?;
             let directory = ctx.require_at(&self.directory)?;
+            directory.set_settings(settings.as_ref());
             let parts = ctx.require_at(&self.parts)?;
             parts.register(
                 ctx,
@@ -2382,6 +3020,19 @@ impl DynPlugin for AgentsPlugin {
                 move |mount| {
                     Ok(Some(
                         Box::new(crate::session_language::SessionLanguagePlugin::new(
+                            mount.names,
+                            with_store,
+                        )?) as Box<dyn DynPlugin>,
+                    ))
+                },
+            )?;
+            parts.register(
+                ctx,
+                dim_agent_runtime::PartScope::Session,
+                "SessionToolMode",
+                move |mount| {
+                    Ok(Some(
+                        Box::new(crate::session_tool_mode::SessionToolModePlugin::new(
                             mount.names,
                             with_store,
                         )?) as Box<dyn DynPlugin>,
@@ -2422,7 +3073,6 @@ impl DynPlugin for AgentsPlugin {
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),
                 #[cfg(feature = "testing")]
-                idle_admitted: Arc::new(tokio::sync::Notify::new()),
                 #[cfg(feature = "testing")]
                 close_hold: Arc::new(Mutex::new(None)),
             };
@@ -2479,6 +3129,39 @@ pub(crate) fn group_row(
         serde_json::json!({ "id": "AgentScope", "name": "AgentScope" }),
         session_row,
     ])
+}
+
+async fn wait_for_agent_rows(
+    loader: &Loader,
+    instance: &Instance,
+    stopping: &CancellationToken,
+) -> Result<(), AgentError> {
+    let mut waiting = Vec::new();
+    for (name, result) in &instance.report {
+        match result {
+            InstanceResult::Active => {}
+            InstanceResult::Waiting => waiting.push(name),
+            InstanceResult::Failed(rutis_loader::LoaderError::Rejected { error, .. }) => {
+                return Err(error.clone().into());
+            }
+            InstanceResult::Failed(error) => return Err(AgentError::Build(error.to_string())),
+            InstanceResult::Skipped => return Err(AgentError::Build(format!("{name}: Skipped"))),
+        }
+    }
+    if waiting.is_empty() {
+        return Ok(());
+    }
+    dim_agent_runtime::active_rows(std::slice::from_ref(&instance.view), stopping).await?;
+    let rows = loader.instance_rows(instance.view.instance());
+    let mut views = Vec::with_capacity(waiting.len());
+    for name in waiting {
+        let (_, view) = rows
+            .iter()
+            .find(|(id, _)| id == name)
+            .ok_or_else(|| AgentError::Build(format!("{name} did not start")))?;
+        views.push(view.clone());
+    }
+    dim_agent_runtime::active_rows(&views, stopping).await
 }
 
 /// What an Agent instance is created with.
@@ -2546,7 +3229,9 @@ impl Plugin for AgentScopePlugin {
         let agent_id = spec.agent_id.clone();
         ctx.effect(move || async move {
             unloading.forget(&agent_id);
-            owner.agent.close().await.map_err(Into::into)
+            let closed = owner.agent.close().await;
+            unloading.settle_agent(&agent_id);
+            closed.map_err(Into::into)
         })?;
         directory.register(host);
         Ok(())

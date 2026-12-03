@@ -10,6 +10,7 @@ use dim_agent_capabilities::{
     },
 };
 use dim_agent_runtime::SessionConfig;
+use dim_agent_runtime::SessionLines;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -89,7 +90,7 @@ impl CompactionStrategy for UsageResolver {
     fn name(&self) -> &str {
         "fixture"
     }
-    fn replacement_size(&self, _: &dyn ContextModel) -> f64 {
+    fn replacement_size(&self, _: &dyn ContextModel, _: f64) -> f64 {
         0.
     }
     fn compact(
@@ -167,27 +168,27 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
     let created = client
         .rpc(
             "session.create",
-            json!({"cwd":std::env::temp_dir(),"tools":["codemode","echo"]}),
+            json!({"cwd":std::env::temp_dir(),"tools":["codemode","echo"],"toolMode":"codemode"}),
         )
         .await;
     assert_ok(&created);
     let session = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let loaded = server.agent().unwrap().get_session(&session).unwrap();
-    loaded
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(dim_agent_types::ModelSelection {
-                provider_id: "mock".into(),
-                model_id: "echo".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        loaded
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(dim_agent_types::ModelSelection {
+            provider_id: "mock".into(),
+            model_id: "echo".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     assert_ok(
         &client
             .rpc("session.attach", json!({"sessionId":session}))
@@ -247,9 +248,8 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
         .await;
     assert_ok(&usage);
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
-        .context_in(
-            &loaded,
-            "main",
+        .context(
+            loaded.line_of("main").unwrap().timeline(),
             usage["result"]["through"].as_u64().unwrap(),
         )
         .await
@@ -263,6 +263,64 @@ async fn a_product_style_app_server_runs_codemode_and_writes_child_facts() {
         usage["result"]["estimatedInputTokens"].as_f64().unwrap(),
         expected,
         "numeric usage matches the actual model request, excluding child execution facts"
+    );
+
+    let updated = client
+        .rpc(
+            "session.tool_mode.update",
+            json!({"sessionId":session,"mode":"normal"}),
+        )
+        .await;
+    assert_ok(&updated);
+    assert_eq!(updated["result"]["effective"], "normal", "{updated}");
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"branchId":"main","text":"plain"}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session,"branchId":"main"}),
+            )
+            .await,
+    );
+    let mut request = model.0.lock().unwrap().as_ref().unwrap().as_ref().clone();
+    let names: Vec<_> = request
+        .tools
+        .as_ref()
+        .expect("the normal request declares tools")
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert_eq!(names, ["echo"], "the switch declares only normal's tools");
+    let usage = client
+        .rpc(
+            "session.context.usage",
+            json!({"sessionId":session,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&usage);
+    let context = dim_agent_capabilities::history::HistoryRenderer::default()
+        .context(
+            loaded.line_of("main").unwrap().timeline(),
+            usage["result"]["through"].as_u64().unwrap(),
+        )
+        .await
+        .unwrap();
+    request.messages = dim_agent_capabilities::history::context_messages(
+        &context,
+        &dim_agent_capabilities::history::project_context_history(&context).unwrap(),
+    );
+    let expected = window_facts(1_000_000, 64., &request).count_tokens(&request);
+    assert_eq!(
+        usage["result"]["estimatedInputTokens"].as_f64().unwrap(),
+        expected,
+        "a mode-only change reprices the visible declarations"
     );
     server.shutdown();
     server.join().await.unwrap();

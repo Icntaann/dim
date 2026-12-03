@@ -12,9 +12,61 @@ and tree-supervision primitives to local tools.
 | `P:ToolchainSourceHost` | The downloaded runtimes installed under the plan in effect, each with the bin directory appended to a started child's `PATH` and the archive directory granted to a confined one. Required; an assembly that installs no runtimes provides `ToolchainSourceHost::fixed(vec![])`. |
 | `P:FileStorage` | Read the configured exec shell; enabled only when `exec_shell_file` is configured. |
 
+
+## Data face
+
+`hostPlatform` is a process-scope data face. Its public methods are `info`, `execShell`,
+`persistentShell`, `sandboxBackend`, `execRoot`, the command task operations `spawn`, `wait`,
+`kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput` and `stderrTail`, the persistent shell
+operations `shell`, `write` and `resize`, and `spawnWithStdin`, `spawnConfined`,
+`removeOutputDirectory` and `childPath`. `spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`,
+`build_process_spec`, `child_path_process`, `prepare_isolated_process` and
+`installed_toolchains` are private execution mechanics: they carry process handles or build the
+commands the face starts.
+
+A task id is reserved by the owner before a command or background job starts. `spawn` answers a
+task id and, for `stdout: Capture`, its output path; a piped stdout has no path. `spawn` and the job
+part of `shell.write` answer `task_exists` for an id already in the table or an existing output
+log, and `invalid` for a missing output parent or an output path outside the shell directory. `wait` reports the terminal record and never removes it; a
+timeout stops the wait and answers `running`. `settle` releases only an ended task or an exited
+shell and answers `task_running` otherwise; `kill` is the explicit stop, and a second kill while a job's stop is pending answers `task_running`. A job with no pid answers `task_running` after two seconds and keeps a pid watcher, and a
+kill that fails keeps the watcher too: the job record stays running, and its terminal comes from
+the confirmed release or from the shell's sweep. For a shell command, `kill` writes Ctrl+C and waits for the command's terminal. Some shells print the end marker after the interrupt, so the command's terminal is the interrupted line's own exit status — which can be success when the line continues past the interrupted command — and `kill` returns from that wait; a command still running after two seconds cannot end inside the live shell, so `kill` signals the terminal's foreground process group — where an interactive shell runs the command, outside the shell's own group — and terminates the shell, whose terminal sweeps the command as a reset. Terminating a shell — this stop, a shell kill or a Session close — releases that foreground group the same way before the shell's terminal sweeps its children. Command and job logs stay under the output directory the caller gives the owner; the
+persistent shell defaults to `execRoot`. Logs are registered by the branch when the model is
+given their path.
+`removeOutputDirectory` accepts only a persistent-shell output directory below the canonical
+`execRoot` and refuses traversal and symlink components.
+
+`output` serves a text page. `readOutput` is the other stdout mode: it consumes a task started
+with `stdout: Pipe` in order, waits up to `waitMs` when empty (`waitMs` defaults to 0, `limit` to
+64 KiB with a 4 MiB cap), and answers `eof` once stdout closed and every byte was consumed.
+`readOutput` on a `Capture` task answers `output_unavailable`, as do `output`, `tail` and
+`retainOutput` on a piped task. `stderrTail` answers the retained tail (`limit` defaults to 64 KiB
+with a 1 MiB cap); `stderr: {tail: {bytes}}` accepts 1 to 1 MiB. Public reads are terminal records
+plus `output`, `tail`, `wait`, `retainOutput` and `readOutput`; there is no public event cursor or
+shell state. The owner line queue is private to
+`ShellSession`. A shell command capture is read by its command id and records the bounded output,
+tail and task log. `wait`, `kill`, `output` and `tail` address shell command and job ids as well
+as exec tasks. A shell command ends from its marker; shell exit sweeps its command and job
+children. Before a shell writes its terminal, it attempts to release each live job whose pid is
+known: SIGKILL to the job's group and, where the platform can enumerate them, its descendants, then
+a wait of up to two seconds. The sweep keeps a SIGKILL backstop. This is best effort: `kill_job`'s
+result is dropped, so a failed kill is not reported, and a descendant that left the job's group or
+session can outlive the job's terminal. A terminal shell answers `write`/`resize` with
+`task_ended`, and `settle` is
+idempotent. A shell `outputPath` is registered before the reply and survives settle until
+`removeOutputDirectory` or Session deletion; `retainOutput` is idempotent. `ShellJobStart.outputPath`
+is an absolute path inside the shell output directory and its file stem equals the task id; `childPath` takes UTF-8 data, while the
+native `child_path_process` accepts an `OsStr` base without replacement. The command/task and shell settlement rules are in
+[resource faces §3.2](../../../design/resource-faces.md#32-settlement-and-retained-task-records).
+
 ## Events and lifetime
 
-No Timeline events or plugin background tasks. `apply` captures the process
+No Timeline events. Every task kind — exec command, shell command, shell job and persistent
+shell — is one record in the owner's table: the record holds the state and the single terminal
+watch, and its per-kind payload holds the process, PTY, capture or pid. The owner keeps command
+supervisors, pipe pumps, the shell reader and the
+shell worker until kill, settle or owner shutdown; `apply` captures the process
 environment, reads the initial shell snapshot, retains the configured
 FileStorage source and requires the execution-settings port. `exec_shell()`
 rereads that source on every invocation.
@@ -39,8 +91,9 @@ under `$HOME`; the CLI's `--home` names native storage, not the reported user ho
 `HostPlatform::current`
 constructs such a platform, with public facts that hosts/tests may customize;
 the preference source and shell snapshot are private. A value that runs commands
-also needs `with_execution_settings`, which the plugin always calls with the
-provided port. Callers use `exec_shell()` rather than mutating a snapshot.
+is assembled by the plugin installer, which supplies the `ExecutionSettings`
+and `ToolchainSource` ports; the plugin always calls it with the provided ports.
+Callers use `exec_shell()` rather than mutating a snapshot.
 `persistent_shell().await` reads
 the current preference before creating a persistent shell and keeps its existing
 supported-shell fallback rules. An already running shell is not restarted when
@@ -63,16 +116,17 @@ parent on Unix; it never reads ownership rows. SessionStore calls it during a
 delete after deciding with `session_output_owners` that no Session still needs
 the directory (ADR 013 D4). An absent directory counts as removed.
 
-`read_exec_shell_settings(cancel)` reads the current version-1 preference and
-detected shell choices, returning the byte revision, optional explicit executable
-and any parse error. `update_exec_shell_settings(expected_revision, executable_path,
-cancel)` validates the selection with the same resolver used by execution, then
-replaces the preference atomically under a FileStorage lease if its byte revision
-still matches. An absent executable selects automatic detection; a malformed
-preference can be repaired using its current revision. Missing files have revision
-`absent`. App Server exposes these operations as trusted local management methods
-`host.exec_shell.get` and `host.exec_shell.update`, never model tools. No service,
-dependency or assembly changes are needed for these owner operations.
+`execShellSettingsHost` is a separate data face provided by the HostPlatform
+part; it owns the preference file: `read({}, cancelled)` reads the current version-1
+preference and detected shell choices, returning the byte revision, optional
+explicit executable and any parse error; `update(request, cancelled)` validates
+the selection with the same resolver used by execution, then replaces the preference
+atomically under a FileStorage lease if its byte revision still matches. An
+absent executable selects automatic detection; a malformed preference can be
+repaired using its current revision. Missing files have revision `absent`.
+HostPlatform itself reads the same file only to resolve the shell it starts. The
+App Server exposes the owner's operations as trusted local management methods
+`host.exec_shell.get` and `host.exec_shell.update`, never model tools.
 
 The [process isolation design](../../../design/host-platform-isolation.md) owns the boundary
 contract: the two switches, their defaults, each platform's roots, the temporary
@@ -120,25 +174,51 @@ switches: declarations are read once, while each process start reads them.
 
 For a persistent shell, background PIDs enter through the
 existing PTY marker. `PtyProcessTree::job_pid` uses portable-pty's foreground-group handle and
-Linux's namespace/session metadata to resolve the native host identity once. ShellSession stores
-the typed PID or the I/O failure and uses it directly on stop or shell exit. A bounded native
-stop waits for release before the cancelled terminal fact; the public signal helper is unchanged.
+Linux's namespace/session metadata to resolve the native host identity once. `ShellJob.pid`
+stores the typed PID in the owner record; the calling task owner keeps only the task id and calls
+`host.kill` by id. A bounded native stop waits for release before the cancelled terminal fact;
+the public signal helper is unchanged.
 A running shell keeps the boundary it started with; changing the switches applies to the next
 process. macOS permits only the needed terminal ioctl commands.
+A persistent shell's first command is the init wrapper, and the shell may spend its first
+input on a startup consumer instead — zsh's newuser module runs a wizard when the user has no
+startup files. `ShellSession` writes that wrapper again until a copy's own start marker and then
+its end marker reached the shell's tail, and it watches every written copy until the init
+deadline, so neither a startup consumer nor a shell slower than the retry interval can lose the
+initialization. Each copy carries its own marker pair, and a copy counts only when its own start
+marker precedes its end marker: an end marker a consumer emitted for another copy or by itself
+does not count. A copy that started is not replaced, because another would only queue behind it.
+The wrapper uses the same marker fragments as every command, so its echoed text cannot pass for
+the marker.
 
 ## Command construction
 
-`HostPlatform::build_process_spec(command, cwd).await` reads the current shell
-itself and returns `(ProcessSpec, ExecShellRuntime)`. The returned runtime is the
-same selection used to build the process, so callers can apply shell-specific
-policies without another read. `cwd` is an already resolved working directory.
-The builder preserves shell flags, forced environment overrides and runtime PATH
-prefixes, including Git Bash mapping. It does not start the user's command.
+`spawn(request, cancelled)` builds the command internally: `command` is a shell
+line, or `program` with `args` starts that program without a shell. It checks
+`cancelled` after construction and isolation preparation and before the
+process starts; a cancelled call returns `cancelled` with no task record. `cwd` is an already resolved
+working directory. The builder preserves shell flags, forced environment
+overrides and runtime PATH prefixes, including Git Bash mapping. It does not
+start the user's command. `env` overrides or removes entries of the captured
+environment, and `removeEnvPrefixes` removes every entry whose name starts with
+one of the prefixes before `env` applies.
 
-`spawn` closes the child's standard input. `spawn_with_stdin(spec, bytes)`
-starts the same tree and writes `bytes` to that input from a task of the
-caller's runtime, then closes it; a child that exits without reading the bytes
-does not fail the start. Hooks is its consumer.
+`spawn` closes the child's standard input unless `stdin: "pipe"` asks for a
+pipe, which `write` feeds and `closeStdin` closes. `stdout: "capture"` (the
+default) records the task output; `stdout: "pipe"` captures nothing and exposes
+a bounded byte stream read by `readOutput` (1 MiB in memory, the pipe
+back-pressures the child while full). `stderr: "merge"` captures standard error
+into the task output, as `exec` reports it; `stderr: {"tail": {"bytes": N}}`
+keeps the last N bytes in memory (`N` is validated at 1 to 1 MiB), read
+with `stderrTail`, and a piped stdout requires this mode. `confine` selects the execution settings' sandbox by
+default; `"none"` starts an unconfined process, as the operator's own
+`shell.run` does.
+
+`spawn_with_stdin` starts the same tree and writes its `stdin` bytes from a task
+of the caller's runtime, then closes it; a child that exits without reading the
+bytes does not fail the start. Its request also accepts `program` with `args`
+instead of a shell line, and the same environment removals. Hooks is its
+consumer.
 
 Refusals are `ProcessSpecError { code, reason }` data: malformed/unreadable
 preferences (`EXEC_SHELL_CONFIG_INVALID`), unavailable shells
@@ -363,12 +443,3 @@ declaration's boundary line.
 methods, checks the backend report against the platform, covers an unreadable source failing
 preparation, then runs a sandboxed command with Network off and on that cannot write outside the
 workspace, and the same command with the sandbox off.
-
-<!-- generated:plugin HostPlatform — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 进程 |
-| 注入 | `P:ExecutionSettingsHost`、`P:FileStorage`、`P:ToolchainSourceHost` |
-| 提供 | `P:HostPlatform` |
-| 被注入于 | `HooksSession`、`PromptSources`、`ShellInput`、`SkillsCatalog`、`WorkspaceTools` |
-<!-- /generated -->

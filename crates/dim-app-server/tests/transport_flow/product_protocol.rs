@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
 use rutis::host::CtxHost;
 
@@ -2298,7 +2299,10 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     assert_eq!(client.rpc("session.permission.update", json!({"sessionId":sid,"branchId":"main","expectedVersion":policy["result"]["version"],"policy":policy["result"]["policy"]})).await["error"]["data"]["appError"], "permission_conflict");
     async fn project_rule(session: &dim_agent_runtime::Session) -> (String, String) {
         let context = dim_agent_capabilities::history::HistoryRenderer::default()
-            .context_in(session, "main", session.sequence("main").unwrap())
+            .context(
+                session.line_of("main").unwrap().timeline(),
+                session.sequence("main").unwrap(),
+            )
             .await
             .unwrap();
         let system = serde_json::to_string(
@@ -2339,7 +2343,10 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
             .await,
     );
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
-        .context_in(&session, "main", session.sequence("main").unwrap())
+        .context(
+            session.line_of("main").unwrap().timeline(),
+            session.sequence("main").unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -2929,7 +2936,7 @@ async fn the_creation_replies_name_the_adopted_model_preferences() {
 struct ProgressCapture {
     cells: ProgressCells,
     cell: rutis::host::Key<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
-    identity: rutis::host::Key<dim_agent_runtime::SessionIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl ProgressCapture {
     /// The branch's progress cell is a state cell, keyed by type there.
@@ -2963,7 +2970,7 @@ impl rutis::host::DynPlugin for ProgressCapture {
         Box::pin(async move {
             let cell = ctx.require_at(&self.cell)?;
             let identity = ctx.require_at(&self.identity)?;
-            let session = identity.session_id.clone();
+            let session = identity.session_id();
             self.cells.lock().unwrap().insert(session, cell);
             Ok(rutis::host::Effect::Done)
         })

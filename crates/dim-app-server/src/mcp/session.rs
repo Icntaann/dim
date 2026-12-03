@@ -12,8 +12,8 @@ use dim_agent_capabilities::{
     },
 };
 use dim_agent_runtime::{
-    AgentBuilder, Names, PublicService, SESSION_GROUP, SessionConfig, SessionLifecycle,
-    SessionLoader, StateCell,
+    AgentBuilder, Names, PublicService, SESSION_GROUP, SessionLifecycle, SessionLoader,
+    SessionScope, StateCell,
 };
 use dim_agent_types::{
     ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult, ToolSource,
@@ -435,11 +435,11 @@ impl ToolProvider for Sources {
 
 pub struct McpSessionPlugin {
     files: Key<dim_agent_capabilities::host::SessionFiles>,
-    identity: Key<dim_agent_runtime::SessionIdentity>,
+    identity: Key<dim_agent_runtime::SessionScope>,
     session: InstanceId,
     mcp: Key<McpSession>,
     directory: Key<McpService>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     loader: Key<SessionLoader>,
     lifecycle: Key<SessionLifecycle>,
     tools: Key<ToolRegistry>,
@@ -476,7 +476,14 @@ impl DynPlugin for McpSessionPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let directory = ctx.require_at(&self.directory)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let loader = ctx.require_at(&self.loader)?;
             let session = ctx.require_at(&self.lifecycle)?;
             let tools = ctx.require_at(&self.tools)?;
@@ -486,7 +493,7 @@ impl DynPlugin for McpSessionPlugin {
             let stopped = ctx.cancellation_token();
             let owner = Arc::new(McpSession {
                 files: ctx.get_at(&self.files),
-                session_id: ctx.require_at(&self.identity)?.session_id.clone(),
+                session_id: ctx.require_at(&self.identity)?.session_id(),
                 connections: super::McpOwner::in_session(
                     ctx.clone(),
                     loader,

@@ -256,7 +256,9 @@ fn tui_lines_count_a_cut_read_from_a_transcript_window() {
                 }
             }
         });
-        let mut terminal = Terminal::resume_tui(home.command());
+        let mut command = home.command();
+        command.arg("--fullscreen");
+        let mut terminal = Terminal::resume_tui(command);
         terminal.until("test / model");
         terminal.write(b"/lines\r");
         terminal.until("parser race");
@@ -555,6 +557,21 @@ fn fact(id: &str, sequence: u64, at: u64, kind: &str, name: &str, data: Value) -
     json!({"id":id,"sequence":sequence,"create_at":at,"type":kind,"name":name,"data":data})
 }
 
+/// A `branch/create` event for `branch`, cut from the line that carries it.
+fn child_created(branch: &str, sequence: u64, prompt: &str) -> Value {
+    fact(
+        branch,
+        sequence,
+        sequence * 1000,
+        "branch",
+        "create",
+        json!({
+            "branch":branch,"at":{"kind":"create"},
+            "source":{"kind":"host","operation_id":branch},"prompt":prompt,
+        }),
+    )
+}
+
 fn command(id: &str, sequence: u64, at: u64, label: &str) -> Value {
     fact(
         id,
@@ -659,15 +676,88 @@ fn event(wire: &mut Wire, branch: &str, event: Value) {
 }
 
 #[test]
+fn tui_resume_draws_complete_thinking_in_the_first_indexed_window() {
+    for (fullscreen, after_tool) in [(false, true), (true, true), (false, false), (true, false)] {
+        let home = Home::new();
+        let daemon = home.daemon(move |wire| {
+            wire.hello(&["session.history.display", "session.history.detail",
+                "session.history.display.transcript"]);
+            let attach = wire.read("session.attach");
+            let mut record = attach_record(&attach);
+            record["sequence"] = json!(41);
+            wire.reply(&attach, record);
+            let page = wire.read("session.history.display");
+            assert_eq!(page["params"]["transcript"], true);
+            assert_eq!(page["params"]["limit"], 32);
+            let mut items = if after_tool { vec![
+                fact("start", 10, 0, "step", "tool-start", json!({"turn_id":"turn","request_id":"previous",
+                    "call_event_id":"batch","call_id":"call"})),
+                fact("completed", 11, 0, "step", "tool-completed", json!({"turn_id":"turn","request_id":"previous",
+                    "call_event_id":"batch","call_id":"call","result":{"content":"ok"}})),
+                fact("result", 12, 0, "step", "tool-result", json!({"turn_id":"turn","request_id":"previous",
+                    "call_event_id":"batch","results":[{"call_id":"call","result":{"content":"ok"}}]})),
+            ] } else { vec![
+                fact("input", 10, 0, "input", "message", json!({"user":{"content":[{"type":"text","text":"question"}]}})),
+                fact("applied", 11, 0, "input", "applied", json!({"input_id":"input"})),
+                fact("consumed", 12, 0, "input", "consumed", json!({"input_id":"input"})),
+            ] };
+            for seq in 13..40 {
+                let (kind, delta) = match seq {
+                    13 => ("thinking", "Check the "),
+                    14 => ("thinking", "first page."),
+                    15 => ("text", "visible answer"),
+                    _ => ("text", "."),
+                };
+                items.push(fact(&format!("step-{seq}"), seq, seq * 1000, "step", kind,
+                    json!({"turn_id":"turn","request_id":"request","delta":delta})));
+            }
+            items.push(fact("end", 40, 40000, "step", "model-output-end", json!({
+                "turn_id":"turn","request_id":"request","status":"completed","finish_reason":"end_turn"})));
+            items.push(fact("turn-end", 41, 41000, "turn", "end", json!({
+                "turn_id":"turn","status":"completed","reason":"end_turn"})));
+            wire.reply(&page, json!({"items":items,"through":41,"nextAfter":41,"nextBefore":10,"done":false}));
+            wire.no_context();
+            let providers = wire.read("account.providers");
+            wire.reply(&providers, json!([]));
+            assert_eq!(wire.trailing_request(), None, "resume must not fetch an older page");
+        });
+        let mut command = home.command();
+        if fullscreen {
+            command.arg("--fullscreen");
+        }
+        let mut terminal = Terminal::resume_tui(command);
+        terminal.until("visible answer");
+        let screen = strip_ansi(&terminal.transcript[..terminal.consumed]);
+        assert_eq!(
+            screen
+                .matches("Thought for 2.0s · Check the first page.")
+                .count(),
+            1,
+            "fullscreen={fullscreen}, after_tool={after_tool}: {screen}"
+        );
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+    }
+}
+
+#[test]
 fn tui_task_history_resume_windows_complete_main_pages_and_preserves_the_draft() {
-    for resume_on_launch in [true, false] {
+    const WINDOW_HEAD: usize = 69 * 7 + 4;
+    for (resume_on_launch, display) in [(true, true), (false, false)] {
         let home = Home::new();
         let workspace = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
         let workspace = workspace.to_string_lossy().into_owned();
         let (ready, readiness) = std::sync::mpsc::channel();
         let (proceed, control) = std::sync::mpsc::channel();
         let daemon = home.daemon(move |wire| {
-            wire.hello(&[]);
+            let (method, field) = if display {
+                wire.hello(&["session.history.display", "session.history.detail", "session.history.display.tail"]);
+                ("session.history.display", "items")
+            } else {
+                wire.hello(&[]);
+                ("session.history", "events")
+            };
             if !resume_on_launch {
                 let attach = wire.read("session.attach");
                 wire.reply(&attach, attach_record(&attach));
@@ -698,7 +788,7 @@ fn tui_task_history_resume_windows_complete_main_pages_and_preserves_the_draft()
             wire.reply(&attach, json!({"sessionId":"paged","cwd":"/workspace",
                 "model":{"providerId":"test","modelId":"restored-model"},"createdAt":1,
                 "running":false,"sequence":0,"attachedClients":1}));
-            let first = wire.read("session.history");
+            let first = wire.read(method);
             wire.no_context();
             if resume_on_launch {
                 let providers = wire.read("account.providers");
@@ -706,33 +796,72 @@ fn tui_task_history_resume_windows_complete_main_pages_and_preserves_the_draft()
             }
             ready.send(()).unwrap();
             control.recv_timeout(Duration::from_secs(10)).unwrap();
-            let mut request = first;
-            for page in 0..2 {
-                let start = (1 - page) * 75 + 1;
-                if page == 0 { assert_eq!(request["params"]["latestTurn"], true); }
-                else { assert_eq!(request["params"]["before"], 228); }
-                let mut events = Vec::new();
-                for index in start..start + 75 {
-                    events.push(fact(&format!("message-{index}"), index * 3, index * 3, "input", "message",
-                        json!({"mode":"append","user":{"content":[{"type":"text","text":format!("paged-message-{index:03}")}]}})));
-                    events.push(fact(&format!("applied-{index}"), index * 3 + 1, index * 3, "input", "applied",
-                        json!({"input_id": format!("message-{index}"), "mode": "append"})));
-                    events.push(fact(&format!("consumed-{index}"), index * 3 + 2, index * 3, "input", "consumed",
-                        json!({"input_id": format!("message-{index}")})));
+            let mut events = Vec::new();
+            for index in 1..=69 {
+                if index == 61 {
+                    for delta in ["Check the ", "boundary."] {
+                        let seq = events.len() as u64 + 1;
+                        events.push(fact(&format!("thought-{seq}"), seq, seq * 1000, "step", "thinking",
+                            json!({"turn_id":"reasoning","request_id":"reasoning","delta":delta})));
+                    }
+                    let seq = events.len() as u64 + 1;
+                    events.push(fact("output-end", seq, seq * 1000, "step", "model-output-end",
+                        json!({"turn_id":"reasoning","request_id":"reasoning",
+                            "status":"completed","finish_reason":"end_turn"})));
+                    events.push(fact("turn-end", seq + 1, (seq + 1) * 1000, "turn", "end",
+                        json!({"turn_id":"reasoning","status":"completed","reason":"end_turn"})));
                 }
-                let last = if page == 0 { 452 } else { 227 };
-                let before = if page == 0 { 228 } else { 1 };
-                wire.reply(&request, json!({"events":events,"through":452,"nextAfter":last,"nextBefore":before,"done":page==1}));
-                if page == 0 {
-                    let submit = wire.read("session.submit");
-                    assert_eq!(submit["params"]["sessionId"], "paged");
-                    assert_eq!(submit["params"]["text"], "draft during history");
-                    wire.reply(&submit, json!({"event":{}}));
-                    request = wire.read("session.history");
-                    assert_eq!(request["params"]["through"], 452);
+                let message = format!("message-{index}");
+                let turn = format!("turn-{index}");
+                let request = format!("request-{index}");
+                for (kind, name, data) in [
+                    ("input", "message", json!({"mode":"append","user":{"content":[{"type":"text","text":format!("paged-message-{index:03}")}]}})),
+                    ("input", "applied", json!({"input_id":message,"mode":"append"})),
+                    ("input", "consumed", json!({"input_id":message})),
+                    ("step", "text", json!({"turn_id":turn,"request_id":request,"delta":"paged-reply-"})),
+                    ("step", "text", json!({"turn_id":turn,"request_id":request,"delta":format!("{index:03}")})),
+                    ("step", "model-output-end", json!({"turn_id":turn,"request_id":request,"status":"completed","finish_reason":"end_turn"})),
+                    ("turn", "end", json!({"turn_id":turn,"status":"completed","reason":"end_turn"})),
+                ] {
+                    let sequence = events.len() as u64 + 1;
+                    let id = if name == "message" { message.clone() } else { format!("event-{sequence}") };
+                    events.push(fact(&id, sequence, sequence * 1000, kind, name, data));
                 }
             }
-            assert_eq!(wire.trailing_request(), None, "earlier history is already loaded");
+            let start = 60 * 7 + if display { 1 } else { 2 };
+            assert_eq!(first["params"][if display { "tail" } else { "latestTurn" }], true);
+            wire.reply(&first, json!({(field):events[start..WINDOW_HEAD],"through":WINDOW_HEAD,
+                "nextAfter":WINDOW_HEAD,"nextBefore":start + 1,"done":false}));
+            let submit = wire.read("session.submit");
+            assert_eq!(submit["params"]["sessionId"], "paged");
+            assert_eq!(submit["params"]["text"], "draft during history");
+            wire.reply(&submit, json!({"event":{}}));
+            let notice = |wire: &mut Wire, event: &Value| wire.notice("session.event",
+                json!({"sessionId":"paged","branchId":"main","event":event}));
+            notice(wire, &configured_event(WINDOW_HEAD as u64 + 1, "before-page", json!({})));
+            let split = 10 * 7 + 1;
+            for (lower, upper) in [
+                (45 * 7, start), (35 * 7, 45 * 7), (25 * 7, 35 * 7), (split, 25 * 7), (0, split),
+            ] {
+                let page = wire.read(method);
+                let mut params = json!({"sessionId":"paged","branchId":"main",
+                    "before":upper + 1,"through":WINDOW_HEAD,"limit":256});
+                if display { params["tail"] = json!(true); }
+                assert_eq!(page["params"], params);
+                if upper == start {
+                    notice(wire, &fact("live-end", WINDOW_HEAD as u64 + 2, WINDOW_HEAD as u64 + 2, "turn", "end",
+                        json!({"turn_id":"live","status":"failed","error":"live failure while paging"})));
+                    notice(wire, &configured_event(WINDOW_HEAD as u64 + 3, "during-page", json!({})));
+                    control.recv_timeout(PATIENCE).unwrap();
+                }
+                wire.reply(&page, json!({(field):events[lower..upper],"through":WINDOW_HEAD,
+                    "nextAfter":upper,"nextBefore":lower + 1,"done":lower == 0}));
+                if lower == split {
+                    wire.quiet(Duration::from_millis(150));
+                    ready.send(()).unwrap();
+                }
+            }
+            assert_eq!(wire.trailing_request(), None, "no read at the beginning");
         });
         let mut command = home.command();
         if resume_on_launch {
@@ -752,29 +881,57 @@ fn tui_task_history_resume_windows_complete_main_pages_and_preserves_the_draft()
         terminal.write(b"draft during history");
         terminal.until("draft during history");
         proceed.send(()).unwrap();
-        terminal.until("paged-message-150");
+        terminal.until("Earlier messages · /earlier");
+        terminal.until("paged-message-069");
         terminal.until("resumed paged");
-        terminal.until("75 messages");
-        terminal.until("Earlier content not loaded");
-        // The window title names the session's first message; only the
-        // screen is windowed.
-        let screen = terminal
-            .transcript
-            .replace("\x1b]0;DIM | paged-message-001\x07", "");
-        assert!(screen.contains("paged-message-076"));
-        assert!(!screen.contains("paged-message-075"));
+        terminal.until("18 messages");
+        let screen = strip_ansi(&terminal.transcript);
+        assert!(screen.contains("paged-message-061"));
+        assert!(!screen.contains("paged-message-060"));
         assert!(!screen.contains("paged-message-001"));
         assert!(
             !terminal.transcript.contains("resumed paged · 0 messages"),
             "resume_on_launch={resume_on_launch}: {}",
             terminal.transcript
         );
-        // A `/timeline` jump to the first message draws the earlier history.
-        terminal.write(b"\r/earlier\r");
+        terminal.write(b"\r");
+        terminal.until("test / before-page");
+        let paging = terminal.consumed;
+        terminal.write(b"/earlier\r");
+        terminal.until("test / during-page");
+        proceed.send(()).unwrap();
+        terminal.until("paged-reply-011");
+        for index in 12..=69 {
+            terminal.until(&format!("paged-message-{index:03}"));
+            terminal.until(&format!("paged-reply-{index:03}"));
+        }
+        let first = strip_ansi(&terminal.transcript[paging..terminal.consumed]);
+        assert!(!first.contains("paged-message-010"));
+        readiness.recv_timeout(PATIENCE).unwrap();
+        let paging = terminal.consumed;
+        terminal.write(b"/earlier\r");
+        for index in 1..=69 {
+            terminal.until(&format!("paged-message-{index:03}"));
+            terminal.until(&format!("paged-reply-{index:03}"));
+        }
+        terminal.until("live failure while paging");
+        terminal.write(b"/earlier\r");
+        terminal.until("Beginning of conversation");
+        let page = strip_ansi(&terminal.transcript[paging..terminal.consumed]);
+        for redraw in [&first, &page] {
+            assert_eq!(
+                redraw
+                    .matches("Thought for 2.0s · Check the boundary.")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(page.matches("paged-message-").count(), 69);
+        assert_eq!(page.matches("paged-reply-").count(), 69);
         terminal.write(b"/timeline\r");
-        terminal.until("#150");
-        terminal.write(b"\x1b[H\r");
-        terminal.until("paged-message-001");
+        terminal.until("#69  paged-message-069");
+        terminal.write(b"\x1b[H");
+        terminal.until("#1  paged-message-001");
         home.kill(&terminal);
         terminal.wait();
         daemon.join().unwrap();
@@ -859,7 +1016,9 @@ fn tui_fullscreen_resize_cancels_a_task_release_before_reflow() {
         .expect("task row 17 was painted")
         .1;
     assert!(
-        strip_ansi(task_row).trim_start().starts_with("◐ sleep 60"),
+        strip_ansi(task_row)
+            .trim_start()
+            .starts_with("│ ◐ sleep 60"),
         "{task_row}"
     );
     terminal.write(b"\x1b[<0;5;17M processed");
@@ -962,9 +1121,9 @@ fn tui_task_inventory_restores_branch_pages_and_retries_only_on_reopen() {
     proceed.send(()).unwrap();
     terminal.until("Branch history failed; reopen to retry");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/tasks\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/tasks\r");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/tasks\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/tasks\r");
     proceed.send(()).unwrap();
     terminal.until("Failed");
     terminal.until("created while history failed");
@@ -1105,7 +1264,7 @@ fn tui_task_inventory_discards_old_pages_and_queued_retries_after_resuming_the_s
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
     terminal.write(b"/tasks\r");
     terminal.until("Loading branch history");
-    terminal.write(b"\x1b[27u/new\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/new\r");
     terminal.until("─ new session ─");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
     terminal.write(b"/resume\r");
@@ -1195,7 +1354,7 @@ fn tui_task_stop_all_keeps_its_finite_targets_and_waits_only_for_replies() {
     terminal.until("child running command");
     terminal.write(b"\x18\x18");
     terminal.until("Stop-all requests are already in progress");
-    terminal.write(b"\x1b[27uleader stays usable\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27uleader stays usable\r");
     for expected in [
         "leader notification while stop waits",
         "command main/main-command:",
@@ -1311,9 +1470,13 @@ fn tui_task_controls_queued_before_a_replacement_never_retarget_it() {
     terminal.until("test / model");
     terminal.write(b"/tasks\r");
     terminal.until("old attachment command");
-    terminal.write(b"\x1b[27u/models\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    thread::sleep(Duration::from_millis(200));
+    terminal.write(b"/models\r");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/new\r/tasks\r\x18queued-proof");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    thread::sleep(Duration::from_millis(200));
+    terminal.write(b"/new\r/tasks\r\x18queued-proof");
     terminal.until("No matching tasks.");
     proceed.send(()).unwrap();
     terminal.until("Task attachment changed; reopen the panel before stopping work");
@@ -1373,7 +1536,7 @@ fn tui_task_stop_all_keeps_admitted_targets_after_a_session_switch() {
     terminal.until("old child command");
     terminal.write(b"\x18");
     readiness.recv_timeout(Duration::from_secs(10)).unwrap();
-    terminal.write(b"\x1b[27u/new\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/new\r");
     terminal.until("─ new session ─");
     proceed.send(()).unwrap();
     terminal.until("attempted 2, errors 0, unavailable 0");
@@ -1621,7 +1784,7 @@ wire.reply(&second, json!({"events":[fact("member-input",1,1000,"input","message
     assert!(
         strip_ansi(task_row)
             .trim_start()
-            .starts_with("◐ Inspect member code"),
+            .starts_with("│ ◐ Inspect member code"),
         "{task_row}"
     );
     terminal.write(b"\x1b[<0;5;17M\x1b[<0;5;17m");
@@ -1841,7 +2004,7 @@ fn tui_member_conversation_keeps_errors_local_and_reopens_from_a_fresh_history()
             terminal.until("fresh member after retry");
         }
         assert!(!terminal.transcript.contains("must not adopt invalid tail"));
-        terminal.write(b"\x1b[27u\x1b[27uleader survives member error\r");
+        terminal.write(b"\x1b[27u\x1b[27u\x1b[27u\x1b[27uleader survives member error\r");
         terminal.until("leader continued after member detail");
         if outcome == 1 {
             assert!(terminal.transcript.contains("member cleanup refused"));
@@ -2283,10 +2446,10 @@ fn tui_workflow_inventory_errors_block_stop_all_until_reopen_and_stops_follow_ot
     terminal.write(b"\x18");
     terminal.until("Workflow inventory is incomplete");
     std::thread::sleep(Duration::from_millis(1500));
-    terminal.write(b"\x1b[27u/tasks\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u/tasks\r");
     terminal.until("managed run");
     terminal.write(b"\x18");
-    terminal.write(b"\x1b[27uleader stays usable\r");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27uleader stays usable\r");
     terminal.until("attempted 2, errors 0, unavailable 0");
     terminal.write(b"/tasks\r");
     terminal.until("refresh failed");
@@ -3494,6 +3657,318 @@ fn tui_resume_restores_settled_delegations_outside_the_window_in_dispatch_order(
             alpha < delta && delta < beta && beta < gamma,
             "dispatch order: {list}"
         );
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+    }
+}
+
+/// The shown line's first window can fail on its own. Reopening `/tasks`
+/// retries that window on the same line, and the retry is a first window
+/// again: the page that lands draws the newest messages and leaves the rest
+/// behind the load-more row `/earlier` reads. A retry that fails too leaves
+/// the line failed; opening it again in `/lines` reads its window again.
+#[test]
+fn tui_reopening_tasks_rearms_a_failed_line_window() {
+    let home = Home::new();
+    let daemon = home.daemon(|wire| {
+        wire.hello(&["session.methods"]);
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let methods = wire.read("session.methods");
+        wire.reply(&methods, json!({"methods":[
+            {"name":"session.input.pending","mutating":false},
+            {"name":"session.exec.pending","mutating":false},
+            {"name":"session.turn.get","mutating":false}
+        ]}));
+        let main = wire.read("session.history");
+        wire.reply(
+            &main,
+            json!({"events":[],"through":0,"nextAfter":0,"done":true}),
+        );
+        wire.no_context();
+        event(wire, "main", child_created("b-7c", 1, "reopen the parser"));
+        let page = |index: u64| {
+            [
+                fact(&format!("in-{index}"), index * 3, 1000 + index, "input", "message",
+                    json!({"mode":"append","user":{"content":[{"type":"text","text":format!("page-message-{index:03}")}]}})),
+                fact(&format!("applied-{index}"), index * 3 + 1, 1000 + index, "input", "applied",
+                    json!({"input_id":format!("in-{index}"),"mode":"append"})),
+                fact(&format!("consumed-{index}"), index * 3 + 2, 1000 + index, "input", "consumed",
+                    json!({"input_id":format!("in-{index}")})),
+            ]
+        };
+        let mut reads = 0;
+        loop {
+            let request = wire.read_any();
+            if request["method"] == "session.history" && request["params"]["branchId"] == "b-7c" {
+                reads += 1;
+                match reads {
+                    1 => wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                        "code":-32000,"message":"line window unreadable"}})),
+                    2 => wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                        "code":-32000,"message":"the retried window is unreadable"}})),
+                    _ => {
+                        let events: Vec<_> = (2..=102).flat_map(page).collect();
+                        wire.reply(
+                            &request,
+                            json!({"events":events,"through":308,"nextBefore":6,"nextAfter":308,"done":false}),
+                        );
+                    }
+                }
+                continue;
+            }
+            match request["method"].as_str().unwrap() {
+                "account.providers" => wire.reply(&request, json!([])),
+                other => assert!(
+                    wire.empty_state(&request),
+                    "unexpected request {other}: {request}"
+                ),
+            }
+        }
+    });
+    let mut command = home.command();
+    command.arg("--fullscreen");
+    let mut terminal = Terminal::resume_tui(command);
+    // The retried window and its load-more row have to fit on screen.
+    terminal.resize(120, 260);
+    terminal.until("test / model");
+    terminal.write(b"/lines\r");
+    terminal.until("reopen the parser");
+    terminal.write(b"\x1b[B\r");
+    terminal.until("Branch history failed; reopen to retry");
+    terminal.write(b"/tasks\r");
+    terminal.until("the retried window is unreadable");
+    terminal.write(b"\x1b[27u\x1b[27u\x1b[27u");
+    terminal.write(b"/lines\r");
+    terminal.until("reopen the parser");
+    terminal.write(b"\x1b[B\r");
+    terminal.until("page-message-102");
+    terminal.until_anywhere("1 earlier messages");
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+/// A branch whose creation fails while its first transcript read is in
+/// flight is terminal for the transcript: the shown line returns to the line
+/// it was cut from, the read that was in flight cannot bring the line back,
+/// and `/lines` refuses to open it again.
+#[test]
+fn tui_a_branch_creation_failure_settles_the_line_before_its_first_read() {
+    let home = Home::new();
+    let (ready, readiness) = std::sync::mpsc::channel();
+    let (proceed, control) = std::sync::mpsc::channel();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&["session.methods", "session.branch.get"]);
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let methods = wire.read("session.methods");
+        wire.reply(
+            &methods,
+            json!({"methods":[
+                {"name":"session.input.pending","mutating":false},
+                {"name":"session.exec.pending","mutating":false},
+                {"name":"session.turn.get","mutating":false}
+            ]}),
+        );
+        let main = wire.read("session.history");
+        wire.reply(
+            &main,
+            json!({"events":[fact("main-message",1,1000,"step","text",json!({
+            "turn_id":"turn","request_id":"request","delta":"main transcript"
+        }))],"through":1,"nextAfter":1,"done":true}),
+        );
+        wire.no_context();
+        let mut providers = false;
+        while !providers {
+            let request = wire.read_any();
+            if request["method"] == "account.providers" {
+                providers = true;
+                wire.reply(&request, json!([]));
+            } else {
+                let other = request["method"].as_str().unwrap();
+                assert!(
+                    wire.empty_state(&request),
+                    "unexpected startup read {other}: {request}"
+                );
+            }
+        }
+        event(wire, "main", child_created("b-7c", 2, "reopen the parser"));
+        let cut = owner_request(wire, "session.turn.get", "b-7c");
+        wire.reply(
+            &cut,
+            json!({"branchId":"b-7c","through":4,"turn":null,"output":null}),
+        );
+        let inventory = owner_request(wire, "session.input.pending", "b-7c");
+        ready.send(()).unwrap();
+        let details = wire.read("session.branch.get");
+        assert_eq!(details["params"]["branchId"], "b-7c", "the child is shown");
+        wire.reply(
+            &details,
+            json!({"purpose":"reopen the parser","cutMessages":null,"end":null,
+                "branchId":"b-7c","parentBranchId":"main","branchPoint":null,
+                "state":"waiting","head":4}),
+        );
+        wire.reply(
+            &inventory,
+            json!({"branchId":"b-7c","through":4,"inputs":[],"next":null}),
+        );
+        let read = owner_request(wire, "session.history", "b-7c");
+        ready.send(()).unwrap();
+        control.recv_timeout(Duration::from_secs(10)).unwrap();
+        event(
+            wire,
+            "main",
+            fact(
+                "create-failed",
+                3,
+                4000,
+                "branch",
+                "create-failed",
+                json!({
+                    "status":"failed","branch":"b-7c","createEvent":2,"error":"creation refused",
+                }),
+            ),
+        );
+        wire.reply(
+            &read,
+            json!({"events":[fact("b-7c",5,5000,"step","text",json!({
+                "turn_id":"turn","request_id":"request","delta":"late child transcript"
+            }))],"through":5,"nextBefore":1,"nextAfter":5}),
+        );
+        wire.quiet(Duration::from_millis(200));
+        assert_eq!(
+            wire.trailing_request(),
+            None,
+            "the failed line was read after the refusal"
+        );
+    });
+    let mut terminal = Terminal::resume_tui(home.command());
+    terminal.until("test / model");
+    readiness.recv_timeout(Duration::from_secs(10)).unwrap();
+    terminal.write(b"/lines\r");
+    terminal.until("reopen the parser");
+    terminal.write(b"\x1b[B\r");
+    readiness.recv_timeout(Duration::from_secs(10)).unwrap();
+    proceed.send(()).unwrap();
+    terminal.until("Branch b-7c: creation refused");
+    terminal.until_visible("main transcript");
+    terminal.write(b"/lines\r");
+    terminal.until("creation failed");
+    terminal.write(b"\x1b[B\r");
+    terminal.until("Line creation failed: b-7c");
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+/// A creation failure that is already known when the parent's first page is
+/// published leaves the child terminal in that page's snapshot: while the
+/// parent's inventory is still pending, `/lines` already shows the failed row,
+/// opening it is refused, and no read is issued for the child. Both orders are
+/// covered: the failure recorded inside the parent's page, and a failure
+/// buffered beyond the page's cutoff while that read is in flight.
+#[test]
+fn tui_creation_failure_reaches_the_directory_before_the_parent_inventory_settles() {
+    for in_page in [true, false] {
+        let home = Home::new();
+        let (ready, readiness) = std::sync::mpsc::channel();
+        let (proceed, control) = std::sync::mpsc::channel();
+        let daemon = home.daemon(move |wire| {
+            wire.hello(&["session.methods"]);
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, attach_record(&attach));
+            let methods = wire.read("session.methods");
+            wire.reply(
+                &methods,
+                json!({"methods":[
+                    {"name":"session.input.pending","mutating":false},
+                    {"name":"session.exec.pending","mutating":false},
+                    {"name":"session.turn.get","mutating":false}
+                ]}),
+            );
+            let main = wire.read("session.history");
+            wire.reply(
+                &main,
+                json!({"events":[fact("main-message",1,1000,"step","text",json!({
+                    "turn_id":"turn","request_id":"request","delta":"main transcript"
+                }))],"through":1,"nextAfter":1,"done":true}),
+            );
+            wire.no_context();
+            wire.2 = true;
+            let providers = wire.read_any();
+            assert_eq!(providers["method"], "account.providers");
+            wire.reply(&providers, json!([]));
+            event(wire, "main", child_created("b-7c", 2, "parent line"));
+            let cut = owner_request(wire, "session.turn.get", "b-7c");
+            wire.reply(
+                &cut,
+                json!({"branchId":"b-7c","through":4,"turn":null,"output":null}),
+            );
+            let discovery = owner_request(wire, "session.input.pending", "b-7c");
+            wire.reply(
+                &discovery,
+                json!({"branchId":"b-7c","through":4,"inputs":[],"next":null}),
+            );
+            let page = owner_request(wire, "session.history", "b-7c");
+            ready.send(()).unwrap();
+            if !in_page {
+                event(
+                    wire,
+                    "b-7c",
+                    fact("create-failed",400,4000,"branch","create-failed",json!({
+                        "status":"failed","branch":"b-7d","createEvent":5,"error":"creation refused",
+                    })),
+                );
+            }
+            let mut events = vec![
+                fact("parent-text",3,3000,"step","text",json!({
+                    "turn_id":"turn","request_id":"request","delta":"parent transcript"
+                })),
+                child_created("b-7d", 5, "child line"),
+            ];
+            if in_page {
+                events.push(fact("create-failed",6,6000,"branch","create-failed",json!({
+                    "status":"failed","branch":"b-7d","createEvent":5,"error":"creation refused",
+                })));
+            }
+            wire.reply(
+                &page,
+                json!({"events":events,"through":300,"nextBefore":1,"nextAfter":300}),
+            );
+            let inventory = loop {
+                let request = wire.frame();
+                assert_ne!(
+                    request["params"]["branchId"], "b-7d",
+                    "the failed child was read while the parent inventory was pending: {request}"
+                );
+                if request["method"] == "session.input.pending" {
+                    break request;
+                }
+                assert!(wire.empty_state(&request), "unexpected request {request}");
+            };
+            assert_eq!(
+                inventory["params"]["branchId"], "b-7c",
+                "the parent's inventory reads next"
+            );
+            control.recv_timeout(Duration::from_secs(10)).unwrap();
+            wire.reply(
+                &inventory,
+                json!({"branchId":"b-7c","through":300,"inputs":[],"next":null}),
+            );
+        });
+        let mut terminal = Terminal::resume_tui(home.command());
+        terminal.until("test / model");
+        terminal.write(b"/lines\r");
+        terminal.until("parent line");
+        terminal.write(b"\x1b[B\r");
+        readiness.recv_timeout(Duration::from_secs(10)).unwrap();
+        terminal.write(b"/lines\r");
+        terminal.until("creation failed");
+        terminal.write(b"\x1b[B\r");
+        terminal.until("Line creation failed: b-7d");
+        proceed.send(()).unwrap();
         home.kill(&terminal);
         terminal.wait();
         daemon.join().unwrap();

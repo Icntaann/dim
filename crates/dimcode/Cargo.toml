@@ -39,8 +39,12 @@ path = "tests/ui_leaf.rs"
 [features]
 # Compile the Web workspace into the executable (dim-app-server's feature).
 embedded-web = ["dim-app-server/embedded-web"]
+# Debug-build acceptances that a release binary cannot run. CI enables this
+# only for the paths that own them; ordinary workspace tests leave them out.
+dev-tests = []
 
 [dependencies]
+serde_json.workspace = true
 dim-cli = { path = "../dim-cli" }
 dim-app-server.workspace = true
 dim-session-title.workspace = true
@@ -52,11 +56,13 @@ dim-ocr.workspace = true
 dim-modality-aimux.workspace = true
 dim-oauth = { path = "../dim-oauth" }
 dim-agent-scheduler = { path = "../dim-agent-scheduler" }
+dim-workflow = { path = "../dim-workflow" }
 dim-event-hub = { path = "../dim-event-hub" }
 dim-agent-runtime.workspace = true
 dim-agent-capabilities.workspace = true
 
 [dev-dependencies]
+tempfile = "3"
 agent-client-protocol-schema = { version = "=1.12.0", default-features = false }
 base64 = "0.22.1"
 sha2 = "0.10.9"

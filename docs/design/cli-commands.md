@@ -167,11 +167,21 @@ order, not alphabetically or by recent use. The menu draws no category column:
 /new /resume /models /compact /usage
 /effort /fast /agent /permissions /settings
 /branch /fork /lines /timeline /queue /export /earlier /goal
-/tasks /rename /web /connect /login
+/tasks /rename /devices /web /connect /login
 /skills /reload-skills /mcp /plugins /runtime
 /hooks /scheduled /workflow /workflow:save
 /tools /tui /theme /language /keys /update /report /exit
 ```
+
+`/devices` opens the computer picker from Home or a conversation in either
+layout. Selecting a remote computer opens its Sessions: one list ordered by last
+activity, with a green dot on Sessions that are running or have an attached
+client, followed by `New session…`. The new Session entry browses that
+computer's filesystem. The command palette also opens while
+a permission request awaits a decision. Leaving the computer keeps that request
+pending. Returning to a Session restores the draft on its original line. A
+draft opened from the Timeline retains its parent line and cut point.
+[Computer selection and keyboard flow](research/native-terminal-targets.md#选电脑再选会话)
 
 `/fast` is listed only when the model advertises service tiers.
 Search relevance takes priority; equally ranked matches keep this order.
@@ -193,17 +203,26 @@ picking an earlier message and scrolling to the top or bottom are also omitted;
 `Tab`, `Home` and `End` keep their fullscreen message-picker and scroll bindings
 outside the menu.
 
+`Esc` steps back one level. On a filtered list it clears the filter and shows
+the unfiltered list. On the root of a panel opened from the list it closes the
+panel and returns to the list, restoring that list's query and selected row
+without closing the bar. On a child page inside such a panel it returns to the
+panel's previous page with that page's query, selection and list position. A
+panel a command opens later, such as `/update`'s dialog, returns to the same
+list and row. Only `Esc` on the unfiltered list closes the bar and gives back
+the draft it replaced; `Esc` during a run interrupts, and an overlay the list
+did not open keeps its own `Esc` behavior. The Web composer follows the same
+levels
+([Web workspace §4.2](web-workspace.md#42-model-discovery-and-slash-commands)).
+
 A Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
 user-invocable Skill whose name the token can carry is listed: a name holding a character outside
 `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, or ending with a full stop, cannot be referenced, so it is
-not listed either. The list
-follows the
-Session's catalog: the client rereads it on attach, on a Session switch, after
+not listed either. Home reads the launch workspace's catalog on startup and on return
+from a Session. In a Session the client reads that Session's workspace on attach, on a switch, after
 `/reload-skills`, and after a change in `/skills`. A daemon that does not serve
-`skills.catalog` shows the commands alone, without an error. Choosing a Skill row,
-with `Enter` or `Tab`, fills `/skill:<name> ` and never sends; the token is part
-of the message text and the draft draws it as one highlighted unit, reading the
-Skill's name. Typing `/skill:`
+`skills.catalog` shows the commands alone, without an error. On a selected Skill,
+Tab and Enter both insert `/skill:<name> ` for further editing without sending. Typing `/skill:`
 narrows the menu to Skills: the query after the `skill:` namespace matches Skill
 names only. A draft that begins with `/skill:` is sent as a message and never run as
 a command, and a token may stand mid-sentence as long as it starts the message or
@@ -212,27 +231,17 @@ starts with the query and no command name or alias does, so a name shared with a
 command keeps both rows, the command first. `/` is the only trigger: `@` stays the
 file picker.
 
-The draft draws a reference the palette filled by the Skill's name, so a chosen
-`status` reads `/status` and not the parser's `/skill:status`:
+The draft and the transcript highlight the same `/skill:<name>` reference. Subsequent text is plain:
 
 ```text
-› /stat|                 › /status |
-  ├─ /skill:status       ├─ a filled /skill:status
-  └─ /skill:staged       └─ drawn by its name, sent as /skill:status
+› /stat|       Tab → › /skill:status |       type → › /skill:status check the build|
+  /skill:status
+  /skill:staged
 ```
 
-Only a filled reference is a named unit; text the operator typed is drawn as typed,
-so no character of the operator's own words ever reads as something else and a
-half-typed or malformed reference stays visible. The draft's text is still
-`/skill:<name> `: that is what it submits and what the input history keeps. Native
-terminal selection copies the displayed `/status`; pasting that label does not
-restore a Skill reference. Choose the Skill again or paste its canonical token.
-The cursor steps over the reference as one unit, a delete takes it whole, and the
-input wraps by the name it draws. A Skill
-whose name is also a command the input dispatches keeps the canonical token
-(`/skill:models`, not `/models`), because the plain name would read as that command
-while the draft is still a message. The menu's rows read `/skill:<name>` in both
-modes: a row states the token it fills; the transcript keeps the submitted token.
+The cursor and delete treat a completed reference as one unit. Terminal selection copies
+the same text that is submitted and kept in history. A successful Skill load adds no text
+to the TUI message; submission errors are reported normally.
 
 The menu fits the available terminal columns and rows in both modes. Command
 names take priority over descriptions and shortcut labels. A shortcut that
@@ -441,7 +450,7 @@ in both modes: one task per row, not a horizontal list of labels.
 
 Queue is the operator's message-management surface, not the branch's internal
 input queue. It includes only held inputs with user content and no source raw
-blocks. Automation inputs, including scheduled jobs, wakeups and loop rounds,
+blocks. Automation inputs, including scheduled jobs and loop rounds,
 remain internally pending but are absent from the strip, `/queue`, their counts
 and their empty-state decisions. User text is never parsed to classify its source;
 pasting a scheduler marker remains a user message. Hook and Skill context appended
@@ -502,6 +511,7 @@ Steering always uses the owner's full held input.
 
 The strip and `/queue` show only held operator messages from the existing unconsumed
 input projection, oldest first; the strip count excludes applied messages.
+Steer messages never appear in the queue, even before they are applied.
 During a run, `Shift+Left` on an empty draft recalls the newest
 held message subject to the attachment rule above. The strip shows the shortcut
 that steers the oldest held message from an empty draft for the selected mode.
@@ -522,11 +532,11 @@ The strip shows at most five messages and keeps the height it reached while the
 user queue drains. Hidden automation inputs reserve no rows and add no count.
 
 ```text
-Internal pending: [scheduled delivery, user message, wakeup]
+Internal pending: [scheduled delivery, user message, loop round]
 ┌─ Queue (1) ────────────────────────────────┐
 │ › Held · user message                     │
 └───────────────────────────────────────────┘
-Internal pending: [scheduled delivery, wakeup]
+Internal pending: [scheduled delivery, loop round]
                   (no Queue strip)
 ```
 
@@ -982,6 +992,22 @@ A daemon that does not serve `runtime.list` answers `unknown_method`; the panel 
 daemon does not serve runtimes and prints the version, rather than an empty list that reads as "no
 runtimes".
 
+## Tool mode settings
+
+`/settings` exposes the `Tool mode` row under Tools. It reads the shown
+Session's mode with `session.tool_mode.get` each time the panel opens and
+cycles `normal` → `codemode` → `shell` with Enter, writing with
+`session.tool_mode.update`. The row shows the chosen mode, and the mode in
+force when it falls back, e.g. `Code Mode → Normal`; a mode the daemon does not
+advertise is marked `(unavailable)` and keeps the choice while running
+`normal` (design
+[agent-tool-modes §5](agent-tool-modes.md#5-configuration-creation-and-switching)).
+
+```text
+Tools
+Tool mode              Code Mode >
+```
+
 ## Process isolation settings
 
 `/settings` exposes the `Process isolation` control under Permissions. `/permissions`
@@ -1059,6 +1085,149 @@ first, changes one field and writes the whole document back, so a concurrent cha
 rather than overwritten. `edit` needs a terminal; a failed write keeps the draft and names it.
 The command menu is unchanged: the entry lives inside `/settings`, not as a new slash command.
 
+## Compaction window settings
+
+`/settings` lists the `Compaction window` row at the tail of the Interface
+rows, before the Prompts section (#2235 PR 1b). The row is one line, and its main value is the
+window in force for this session's current model. The resolution reads the daemon's `compaction`
+settings source with the runtime's own order — the exact `<provider>/<model>` key first, then the
+bare `<model>` key, then `default`, and a default the document never sets is `auto` — shaped by the
+model's capacity, and a startup `--autocompact` adoption outranks the saved preference. When the
+window in force is not the saved preference, the same line follows the main value with the saved
+value and why they differ: `set at startup` (an explicit startup window or the explicit `auto`),
+`raised to the floor` (the saved window sits below the shaping floor) or `over capacity` (the saved
+window exceeds the model's capacity, so the window falls back to the model's default shaping); when
+they agree the line shows the one value. Without a model in force, or when the daemon
+serves no `settings.read`/`settings.update` or the read itself fails, the row shows
+`Not available` like every unreadable row in the panel, the hint offers no edit keys,
+and edits are refused; a successful read restores the row and its edit keys. The
+window in force follows every configuration event of the session's default branch,
+not only a model switch: another client resuming the session with a different
+`--autocompact` is one, and the open row repaints with the adoption and re-reads the
+source at once. One boundary of the default branch belongs to the panel: `p` on
+`/lines` continues the session from that line and makes it the default branch, and
+the row follows it; inspecting another line with Enter does not. While a non-default
+line is on display the row keeps showing the main line's facts.
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    6400 · saved 4% (raised to the floor)
+  Prompts
+  ...
+Enter edit · r reset
+```
+
+Enter opens the row's inline single-line editor, whose draft is the saved preference of the exact
+key — the editor never edits the startup override, and the startup priority is unchanged. The draft
+scrolls horizontally within the detail column and the caret sits at the draft's editing position;
+the hint row reads `Enter save the saved preference · Esc cancel` for the edit's duration. The text
+is `auto`, a token count such as `128000` or `400k`, or a percentage such as `40%`. Enter validates
+before saving: a malformed value is refused in place, the draft and the caret stay where they are
+and the rejection is reported under the list until the next keystroke. A valid Enter saves to the
+exact key, an empty submission removes it when it exists, `r` on the row does the same, and Esc
+leaves the editor for the panel list without closing the panel. A model switch while the editor is
+open discards the draft and reverts the row to the new model's value: saving it would write one
+model's entry into another model's key. The same model's configuration keeps the draft, because
+the exact key the editor writes is unchanged. A removal never touches
+`default` or another model's entries. The panel reads the document and its revision when
+the panel opens and when a configuration event of the default branch arrives. Saving passes the
+revision that read produced to `settings.update` and writes the whole document back, so a
+concurrent change is reported rather than overwritten; a conflict only reports the error and
+never overwrites, and a refused write does not refresh the row: the source is read again only
+when the panel is closed and reopened or the next configuration event arrives, while the row
+stays editable on the value it read, because the refusal is not a failed read
+([ContextCompaction §5.1.1](plugins/ContextCompaction.md#511-the-persisted-window-2235-pr-1b)).
+One boundary belongs to the panel as a whole: the settings service keeps no push toward clients,
+so changing the settings source from another client or an external editor does not by itself
+refresh the open row, exactly like the panel's other settings rows.
+
+```text
+Settings
+  Prompt suggestion    on
+> Compaction window    45▌
+  Prompts
+  ...
+Compaction window: compaction window must be "auto", a positive percentage of at most 100% or a positive token count
+Enter save the saved preference · Esc cancel
+```
+
+## Settings documents
+
+The declared Settings documents hold the operator's server-shared configuration: the execution
+switches, the compaction window, the prompt and prompt-suggestion overrides, the provider
+preferences and the workflow, goal, model-log, web and session-title documents (#2235). Every
+document lives in the daemon's settings store in the user scope and applies to every client of
+the daemon; this surface manages no files. The user's client-local preferences in
+`<home>/config.json` — the terminal mode, the language, the update channel — stay outside it:
+they govern this machine's clients only and have no schema, revision or store, so they keep
+their own `/settings` rows and `dimcode default-terminal-mode` command. The documents are not a
+management area either: the command speaks only the settings service's `settings.sources`,
+`settings.read` and `settings.update`, the interface the service declares for exactly this
+discovery and revision-checked writing, and every document's owner keeps its validation.
+
+`dimcode settings` is the documents' line-command surface:
+
+- `dimcode settings` or `dimcode settings list` lists every source the daemon declares through
+  `settings.sources`, one `SOURCE STATE` line each in the reply's order, where STATE is `custom`
+  when the stored document diverges from the default document the source's schema makes and
+  `at defaults` otherwise.
+- `dimcode settings get SOURCE` prints the stored document as the server reports it, with the
+  schema defaults already filled.
+- `dimcode settings edit SOURCE` opens the document pretty-printed in `$VISUAL` or `$EDITOR`
+  (falling back to `vi` or `notepad`) and writes what the editor leaves.
+- `dimcode settings set SOURCE PATH` writes the document from `PATH`, or from standard input
+  for `-`.
+- `dimcode settings reset SOURCE` writes back the default document the source's schema makes.
+
+A write is always the whole document as a compare-and-swap: the revision read with the document
+passes as `expectedRevision`, so a concurrent change is a conflict the command reports and never
+silently overwrites. `edit` reads the document and its revision before the editor opens, and the
+update passes that same revision, so what another client writes while the editor runs is a
+conflict; `set` reads the revision after the input is read, and `reset` immediately before
+`settings.update`. Every validation is the server's: the command sends the document as given,
+and a refused write reports the server's refusal. A document that already says what is stored
+writes nothing and answers `No change.`; the comparison fills the input's missing members with
+their schema defaults — the same rule the server's own fill applies — so writing back a document
+that only omits defaults is no change. A reset whose document already is the defaults answers
+`<source>: already at defaults` and writes nothing.
+
+`edit` needs a terminal on both standard input and output; without one the command is refused
+before anything is read, and `set` is the scripting answer. Whatever the user typed survives a
+refusal: a draft of the edit, or of `set`'s standard input, is kept in a file the error names,
+while a file input needs no copy. A draft of a successful write is removed. For `set`'s
+standard input the draft is the first thing the input meets: the source is checked locally and
+in `settings.sources` before the draft opens, the draft opens under the private `<home>/edit`
+with a name the command makes before a byte is read, and the bytes land in it as piped before
+any decoding. A refusal before that point — the malformed source, the undeclared source or a
+draft that cannot be created — reads no input at all; everything after it — input that is not
+UTF-8 or JSON, `settings.read` failing, the write's refusal or conflict — reports the file the
+input is in, byte for byte. One failure is in between: opening the draft for the copy or copying
+the input into it can fail before the draft is complete, and a partial draft is not the text the
+user piped, so the failure removes it instead of reporting it as the copy the error keeps;
+when the removal is refused or the draft outlives it, the error also names the remaining file
+as the partial write it is rather than a recovery copy and carries a refused removal's own
+error.
+
+The dead file of a first import: a native user-scope import reads `<home>/<source>.json` once
+and never syncs the file again ([settings
+service](appserver/settings-service.md)), so after the import the file says nothing the store
+does not. `settings.sources` does not expose the registered file name, so a command that reads a
+document warns on standard error exactly when three facts all hold: the client serves the local
+daemon rather than a sharing endpoint, the read revision is a native one (`native:user/...`) and
+a file of the conventional name `<home>/<source>.json` — the one every built-in source registers
+— exists. With any of the three missing, the file is either live or not this machine's, and the
+command stays quiet.
+
+A daemon that does not serve `settings.sources`, `settings.read` and `settings.update` refuses
+every settings command before any input is read or any editor opens: `This daemon does not
+provide settings management`. `edit`, `set` and `reset` look the source up in `settings.sources`
+before touching the stored document, because the write needs the source's schema: an undeclared
+source is `unknown settings source: SOURCE`, and a malformed one — anything but lowercase
+letters, digits, `-` and `_`, the namespace rule the store applies — is `invalid settings
+source: SOURCE` before the lookup. `get` instead calls `settings.read` directly, and
+the service answers its own `settings_unknown_source`.
+
 ## Management surfaces
 
 A management area is one owner's management methods. The App Server serves each area through its
@@ -1110,6 +1279,15 @@ no write action, and its detail says why. What the owner could not use is listed
 as its issues. An entry may carry the operation's input document when the run kind takes one: Ctrl+T
 opens the external editor on it first, and sends what it leaves with the run.
 
+In both TUI modes, `/skills` lists names and states by source. Selecting a Skill does not
+display its description, file path or file contents. In this panel Tab toggles the selected
+Skill and leaves the list open. Enter uses an invocable selection: it closes the list and
+puts `/skill:<name> ` in the chat composer. Type the task there and press Enter to send.
+An unanswered question does not take focus from a slash command being completed or edited,
+or from a selected Skill's task draft, even if the question arrives after editing has started.
+Send or cancel the draft to return to the question.
+Enter on a disabled or otherwise non-invocable row neither sends nor changes its state.
+
 ```text
 ╭─ Skills ──────────────────────────────────────╮
 │ >                                             │
@@ -1121,15 +1299,16 @@ opens the external editor on it first, and sends what it leaves with the run.
 │   deploy      enabled                         │
 │   Issues                                      │
 │     /w/.agents/skills/old/SKILL.md: no name   │
-│   Writes commit messages from the staged diff.│
-│   /home/u/.agents/skills/commit/SKILL.md      │
-╰──── Enter toggle · Ctrl+R reload · Esc close ─╯
+╰─ Enter use · Tab toggle · Ctrl+R reload · Esc close ─╯
 ```
 
 ### Actions
 
-The client has a closed set of action kinds. Each kind has one key in every panel, and the hint
-lists the area's kinds plus the selected entry's kinds, in the table's order.
+The table lists the management actions sent to an area's adapter. Using a Skill is a local
+composer action: it needs an invocable catalog entry, not a management method. Except for the
+Skills keys above, the table gives each kind's key. The hint lists the area's kinds plus the
+selected entry's kinds, in the table's order; Skills shows
+`Enter use` before `Tab toggle` when use is available.
 
 An action that names one entry carries the entry's id and the source its row reports. Two entries
 of one id in different sources are two rows, each selected and acted on on its own, and the
@@ -1278,9 +1457,10 @@ Writes follow [Execution settings](#execution-settings):
                           Update::Management ◄───────┴ group, entries, states, actions, issues
 Panel  ◄───────────────────{ area, view }◄──────────┘
    │
-   ├─ Enter ──► Command { area, Toggle { id, enabled } } ──► skills.set_enabled ──► skills.catalog
-   │                                                                                (the view again)
-   └─ Ctrl+E ──► the external editor ──► Command { area, Save { id?, expectedRevision, document } }
+   ├─ Enter ──► UseSkill ──► editable task draft (no request sent)
+   └─ Tab ──► Command { area, Toggle { id, enabled } } ──► skills.set_enabled ──► skills.catalog
+
+/hooks panel ── Ctrl+E ──► external editor ──► Command { area, Save { id?, expectedRevision, document } }
                                           ──► hooks.save ──► hooks.catalog
 
 dimcode skills enable ID ──────────────────────────────► the same adapter, over its own connection
@@ -1364,11 +1544,24 @@ automatically while it has a continuation cursor. Cursor navigation is never
 shown as a row. Until the first selectable models arrive the picker shows
 loading; an empty result is shown only once traversal ends. Diagnostics describe
 the batches loaded so far. Typing searches on the server and starts a new list;
-closing the picker releases its results. Clearing saved preferences rereads the
-loaded batches before allowing another clear: a write changes the provider
-version shared by all its model rows. Capability reads for the adopted model pass
-its provider and model ID. Catalog refresh is the explicit management action in
-the provider/account panel.
+closing the picker releases its results. In fullscreen, the conversation and
+fixed subagent model searches keep the same border and search field rows while
+loading or showing results, including no matches. The row budget follows the
+available terminal height, not the number of matches. When the footer is
+clipped, the focused action takes priority over trailing diagnostics.
+
+```text
++-- Models ----------+    +-- Models ----------+    +-- Models ----------+
+| > alpha            |    | > alpha            |    | > alphaz           |
+| alpha-1            |    | Loading models...  |    | No matching models.|
+| alpha-2            |    |                    |    |                    |
++--------------------+    +--------------------+    +--------------------+
+```
+
+Clearing saved preferences rereads the loaded batches before allowing another
+clear: a write changes the provider version shared by all its model rows.
+Capability reads for the adopted model pass its provider and model ID. Catalog
+refresh is the explicit management action in the provider/account panel.
 
 ```text
 /models    -> first selectable rows (or an empty result)
@@ -2183,16 +2376,17 @@ the selection down.
   cursor and reads the first page again; the query stays and applies within the
   new scope.
 - The local scope is the launch workspace and the same relative directory in
-  every worktree of its git repository, read with `git rev-parse` and `git
-  worktree list --porcelain` in the background when the picker opens. The first
-  page does not wait for git, and both reads share a two-second bound. A git
-  that succeeds names the scope `This repository`; when the picker is showing
-  the local scope and the set holds more than one entry, the title changes and
-  the first page is read again, and a one-entry set changes only the title,
-  since the catalog's canonical `cwd` treats the single workspace as the same
-  filter. The rows already drawn stay until the wider page replaces them, and
-  the selection stays on its row, or on the row the operator moved to while the
-  wider page was read. A git that fails or does not answer, and a daemon that
+  every worktree of its Git repository. When the picker opens it asks the selected
+  App Server for [the worktree directories](../architecture/rust-agent/plugins/WorkspaceTools.md).
+  With an older remote server, the picker keeps `This workspace` and still offers
+  `All workspaces`. With an older local daemon, the TUI reads Git on the same computer.
+  The first page does not wait for Git. Discovery has a two-second budget.
+  Discovery updates only the picker that requested it. The workspace scope becomes
+  `This repository` and uses the resolved paths for searches and subsequent pages.
+  If the only resolved path exactly matches the initial catalog filter, the current
+  page and cursor stay valid. The picker restarts from the first page with the current
+  query if the spelling differs or Git finds additional worktrees. Rows stay visible and selection follows
+  the selected session when the replacement page arrives. A git that fails or does not answer, and a daemon that
   reads neither a workspace set (`session.catalog.workspaces`) nor
   `session.summaries`, leave the local scope named `This workspace` and listing
   exactly the launch workspace, without a notice. A bare worktree adds nothing.
@@ -2436,8 +2630,9 @@ Sessions are all active prints the sentence above instead.
 
 ### Migration interaction
 
-`dim` and the alpha package's `dima` invoke these same native commands. Bare
-`migration` selects its source and target by the build's release channel:
+`dim-nightly migration` requires an explicit `--home TARGET` for every operation.
+Neither `--source` nor `DIMCODE_HOME` selects a migration target for nightly.
+For other builds, bare `migration` selects its source and target by channel:
 
 | Build | Distribution | Legacy source | Native target home |
 | --- | --- | --- | --- |
@@ -3785,19 +3980,34 @@ the turn settled, while a result read before its call asks nothing.
 
 ### Loading earlier conversation
 
-`/earlier` reads the next bounded older window for the shown branch, retaining its original
-cutoff and advancing its backward cursor. Fullscreen PageUp at the loaded top runs the same
-action. TUI prepends projected rows; line mode prints a labelled older segment. Neither changes
+Scrollback `/earlier` reveals one preceding page and redraws the shown branch in the
+same terminal, oldest to newest, with the draft below. Like a width-change redraw,
+this replaces native scrollback. Losing shell output from before Dim started is an
+accepted consequence of keeping the loaded conversation in chronological order in the
+same terminal. The redraw restores the banner and conversation rows, including recorded
+`!` shell runs. Private `!!` shell runs are not part of the conversation and are not
+restored. The warning appears only in the hint above
+the oldest message. Running `/earlier` from the composer does not ask for confirmation,
+even when the hint is offscreen. At the beginning there is no redraw. Paging does not open another
+window or switch screens. Fullscreen `/earlier` reads a bounded
+older window at the original cutoff and reveals it at the join; scrolling up or pressing
+PageUp at the drawn top does the same while earlier history remains. At the actual
+conversation start, ordinary fullscreen PageUp and upward wheel scrolling stop silently;
+explicit `/earlier` keeps its beginning-of-conversation feedback.
+Line mode prints a labelled older segment. None changes
 live event/state cutoffs or resubmits an input. Opening uses the separate read-stop
 and whole-page retention budgets in the [client window contract](clients.md#opening-a-conversation-with-a-bounded-window);
 additional older rows are retained only when the user explicitly loads them. Raw pages are released
 after projection. Export remains a complete fixed-prefix read.
 
+In this example, `↑` stands for the full hint: `↑ Earlier messages · /earlier · Clears terminal output from before Dim started`.
+
 ```text
-[earlier content not loaded]  <- /earlier, or PageUp at the loaded top
-older requested rows
-initial window
-live output
+Resume                 First /earlier         Second /earlier
+↑                      ↑                      messages 1–10
+messages 61–69         messages 11–60         messages 11–60
+                       messages 61–69         messages 61–69
+> draft                > draft                > draft
 ```
 
 ### Pending terminal frames

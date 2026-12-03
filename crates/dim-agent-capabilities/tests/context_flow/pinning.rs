@@ -98,14 +98,17 @@ async fn tool_session(
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["wait".into()]),
-            permission_policy: dim_agent_runtime::PermissionPolicy {
-                preset: dim_agent_runtime::PermissionPreset::FullAccess,
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["wait".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     (agent, session)
@@ -337,14 +340,17 @@ async fn a_queued_input_consumed_at_the_next_turns_start_is_pinned() {
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["wait".into()]),
-            permission_policy: dim_agent_runtime::PermissionPolicy {
-                preset: dim_agent_runtime::PermissionPreset::FullAccess,
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["wait".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     session
@@ -477,7 +483,7 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
         .await
         .unwrap();
     let session = agent
-        .create_session(SessionConfig::default())
+        .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
     for text in ["x".repeat(1_500), "second".into()] {
@@ -487,11 +493,12 @@ async fn a_compaction_with_no_running_turn_pins_nothing() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = session
-        .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
-        .unwrap()
-        .compact()
-        .unwrap();
+    let command = dim_agent_capabilities::agent_loop::compact(
+        &session
+            .service::<dim_agent_capabilities::agent_loop::AgentLoop>("main")
+            .unwrap(),
+    )
+    .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
@@ -588,14 +595,17 @@ async fn cycles_session(
     .await
     .unwrap();
     let session = agent
-        .create_session(SessionConfig {
-            tools: Some(vec!["wait".into()]),
-            permission_policy: dim_agent_runtime::PermissionPolicy {
-                preset: dim_agent_runtime::PermissionPreset::FullAccess,
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["wait".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            Default::default(),
+        )
         .await
         .unwrap();
     (agent, session)
@@ -625,18 +635,25 @@ fn text(messages: &[Message]) -> String {
     serde_json::to_string(messages).unwrap()
 }
 
-/// Waits until `done` holds for the branch's committed events.
+/// Waits until `done` holds for the branch's committed events, waking on the
+/// branch's next publication instead of polling.
 async fn until(
     session: &dim_agent_runtime::Session,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
             if done(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed before the expected event");
+            }
         }
     })
     .await
@@ -783,6 +800,72 @@ async fn a_merged_pin_over_the_share_keeps_each_inputs_handle() {
     assert!(
         steer.contains(&format!("[input {}]", ids[1])),
         "the steer names its own input: {steer}"
+    );
+    agent.close().await.unwrap();
+}
+
+/// Under a narrowed compaction window an automatic compaction truncates the
+/// running turn's pin at the compaction budget's share, not the physical
+/// budget's (ContextCompaction §5.9, #2235).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pinned_share_scales_with_the_compaction_budget() {
+    let model = Arc::new(WaitCycles {
+        cycles: 4,
+        calls: AtomicUsize::new(0),
+        text: "t".repeat(700),
+    });
+    let agent = MinimalHost::start(&builder_with_context(
+        model,
+        HistoryRenderer::default(),
+        Context {
+            threshold: Some(500.),
+            compaction: 2_500.,
+            ..Context::default()
+        },
+    ))
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(
+            SessionConfig {
+                tools: Some(vec!["wait".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    // The input fits the physical budget's share (403 bytes) but not the
+    // narrowed compaction budget's (250), so a physical share would pin it
+    // verbatim and the compaction budget's share truncates it with a handle.
+    let input = format!("PINHEAD{}", "q".repeat(340));
+    session
+        .submit(input.clone(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let first = replacements(&events)
+        .first()
+        .cloned()
+        .expect("at least one compaction");
+    let pin = first
+        .iter()
+        .find(|message| serde_json::to_string(message).unwrap().contains("PINHEAD"))
+        .expect("the running turn's input is pinned");
+    assert_ne!(
+        *pin,
+        Message::text(Role::User, &input),
+        "the pin is truncated at the compaction budget's share"
+    );
+    let rendered = serde_json::to_string(pin).unwrap();
+    assert!(
+        rendered.contains("[input "),
+        "the truncated pin keeps a handle to its input: {rendered}"
     );
     agent.close().await.unwrap();
 }

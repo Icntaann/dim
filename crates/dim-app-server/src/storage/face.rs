@@ -1,9 +1,9 @@
-use super::{PreparedWorktree, SessionStore, WorktreeDirectory};
+use super::{PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory, WorktreeOrigin};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
 use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{WorktreeDirectoryRecord, WorktreeUsage};
@@ -44,6 +44,22 @@ impl Store {
         self.0
             .catalog(request, agent, version, hosts, closed, cancel)
     }
+    /// The Session's last activity from the catalog projection, for the
+    /// active picker's sort time.
+    pub fn catalog_updated_at(&self, session: &str) -> impl Future<Output = Result<Option<u64>>> {
+        self.0.catalog_updated_at(session)
+    }
+    pub fn workspace_summaries(
+        &self,
+        request: crate::protocol::WorkspaceSummaries,
+        version: u32,
+        hosts: Vec<String>,
+        closed: Vec<String>,
+        cancel: CancellationToken,
+    ) -> impl Future<Output = Result<crate::protocol::WorkspaceSummariesResult>> {
+        self.0
+            .workspace_summaries(request, version, hosts, closed, cancel)
+    }
     pub fn add_grant(
         &self,
         session_id: &str,
@@ -69,6 +85,13 @@ impl Store {
         language: Option<ReplyLanguage>,
     ) -> impl Future<Output = Result<()>> {
         self.0.set_session_language(session_id, language)
+    }
+    pub fn set_session_tool_mode(
+        &self,
+        session_id: &str,
+        mode: dim_agent_runtime::ToolMode,
+    ) -> impl Future<Output = Result<()>> {
+        self.0.set_session_tool_mode(session_id, mode)
     }
     pub fn creation_record(
         &self,
@@ -124,6 +147,32 @@ impl Store {
             worktree,
         )
     }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the face mirrors the owner's signature, one parameter per field the Session is created with"
+    )]
+    pub(crate) fn create_owned_session_with_launch(
+        &self,
+        session_id: &str,
+        config: &SessionConfig,
+        agent_id: &str,
+        protocol_version: u32,
+        leader: Option<&str>,
+        origin: SessionOrigin,
+        worktree: Option<PreparedWorktree>,
+        launch: Option<super::sqlite::LaunchKeyInput>,
+    ) -> impl Future<Output = Result<()>> {
+        self.0.create_owned_session_with_launch(
+            session_id,
+            config,
+            agent_id,
+            protocol_version,
+            leader,
+            origin,
+            worktree,
+            launch,
+        )
+    }
     pub fn worktree_directories(
         &self,
     ) -> impl Future<Output = Result<Vec<WorktreeDirectoryRecord>>> {
@@ -147,12 +196,31 @@ impl Store {
     ) -> impl Future<Output = Result<Vec<WorktreeUsage>>> {
         self.0.worktree_usages(directory)
     }
+    pub fn worktree_origins(
+        &self,
+        sessions: Vec<String>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> impl Future<Output = Result<Vec<WorktreeOrigin>>> {
+        let store = self.0.clone();
+        async move { store.worktree_origins(&sessions, &cancel).await }
+    }
     pub fn remove_worktree(
         &self,
         directory: WorktreeDirectory,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>>,
+        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
     ) -> impl Future<Output = Result<bool>> {
         self.0.remove_worktree(directory, remove)
+    }
+    /// Removes the worktree a failed creation built, taking the creation's own
+    /// registration over as the path's deletion registration. The rollback of
+    /// a managed creation is the only caller, so this stays off the face.
+    pub(crate) fn remove_created_worktree(
+        &self,
+        directory: WorktreeDirectory,
+        creation: WorktreeCreation,
+        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
+    ) -> impl Future<Output = Result<bool>> {
+        self.0.remove_created_worktree(directory, creation, remove)
     }
     pub fn remove_unregistered_directory(
         &self,
@@ -160,6 +228,15 @@ impl Store {
         remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
     ) -> impl Future<Output = Result<bool>> {
         self.0.remove_unregistered_directory(path, remove)
+    }
+    /// Registers a worktree directory a creation selected until the returned
+    /// guard drops; the registration takes the ownership lock a removal
+    /// registers under.
+    pub(crate) fn begin_worktree_creation(
+        &self,
+        path: &std::path::Path,
+    ) -> impl Future<Output = Result<WorktreeCreation>> {
+        self.0.begin_worktree_creation(path)
     }
 }
 
@@ -183,6 +260,7 @@ enum Request {
     SessionsUnderWorkspace(Root),
     RemoveWorktreeDirectory(Directory),
     WorktreeUsages(Directory),
+    WorktreeOrigins(Sessions),
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -238,6 +316,7 @@ struct Worktree {
     repository: String,
     root: String,
     subtree: String,
+    source: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -249,6 +328,19 @@ struct Directory {
 #[serde(deny_unknown_fields)]
 struct Root {
     root: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Sessions {
+    session_ids: Vec<String>,
+}
+
+/// The `worktreeOrigins` reply: the managed-worktree creation of each Session
+/// that recorded one, with the directory and canonical source as stored.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorktreeOriginsReply {
+    origins: Vec<WorktreeOrigin>,
 }
 
 #[derive(Deserialize)]
@@ -296,7 +388,7 @@ impl HostDispatch for Store {
             "hasRecords":"async", "delete":"async", "fork":"async",
             "sessionConfigText":"async", "createOwnedSession":"async",
             "worktreeDirectories":"async", "sessionsUnderWorkspace":"async",
-            "removeWorktreeDirectory":"async", "worktreeUsages":"async", "removeWorktree":"async",
+            "removeWorktreeDirectory":"async", "worktreeUsages":"async", "worktreeOrigins":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
         }))
     }
@@ -445,6 +537,7 @@ impl HostDispatch for Store {
                                 root: worktree.root.into(),
                             },
                             subtree: worktree.subtree.into(),
+                            source: worktree.source.into(),
                         });
                         owner
                             .create_owned_session(
@@ -502,6 +595,13 @@ impl HostDispatch for Store {
                             })
                             .collect();
                         json!({"usages":usages})
+                    }
+                    Request::WorktreeOrigins(p) => {
+                        let cancel = tokio_util::sync::CancellationToken::new();
+                        serde_json::to_value(WorktreeOriginsReply {
+                            origins: owner.worktree_origins(p.session_ids, cancel).await?,
+                        })
+                        .map_err(|error| AgentError::Storage(error.to_string()))?
                     }
                 })
             }

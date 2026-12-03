@@ -125,7 +125,11 @@ protected-local `session.create`, `session.model.update` and
 contains optional `connection`,
 `contextWindow`, `maxOutputTokens` and `autoCompactWindow`. Connection fields are
 `apiFormat`, `baseUrl`, optional `apiKey` or `authToken`, and optional `headers`
-(a name/value map). A compaction window is a positive integer or `"auto"`.
+(a name/value map). A compaction window is a positive integer, `"auto"`, or a
+percentage of the adopted context capacity such as `"40%"`. A window below the
+shaping floor is raised to it ([model startup](../model-startup.md)), and the
+reply carries the raise as a typed field with the requested value and the tokens
+in force, absent otherwise.
 Remote entries reject this admission. Ordinary creation stays unchanged.
 
 Provider admits the connection and model together. It uses the existing protocol
@@ -179,7 +183,7 @@ The protected local Provider management contribution exposes `provider.routes.li
 
 Disable replaces the caller's existing override even while the shared Provider is unavailable for temporary routing. If the shared Provider becomes available again, the caller's disabled setting still applies.
 
-A Session on that connection adopts a snapshot through Provider's existing startup binding. Adopting a temporary route on an existing Session requires exclusive admission and idle branches. Each branch must have published and dispatched its committed events, and have no running turn. First attachment checks the caller's configuration expectation before adoption. If first attachment or model update cannot retain the scoped binding, it restores the previously adopted model under the same admission. Fork preserves the route at its inherited cut. If the current connection disables that logical Provider, or its current override differs from the inherited route, the fork is refused before creating a child. Adopt the desired route before choosing a cut that inherits it. Scoped models record the logical catalog Provider in the optional non-secret `scopedRouteProvider` extension of the open request metadata map. The existing startup source carries the binding identity and non-secret destination. Credentials and header values live in Provider memory. The storage schema and format version stay the same.
+A Session on that connection adopts a snapshot through Provider's existing startup binding. Adopting a temporary route on an existing Session requires exclusive admission and idle branches. Each branch must have published and dispatched its committed events, and have no running turn. A branch that appends a fact after its opening — an environment snapshot, a settings or connection wake, or any capability input written outside a turn — is published ahead of its dispatcher until the branch consumes it; an adoption that arrives in that window is refused with the same `provider_route_conflict` although the Session is idle and the caller is its only client, and the same call is adopted once the branch settles (`session.idle`). First attachment checks the caller's configuration expectation before adoption. If first attachment or model update cannot retain the scoped binding, it restores the previously adopted model under the same admission. Fork preserves the route at its inherited cut. If the current connection disables that logical Provider, or its current override differs from the inherited route, the fork is refused before creating a child. Adopt the desired route before choosing a cut that inherits it. Scoped models record the logical catalog Provider in the optional non-secret `scopedRouteProvider` extension of the open request metadata map. The existing startup source carries the binding identity and non-secret destination. Credentials and header values live in Provider memory. The storage schema and format version stay the same.
 
 Connection close releases both its route settings and its adopted route bindings. An exchange that already holds its resolved connection can settle. Model requests requiring an expired binding fail, and another connection cannot attach or fork a Session that needs the scoped source. After expiration, an explicit catalog model selection through `session.model.update` can replace the expired selection with its shared connection. A live scoped binding remains exclusive to its owner.
 
@@ -553,6 +557,21 @@ options, not those choices. Descriptor edits, route changes and refresh never
 automatically delete unsupported saved fields. Explicit adoption reports the
 rejected saved preferences; the user can set or clear each field explicitly.
 
+A service-tier declaration is a capability, not a hint: `supported: true` states
+a usable set, so `options` is non-empty and a `default` is one of them when the
+declaration names one. A declaration whose options neither the descriptor nor
+the row it is identified with enumerates is `supported: false` with no
+`default` and no `options`, and the preference patch then refuses every tier.
+An option is a tier name, so an empty one is no option. A declaration that
+states its own options keeps them and names a default only when it named one
+itself; a default the options do not offer is not stated, and an adoption of
+such a model sends no tier until a preference names one. A route whose protocol
+cannot send a service tier, or a model that declares no limits and so cannot be
+adopted, states no capability either, so every option a reply advertises is one
+that route accepts. A probe is a preview of that capability: the declaration it
+hides is still the source's, so saving it keeps the declaration and a later
+route that can send tiers serves it without a refresh.
+
 Existing `delete` keeps its builtin-disable/custom-delete behavior. `models.edit`
 keeps `ModelEdit` and adds `endpoint: {action:"set",value:NewApiEndpoint} |
 {action:"clear"}` for static New API models only, restricted to §6's executable subset.
@@ -570,7 +589,59 @@ use delete. `refresh` updates default models while preserving user models,
 overrides, preferences and explicit disables, with its existing
 admitted-configuration conflict check. A managed refresh for a different account
 clears preferences together with descriptor overrides and disables; a same-account
-refresh preserves them.
+refresh preserves them. Preserving a descriptor override means rebasing it on
+the row the refresh serves, and the refresh stores the rebased clone, so the
+clone never falls behind the row it compares against: the override was written
+as a clone of the row it edited, so its unedited values are the old row's, not
+the user's. Every field whose name the override marks in
+`capabilityOverrideFields` (§3.5) — a limit the edit stated, and `vision`,
+`toolCalling`, `reasoning` or `modalityCapabilities` for the capability the
+user chose (#2189) — keeps its overridden value; every other capability
+declaration follows the refreshed row, so an account that starts declaring
+vision or new reasoning levels serves them without losing the user's limits. A
+clone written before capability edits were marked carries the same edit
+without the mark: where its capability differs from the row it cloned, the
+difference reads as the user's edit, so the first read and the row-writing
+refresh pin it as marked (#2189). That reading holds because every write the
+implementation makes that replaces the rows — a managed refresh, a static
+refresh or connection update, and the reseed an upgrade admits — normalizes
+the overrides against the rows both sides of the replacement before the rows
+move, so the clone never falls behind the row it compares against. The write
+whose replacement drops a row is part of that chain: it is the last chance to
+compare the clone against the row before the row is gone, so the inference
+runs there too and the pins are recorded before the row disappears. An
+override whose pins are complete carries `normalizedOverride` beside the
+descriptor, set by the edit that writes it and by each of these normalizing
+writes — the edit path is part of the same chain, because an edit that clones
+the record's stored override may clone a legacy one, so it fastens the pins
+the clone carries against the row before it may declare the pin set complete —
+and neither a read nor a later write infers further edits from it: when the
+model returns to the listing, exactly the recorded pins are applied and every
+other declaration follows the returning row, even across a gap in which the
+row was absent for one refresh or several (#2189). A clone written before
+this normalization existed, including one that marks only its limits, carries
+no such record and is treated as a legacy clone: the conservative inference
+above applies to it until one of these writes normalizes it. A legacy clone
+whose row neither side of a replacement lists cannot be compared yet and
+stays unflagged, so its inference remains open until a row returns to compare
+against. A record whose rows were last replaced before this normalization
+existed may carry a clone the replaced rows left behind; its differences are
+pinned the same way, because the record cannot tell them from the user's
+edits.
+
+The format decision behind the placement (#2189): `normalizedOverride` is a
+new optional key on the persisted override entry. The entry ignores keys it
+does not know, so a release from before this change reads the record back
+with the flag dropped, and the override reads as a legacy clone — the
+conservative inference it already had; writing the record back loses the
+flag, and the next upgrade infers the clone again, which may pin what the
+row's own movement left in it, the behavior the inference exists for. The
+metadata, where the capability marks live, rejects keys it does not know
+instead, so the flag cannot sit there without the older release refusing the
+whole record. The record format otherwise keeps its shape: no key is renamed
+or removed, no migration runs, and a record written before the flag existed
+reads exactly as a legacy clone.
+
 For a static Provider with a saved credential or anonymous authentication,
 explicit refresh is available whenever its driver and definition support remote
 listing. A disabled Provider stays disabled after refresh, and its models remain
@@ -718,6 +789,12 @@ non-UUID identities remain editable through their accepted partial-write paths.
 
 ### 3.5 Declared model limits
 
+A provider model descriptor may declare `capabilities.inputLimits` with optional
+positive integer fields `maxImages` and `maxRequestBytes`. The latter measures
+the full serialized HTTP body. A model edit can pin `inputLimits` on that
+route. The adopted capability snapshot carries the limits through restore and
+fork. An omitted field leaves that provider limit unknown.
+
 A model's context window and maximum output are facts a source declares. Provider
 never assumes either. Per limit, the declaring source is the one the catalog
 already records:
@@ -726,7 +803,7 @@ already records:
 | --- | --- | --- |
 | Provider descriptor | `capabilityOverrideFields` on the stored descriptor; a non-positive descriptor value reads as absent | The model that descriptor describes |
 | Bundled catalog | `metadataSource` naming the matched bundled provider: an entry declares a limit only where its `metadata.raw` does, and the bundle drops every other limit when it is loaded; that provider's `contextWindowOverride` and `contextWindowFallback` metadata stay declarations | The models the lookup matches, or every model of the provider |
-| User | The same `capabilityOverrideFields` field on the descriptor override or user model: `models.edit` writes it for each limit it edits, and either legacy importer for an imported value it keeps | The model the override names |
+| User | The same `capabilityOverrideFields` field on the descriptor override or user model: `models.edit` writes it for each limit it edits, and either legacy importer for an imported value it keeps. The same field also marks the capability edits of §3.2 (`vision`, `toolCalling`, `reasoning`, `modalityCapabilities`); those marks do not declare a limit | The model the override names |
 
 The bundled `openai-codex` chat rows declare a default `contextWindow` and a
 read-only `metadata.raw.max_context_window` for user configuration. These are the
@@ -938,6 +1015,23 @@ declare the limit itself. Probe, refresh and creation store only declared values
 and `models.reset` returns a model to its discovery result; when that result
 declares nothing, the model is undeclared again.
 
+A model's input modalities are resolved by one rule, whichever source the
+descriptor comes from: a listing, a user's descriptor, or the managed account
+catalog's own listing. An empty `modalities` array states nothing, so the array
+never narrows a declaration a source makes. The first non-empty array is the
+declaration — the descriptor's own, then the nested `capabilities` one — so an
+empty top-level array never hides a nested one, and an explicit non-empty array
+stays. A descriptor that states `vision: false`, itself or through the nested
+`capabilities` one, denies image input, so the identified row may not lend it one
+and, with no non-empty array of its own, the set is `["text"]`. Otherwise the
+row's non-empty set applies, and a descriptor that states neither takes the set
+its `vision` flag implies: `["text", "image"]` when its effective flag is true —
+its own boolean, else the nested `capabilities` one — and `["text"]` otherwise.
+A listing's `modalities.input` array states no `vision` flag either when it is
+empty (#1980). A stored entry that declares no modalities is resolved on every
+read by the same rule, so a record written before it keeps serving the set its
+identified row or its own `vision` flag gives, never the empty array.
+
 Format v24 stored what a client supplied without a mark, and its probe filled
 each missing field with the assumed pair (128000 context, 16384 output). The
 format upgrade and both legacy importers therefore decide each field of a user
@@ -1055,23 +1149,49 @@ read. Errors use the public codes stated below.
 process read, for non-conversational uses (Modality §9.2): operation
 `selectableForModality`, asynchronous, request `{}`, reply
 `{models: ModalityModelSnapshot[]}` with each element
-`{target: {providerId, modelId}, operations: string[]}`. `operations` holds the
+`{target: {providerId, modelId}, operations: string[], protocol: ModelProtocol}`.
+`protocol` is the model's route: the consumer resolves the adapter binding of a
+provider no vendor row names from it (Modality A.2). `operations` holds the
 `<category>.<operation>` ids the model's catalog entry declares, in that entry's
 order; a model that declares none is omitted. An entry declares its operations
 in `metadata.raw.modalityCapabilities`, and an explicit list, an empty one
-included, is the whole answer. An entry with no list is recognized as an image
-model, because relay and account catalogs list such models without media
-metadata: its id is `arcship-image`, a known ID in the `gpt-image-2` or
-`grok-imagine-image` family, or names `seedream`, or its `type` is
-`image`/`image-generation` with image or no stated output, or `imageGeneration`
-is true, or its only output is `image`. Such a model declares
-`image.generate`, and `image.edit` too when it also reads images or is a known
-model; a `type` of `image-edit` declares `image.edit` alone, and
-`imageGeneration: false` recognizes nothing. The connection rule below reads
-the same declaration. The read applies the same provider, account, model,
+included, is the whole answer. An entry with no list is recognized for each
+operation from its kind, its output or its id, because relay and account
+catalogs list such models without media metadata. The kind is read the way
+the catalog reads every `type` — lowercased, `_` as `-`, `model` and empty as
+unspecified — so equivalent spellings answer alike. A kind of `video` or
+`video-generation` declares `video.generate`, `speech`, `speech-synthesis` or
+`tts` declares `speech.synthesize`, `transcription`, `speech-transcription`
+or `stt` declares `speech.transcribe`, `image` or `image-generation` with
+image or no stated output declares the image operations, and `image-edit`
+declares `image.edit` alone. `imageGeneration: false` opts the entry out of
+image generation and wins over every inferred image operation, a declared
+image kind included, so an `image-edit` entry that carries it serves nothing;
+the opt-out negates the image operations alone, not the video, speech or
+transcription ones. A declared kind answers by its own rule alone, so no
+output, id or `imageGeneration` marker adds a use it contradicts: a
+transcription entry with a stale image marker transcribes alone, and a
+gateway row typed `image-generation` with a video output serves nothing
+until its declaration is corrected. Only a conversational or unspecified
+kind (`chat`, `other` or no `type`) is neutral about generation, so the
+output and the id speak there alone: an output of `video` alone, or an id
+naming the `seedance` word family or both `minimax` and `h3` words without
+`image` — a whole-word recognition this table answers alone, sharing no
+family table with the adapter routing and free to disagree with it, a
+recognized seedance video stays refused there; `seedancechat` names
+none and `minimax-h3-image` is an image model —
+declares `video.generate`, and an output of `audio` alone declares
+`speech.synthesize`. On a neutral kind the entry is recognized as an image
+model when its id is `arcship-image`, a known ID in the `gpt-image-2` or
+`grok-imagine-image` family, or names `seedream`, or `imageGeneration` is
+true, or the output is `image` alone, always subject to the opt-out. Such a
+model declares `image.generate`, and `image.edit` too when it also reads
+images or is a known model. The connection rule below reads the same
+declaration. The read applies the same provider, account, model,
 route, credential and status rules as `selectableModels`, without its
-text-modality, chat-kind and declared-text-limit requirements: a model without
-a `text` modality, a non-chat model and a model with `limits_undeclared`
+text-modality, chat-kind, bundled-chat-route and declared-text-limit
+requirements: a model without a `text` modality, a non-chat model, a model the
+bundled route does not serve for chat and a model with `limits_undeclared`
 remain candidates when they declare a modality operation, while an unavailable
 status, a disabled Provider or model, a missing route, a signed-out account and
 a missing static credential still exclude them. It carries no reason field: the
@@ -1087,17 +1207,33 @@ included only when the existing
 `ProviderCatalog::selectable` accepts it: `unavailableReason` is absent and its ID
 is not in `disabledModelIds`. That reason already covers every exclusion: a model
 with `ModelStatus::Unavailable`, a model that declares no `text` modality, a
-non-chat model on a driver other than `new-api-router`, a disabled Provider
+non-chat model on a driver other than `new-api-router`, a model id the bundled
+provider states its destination does not serve for chat, a disabled Provider
 record, a model with no route, a signed-out account, a missing static credential,
 and an undeclared limit (`limits_undeclared`). The read adds no second predicate:
 it reads the one selection already applies. The modality read is that same rule
-minus the three requirements above, and both catalog builders derive an entry's
+minus the four requirements above, and both catalog builders derive an entry's
 conversational and modality reasons from one classification of the entry, so a
 new exclusion reason states its class once and the two reads cannot drift apart.
 A model appears only if `select`, `configuration`, `apply_preferences`, the
 per-request check and `auxiliaryModel` accept it at the same read. Execution
 remains authoritative: a later write can make a model unselectable, and the
 consumer passes the ID back to Provider, which re-checks.
+
+**Bundled chat availability.** A bundled provider's `metadata.chatUnavailable`
+names the model ids its bundled destination does not serve for real-time chat,
+as the catalog sync policy states them ([Build](../../architecture/build.md#bundled-provider-catalog)).
+The row stays in the catalog with its descriptor, so discovery is unchanged;
+only conversational selection refuses it, as `provider_unavailable`. The
+statement belongs to the destination and model id the selection uses. A builtin
+record re-pointed at another base URL, a route the user configures as a
+separate Provider, or a temporary route whose destination differs has no such
+statement; a temporary route that still names the bundled destination keeps it,
+so the bare id remains unavailable there while a deployment id the statement
+does not name is admitted. Session selection reads the route's destination, and
+a startup that names the route binds it before the first request. A normal
+startup with no route keeps the bundled statement. Availability follows the
+configured route and id, never the id alone.
 
 **Rules the configured profile applies.** Its candidates are every provider and
 model entry of the model file, ordered by provider and then model id. The file
@@ -1278,7 +1414,8 @@ It adds no second admission path.
 `ProviderCatalog::selectable`. The effective descriptor — bundled substitution, descriptor
 overrides, user models and declared limits — is the same one that catalog projects, and
 the existing reason covers every exclusion: `ModelStatus::Unavailable`, no `text`
-modality, a non-chat model on a driver other than `new-api-router`, a disabled Provider
+modality, a non-chat model on a driver other than `new-api-router`, a model id the
+bundled provider states its destination does not serve for chat, a disabled Provider
 record, no route (unsupported, missing or ambiguous New API endpoint), an unsupported
 driver, a missing static credential and an undeclared limit. Disabled model IDs are the
 catalog's `disabledModelIds`, not another list. The route is the catalog entry's
@@ -1313,8 +1450,8 @@ predicate or catalog construction. The contract therefore serves any native reco
 without a migration-specific owner API, callback or RPC.
 
 **Compatibility.** The contract is a Rust module boundary over an already-admitted type,
-not a rutis service, RPC or management method. It adds no service name, generated graph
-entry, crate dependency, persistence or `PROTOCOL_VERSION` change. Legacy import outcomes
+not a rutis service, RPC or management method. It adds no service name, crate
+dependency, persistence or `PROTOCOL_VERSION` change. Legacy import outcomes
 and rejection text are unchanged because the selection conversion maps any refusal to its
 existing reason, and an accepted selection writes the same provider and model IDs. The
 reply carries no credential, header, proxy or secret reference; the record input is the

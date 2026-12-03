@@ -2,13 +2,16 @@
 //! cutoff.
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
-use dim_agent_runtime::{ConfigureUpdate, Dispatcher, Timeline, TimelineIdentity};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+use dim_agent_runtime::SessionLines;
+use dim_agent_runtime::{BranchLifecycle, ConfigureUpdate, Dispatcher, Timeline};
 use dim_agent_types::{
     ContextConfiguredData, EventKind, ModelConfiguration, PromptChange, PromptChangeReason,
     PromptChangedData, PromptDelivery, PromptEntry, PromptScope,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
+use std::num::NonZeroU64;
 
 fn create() -> Value {
     json!({
@@ -272,7 +275,7 @@ async fn an_ended_line_reads_at_its_fixed_head_and_an_unknown_line_is_an_error()
 /// can commit facts without waiting for a producer.
 struct TimelineProbePart {
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
     probe: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Arc<Timeline>>>>,
 }
 impl DynPlugin for TimelineProbePart {
@@ -285,7 +288,7 @@ impl DynPlugin for TimelineProbePart {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
-            let branch = ctx.require_at(&self.identity)?.branch_id.clone();
+            let branch = ctx.require_at(&self.identity)?.branch_id().clone();
             self.probe.lock().unwrap().insert(branch, timeline);
             Ok(Effect::Done)
         })
@@ -705,10 +708,7 @@ async fn a_closing_line_answers_at_its_published_cutoff() {
         builder,
         ServerConfig {
             database_path: Some(directory.join("dimcode.sqlite")),
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-model-get-published-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(directory.join("server.sock")),
             websocket_address: None,
             ..Default::default()
         },
@@ -1026,13 +1026,16 @@ async fn a_reloading_active_line_keeps_its_error() {
     defaults::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
     tools.install(&mut builder, Arc::new(MockTools));
+    use std::os::unix::fs::PermissionsExt;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-model-get-reload-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-model-get-reload-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             websocket_address: None,
             ..Default::default()
         },
@@ -1073,4 +1076,486 @@ async fn a_reloading_active_line_keeps_its_error() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
+}
+
+/// A rebuild cancelled because its line is closing is not a build failure:
+/// the close supersedes the remount, so the shutdown must join without an
+/// error. The remount captures its restore cutoff before it reaches the
+/// rebuild hold, so the change it replays into a recovery write is committed
+/// before the reload is released; the close is then held past its Closing
+/// phase while the remount is parked, so the write and its publication land
+/// in a line that is already closing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebuild_cancelled_by_shutdown_is_not_an_error() {
+    let tools = ToolReload::default();
+    let probe = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
+        dim_agent_runtime::MemoryTimelineStore::default(),
+    )));
+    defaults::install(&mut builder);
+    defaults::mock_model_hosts(&mut builder);
+    tools.install(&mut builder, Arc::new(MockTools));
+    timeline_probe(probe.clone())(&mut builder);
+    let socket_dir = tempfile::Builder::new()
+        .prefix("dim-model-get-rebuild-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(socket_dir.path().join("ipc/server.sock")),
+            websocket_address: None,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    adopt(&session, "main", "alpha").await;
+
+    let gate = tools.hold_next();
+    let restart = tokio::spawn({
+        let tools = tools.clone();
+        async move { tools.restart().await }
+    });
+    let mut reloading = None;
+    for _ in 0..64 {
+        let reply = read(&mut client, &id, "main", None).await;
+        if let Some(error) = reply.get("error") {
+            reloading = Some(error.clone());
+            break;
+        }
+    }
+    let reloading = reloading.expect("a read observed the reload");
+    assert_eq!(
+        reloading["data"]["appError"], "service_reloading",
+        "{reloading}"
+    );
+    let mut held = dim_agent_capabilities::prompt::testing::hold_rebuild(&id, "main");
+    let mut held_close = dim_agent_runtime::testing::hold_close(&id, "main");
+    let timeline = probe
+        .lock()
+        .unwrap()
+        .get("main")
+        .cloned()
+        .expect("the line's Timeline");
+    // The change the remount's restore replays. Capture happens after the
+    // provider start the gate holds, so the fact must be durable before the
+    // gate opens; publication is what the restore's replay reads.
+    let change = pending_prompt_change(&timeline, "main");
+    let mut publication = timeline.watch();
+    if tokio::time::timeout(FLOW_GUARD, async {
+        while publication.borrow_and_update().0 < change.sequence {
+            publication
+                .changed()
+                .await
+                .expect("the line's publication feed");
+        }
+    })
+    .await
+    .is_err()
+    {
+        gate.notify_one();
+        held.release();
+        held_close.release();
+        panic!("the line's publication never advanced past the replayed change");
+    }
+
+    gate.notify_one();
+    restart.await.unwrap();
+    if tokio::time::timeout(FLOW_GUARD, held.arrived())
+        .await
+        .is_err()
+    {
+        held.release();
+        held_close.release();
+        panic!("the remount never reached its rebuild hold");
+    }
+
+    drop(client);
+    server.shutdown();
+    if tokio::time::timeout(FLOW_GUARD, held_close.arrived())
+        .await
+        .is_err()
+    {
+        held.release();
+        held_close.release();
+        panic!("the close never reached its post-Closing hold");
+    }
+    held.release();
+    held_close.release();
+    server.join().await.unwrap();
+
+    // The replayed change wrote one recovery record whose publication the
+    // mount waited on; the line's published facts carry it past the close.
+    let recovered = recovered_records(&timeline).await;
+    let record = recovered
+        .iter()
+        .find(|data| {
+            data["state"]["entries"]
+                .as_array()
+                .is_some_and(|entries| entries.iter().any(|entry| entry["source"] == "pending"))
+        })
+        .unwrap_or_else(|| {
+            panic!("no published recovery record carries the replayed change: {recovered:?}")
+        });
+    assert_eq!(record["schema"], "prompt-state/v2");
+}
+
+/// The `prompt-state/recovered` records published on the line's own branch,
+/// in commit order.
+async fn recovered_records(timeline: &Timeline) -> Vec<Value> {
+    let mut records = Vec::new();
+    let through = timeline.sequence();
+    let mut after = None;
+    loop {
+        let reply = timeline
+            .query(dim_agent_runtime::TimelineQuery {
+                scope: dim_agent_runtime::TimelineQueryScope::Branch,
+                include_publishing: false,
+                from: None,
+                through: Some(through),
+                query: dim_agent_runtime::QuerySpec {
+                    filter: None,
+                    select: dim_agent_runtime::QuerySelect::Events,
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                page: Some(dim_agent_runtime::QueryPage {
+                    limit: NonZeroU64::new(64).unwrap(),
+                    after,
+                }),
+            })
+            .await
+            .unwrap();
+        let dim_agent_runtime::QueryOutput::Events { events } = reply.result else {
+            unreachable!("event selection returns events")
+        };
+        for row in events {
+            if let EventKind::Extension(extension) = &row.event.kind
+                && extension.key() == "prompt-state/recovered"
+            {
+                records.push(extension.data().clone());
+            }
+        }
+        match reply.next {
+            Some(next) => after = Some(next),
+            None => return records,
+        }
+    }
+}
+
+/// `session.history` over the main line, paged through.
+async fn history_events(client: &mut Client, session: &str) -> Vec<Value> {
+    let mut events = Vec::new();
+    let mut after = 0;
+    loop {
+        let page = client
+            .rpc(
+                "session.history",
+                json!({"sessionId":session,"branchId":"main","after":after,"limit":1000}),
+            )
+            .await;
+        assert_ok(&page);
+        events.extend(page["result"]["events"].as_array().unwrap().iter().cloned());
+        after = page["result"]["nextAfter"].as_u64().unwrap();
+        if page["result"]["done"] == true {
+            return events;
+        }
+    }
+}
+
+fn is_kind(event: &Value, kind: &str) -> bool {
+    format!(
+        "{}/{}",
+        event["type"].as_str().unwrap(),
+        event["name"].as_str().unwrap()
+    ) == kind
+}
+
+/// An adoption carrying startup metadata, the shape a `--autocompact`
+/// launch writes (#2235 PR 1b).
+async fn adopt_with_startup(
+    session: &dim_agent_runtime::Session,
+    branch: &str,
+    model: &str,
+    window: Option<u64>,
+    explicit: bool,
+) {
+    session
+        .configure(
+            ConfigureUpdate {
+                model: Some(dim_agent_types::ModelSelection {
+                    provider_id: "mock".into(),
+                    model_id: model.into(),
+                    capability_snapshot: None,
+                    config: None,
+                    metadata: Some(dim_agent_types::RequestMetadata {
+                        startup: Some(dim_agent_types::ModelStartup {
+                            connection: None,
+                            auto_compact_window: window,
+                            auto_compact_window_explicit: explicit,
+                        }),
+                        ..Default::default()
+                    }),
+                }),
+                ..Default::default()
+            },
+            branch,
+        )
+        .await
+        .unwrap();
+}
+
+/// The startup compaction choice is part of the adopted configuration on
+/// every face a client reads it from (#2235 PR 1b E7): `session.model.get`
+/// and `session.attach` spell it camelCase, the durable `context/configured`
+/// event snake_case, and both are absent from an adoption that never made
+/// the choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_startup_compaction_choice_reaches_every_configuration_face() {
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    adopt_with_startup(&session, "main", "alpha", Some(48_000), false).await;
+
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindow"],
+        json!(48_000),
+        "session.model.get: {got}"
+    );
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindowExplicit")
+            .is_none()
+            || got["result"]["configuration"]["autoCompactWindowExplicit"] == json!(false),
+        "a token window carries its own explicitness: {got}"
+    );
+
+    // The durable event spells the same two fields snake_case.
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert_eq!(
+        configured["data"]["auto_compact_window"],
+        json!(48_000),
+        "context/configured: {configured}"
+    );
+    assert!(
+        configured["data"]
+            .get("auto_compact_window_explicit")
+            .is_none(),
+        "false stays out of the fact: {configured}"
+    );
+
+    // An explicit `auto` holds no value, yet the fact of it projects.
+    adopt_with_startup(&session, "main", "alpha", None, true).await;
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none(),
+        "explicit auto holds no window: {got}"
+    );
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindowExplicit"],
+        json!(true),
+        "session.model.get: {got}"
+    );
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert_eq!(
+        configured["data"]["auto_compact_window_explicit"],
+        json!(true),
+        "context/configured: {configured}"
+    );
+
+    // A second terminal attaching reads the same choice on the reply.
+    let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
+    assert_ok(&attached);
+    assert_eq!(
+        attached["result"]["autoCompactWindowExplicit"],
+        json!(true),
+        "session.attach: {attached}"
+    );
+
+    // An adoption without a startup compaction choice projects neither
+    // field anywhere.
+    adopt(&session, "main", "alpha").await;
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none()
+            && got["result"]["configuration"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
+        "no choice, no fields: {got}"
+    );
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert!(
+        configured["data"].get("auto_compact_window").is_none()
+            && configured["data"]
+                .get("auto_compact_window_explicit")
+                .is_none(),
+        "no choice, no fields on the fact: {configured}"
+    );
+    let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
+    assert_ok(&attached);
+    assert!(
+        attached["result"].get("autoCompactWindow").is_none()
+            && attached["result"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
+        "no choice, no fields on attach: {attached}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A model-only switch keeps the adopted startup compaction choice (#2235
+/// PR 1b E6): the explicit auto an `--autocompact auto` launch adopted
+/// survives a switch that names no startup of its own, and a configuration
+/// without either field gains no startup record from the same switch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_model_switch_carries_over_the_startup_compaction_choice_it_replaces() {
+    let directory =
+        std::env::temp_dir().join(format!("dim-switch-startup-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let (server, agent) = launch_with_agent(
+        Arc::new(MockTools),
+        ServerConfig {
+            database_path: Some(directory.join("dimcode.sqlite")),
+            product_home: Some(directory.join("product")),
+            unix_path: Some(directory.join("server.sock")),
+            websocket_address: None,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("provider.create", json!({
+        "providerId":"018ec73f-0000-7000-8000-000000000007","displayName":"Fixture",
+        "connection":{"driverKind":"openai-compatible","baseUrl":"http://localhost/v1","auth":{"type":"anonymous"}},
+        "models":[
+            {"modelId":"fixture","displayName":"Fixture","status":"active",
+                "capabilities":dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)},
+            {"modelId":"other","displayName":"Other","status":"active",
+                "capabilities":dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384)}
+        ],"enabled":true})).await);
+    let created = client.rpc("session.create", create()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    adopt_with_startup(&session, "main", "fixture", None, true).await;
+
+    let switched = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":id,"branchId":"main",
+                "providerId":"018ec73f-0000-7000-8000-000000000007","modelId":"other"}),
+        )
+        .await;
+    assert_ok(&switched);
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert_eq!(
+        got["result"]["configuration"]["model"]["modelId"],
+        json!("other"),
+        "the switch adopted: {got}"
+    );
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindowExplicit"],
+        json!(true),
+        "the explicit auto carries over the model-only switch: {got}"
+    );
+
+    // A token window carries over with its value.
+    adopt_with_startup(&session, "main", "other", Some(48_000), false).await;
+    let switched = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":id,"branchId":"main",
+                "providerId":"018ec73f-0000-7000-8000-000000000007","modelId":"fixture"}),
+        )
+        .await;
+    assert_ok(&switched);
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert_eq!(
+        got["result"]["configuration"]["autoCompactWindow"],
+        json!(48_000),
+        "the token window carries over: {got}"
+    );
+
+    // A configuration without either field gains no startup record from a
+    // switch: neither window field appears on the face.
+    adopt(&session, "main", "fixture").await;
+    let switched = client
+        .rpc(
+            "session.model.update",
+            json!({"sessionId":id,"branchId":"main",
+                "providerId":"018ec73f-0000-7000-8000-000000000007","modelId":"other"}),
+        )
+        .await;
+    assert_ok(&switched);
+    let got = read(&mut client, &id, "main", None).await;
+    assert_ok(&got);
+    assert!(
+        got["result"]["configuration"]
+            .get("autoCompactWindow")
+            .is_none()
+            && got["result"]["configuration"]
+                .get("autoCompactWindowExplicit")
+                .is_none(),
+        "an ordinary switch invents no startup compaction choice: {got}"
+    );
+    let events = history_events(&mut client, &id).await;
+    let configured = events
+        .iter()
+        .rev()
+        .find(|event| is_kind(event, "context/configured"))
+        .expect("a configured fact");
+    assert!(
+        configured["data"].get("auto_compact_window").is_none()
+            && configured["data"]
+                .get("auto_compact_window_explicit")
+                .is_none(),
+        "and none on the durable fact: {configured}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
 }

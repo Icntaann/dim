@@ -45,7 +45,7 @@ fn reply_usage() -> Usage {
 async fn projected(session: &dim_agent_runtime::Session, branch: &str) -> Vec<Message> {
     let through = session.sequence(branch).unwrap();
     let context = dim_agent_capabilities::history::HistoryRenderer::default()
-        .context_in(session, branch, through)
+        .context(session.line_of(branch).unwrap().timeline(), through)
         .await
         .unwrap();
     let history = project_context_history(&context).unwrap();
@@ -57,14 +57,22 @@ async fn projected(session: &dim_agent_runtime::Session, branch: &str) -> Vec<Me
 
 /// Asks the branch to compact and waits for that command's fact.
 async fn compact_now(session: &dim_agent_runtime::Session) -> (u64, Vec<Arc<AgentEvent>>) {
-    let command = session
-        .service::<AgentLoop>("main")
-        .unwrap()
-        .compact()
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let events = chain_events(session, "main", ..).await.unwrap();
+            let events = match chain_events(session, "main", ..).await {
+                Ok(events) => events,
+                Err(error) => {
+                    // A fault closes the session and its store entry, so the
+                    // poll's own error names neither; the close outcome does.
+                    let close = tokio::time::timeout(Duration::ZERO, session.closed()).await;
+                    panic!(
+                        "the session stopped serving the compaction fact: {error}; close: {close:?}"
+                    );
+                }
+            };
             if events.iter().any(|event| {
                 matches!(&event.kind,
                 EventKind::ContextCompaction(data) if data.command == Some(command))
@@ -155,6 +163,48 @@ impl ModelDriver for Recorder {
         })
     }
 }
+/// A `Recorder` whose non-summarizer replies report the request's serialized
+/// size as prompt tokens, the way a real provider's usage grows with the
+/// history; the fixed baseline the plain `Recorder` reports keeps every other
+/// conversation's usage flat no matter how large the requests become, which
+/// hides context growth from the threshold trigger entirely.
+struct HonestRecorder {
+    inner: Recorder,
+}
+impl ModelDriver for HonestRecorder {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let summarizer = matches!(request.system.as_deref(),
+            Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.prefix.as_ref()));
+        let prompt_tokens = honest_prompt_tokens(&request);
+        Box::pin(async move {
+            let stream = self.inner.invoke(request, connection, cancel).await?;
+            if summarizer {
+                return Ok(stream);
+            }
+            use futures_util::StreamExt;
+            let chunks: Vec<_> = stream.collect().await;
+            let chunks = chunks
+                .into_iter()
+                .map(|chunk| {
+                    chunk.map(|chunk| match chunk {
+                        ModelChunk::Usage(mut usage) => {
+                            usage.prompt_tokens = prompt_tokens;
+                            usage.total_tokens = prompt_tokens + usage.completion_tokens;
+                            ModelChunk::Usage(usage)
+                        }
+                        chunk => chunk,
+                    })
+                })
+                .collect::<Vec<_>>();
+            Ok(Box::pin(futures_util::stream::iter(chunks)) as ModelStream)
+        })
+    }
+}
 /// MockTools plus a `declare` tool returning the effects its input names.
 struct Declares;
 impl ToolDriver for Declares {
@@ -222,6 +272,21 @@ impl ResolveModelConnection for Compatible {
 
 fn cjk(count: usize) -> String {
     "压缩上下文".chars().cycle().take(count).collect()
+}
+
+/// The size a window-facts counter estimates for `request`'s serialized
+/// bytes, without the counter's per-request fixed cost: providers report what
+/// their own counting measures, which grows with the serialized history.
+fn honest_prompt_tokens(request: &ModelRequest) -> f64 {
+    let fixed = serde_json::to_vec(&request.system).unwrap().len() as u64
+        + serde_json::to_vec(&request.tools).unwrap().len() as u64;
+    let bytes = fixed
+        + request
+            .messages
+            .iter()
+            .map(|message| serde_json::to_vec(message).unwrap().len() as u64)
+            .sum::<u64>();
+    bytes as f64 / 4.
 }
 
 #[test]
@@ -452,7 +517,10 @@ async fn product_session_on(
     })
     .await
     .unwrap();
-    let session = agent.create_session(config_session).await.unwrap();
+    let session = agent
+        .create_session(config_session, Default::default())
+        .await
+        .unwrap();
     (agent, session)
 }
 
@@ -467,11 +535,9 @@ async fn every_summary_request_fits_the_window_for_cjk_history() {
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = session
-        .service::<AgentLoop>("main")
-        .unwrap()
-        .compact()
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     let events = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(&session, "main", ..).await.unwrap();
@@ -843,11 +909,9 @@ async fn compact_first_turn(session: &dim_agent_runtime::Session) -> Vec<Arc<Age
             .unwrap();
         session.idle("main").await.unwrap();
     }
-    let command = session
-        .service::<AgentLoop>("main")
-        .unwrap()
-        .compact()
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let events = chain_events(session, "main", ..).await.unwrap();
@@ -1265,6 +1329,7 @@ impl ModelDriver for FailingBeforeStream {
                         budget: None,
                         kind: HostErrorKind::Transport,
                         model: Some(Box::new(ModelFailureFacts {
+                            http_rejection: false,
                             kind: ModelFailureKind::Network,
                             reason: Some("The summarizer is unavailable".into()),
                             status: None,
@@ -1528,6 +1593,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             .unwrap(),
         );
         selected.metadata = Some(RequestMetadata {
+            turn_input: None,
             session_id: Some("old-session".into()),
             run_id: Some("old-run".into()),
             trace_id: Some("old-trace".into()),
@@ -1541,6 +1607,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
                     header_names: Vec::new(),
                 }),
                 auto_compact_window: Some(2_000),
+                auto_compact_window_explicit: false,
             }),
             agent_id: None,
             extensions: serde_json::from_value(
@@ -1548,12 +1615,13 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
             )
             .unwrap(),
         });
-        session
-            .service::<Prompt>("main")
-            .unwrap()
-            .configure_loaded(Some(selected.clone()), Vec::new())
-            .await
-            .unwrap();
+        dim_agent_capabilities::prompt::configure_loaded(
+            session.service::<Prompt>("main").unwrap(),
+            Some(selected.clone()),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
         session
             .submit("initialize actual request".into(), InputMode::Queue, "main")
             .await
@@ -1569,7 +1637,7 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
         assert_eq!(usage.output_tokens, 80.);
         assert_eq!(
             usage.threshold_tokens,
-            if startup { 1_920. } else { 3_136. }
+            if startup { 1_536. } else { 3_136. }
         );
 
         for text in [cjk(2_000), cjk(1_400)] {
@@ -1914,4 +1982,862 @@ async fn a_stored_allowance_from_before_the_rule_is_repaired_at_the_request() {
         "the stored configuration keeps the value it adopted"
     );
     agent.close().await.unwrap();
+}
+
+/// A selection identical to the one `configure_loaded` adopted, with a startup
+/// compaction window the way a CLI `--autocompact` launch carries it.
+fn startup_selection(adopted: ModelSelection, auto_compact_window: u64) -> ModelSelection {
+    let mut selected = adopted;
+    selected.metadata = Some(RequestMetadata {
+        turn_input: None,
+        startup: Some(ModelStartup {
+            connection: None,
+            auto_compact_window: Some(auto_compact_window),
+            auto_compact_window_explicit: false,
+        }),
+        ..Default::default()
+    });
+    selected
+}
+
+/// The session's adopted selection, before any input.
+fn adopted_selection(session: &dim_agent_runtime::Session) -> ModelSelection {
+    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+    let adopted = session
+        .get::<PromptSnapshot>("main")
+        .unwrap()
+        .unwrap()
+        .configuration
+        .unwrap();
+    ModelSelection {
+        provider_id: adopted.provider_id,
+        model_id: adopted.model_id,
+        capability_snapshot: adopted.capability_snapshot,
+        config: adopted.config,
+        metadata: adopted.metadata,
+    }
+}
+
+/// Every compaction outcome on the branch, oldest first.
+async fn compaction_outcomes(session: &dim_agent_runtime::Session) -> Vec<ContextCompactionData> {
+    chain_events(session, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ContextCompaction(data) => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// On a window scaled to one tenth of the model sizes the startup compaction
+/// window serves, the history compaction keeps must scale with it
+/// (ContextCompaction §5.3): a startup window at a fifth of the window still
+/// compacts the accumulated history instead of skipping it and locking the
+/// regrowth gate, so the history never drifts far past the startup window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_window_at_a_fifth_of_the_window_compacts_instead_of_drifting() {
+    const STARTUP_WINDOW: u64 = 20_000;
+    let recorder = Arc::new(HonestRecorder {
+        inner: Recorder::default(),
+    });
+    let (agent, session) = product_session_on(
+        100_000,
+        Arc::new(MockTools),
+        recorder.clone(),
+        3_200,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig::default(),
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..40 {
+        session
+            .submit(cjk(1_500), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let outcomes = compaction_outcomes(&session).await;
+    assert!(
+        !outcomes.is_empty(),
+        "the inputs above the startup threshold attempt compaction"
+    );
+    assert!(
+        !outcomes
+            .iter()
+            .any(|data| matches!(&data.outcome, ContextCompactionResult::Skipped { .. })),
+        "no attempt skips: the accumulated history is far larger than the summary it would keep, {outcomes:#?}"
+    );
+    let completed = outcomes
+        .iter()
+        .filter(|data| matches!(&data.outcome, ContextCompactionResult::Completed { .. }))
+        .count();
+    assert!(
+        completed >= 2,
+        "compaction repeats as the history grows, {outcomes:#?}"
+    );
+    let largest_attempt = outcomes
+        .iter()
+        .filter_map(|data| match &data.outcome {
+            ContextCompactionResult::Completed { diagnostics, .. }
+            | ContextCompactionResult::Skipped { diagnostics, .. } => {
+                Some(diagnostics.estimated_input_tokens)
+            }
+            _ => None,
+        })
+        .fold(0.0, f64::max);
+    assert!(
+        largest_attempt <= 30_000.,
+        "every attempt happens close to the {STARTUP_WINDOW}-token startup window, not above half of it times two, {outcomes:#?}"
+    );
+    agent.close().await.unwrap();
+}
+
+/// With the startup window at forty percent of the window, the retained tail
+/// scales down with it and the next compaction follows the grown history, so
+/// neither the first result nor the second attempt overshoots the startup
+/// window (ContextCompaction §5.3, §5.6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_window_scales_the_retained_tail_and_the_next_attempt() {
+    const STARTUP_WINDOW: u64 = 40_000;
+    let recorder = Arc::new(HonestRecorder {
+        inner: Recorder::default(),
+    });
+    let (agent, session) = product_session_on(
+        100_000,
+        Arc::new(MockTools),
+        recorder.clone(),
+        3_200,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig::default(),
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..24 {
+        session
+            .submit(cjk(4_000), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let outcomes = compaction_outcomes(&session).await;
+    let completed: Vec<&dim_agent_types::CompactionDiagnosticsRecord> = outcomes
+        .iter()
+        .filter_map(|data| match &data.outcome {
+            ContextCompactionResult::Completed { diagnostics, .. } => Some(&**diagnostics),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        completed.len() >= 2,
+        "compaction repeats as the history grows, {outcomes:#?}"
+    );
+    let first_size = completed[0]
+        .estimated_output_tokens
+        .expect("a completed compaction reports its projected size");
+    assert!(
+        first_size <= 20_000.,
+        "the first compaction keeps a tail scaled to the {STARTUP_WINDOW}-token startup window, not a quarter of the window, {outcomes:#?}"
+    );
+    let largest_attempt = outcomes
+        .iter()
+        .filter_map(|data| match &data.outcome {
+            ContextCompactionResult::Completed { diagnostics, .. }
+            | ContextCompactionResult::Skipped { diagnostics, .. } => {
+                Some(diagnostics.estimated_input_tokens)
+            }
+            _ => None,
+        })
+        .fold(0.0, f64::max);
+    assert!(
+        largest_attempt <= 45_000.,
+        "the next attempt follows the grown history near the startup window instead of drifting past half of it, {outcomes:#?}"
+    );
+    agent.close().await.unwrap();
+}
+
+/// After a compaction attempt the regrowth gate does not fire again on the
+/// narrow scale alone: the quarter share of the compaction budget keeps a low
+/// configured window from starting a compaction every few turns
+/// (ContextCompaction §5.6, #2235). Across 20 turns after the first completion
+/// the regrowth needed to pass the quarter share (~3,800 tokens at the 20k
+/// window) is met only when enough history has actually accumulated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_regrowth_share_debounces_compactions_at_a_narrow_window() {
+    const STARTUP_WINDOW: u64 = 20_000;
+    let recorder = Arc::new(HonestRecorder {
+        inner: Recorder::default(),
+    });
+    let (agent, session) = product_session_on(
+        100_000,
+        Arc::new(MockTools),
+        recorder.clone(),
+        3_200,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig::default(),
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..20 {
+        session
+            .submit(cjk(1_500), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let outcomes = compaction_outcomes(&session).await;
+    let completed = outcomes
+        .iter()
+        .filter(|data| matches!(&data.outcome, ContextCompactionResult::Completed { .. }))
+        .count();
+    assert!(
+        (1..=3).contains(&completed),
+        "the share debounces compactions: not once per turn, not locked up, {completed} completions in 20 turns, {outcomes:#?}"
+    );
+    agent.close().await.unwrap();
+}
+
+/// The length sentence's target follows the step's own shaping budget
+/// (ContextCompaction §13.3, #2235): the session's window leaves a physical
+/// input budget of 3,600 and a compaction budget of 1,600, so an automatic
+/// threshold compaction writes min(0.5 × 400, 0.10 × 1,600) rounded down to
+/// 100 into the sentence, while a manual `/compact` at the same moment writes
+/// the physical-budget 200.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_summary_target_scales_with_the_compaction_budget() {
+    let prompt: Arc<str> = Arc::from(
+        "Keep the summary factual and complete, and preserve the constraints in force. ".repeat(40),
+    );
+    let sentence = "Aim for a summary of about {target} tokens.";
+    let recorder = Arc::new(Recorder {
+        prefix: prompt.clone(),
+        ..Default::default()
+    });
+    let (agent, session) = product_session_with(
+        recorder.clone(),
+        400,
+        ProductSummaryStrategyConfig {
+            system_prompt: Some(prompt.clone()),
+            target: Some(TargetRule {
+                output_share: 0.5,
+                input_share: 0.10,
+            }),
+            length_sentence: Some(LengthSentence::new(sentence).unwrap()),
+            ..Default::default()
+        },
+    )
+    .await;
+    // The history is seeded before the window is adopted, so the seeds never
+    // compact on their own.
+    for text in [cjk(300), cjk(300)] {
+        session
+            .submit(text, InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(adopted_selection(&session), 2_000)),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    // The third turn's estimate passes the narrowed threshold (0.8 × 1,600)
+    // while staying under the physical budget (3,600): an automatic threshold
+    // compaction, the only trigger measured at the compaction budget.
+    session
+        .submit(cjk(300), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let automatic = recorder.requests.lock().unwrap().len();
+    assert!(
+        automatic > 0,
+        "the automatic compaction runs the summarizer"
+    );
+    assert!(
+        compaction_outcomes(&session)
+            .await
+            .iter()
+            .any(|outcome| matches!(
+                &outcome.outcome,
+                ContextCompactionResult::Completed { diagnostics, .. }
+                    if diagnostics.trigger == CompactionTrigger::Threshold
+            )),
+        "the automatic compaction is a threshold compaction, the only trigger the compaction budget shapes"
+    );
+    let (_command, events) = compact_now(&session).await;
+    assert!(
+        events.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::ContextCompaction(ContextCompactionData {
+                outcome: ContextCompactionResult::Completed { .. },
+                ..
+            })
+        )),
+        "the manual compaction completed, {events:#?}"
+    );
+    let requests = recorder.requests.lock().unwrap().clone();
+    let automatic_expected = format!("{prompt} {}", sentence.replace("{target}", "100"));
+    let manual_expected = format!("{prompt} {}", sentence.replace("{target}", "200"));
+    for (index, request) in requests.iter().enumerate() {
+        let Some(SystemPrompt::Text(system)) = request.system.as_deref() else {
+            panic!("a summarizer request has no system prompt")
+        };
+        let expected = if index < automatic {
+            &automatic_expected
+        } else {
+            &manual_expected
+        };
+        assert_eq!(
+            system,
+            expected.as_str(),
+            "the target in the length sentence follows the step's shaping budget"
+        );
+    }
+    agent.close().await.unwrap();
+}
+
+/// At the smallest startup window, repeated compactions stay near the
+/// configured window instead of drifting toward the physical scale
+/// (ContextCompaction §5.6, #2235): on 1M/32k with `--autocompact 32k` the
+/// compaction budget is 16,000 and the regrowth gate is its quarter share, so
+/// a completed attempt never starts above 16,000 tokens of input and never
+/// replans.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_compaction_at_the_minimum_window_stays_on_time() {
+    const STARTUP_WINDOW: u64 = 32_000;
+    let recorder = Arc::new(HonestRecorder {
+        inner: Recorder::default(),
+    });
+    let (agent, session) = product_session_on(
+        1_000_000,
+        Arc::new(MockTools),
+        recorder.clone(),
+        32_768,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig::default(),
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(startup_selection(
+            adopted_selection(&session),
+            STARTUP_WINDOW,
+        )),
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    for _ in 0..40 {
+        session
+            .submit(cjk(4_000), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    let outcomes = compaction_outcomes(&session).await;
+    assert!(
+        !outcomes
+            .iter()
+            .any(|data| matches!(&data.outcome, ContextCompactionResult::Skipped { .. })),
+        "no attempt skips: the accumulated history is far larger than the summary it would keep, {outcomes:#?}"
+    );
+    let completed: Vec<&dim_agent_types::CompactionDiagnosticsRecord> = outcomes
+        .iter()
+        .filter_map(|data| match &data.outcome {
+            ContextCompactionResult::Completed { diagnostics, .. } => Some(&**diagnostics),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        completed.len() >= 2,
+        "compaction repeats as the history grows, {outcomes:#?}"
+    );
+    for diagnostics in &completed {
+        assert!(
+            diagnostics.estimated_input_tokens <= 16_000.,
+            "every completed attempt starts within the compaction budget instead of drifting past it, {outcomes:#?}"
+        );
+        assert_eq!(
+            diagnostics.model_call_count, 1,
+            "one summarizer request per compaction: no replan, {outcomes:#?}"
+        );
+    }
+    agent.close().await.unwrap();
+}
+
+/// Twenty-five measured turns of alternating user texts, sized so the
+/// tail's fit at the physical scale flips when the summary reservation
+/// shrinks with a narrow automatic window. The system prompt raises the
+/// frame so the `0.5 × B − resident` cap binds below the quarter share.
+struct WindowInvariance {
+    system: String,
+    seeds: Vec<String>,
+}
+
+fn window_invariance_setup() -> WindowInvariance {
+    let mut seeds: Vec<String> = (0..8)
+        .map(|index| format!("seed {index} {}", cjk(600)))
+        .collect();
+    seeds.push(format!("seed 8 {}", cjk(6_500)));
+    WindowInvariance {
+        system: cjk(29_000),
+        seeds,
+    }
+}
+
+/// Builds the 100k/32k product session of the window-invariance comparison:
+/// physical input budget 68,000; the automatic window, when adopted, is
+/// 20,000 and leaves a compaction budget of 10,000. The system prompt is
+/// large enough that the request frame dominates the retention arithmetic:
+/// inside it the window-narrowed replacement reservation moves the fitted
+/// cut (#2236).
+async fn invariance_session(
+    setup: &WindowInvariance,
+    driver: Arc<dyn ModelDriver>,
+    window: Option<u64>,
+) -> (MinimalHost, dim_agent_runtime::Session) {
+    let (agent, session) = product_session_on_session_prompt(
+        100_000,
+        Arc::new(MockTools),
+        driver,
+        32_000,
+        ProductSummaryStrategyConfig::default(),
+        SessionConfig {
+            system_prompt: setup.system.clone(),
+            ..Default::default()
+        },
+        None,
+        Arc::new(Local),
+        None,
+        None,
+    )
+    .await;
+    // The seeds go in before the window is adopted: both sessions seed at
+    // the physical scale, so their histories stay identical (#2236).
+    for seed in &setup.seeds {
+        session
+            .submit(seed.clone(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+    }
+    if let Some(window) = window {
+        dim_agent_capabilities::prompt::configure_loaded(
+            session
+                .service::<dim_agent_capabilities::prompt::Prompt>("main")
+                .unwrap(),
+            Some(startup_selection(adopted_selection(&session), window)),
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+    }
+    (agent, session)
+}
+
+/// The completed compaction record of `trigger`, or a panic naming what the
+/// branch wrote instead.
+async fn completed_compaction(
+    session: &dim_agent_runtime::Session,
+    trigger: CompactionTrigger,
+) -> dim_agent_types::CompactionDiagnosticsRecord {
+    let events = chain_events(session, "main", ..).await.unwrap();
+    let compactions: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ContextCompaction(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    for data in &compactions {
+        if let ContextCompactionResult::Completed { diagnostics, .. } = &data.outcome
+            && diagnostics.trigger == trigger
+        {
+            return diagnostics.as_ref().clone();
+        }
+    }
+    panic!("no {trigger:?} compaction completed among {compactions:#?}")
+}
+
+/// The retained entries both projections keep from the same seeded inputs,
+/// compared in place of the event ids `retain_from` records: ids are random
+/// per session, so equality is asserted on the kept position — the shared
+/// tail of the identical inputs.
+async fn retained_input(
+    session: &dim_agent_runtime::Session,
+    diagnostics: &dim_agent_types::CompactionDiagnosticsRecord,
+) -> Option<String> {
+    let retain_from = diagnostics.retain_from.as_deref()?;
+    let events = chain_events(session, "main", ..).await.unwrap();
+    // The retained cut lands either on a seeded input or on the turn start of
+    // the first retained turn; both normalize to the turn's seeded raw text,
+    // which the seeds make unique.
+    let position = events.iter().position(|event| event.id == retain_from)?;
+    let raw = |data: &dim_agent_types::InputMessageData| {
+        data.blocks
+            .iter()
+            .map(|block| match block {
+                InputBlock::Raw { text, .. } => text.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    for event in &events[position..] {
+        if let EventKind::InputMessage(data) = &event.kind {
+            return Some(raw(data));
+        }
+        if matches!(&event.kind, EventKind::TurnStart(_)) && event.id != retain_from {
+            return None;
+        }
+    }
+    None
+}
+
+/// Asserts the manual or recovery cut is the same in both sessions: the same
+/// retained input (or none), the same replaced count and the same projected
+/// size.
+fn assert_same_cut(
+    plain: &dim_agent_types::CompactionDiagnosticsRecord,
+    windowed: &dim_agent_types::CompactionDiagnosticsRecord,
+    plain_input: Option<String>,
+    windowed_input: Option<String>,
+    kind: &str,
+) {
+    assert_eq!(
+        windowed_input, plain_input,
+        "the automatic window changed the {kind} cut"
+    );
+    assert_eq!(
+        windowed.entries_replaced, plain.entries_replaced,
+        "the automatic window changed the {kind} cut: {plain:#?} {windowed:#?}"
+    );
+    assert_eq!(
+        windowed.estimated_output_tokens, plain.estimated_output_tokens,
+        "the automatic window changed the {kind} projection: {plain:#?} {windowed:#?}"
+    );
+}
+
+/// A manual compaction cuts at the physical input budget whatever window the
+/// automatic trigger shapes with (ContextCompaction §5.3, #2236): with the
+/// same history and physical limits, adopting only the automatic window
+/// leaves the cut unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_manual_cut_does_not_follow_the_automatic_window() {
+    let setup = window_invariance_setup();
+    let mut records = Vec::new();
+    let mut inputs = Vec::new();
+    for window in [None, Some(20_000)] {
+        // The seeds outgrow the narrow window's threshold, so its automatic
+        // compactions fire during seeding; their summaries fail and commit
+        // failure facts, keeping both histories identical. After the seeds
+        // the manual compaction's own summary passes.
+        let driver = Arc::new(BudgetAfter {
+            inner: HonestRecorder {
+                inner: Recorder::default(),
+            },
+            calls: AtomicUsize::new(0),
+            shield_count: setup.seeds.len() - 1,
+            fail_after: None,
+        });
+        let (agent, session) = invariance_session(&setup, driver, window).await;
+        let (_command, _events) = compact_now(&session).await;
+        let diagnostics = completed_compaction(&session, CompactionTrigger::Manual).await;
+        inputs.push(retained_input(&session, &diagnostics).await);
+        records.push(diagnostics);
+        agent.close().await.unwrap();
+    }
+    let [plain, windowed] = &records[..] else {
+        unreachable!()
+    };
+    let [plain_input, windowed_input] = &mut inputs[..] else {
+        unreachable!()
+    };
+    assert_same_cut(
+        plain,
+        windowed,
+        plain_input.take(),
+        windowed_input.take(),
+        "manual",
+    );
+}
+
+/// Echoes conversation calls; fails summarizer calls while the conversation
+/// is within its seeds, and reports an exhausted provider output budget on
+/// the conversation call `fail_after` names. The summarizer failures make the
+/// automatic compactions a narrow window starts during seeding commit failure
+/// facts, leaving the history unchanged for the comparison (#2236); once the
+/// injected budget failure is spent, the recovery summary must pass.
+struct BudgetAfter {
+    inner: HonestRecorder,
+    calls: AtomicUsize,
+    shield_count: usize,
+    fail_after: Option<usize>,
+}
+impl BudgetAfter {
+    /// The budget-exhaustion failure the conversation's `fail_after`-th call
+    /// reports: the retry prepares under budget recovery.
+    fn exhausted() -> HostError {
+        HostError::Failed {
+            kind: HostErrorKind::Other,
+            message: "Provider output budget exhausted".into(),
+            model: None,
+            presentation: None,
+            budget: Some(ProviderOutputBudgetFacts {
+                input_tokens: 58_000.,
+                context_window: 100_000.,
+                requested_max_tokens: 32_000.,
+                allowed_max_tokens: 42_000.,
+                ratio: 1.,
+            }),
+        }
+    }
+}
+impl ModelDriver for BudgetAfter {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        let summarizer = matches!(request.system.as_deref(),
+            Some(SystemPrompt::Text(text)) if text.starts_with(self.inner.inner.prefix.as_ref()));
+        if summarizer {
+            if self.calls.load(Ordering::SeqCst) <= self.shield_count {
+                return Box::pin(async { Err(HostError::failed("seed summarizer off")) });
+            }
+            return self.inner.invoke(request, connection, cancel);
+        }
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if Some(call) == self.fail_after {
+            return Box::pin(async { Err(Self::exhausted()) });
+        }
+        self.inner.invoke(request, connection, cancel)
+    }
+}
+
+/// A budget recovery cuts at the physical input budget whatever window the
+/// automatic trigger shapes with (ContextCompaction §5.3, #2236): with the
+/// same history and physical limits, adopting only the automatic window
+/// leaves the cut unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_recovery_cut_does_not_follow_the_automatic_window() {
+    let setup = window_invariance_setup();
+    let seeds = setup.seeds.len();
+    let mut records = Vec::new();
+    let mut inputs = Vec::new();
+    for window in [None, Some(20_000)] {
+        let driver = Arc::new(BudgetAfter {
+            inner: HonestRecorder {
+                inner: Recorder::default(),
+            },
+            calls: AtomicUsize::new(0),
+            shield_count: seeds,
+            fail_after: Some(seeds),
+        });
+        let (agent, session) = invariance_session(&setup, driver, window).await;
+        session
+            .submit("close the report".to_string(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let diagnostics =
+            completed_compaction(&session, CompactionTrigger::ProviderOutputBudgetExhausted).await;
+        inputs.push(retained_input(&session, &diagnostics).await);
+        records.push(diagnostics);
+        agent.close().await.unwrap();
+    }
+    let [plain, windowed] = &records[..] else {
+        unreachable!()
+    };
+    let [plain_input, windowed_input] = &mut inputs[..] else {
+        unreachable!()
+    };
+    assert_same_cut(
+        plain,
+        windowed,
+        plain_input.take(),
+        windowed_input.take(),
+        "recovery",
+    );
+}
+
+/// A prompt host that serves `dim/session` from the session configuration's
+/// system prompt, the way PromptSources reads it (PromptSources §2): a large
+/// session prompt raises the request frame, where the window-narrowed
+/// replacement reservation moves the fitted cut (#2236).
+struct SessionPromptHost(String);
+impl LoadPrompt for SessionPromptHost {
+    fn load(
+        &self,
+        target: PromptSourceTarget,
+        _: CancellationToken,
+    ) -> HostFuture<'_, Option<PromptEntry>> {
+        let body = self.0.clone();
+        Box::pin(async move {
+            if target.source != dim_agent_capabilities::prompt_sources::SESSION {
+                return Err(HostError::failed(format!(
+                    "unknown prompt source: {}",
+                    target.source
+                )));
+            }
+            Ok(dim_agent_capabilities::prompt_sources::session_entry(
+                body,
+                target.scope,
+            ))
+        })
+    }
+}
+
+/// Assembles the same product session as `product_session_on`, except the
+/// prompt host serves the session configuration's system prompt through the
+/// SESSION source instead of `EmptyPromptHost`. `product_session_on` is the
+/// shared pre-existing fixture the window-invariance comparison cannot
+/// change; only the manual and recovery cut regressions need the raised
+/// request frame (#2236).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one parameter per window and host the window-invariance session is built from"
+)]
+async fn product_session_on_session_prompt(
+    window: u64,
+    tools: Arc<dyn ToolDriver>,
+    driver: Arc<dyn ModelDriver>,
+    output: u64,
+    config: ProductSummaryStrategyConfig,
+    config_session: SessionConfig,
+    stored_config: Option<ModelConfig>,
+    connection: Arc<dyn ResolveModelConnection>,
+    reasoning: Option<serde_json::Value>,
+    settings: Option<Arc<dyn SummaryPromptSettings>>,
+) -> (MinimalHost, dim_agent_runtime::Session) {
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    if let Some(settings) = settings {
+        dim_agent_runtime::names::register::<SummaryPromptSettingsHost>(
+            builder.catalog_mut(),
+            None,
+        );
+        let host: Arc<dyn SummaryPromptSettings> = settings;
+        builder.process_value(Arc::new(SummaryPromptSettingsHost(host)));
+    }
+    builder
+        .session_value(Arc::new(ToolHost(tools)))
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(Some(Arc::new(
+            ProductContextModel,
+        )))))
+        .require_feature(Feature::new("ProductSummaryStrategy").session(
+            "ProductSummaryStrategy",
+            move |names| {
+                Ok(Box::new(ProductSummaryStrategyPlugin::new(
+                    names,
+                    config.clone(),
+                )?))
+            },
+        ))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    let mut snapshot = serde_json::json!({
+        "target": {"providerId": "local", "modelId": "small"},
+        "capabilities": {"modalities": ["text"], "toolCalling": true, "streaming": true,
+            "structuredOutput": false, "vision": false, "audio": false, "reasoning": false,
+            "contextWindow": window, "maxOutputTokens": output}
+    });
+    if let Some(reasoning) = reasoning {
+        snapshot["capabilities"]["reasoning"] = serde_json::json!(true);
+        snapshot["reasoning"] = reasoning;
+    }
+    let snapshot: ModelCapabilitySnapshot = serde_json::from_value(snapshot).unwrap();
+    defaults::install_with_prompt(
+        &mut builder,
+        Arc::new(SessionPromptHost(config_session.system_prompt.clone())),
+        Some(ConfigureUpdate {
+            sources: vec![PromptSourceTarget {
+                source: dim_agent_capabilities::prompt_sources::SESSION.into(),
+                scope: PromptScope::Branch {
+                    timeline: "main".into(),
+                },
+            }],
+            model: Some(ModelSelection {
+                provider_id: "local".into(),
+                model_id: "small".into(),
+                capability_snapshot: Some(snapshot),
+                config: stored_config,
+                metadata: None,
+            }),
+        }),
+    );
+    let agent = MinimalHost::start_with(&builder, |root, _| {
+        root.provide(ModelHost(driver.clone()))?;
+        root.provide(ProviderConnectionResolver(connection))?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let session = agent
+        .create_session(config_session, Default::default())
+        .await
+        .unwrap();
+    (agent, session)
 }

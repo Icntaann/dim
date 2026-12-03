@@ -12,10 +12,13 @@ its `ToolResult`, so Questions writes no events. Design:
 
 | Service | Purpose |
 | --- | --- |
-| `S:SessionConfig` | `interactive`, read on each call: a non-interactive Session gets an error result at once. |
+| `S:SessionScope` | `describe()`: identify the Session when a waiter changes the [attention summary](../../../design/appserver/session-catalog.md#341-watching-attention-and-locating-branches), and `interactive`, read on each call: a non-interactive Session gets an error result at once. |
 | `S:ToolRegistry` | Register `ask_user`, until this part unloads. |
 | `S:SessionMethods` | Register the `session.question` namespace, until this part unloads. |
-| `S:TreeCommands` | Resolve the branch facade for pending-question queries. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
+
+The Session part provides the [`questions` data face](../../../design/plugins/Questions.md#2-data-and-state).
+Its pending summary reads the same registrations used to accept responses and checks each batch against the published sequence of its branch.
 
 ## Tool
 
@@ -67,7 +70,7 @@ the `sessionId`; the answer is checked here, against the call it answers.
 ## Events and lifetime
 
 No Timeline writes, no `StateCell`, no Dispatcher subscription. The Session
-part keeps one table, `(branchId, requestId, callId) -> {questions, sender}`,
+part keeps one table, `(branchId, requestId, callId) -> {questions, sender, startedAt}`,
 under a mutex. An entry is created by the handler's claim, immediately before
 Loop appends the `step/tool-call`, and lives until the call's answer or the end
 of the claim; whoever removes it under the lock decides the call's output:
@@ -116,7 +119,7 @@ reuses its id.
 
 ## Pending reads
 
-`session.question.pending` resolves the branch through `TreeCommands` and queries
+`session.question.pending` resolves the branch through `TimelineTree` and queries
 unsettled `step/tool-call` identities at a fixed published cutoff. It reads the
 arguments of only the selected `ask_user` array elements and returns up to 128
 batches plus a continuation. The result is independent of the transcript window
@@ -148,7 +151,9 @@ reuses, which leave the later call waiting for its own answer.
 covers the method through Rpc and `session.methods`, the `step/tool-result` a
 client reads, a non-interactive Session, the fork refusal at a pending
 question, and a second client's late answer and decline to a call id the model
-reuses in the next turn, with the answer the model then reads. The configured
+reuses in the next turn, with the answer the model then reads. A fresh client reads
+the live count with zero attachments, checks it against the Session data face,
+and sees it clear after the call receives its response. The configured
 binary flow in
 [transport_flow.rs](../../../../crates/dim-app-server/tests/transport_flow.rs)
 checks that the product tools include `ask_user`.
@@ -161,11 +166,11 @@ Rules: [principles](../principles.md) §1 and §4,
 
 | Rule | Answer |
 | --- | --- |
-| §1 Bounded Capability | One Session Capability in its own crate, registered by its feature and required by `install` (`require_feature`). Dependencies are `SessionConfig`, `ToolRegistry`, `SessionMethods` and `TreeCommands`, keyed by name for each Session (`names.part`); `apply` registers the unload disposer with `ctx.effect` before it registers the tool and the method, and starts no background work. Rpc and ToolExecutor hold no Questions logic. |
+| §1 Bounded Capability | One Session Capability in its own crate, registered by its feature and required by `install` (`require_feature`). Dependencies are `SessionIdentity`, `SessionConfig`, `ToolRegistry`, `SessionMethods` and `TimelineTree`, keyed by name for each Session (`names.part`); `apply` registers the unload disposer with `ctx.effect` before it registers the tool and the method, and starts no background work at load. A question claim owns its wait for publication and releases it on drop. Rpc and ToolExecutor hold no Questions logic. |
 | §4.1 Command events for others' state | Not applicable: Questions changes no other module's state. The answer is the output of its own tool; ToolExecutor writes the call's terminal fact. A `respond` that finds nothing writes nothing; its reply says why. |
 | §4.2 No recall after handoff | The answer is handed to the waiting handler once, under the lock, and is never withdrawn; a later cancel does not replace it. |
 | §4.3 Before callbacks | Not applicable: no before callback. Rpc checks shape and `sessionId`; Questions checks the answer as the feature owner. |
-| §4.4 No business meaning in core | Timeline, Dispatcher, ToolExecutor, ToolRegistry and Rpc are unchanged and have no Questions case. |
+| §4.4 No business meaning in core | Tool batches expose a generic publication signal. The tool registry and execution path use the same signal for every tool. |
 | §4.5 Atomic batches | Not applicable: Questions writes no events. The answer commits with its batch in ToolExecutor's `step/tool-result`. |
 | §4.6 Context from handed-off events | The model reads the answer only as the call's tool result. |
 | §4.7 Public events and services | Questions reads configuration and public tool-call/result facts through the branch facade; it reads no private owner state. |
@@ -177,12 +182,3 @@ Rules: [principles](../principles.md) §1 and §4,
 | ADR 002 D4 Configuration | Not applicable: Questions has no configuration. `interactive` is Session creation data read per call. |
 | ADR 002 D5 Language-neutral contracts | The tool and the method are JSON shapes with documented error codes; this crate and `install` are the Rust binding. |
 | ADR 003 Approval scope | `ask_user` is a model tool call that Permission admits under risk `session`; Questions adds no approval and runs nothing from configuration. |
-
-<!-- generated:plugin Questions — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | `S:SessionConfig`、`S:SessionMethods`、`S:ToolRegistry`、`S:TreeCommands` |
-| 提供 | — |
-| 被注入于 | — |
-<!-- /generated -->

@@ -1,7 +1,8 @@
 mod images;
 mod recovery;
 pub use recovery::{
-    Consume, MAX_ATTEMPTS, RetryObserver, RetryWaiting, WAIT_BUDGET, invoke as invoke_with_recovery,
+    Consume, MAX_ATTEMPTS, RecoveryContext, RetryObserver, RetryWaiting, WAIT_BUDGET,
+    invoke as invoke_with_recovery,
 };
 
 use crate::{
@@ -11,9 +12,9 @@ use crate::{
     steer::{REPLACED_BY_STEER, SteerMark},
 };
 use dim_agent_runtime::{
-    AgentError, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names, QueryComparison,
-    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
-    QueryValue, StateCell, Timeline, TimelineIdentity, TimelineQuery, TimelineQueryScope,
+    AgentError, BranchLifecycle, CAPABILITY_RELOADING, Dispatcher, ModelProgress, Names,
+    QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, StateCell, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -51,8 +52,12 @@ struct ModelState {
 }
 
 /// The terminal fact's durable failure: the host facts, including the attempt
-/// count the recovery loop recorded.
-fn model_failure(facts: ModelFailureFacts) -> ModelFailure {
+/// count the recovery loop recorded, and this attempt's retry boundary.
+fn model_failure(
+    facts: ModelFailureFacts,
+    retried: bool,
+    shown_thinking_part_id: Option<String>,
+) -> ModelFailure {
     ModelFailure {
         kind: facts.kind,
         status: facts.status,
@@ -66,7 +71,19 @@ fn model_failure(facts: ModelFailureFacts) -> ModelFailure {
             .retry_after_stop
             .map(|wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX)),
         retry_forbidden: facts.retry_forbidden,
+        retried,
+        thinking_part_id: retried.then_some(shown_thinking_part_id).flatten(),
     }
+}
+
+/// What one request's output leaves for its terminal fact.
+struct Terminal<'a> {
+    /// Calls a failed terminal closes in the same batch.
+    started: &'a [StartedCall],
+    /// Whether a retry replaced an earlier attempt of this request.
+    retried: bool,
+    /// The thinking block the final attempt left open, when it showed one.
+    shown_thinking_part_id: Option<String>,
 }
 
 struct ModelProvider {
@@ -78,7 +95,7 @@ struct ModelProvider {
     resolver: Option<Arc<ProviderConnectionResolver>>,
     files: Option<Arc<SessionFiles>>,
     timeline: Arc<Timeline>,
-    identity: Arc<TimelineIdentity>,
+    lifecycle: Arc<BranchLifecycle>,
     progress: Arc<StateCell<ModelProgress>>,
 }
 impl ModelProvider {
@@ -91,8 +108,13 @@ impl ModelProvider {
         model: (&str, &str),
         failure_chain: Option<&FailureChain>,
         result: std::result::Result<FinishReason, HostError>,
-        started: &[StartedCall],
+        terminal: Terminal<'_>,
     ) -> dim_agent_runtime::Result<()> {
+        let Terminal {
+            started,
+            retried,
+            shown_thinking_part_id,
+        } = terminal;
         let (provider_id, model_id) = model;
         let outcome = match result {
             Ok(finish_reason) => ModelOutputOutcome::Completed { finish_reason },
@@ -113,8 +135,8 @@ impl ModelProvider {
                     Box::new(facts)
                 });
                 tracing::error!(
-                    session_id = %self.identity.session_id,
-                    branch_id = %self.identity.branch_id,
+                    session_id = %self.lifecycle.session_id(),
+                    branch_id = %self.lifecycle.branch_id(),
                     turn_id = %turn_id,
                     request_id = %request_id,
                     provider_id = %provider_id,
@@ -131,7 +153,11 @@ impl ModelProvider {
                     error: message,
                     budget,
                     presentation: presentation.map(|value| *value),
-                    failure: Some(Box::new(model_failure(*facts))),
+                    failure: Some(Box::new(model_failure(
+                        *facts,
+                        retried,
+                        shown_thinking_part_id,
+                    ))),
                 }
             }
         };
@@ -435,7 +461,11 @@ impl ModelProvider {
                     (&provider_id, &model_id),
                     failure_chain.as_ref(),
                     Err(HostError::failed(CAPABILITY_RELOADING)),
-                    &started,
+                    Terminal {
+                        started: &started,
+                        retried: false,
+                        shown_thinking_part_id: None,
+                    },
                 )?;
             }
             let Some(next) = reply.next else {
@@ -458,8 +488,8 @@ impl ModelProvider {
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
             "model.invoke",
-            session_id = %self.identity.session_id,
-            branch_id = %self.identity.branch_id,
+            session_id = %self.lifecycle.session_id(),
+            branch_id = %self.lifecycle.branch_id(),
             turn_id = %call.turn_id,
             request_id = %call.request_id,
             outcome = tracing::field::Empty,
@@ -495,17 +525,7 @@ impl ModelProvider {
                         recovery: None,
                     },
                 };
-                let destination = match &resolved.connection {
-                    ModelConnection::Http(connection) => images::ImageDestination {
-                        protocol: Some(connection.protocol),
-                        preset: connection.preset.as_deref(),
-                    },
-                    ModelConnection::Bedrock(_) => images::ImageDestination {
-                        protocol: Some(ModelProtocol::Bedrock),
-                        preset: None,
-                    },
-                    ModelConnection::Local => images::ImageDestination::default(),
-                };
+                let destination = resolved.connection.image_destination();
                 let request =
                     images::adapt(&call.request, self.files.as_deref(), destination, &cancel)
                         .await?;
@@ -515,7 +535,7 @@ impl ModelProvider {
                 recovery::invoke(
                     &self.host,
                     &request,
-                    call.failure_chain.as_ref(),
+                    RecoveryContext::Conversation(call.failure_chain.as_ref()),
                     resolved,
                     &cancel,
                     &mut output,
@@ -566,7 +586,11 @@ impl ModelProvider {
                 (&call.request.provider_id, &call.request.model_id),
                 call.failure_chain.as_ref(),
                 result,
-                &output.started,
+                Terminal {
+                    started: &output.started,
+                    retried: output.retried(),
+                    shown_thinking_part_id: output.shown_thinking_part_id(),
+                },
             );
             state.current = None;
             (outcome, submitted)
@@ -598,7 +622,7 @@ pub struct ModelProviderPlugin {
     resolver: Option<Key<ProviderConnectionResolver>>,
     /// Optional process service, read at load without gating standalone hosts.
     files: Option<Key<SessionFiles>>,
-    identity: Key<TimelineIdentity>,
+    lifecycle: Key<BranchLifecycle>,
 }
 impl ModelProviderPlugin {
     /// Requests run on the local connection.
@@ -615,14 +639,15 @@ impl ModelProviderPlugin {
             progress: names.state_cell()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
-            context: names.key()?,
+            context: rutis::host::Key::of()
+                .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             host: names.key()?,
             resolver: resolves.then(|| names.key()).transpose()?,
             files: names
                 .registered::<SessionFiles>()
                 .then(|| names.key())
                 .transpose()?,
-            identity: names.key()?,
+            lifecycle: names.key()?,
         })
     }
 }
@@ -636,9 +661,9 @@ impl DynPlugin for ModelProviderPlugin {
             self.dispatcher.erase(),
             self.context.erase(),
             self.host.erase(),
+            self.lifecycle.erase(),
         ];
         keys.extend(self.resolver.as_ref().map(Key::erase));
-        keys.push(self.identity.erase());
         keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -652,7 +677,7 @@ impl DynPlugin for ModelProviderPlugin {
                 None => None,
             };
             let files = self.files.as_ref().and_then(|key| ctx.get_at(key));
-            let identity = ctx.require_at(&self.identity)?;
+            let lifecycle = ctx.require_at(&self.lifecycle)?;
             let service = Arc::new(ModelProvider {
                 state: Mutex::new(ModelState::default()),
                 tasks: TaskTracker::new(),
@@ -662,7 +687,7 @@ impl DynPlugin for ModelProviderPlugin {
                 resolver,
                 files,
                 timeline,
-                identity,
+                lifecycle,
                 progress: Arc::new(StateCell::new(ModelProgress::default())),
             });
             let owner = service.clone();
@@ -763,7 +788,11 @@ impl DynPlugin for ModelProviderPlugin {
                                     (&call.request.provider_id, &call.request.model_id),
                                     call.failure_chain.as_ref(),
                                     Err(HostError::Cancelled(reason)),
-                                    &[],
+                                    Terminal {
+                                        started: &[],
+                                        retried: false,
+                                        shown_thinking_part_id: None,
+                                    },
                                 );
                             }
                             state.stop_reason = None;

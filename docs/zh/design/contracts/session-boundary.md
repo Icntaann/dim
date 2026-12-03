@@ -132,7 +132,7 @@ sequenceDiagram
 
 ## 5. 上下文映射
 
-方法没有模型可见的效果。改变模型上下文的方法通过其所有者的输入或 Timeline 事实来做到，适用这些所有者的映射。注册的工具与任何工具一样，只通过其声明和 `ToolResult` 到达模型。工具的效果声明本身没有模型可见的效果：它们随结果携带，由三个读取方投影进上下文。压缩清单把它们折叠进一次压缩的替换内容，并负责命令保留 200 个字符的截断（[ContextCompaction §5.10](../plugins/ContextCompaction.md#510-第-3a-类清单)）。两个读取页，即分支读取和 Collaboration 的成员读取，把它们携带在每个工具结果条目上，按同样的规则截断（[Timeline 分支 §6](../timeline-branches.md#6-线之间的消息)）。读取页随工具结果携带，所以读取页不新增进入模型上下文的路径：页本身就是一个 `ToolResult`。
+方法没有模型可见的效果。改变模型上下文的方法通过其所有者的输入或 Timeline 事实来做到，适用这些所有者的映射。注册的工具与任何工具一样，只通过其声明和 `ToolResult` 到达模型。工具的效果声明本身没有模型可见的效果：它们随结果携带，由三个读取方投影进上下文。压缩清单把它们折叠进一次压缩的替换内容，并负责命令保留 200 个字符的截断（[ContextCompaction §5.10](../plugins/ContextCompaction.md#510-第-3a-类清单)）。分支读取页把它们携带在每个工具结果条目上，按同样的规则截断（[Timeline 分支 §6](../timeline-branches.md#6-线之间的消息)）。`recall` 与 Collaboration 的成员读取共用的叙述投影，在展开一次调用时给出它们，按同样的规则截断（[Recall §3.4](../plugins/Recall.md#34-每件事怎么讲)）。两者都随工具结果携带，所以不新增进入模型上下文的路径：页本身就是一个 `ToolResult`。
 
 ## 6. 接口（摘要）
 
@@ -162,7 +162,7 @@ sequenceDiagram
 | §4 第 6 条（模型上下文） | 方法对模型不可见，注册的工具只通过其声明和 `ToolResult` 到达模型（§5）。 |
 | §4 第 7 条（公开事件与服务） | 提供方只通过分支的公开服务到达分支，Rpc 只经 Session 的 `sessionMethods` 分发。 |
 | §4 第 8 条（需求） | Session 门面上的 Session 作用域在 §9.4 提出；按名称带 key 的读取、卸载时等待 drain、列出已激活提供方已撤回（§9.1 至 §9.3）。 |
-| §4 第 9 条（只有决定用的事实进 Timeline） | 方法表与入口服务范围是运行时状态，从不是 Timeline 事实（§2）。效果声明也不新增事实：它是执行器写在 `step/tool-result` 上的结果的可选字段，读取它的是三个读取方（A.6）：压缩清单和两个读取页，即分支读取和 Collaboration 的成员读取。它们都不写入任何事实。 |
+| §4 第 9 条（只有决定用的事实进 Timeline） | 方法表与入口服务范围是运行时状态，从不是 Timeline 事实（§2）。效果声明也不新增事实：它是执行器写在 `step/tool-result` 上的结果的可选字段，读取它的是三个读取方（A.6）：压缩清单、分支读取页，以及 `recall` 与 Collaboration 的成员读取共用的叙述投影。它们都不写入任何事实。 |
 | §1（Capability 与 App Server 边界） | Rpc 只路由和分发；每个方法的业务代码在其提供方插件中。 |
 | ADR 002 D1 | `sessionMethods` 与工具注册是 Session 级，`managementMethods` 是进程级，与其所有者一致。 |
 | ADR 002 D2 | 不新增端口或 Management 插件；方法命名空间注册到其作用域的方法表，工具注册到拥有本 Session 工具的 ToolRegistry。 |
@@ -277,7 +277,7 @@ sequenceDiagram
   提供方调用 --> 回复（未声明的名称：-32601 unknown_method）
 ```
 
-目前注册的 Session 命名空间：`session.question`（Questions）、`session.goal`（Goal）、`session.rename`（SessionTitle）、`session.input`（InputQueue）、`session.context`（ContextCompaction）、`session.exec.output`（WorkspaceTools，[后台任务输出](../../../design/background-task-output.md)）、`session.agent`（[模型配置](../../../design/model-configuration.md)）、`attachment`（Attachments）、`shell`（ShellInput）、`session.wakeup`（Scheduler，[Scheduler §10](../plugins/Scheduler.md#10-session-作用域的一次性唤醒)）、`session.collaboration`（Collaboration，[Collaboration §6.7](../plugins/Collaboration.md#67-从客户端停止成员)）。`approval.respond` 是内建的 Session 方法，不是部件注册。分支方法——`session.branch_create`、`session.branch_end`、`session.branch_set_default`、`session.branches` 与 `session.branch.get`——同样都是内建方法，它们的契约见[timeline branches §9、§10 与 §14](../timeline-branches.md#14-客户端)：它们接受的每个 `branchId` 各指名一条线，省略的那个指名Session 的主线，而不是它的根。`session.branch_set_default` 在根不是主线时接受根作为目标，只拒绝已经是主线的目标；`session.branch_end` 对任何调用方都拒绝当前主线，所以要结束它，先移动主线。Hooks 不注册 Session 命名空间：它的 `hooks.*` 方法是管理方法（[Hooks A.7](../plugins/Hooks.md#a7-管理方法)）。各插件文档对其方法具有权威性。
+Session 命名空间：`session.question`（Questions）、`session.goal`（Goal）、`session.rename`（SessionTitle）、`session.input`（InputQueue）、`session.context`（ContextCompaction）、`session.exec.output`（WorkspaceTools，[后台任务输出](../../../design/background-task-output.md)）、`session.agent`（[模型配置](../../../design/model-configuration.md)）、`attachment`（Attachments）、`shell`（ShellInput）、`session.loop`（Scheduler，[Scheduler §12.6](../plugins/Scheduler.md#126-接口)）、`session.collaboration`（Collaboration，[Collaboration §6.7](../plugins/Collaboration.md#67-从客户端停止成员)）。`approval.respond` 是内建的 Session 方法，不是部件注册。分支方法——`session.branch_create`、`session.branch_end`、`session.branch_set_default`、`session.branches` 与 `session.branch.get`——同样都是内建方法，它们的契约见[timeline branches §9、§10 与 §14](../timeline-branches.md#14-客户端)：它们接受的每个 `branchId` 各指名一条线，省略的那个指名Session 的主线，而不是它的根。`session.branch_set_default` 在根不是主线时接受根作为目标，只拒绝已经是主线的目标；`session.branch_end` 对任何调用方都拒绝当前主线，所以要结束它，先移动主线。Hooks 不注册 Session 命名空间：它的 `hooks.*` 方法是管理方法（[Hooks A.7](../plugins/Hooks.md#a7-管理方法)）。各插件文档对其方法具有权威性。
 
 ### A.2 调用通道
 
@@ -387,7 +387,7 @@ Client A             Rpc                  call admission            provider han
 
 Session 部件把工具注册到本 Session 的 `toolRegistry` 来贡献它，任何语言都一样。注册属于发起它的部件，在该部件卸载时撤回（ADR 002 D3、D5）。ToolRegistry 不依赖注册的部件，而是它们依赖 ToolRegistry，因此 ToolRegistry 重载时，注册到它的部件随之重载并重新注册。`SessionConfig.tools` 是 Session 可选的挂载列表，创建时确定（[session-access A.3](session-access.md#a3-sessionconfig-字段)）。没有挂载列表时，Session 按宿主的顺序声明全部宿主工具，再按名称声明全部注册的工具，因此插件的部件注册工具后即可使用，不需要修改配置（#364）；有挂载列表时，按列表顺序声明其中列出的宿主工具与注册工具，`[]` 不声明任何宿主工具或注册工具。两种情况下其他来源的工具都排在其后，由来源自己的配置决定，不受挂载列表影响。每个挂载的注册工具是注册表自有的带版本集合，键为 `#contributed:<tool>`（#241）：有部件注册时声明，随注册撤回而撤下，再次注册时以新版本声明。版本是新的 UUID，跨注册表实例与进程也不复用，因此 `tool_sources` 中持久化的版本只指一个代次。每次读取都纳入当时已注册的内容；Session 发布后，注册表自己的任务还在每次注册与撤回后重读，直到 Session 开始关闭。挂载列表列出但没有部件注册的工具不声明，并记录诊断，Session 照常启动；有部件注册之后的下一个请求起即声明，不需要重载 Session。必需依赖的等待规则不变；Session 打开时已登记的可选部件在发布前加载结束，处于 Pending 或 Failed 的可选部件不会让 Session 就绪失败（#132、#207、ADR 006 D3）。
 
-ToolBinding 沿既有 Prompt / BranchLifecycle 流程完成匹配与必要的采用，随后 Session 才接受输入。已有模型配置的分支在工具部分不匹配时使用 `Prompt::adopt_tools`。请求尚无已采用配置时，ToolBinding 先取得注册表快照，PrepareModelHost 从传入的声明中选择工具，再由 ToolBinding 按同一快照保留的处理器绑定。已有已采用配置但不含工具部分时，每个请求经 `bind_current` 声明并绑定注册表当前的工具。这两条请求路径中，注册的变化都无需采用。不新增 core 就绪阶段。来源变化，包括带工具部分的配置中的注册工具，沿既有注册表通知和 Prompt 采用路径传播（带 `tool_sources` 的 `context/configured`），请求保留其前缀选定的处理器。工具名须满足 `[A-Za-z0-9_-]{1,64}`；已被注册的名称或宿主工具名会被拒绝。声明什么由挂载列表决定，只有列表中的重复名称使 Session 失败（[工具贡献](../../../architecture/rust-agent/tool-contributions.md)）。已声明工具的调用是否执行由 Permission 决定：其预设与 `allowedTools`/`disallowedTools` 可经 `session.permission.update` 实时修改，从不改变工具声明，而声明属于提示词前缀。要在保持上下文稳定的同时阻止某个工具，就保留挂载并在 Permission 中拒绝它；要改变模型看到的工具，就用另一个挂载列表创建 Session。
+ToolBinding 沿既有 Prompt / BranchOpening 流程完成匹配与必要的采用，随后 Session 才接受输入。已有模型配置的分支在工具部分不匹配时使用 `Prompt::adopt_tools`。请求尚无已采用配置时，ToolBinding 先取得注册表快照，PrepareModelHost 从传入的声明中选择工具，再由 ToolBinding 按同一快照保留的处理器绑定。已有已采用配置但不含工具部分时，每个请求经 `bind_current` 声明并绑定注册表当前的工具。这两条请求路径中，注册的变化都无需采用。不新增 core 就绪阶段。来源变化，包括带工具部分的配置中的注册工具，沿既有注册表通知和 Prompt 采用路径传播（带 `tool_sources` 的 `context/configured`），请求保留其前缀选定的处理器。工具名须满足 `[A-Za-z0-9_-]{1,64}`；已被注册的名称或宿主工具名会被拒绝。声明什么由挂载列表决定，只有列表中的重复名称使 Session 失败（[工具贡献](../../../architecture/rust-agent/tool-contributions.md)）。已声明工具的调用是否执行由 Permission 决定：其预设与 `allowedTools`/`disallowedTools` 可经 `session.permission.update` 实时修改，从不改变工具声明，而声明属于提示词前缀。要在保持上下文稳定的同时阻止某个工具，就保留挂载并在 Permission 中拒绝它；要改变模型看到的工具，就用另一个挂载列表创建 Session。
 
 | 方法 | 模式 | 请求 | 回复 |
 | --- | --- | --- | --- |
@@ -520,7 +520,7 @@ ToolBinding 沿既有 Prompt / BranchLifecycle 流程完成匹配与必要的采
 
 ## 附录 F. Rust 绑定
 
-上述服务映射到下列原生所有者。工具注册到 ToolRegistry（A.5）。每张方法表也经自己的分发器服务其他语言：`SessionMethods` 部件在 `host_key_in("sessionMethods", session_instance)`，App Server 的 `ManagementMethods` 行在 `host_key("managementMethods")`。其他语言的 Session 部件（[C4](../../../design/session-typescript.md)）或进程行（[TypeScript 进程绑定](../../../design/process-typescript.md)）注入方法表并调用 `register(namespace, declarations, call)`，它返回一个 Promise。注册属于调用方（桥的调用方行），`call` 经桥回调，并使用 C1 的受理、进度与 `report`/`drain`；已受理的调用在调用方清理之前结束。不向 Session facade 增加按名称的服务查找，入口准入不变。Session 部件从 `sessionIdentity`、`sessionConfig` 与 `sessionLifecycle` 服务读取 Session 标识、配置与 closing；每个部件自己监听其 Session 的 `session/{sessionId}` 通道。它不增加公开 facade 查找或关键分支输入路径。连接通知（`notify` 与 `closed`）在两种绑定中均已实现；交接（`takeFinalReply`）不在已实现的子集内。
+上述服务映射到下列原生所有者。工具注册到 ToolRegistry（A.5）。每张方法表也经自己的分发器服务其他语言：`SessionMethods` 部件在 `host_key_in("sessionMethods", session_instance)`，App Server 的 `ManagementMethods` 行在 `host_key("managementMethods")`。其他语言的 Session 部件（[C4](../../../design/session-typescript.md)）或进程行（[TypeScript 进程绑定](../../../design/process-typescript.md)）注入方法表并调用 `register(namespace, declarations, call)`，它返回一个 Promise。注册属于调用方（桥的调用方行），`call` 经桥回调，并使用 C1 的受理、进度与 `report`/`drain`；已受理的调用在调用方清理之前结束。不向 Session facade 增加按名称的服务查找，入口准入不变。Session 部件从 `sessionScope`、`sessionScope` 与 `sessionLifecycle` 服务读取 Session 标识、配置与 closing；每个部件自己监听其 Session 的 `session/{sessionId}` 通道。它不增加公开 facade 查找或关键分支输入路径。连接通知（`notify` 与 `closed`）在两种绑定中均已实现；交接（`takeFinalReply`）不在已实现的子集内。
 
 | 语言中立服务 | Rust 类型 | Rust 中的注册 | 收集 | 状态 |
 | --- | --- | --- | --- | --- |

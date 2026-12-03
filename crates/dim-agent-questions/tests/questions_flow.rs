@@ -3,6 +3,7 @@
 //! `session.question` and the answer is the call's tool result, committed by
 //! ToolExecutor. Interrupt, reload, close and branches settle through the
 //! existing tool-call lifecycle.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, MockTools},
     defaults,
@@ -101,6 +102,7 @@ struct ChannelCall {
 /// What a client sees: the Session channel an Rpc attachment listens on.
 struct Channel {
     calls: Arc<Mutex<Vec<ChannelCall>>>,
+    wake: Arc<tokio::sync::Notify>,
     _disposer: rutis::Disposer,
 }
 impl Channel {
@@ -108,6 +110,8 @@ impl Channel {
     fn attach(root: &Ctx, session: &str) -> Self {
         let calls = Arc::new(Mutex::new(Vec::<ChannelCall>::new()));
         let recorded = calls.clone();
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let woken = wake.clone();
         let disposer = root
             .listen::<SessionBroadcast>()
             .name(session_channel(session))
@@ -122,30 +126,37 @@ impl Channel {
                             call_id: call.id.clone(),
                         });
                     }
+                    woken.notify_one();
                 }
                 Box::pin(async { Ok(None) })
             })
             .unwrap();
         Self {
             calls,
+            wake,
             _disposer: disposer,
         }
     }
-    /// Waits until the channel delivered an `ask_user` call `call`.
+    /// Waits until the channel delivered an `ask_user` call `call`. The
+    /// listener keeps one permit, so a delivery between the check and the wait
+    /// is not lost.
     async fn call(&self, call: &str) -> ChannelCall {
-        for _ in 0..2000 {
-            if let Some(found) = self
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|seen| seen.call_id == call)
-            {
-                return found.clone();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(found) = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|seen| seen.call_id == call)
+                {
+                    return found.clone();
+                }
+                self.wake.notified().await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("{call} was never published");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{call} was never published"))
     }
 }
 
@@ -309,11 +320,14 @@ impl Fixture {
     }
     async fn session(&self, interactive: bool) -> Session {
         self.agent
-            .create_session(SessionConfig {
-                tools: Some(vec!["ask_user".into(), "wait".into()]),
-                interactive,
-                ..SessionConfig::default()
-            })
+            .create_session(
+                SessionConfig {
+                    tools: Some(vec!["ask_user".into(), "wait".into()]),
+                    interactive,
+                    ..SessionConfig::default()
+                },
+                Default::default(),
+            )
             .await
             .unwrap()
     }
@@ -466,7 +480,10 @@ fn named(events: &[Arc<AgentEvent>], branch: &str, call: &str) -> Option<Asked> 
         _ => None,
     })
 }
-/// Waits until the latest call `call` of `branch` waits, and names it.
+/// Waits until the latest call `call` of `branch` waits, and names it. The
+/// `step/tool-call` fact is published before the tool registers its question,
+/// and the pending map has no push path, so the registration is only visible
+/// through the answer probe; the loop keeps its bounded retry.
 async fn waiting(session: &Session, branch: &str, call: &str) -> Asked {
     for _ in 0..2000 {
         let events = branch_events(session, branch, ..).await.unwrap();
@@ -981,7 +998,7 @@ async fn interrupt_reload_and_close_settle_a_waiting_call() {
         .unwrap();
     let restored = fixture
         .agent
-        .restore_session(session.id().to_owned())
+        .restore_session(session.id().to_owned(), Default::default())
         .await
         .unwrap();
     let events = turn(&restored, "main").await;
@@ -1301,6 +1318,14 @@ async fn an_execute_without_a_claim_waits_for_its_answer() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(registered, "execute registered the call without a claim");
+    assert_eq!(
+        session
+            .session_service::<dim_agent_questions::Questions>()
+            .unwrap()
+            .pending_summary(),
+        PendingRequestSummary::default(),
+        "a bare handler invocation has no published prompt"
+    );
     respond(
         &session,
         params(

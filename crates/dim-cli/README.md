@@ -2,8 +2,8 @@
 
 `dimcode` is a thin Rust client for the local App Server. It owns command-line input, scrollback output, approvals, questions and account prompts. The App Server owns model execution, tools, session state and persistence. The npm wrapper exposes the same program as `dim` and `dimcode`; the alpha wrapper exposes `dima`.
 
-`migration` and `./dev migration` follow the build's release channel: alpha imports
-CN `.dimcode/v2` into `.dimcode-alpha`; non-alpha imports Global `.dim/v2` into
+`migration` and `./dev migration` follow the build's release channel: nightly requires
+`--home TARGET`; alpha imports CN `.dimcode/v2` into `.dimcode-alpha`; other builds import Global `.dim/v2` into
 `.dim` and CN `.dimcode/v2` into `.dimcode` independently. Default task queries
 search the channel's target homes. A terminal asks once to confirm writers have
 stopped. Run/retry settle the native daemon through normal shutdown and write its
@@ -377,6 +377,8 @@ printf '%s\n' 'Explain this project' | target/debug/dimcode \
 
 The configuration references credentials by environment-variable name. The shared daemon inherits the environment when it starts; changing the client's environment does not update an existing daemon. Use a separate home for a different explicit model configuration. The client matches the server's explicit product/configured/mock profile and the SHA-256 of the exact configured file bytes; it rejects a mock daemon or a different configuration without deleting the endpoint or stopping that daemon. A configured real model uses production workspace tools, not mock tools.
 
+A provider may also state an optional `network` block: `proxy` is an HTTP or HTTPS root URL every request to that provider goes through, and `timeoutMs` is a positive safe integer for the total time one request may spend, its response body included. It carries the same connection facts a saved Provider record does, and an invalid value fails the load with the provider it belongs to.
+
 `--cwd PATH` selects the workspace: the client resolves it once as UTF-8, and a
 command that names the workspace in a request refuses a path that is not valid
 UTF-8 before it connects to the daemon, showing the path with its invalid bytes
@@ -396,7 +398,9 @@ and retained.
 effort, without changing its saved service tier or writing preferences. Provider
 validates LEVEL against declared capabilities, not a vendor-specific CLI list.
 `--autocompact auto|TOKENS` overrides `DIM_AUTO_COMPACT_WINDOW`; positive counts
-accept `k`/`m` suffixes (1000/1000000). This window is separate from model capacity.
+accept `k`/`m` suffixes (1000/1000000), and a percentage such as `40%` is taken
+of the model's adopted context capacity. This window is separate from model
+capacity.
 
 `DIM_BASE_URL` and `DIM_API_FORMAT` together select a Session-owned direct
 connection, including with an already-running daemon. Formats are `anthropic`,
@@ -1101,6 +1105,7 @@ transcript target retains Shift+Tab navigation. See the
 | Mouse drag | Select transcript text; release copies it (OSC 52, plus `pbcopy` locally on macOS; inside tmux OSC 52 goes through passthrough, which needs `set -g allow-passthrough on`) |
 | Click a link | Opens it in the system browser (OSC 8 links, or a bare `http(s)://` URL); over SSH the status row shows the URL instead |
 | Click a task row above the composer | Opens that command's output or member conversation directly; `Esc` returns with the composer draft preserved. Press and release must hit the same cell and task without dragging; resizing or an open overlay cancels or blocks the click. Scrollback keeps keyboard-only task entry |
+| Click inside the composer | Places the insertion cursor at the clicked text cell. Press and release in the same cell without dragging. |
 | Click the model label | Opens `/models` without discarding the draft; `Esc` returns to it. See [model label interaction](../../docs/design/model-configuration.md#scrollback-interaction) |
 | Click a tool header or a thought's title | Immediately toggles only that batch, codemode or call (`▸` / `▾`), or opens/closes a settled thought. Parent collapse hides children without resetting their choices. Hover and press feedback affect only the title, not detail/body rows; release must hit the same valid target without dragging. Opening holds the view in place. Output and compare text remain selectable; links and the member-conversation entry are separate actions. `/tools` changes defaults for unchosen nodes, not manual choices; thinking has its own setting |
 | Click an expanded thought's or tool node's body | Collapses that thought or the nearest enclosing open tool node (call, codemode or batch) after the existing 400ms multi-click window; headers and titles still respond immediately, and hover/press feedback remains on headers only. For thoughts, this covers actual body rows and internal gutter/blank cells in the main transcript, member conversation and branch side panel, not adjacent blocks, panel borders, scrollbar or page whitespace. For tools, this covers detail/body rows (including output, diffs, generic input/results, and non-foldable child rows) in the main transcript and member conversation, leaving siblings and other batches unchanged and excluding member-conversation entry rows, adjacent blocks, scrollbar and page whitespace. Drag selection, double/triple-click selection, links and member-conversation entries take priority. A new press, drag, scroll, resize, view change, mouse-off, overlay, paste or keyboard input cancels the pending click; the client revalidates the same expanded target before collapsing it, and re-anchors to its owning header when scrolled past it. Other block bodies (compaction, hook, error, member result) are not buttons. Manual choices survive redraws independently of the detail defaults; no gesture blocks input, Stop or background execution |
@@ -1154,6 +1159,8 @@ answer text (including its retained streaming tail)
 
 Both TUI modes share the same composer border layout: the adopted model and, when its configuration carries one, the reasoning effort it sends (`provider / model · effort`) sit at the right of the top border, while shell mode keeps the top-border left title. The bottom border keeps the run status, status slot (a notice, `esc interrupt`, `permission required` / `answer required`, disconnect), background task count, goal and main branch context reading (`1.8K / 256K`) at the left, and the attached Session's workspace, git branch and unread badge at the right, with Home naming the launch directory. The permission preset is not in that border: both modes show only the live permission footer described above, without an `AGENT` prefix, with its hint in the selected interface language. While a prompt replaces the composer, a notice or the disconnect state is drawn once, on the rows above the footer. Scrollback keeps its `›` prompt, while fullscreen omits the prompt mark and keeps mouse targets such as clicking the model label. The live footer is not committed to transcript history. When the workspace differs from the CLI's `--cwd`, the `@` picker names the `--cwd` in its title, so local file completion still says which directory it lists. A box too narrow for the whole model label drops the effort first, then the label.
 
+Scrollback never takes the mouse: the wheel and drag selection stay with the terminal whether the draft is empty or not, and they do not change or send the draft. The terminal's own click does not move the draft cursor; edit the draft with the keyboard. Fullscreen keeps clicking a draft cell to place the insertion point, and its own wheel scrolling and selection.
+
 The Git branch label follows branch switches in both modes, including switches made by tools or another terminal. At startup the client resolves the workspace's own Git `HEAD` path (including linked worktrees); the existing UI timer reads that file at most once every 10 seconds, without spawning more Git processes, and requests a repaint only when the name changes. Detached HEAD displays `HEAD`; a transient read failure keeps the last known name until the next check.
 
 If no Git branch is available at startup, the composer shows only the working directory, without parentheses or a placeholder. The welcome banner still reports `Not available` for its Git branch field. Initializing a repository later requires restarting the TUI to discover it. The client does not repeatedly spawn Git to look for a new repository.
@@ -1194,8 +1201,8 @@ The expanded row shows only the summary body (scrollback):
  … reply …
  · Compacting context…
  ✓ Context compacted
- ▎ The cache lock moved into a RwLock; the parser race is next.
- ▎ …
+ │ The cache lock moved into a RwLock; the parser race is next.
+ │ …
  › carry on
  ✗ Context compaction failed · the summarizer returned nothing
  ◦ Context compaction skipped · nothing to cut
@@ -1229,11 +1236,11 @@ Pickers (`/resume`, `/models`, `/connect`, `/login`, `/approvals`, `/theme`, `/l
 
 Both scrollback and fullscreen palettes list slash commands in the fixed, curated order defined by the [command menu design](../../docs/design/cli-commands.md#command-menu): `/new` is first and `/exit` is last in the unfiltered command list, and the menu draws no category column. Each row shows its `/command`, description and any command shortcut. Commands requiring a session are drawn unbolded and faint, with `(unavailable)` beside the command name so long descriptions do not truncate it away, including on the selected row, until one exists. Keyboard-only actions are omitted from both menus; `/keys` lists the active [send keys](../../docs/design/cli-commands.md#run-keys-and-queue), `Esc` interrupt, and the fullscreen `Home` / `End` scroll and `Tab` message picker bindings.
 
-Opening `/` selects `/new`; pressing Enter starts a new session. `/permissions` is the single visible permission entry; `/approvals` and `/approval` are compatibility aliases for the same unified flow. Selecting an incomplete `exit` match only fills the command name; its exact name or alias is required before dispatch. Thus `/ex` + Enter completes `/exit` without quitting, and another Enter executes the completed command. `Tab` only completes the selected row and never runs or sends: a command fills its name, a command with an argument also fills the space after it, a Skill row fills its `$skill: <name> ` marker, and an empty match changes nothing.
+Opening `/` selects `/new`; pressing Enter starts a new session. `/permissions` is the single visible permission entry; `/approvals` and `/approval` are compatibility aliases for the same unified flow. Selecting an incomplete `exit` match only fills the command name; its exact name or alias is required before dispatch. Thus `/ex` + Enter completes `/exit` without quitting, and another Enter executes the completed command. `Tab` only completes the selected row and never runs or sends: a command fills its name, a command with an argument also fills the space after it, a Skill row fills `/skill:<name> `, and an empty match changes nothing. On a Skill row, Enter also completes without sending. Home offers Skills from the launch workspace before the first message.
 
 Typing ranks the matches: the exact name, a name prefix, an alias prefix, a prefix of a name part (`reload-skills` for `sk`), a name containing the query, a description word starting with it, then three or more letters in order through the name (`stg` for `settings`); a match inside a description word does not count. Equally ranked matches keep the fixed order.
 
-`/settings` gathers the interface settings: theme and language (each opens its picker and comes back), the startup form (`tuiMode`), the default send mode (`tuiDefaultSendMode`), tool details (`tuiToolDetails`: `collapsed`, `summary`, `expanded`), thinking details (`tuiThinkingDetailsExpanded`), the fullscreen mouse (`tuiMouseMode`: off hands selection and the wheel to the terminal), notifications (`tuiNotifyOnComplete`, on by default), ACP Sessions in `/resume` (`showAcpSessions`, off by default), the permission preset and execution settings. Tool and thinking details are independent and both default to collapsed in both modes. The old `tuiToolDetailsExpanded` boolean is read when no valid three-state preference exists; new changes save to `tuiToolDetails` without replacing the legacy key's format. In scrollback, collapsed tool groups retain their header and member cards; summary shows one row per call; expanded shows full details. In fullscreen these are defaults for independent nodes: collapsed closes batches, summary opens containers with call details closed, and expanded opens both; explicit per-node choices take precedence. Edit and Write details show recorded old/new unified comparisons, including new-file additions; records without a diff explicitly say comparison is unavailable. Compaction bodies show only in expanded, and so does a hook's context (below). `/tools` cycles the defaults without changing thinking or clearing fullscreen manual choices. Model selection stays in `/model` (`/models`). Settings change with `Enter`, `←`/`→` or `Space` and save to `config.json` at once. See the [transcript detail settings contract](../../docs/design/cli-commands.md#transcript-detail-settings).
+`/settings` gathers the interface settings: theme and language (each opens its picker and comes back), the startup form (`tuiMode`), the default send mode (`tuiDefaultSendMode`), tool details (`tuiToolDetails`: `collapsed`, `summary`, `expanded`), thinking details (`tuiThinkingDetailsExpanded`), mouse input (`tuiMouseMode`: fullscreen only; off hands selection and the wheel to the terminal, which scrollback always does), notifications (`tuiNotifyOnComplete`, on by default), ACP Sessions in `/resume` (`showAcpSessions`, off by default), the permission preset and execution settings. Tool and thinking details are independent and both default to collapsed in both modes. The old `tuiToolDetailsExpanded` boolean is read when no valid three-state preference exists; new changes save to `tuiToolDetails` without replacing the legacy key's format. In scrollback, collapsed tool groups retain their header and member cards; summary shows one row per call; expanded shows full details. In fullscreen these are defaults for independent nodes: collapsed closes batches, summary opens containers with call details closed, and expanded opens both; explicit per-node choices take precedence. Edit and Write details show recorded old/new unified comparisons, including new-file additions; records without a diff explicitly say comparison is unavailable. Compaction bodies show only in expanded, and so does a hook's context (below). `/tools` cycles the defaults without changing thinking or clearing fullscreen manual choices. Model selection stays in `/model` (`/models`). Settings change with `Enter`, `←`/`→` or `Space` and save to `config.json` at once. See the [transcript detail settings contract](../../docs/design/cli-commands.md#transcript-detail-settings).
 
 Notifications reach a user who switched windows when the run finishes or waits on a permission or a question (each request once): iTerm2 gets `OSC 9`, kitty `OSC 99`, Ghostty, WezTerm and foot `OSC 777`; any other terminal gets a bell, which it turns into a Dock bounce, a taskbar flash or a tab badge. Inside a multiplexer the bytes differ, because neither carries the form upward by itself and a notification asserts nothing after it is delivered, so the record's reasons for staying inside a multiplexer (`ui::status`, `ui::progress`) do not apply to it. tmux gets the form in its passthrough wrapper (`ESC P tmux;`, the sequence's `ESC`s doubled, `ESC \`) followed by a bare `BEL`: tmux 3.3 and later default `allow-passthrough` to off, so a tmux that forwards the wrapper draws the notification and one that drops it still rings. GNU screen follows the same rule for the same reason: it doubles no `ESC` (`ESC P` opens a passthrough it ends differently from tmux, which a notification does not need), and some builds forward an `OSC` closed by `BEL` while others drop every `OSC` a pane writes — so a `BEL`-terminated form (`OSC 9`, `OSC 777`) goes through unwrapped as it is and a bare `BEL` follows it, which draws the notification where the form is forwarded and rings where it is dropped. kitty's `ST`-terminated `OSC 99` has no shape screen carries whole, so it becomes the bell alone. herdr gets a bell whatever its `TERM_PROGRAM` says: it reads a pane's `OSC`s for itself and notifies from its own list of terminals, so a form the pane's variables name is not known to reach the user, while a `BEL` is not an `OSC` it takes.
 
@@ -1353,18 +1360,30 @@ their last validated cursor. Loading or failed history disables stop-all while
 known individual targets remain usable. A failure reading main history is a visible
 connection failure: submission is disabled and the unsent draft stays in the current UI.
 Recovery requires exiting and resuming the Session.
-Resuming waits for main's complete initial history before drawing the latest
-100 messages and its boundary. Fullscreen tops them with a load-more row: a
-click, or `Tab` up to it and `Enter`, draws the previous 100 above and keeps the
-oldest drawn message at the top of the view. Scrollback reaches earlier messages
-through a `/timeline` jump; a draft typed meanwhile stays editable.
+Resuming draws up to 100 messages from main's initial history window. Both modes
+mark unread history above the oldest message, never below the transcript. In fullscreen a
+click, or `Tab` up to it and `Enter`, shows the preceding page at the join. Scrolling
+up or pressing PageUp at the top does the same. `/earlier` reveals one page in fullscreen.
+In scrollback, `/earlier` reveals one preceding page and redraws the loaded conversation
+in the same terminal, with older messages above newer ones and the draft below.
+**This replaces native scrollback, including terminal output from before Dim started.**
+The hint above the oldest message warns before you page. At the beginning, `/earlier`
+only shows a notice; it does not redraw. See [Loading earlier conversation](../../docs/design/cli-commands.md#loading-earlier-conversation).
+`/timeline` still jumps to a specific message; a draft typed meanwhile stays editable.
 
 ```text
+↑ Earlier messages · /earlier · Clears terminal output from before Dim started
 > paged-message-051
 ...
 > paged-message-150
---- resumed paged · 100 messages · earlier history: /timeline ---
-[ draft typed while history was loading                         ]
+--- resumed paged · 100 messages ---
+[ Ask anything... ]
+
+/earlier (same terminal, after redraw)
+> paged-message-001
+...
+> paged-message-150
+[ Ask anything... ]
 ```
 
 Child-branch failures remain local to the task history and release buffered
@@ -1497,7 +1516,7 @@ The terminal UI reaches the same Session methods as the line client:
 | `/mcp enable ID` / `/mcp disable ID [--source SOURCE]` | Turns a server on or off with the request `dimcode mcp enable` / `mcp disable` sends and the same result text. Enabling a project entry runs this workspace's `.mcp.json` entry, including later edits, in active and new sessions; disabling stops it in every session before the call returns. The next `/mcp` lists the new state |
 | `/plugins` (`/plugin`) | Lists every plugin name from `plugin.list` (built-in, default, installed): the candidate in use, its state, whether it is locked, and for the selected one its candidates and any error, wait or refused content. `Enter` turns an off plugin on (`plugin.enable`) or, after a confirmation, turns it off (`plugin.disable`); a locked one says why it cannot be turned off. `r` reloads it (`plugin.reload`), `Ctrl+R` lists again. The list is read again after each change, and a failed call shows the method's message |
 | `/plugins install PATH` | Installs and turns on the plugin directory at `PATH`, relative to the workspace (`plugin.install`), then opens the list with the outcome, including when a restart is required. Git installs, update and remove are `dimcode plugin ...` |
-| `/skills` | Lists the Skills of the Session's workspace from `skills.catalog`, grouped under the source each was found in (`user`, `project`, `plugin:<id>`), with its state and, for the selected one, its description and file; the catalog's issues follow the entries. `Enter` or `Space` enables or disables the selected Skill (`skills.set_enabled`) and the list is read again; `Ctrl+R` rescans the roots (`skills.refresh`). A daemon without the methods says it cannot manage skills |
+| `/skills` | Lists Skill names and states from `skills.catalog`, grouped by source (`user`, `project`, `plugin:<id>`), without a selection preview; catalog issues follow the entries. `Tab` toggles the selected Skill (`skills.set_enabled`) in place. `Enter` on an invocable Skill returns to the chat composer with its reference; type the task and press `Enter` to send. `Ctrl+R` rescans the roots (`skills.refresh`). A daemon without the methods says it cannot manage skills |
 | `/reload-skills` | Runs the rescan of the Session's workspace with no panel and reports the entry and issue counts it found, plus each issue |
 | `/hooks` | Lists each hook source of the Session's workspace as an entry from `hooks.catalog`, with its state and detail; `Enter` or `Space` enables or disables the Session's project source (`hooks.set_enabled`), `Ctrl+E` opens the user document in `$EDITOR` and writes it with `hooks.save` and the revision the panel read, `Ctrl+R` reads the area again. A plugin source is read-only and offers no write |
 | `/scheduled` (`/schedule`) | Lists the jobs the Scheduler holds from `schedule.list`, one entry per job with its schedule, next window, last outcome, target and disabled reason as its detail, and a job whose schedule the owner cannot use marked with that error; jobs are the host's, not the Session's or workspace's, and only a new job's default `cwd` comes from the Session. `Enter` or `Space` enables or pauses the job (`schedule.set_enabled`), `Ctrl+E` edits the job's document in `$EDITOR` with the revision the list reported (`schedule.save`), `Ctrl+N` creates a job from the document the adapter supplies, `Ctrl+X` removes the job after `Remove NAME? Enter confirm · Esc cancel` (`schedule.delete`), `Ctrl+T` runs it now (`schedule.run_now`) and reports the delivery it recorded for the manual window, `Tab` asks the inspect kind, which the Scheduler serves as history (`schedule.history`), and shows the job's recent runs in place of the list with `Esc` returning to it, `Ctrl+R` reads the list again. An edit sends only the members the draft changed |
@@ -1616,11 +1635,13 @@ Both surfaces compose their text in the interface language ([`/language`](#termi
 The session starts in the language the interface chose and switches on every `/language` save,
 so a switch shows from the next reply. A subcommand uses the saved language, else the system's.
 
-The keys are one per action kind in every area, and each keeps one meaning: `Enter` or `Space`
+In Skills, `Enter` inserts the enabled Skill into the task draft without sending, `Tab` toggles
+the selected entry, and `Space` does not toggle it. In other areas, `Enter` or `Space`
 toggles, `Ctrl+E` opens a document in the external editor, `Ctrl+R` re-reads the area or asks its
 owner to rescan, `Ctrl+N` adds, `Ctrl+X` removes, `Ctrl+T` runs, `Tab` inspects, and `Esc`
-closes. A kind is offered only where the area's method table and the owner's view have one, so
-an area with no run action never names `Ctrl+T`. An action key is a Ctrl chord, or a key the
+closes. Using a Skill is local to the composer. A management action is offered only where the
+area's method table and the owner's view have one, so an area with no run action never names
+`Ctrl+T`. An action key is a Ctrl chord, or a key the
 filter never takes, because the filter takes every plain letter. The hint names the area's
 kinds plus the selected entry's, on the bottom border or, when that cannot hold it, in rows
 above the border wrapped by width so no key or action is cut; reload and add act on the area, so

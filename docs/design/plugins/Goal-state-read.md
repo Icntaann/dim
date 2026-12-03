@@ -69,14 +69,15 @@ Goal branch 通过自己的 timeline 写私有业务事件 type=goal、name=stat
 | edit | 一条新目标的完整状态，保留当前有效状态。重载后 edit 仍为 paused，不能采用旧持久 active 恢复运行。 |
 | 用户 pause / clear | 一条 paused / none，结束本次自动推进和评估工作。 |
 | 完成 / 阻塞 | 一条 completed / blocked。评估模式下工作分支的完成申请只更新内存请求，不写假的完成状态。 |
-| 中断、失败、取消、评估失败、限额、无进展、可控关闭或卸载 | 正在运行的 Goal 结束执行，写一条 paused 及原因；重复终止不重复写同一终态。 |
+| 中断、失败、取消、评估失败、限额、无进展 | 正在运行的 Goal 结束执行，写一条 paused 及原因；重复终止不重复写同一终态。 |
+| 可控关闭或卸载 | 先追平折叠：追得上才在它读到的 cutoff 上写一条 paused，快照与追加用同一个 cutoff（追平后 head 又动了也不写）；追不平不写，下一次加载按 §4 只把运行中的 Goal 映射为内存 paused。 |
 | 普通输入、计数归零、轮次变化、任务变化、评估创建或等待 | 零条。原事实仍由各自所有者正常写入。 |
 | 一次自动续行 | 零条状态事件；只写原有 continuation 输入。count/idle 可保留在必需输入的诊断文本中，但不用于重建执行。 |
 | 查询、重连、无目标聊天、重载时 active 映射为 paused | 零条。 |
 
 同一次业务变更的模型状态输入、命令 trigger、goal/state 由 Goal branch 用已有 append_batch 原子提交。原状态输入仍紧邻并位于 trigger 前；结构化 goal/state 放在它们之后。没有 trigger 的暂停/完成将模型状态输入与 goal/state 同批提交。
 
-输入由 Goal 的参数边界校验，submission ID、输入事件 ID 由生产者一次确定；不新增 TreeCommands 写接口，不修改 Branch::inputs。continuation 沿用原输入入口。公开方法仍返回 trigger 的 sequence。提交失败不报告变更成功；无法落盘 paused 时，下一次加载仍按 §4 暂停。
+输入由 Goal 的参数边界校验，submission ID、输入事件 ID 由生产者一次确定；不新增 TimelineTree 写接口，不修改 Branch::inputs。continuation 沿用原输入入口。公开方法仍返回 trigger 的 sequence。提交失败不报告变更成功；无法落盘 paused 时，下一次加载仍按 §4 暂停。
 
 普通事件仅推进内存消费位置。getter 就绪与持久状态事件无关；不得为发布 getter 进度、关闭时刷 source_through 或确认归零而追加事件。
 
@@ -112,7 +113,7 @@ Store 使用现有类型/位置索引；新格式不从 input/message 文本筛�
 
 活 get 等入口固定位置已交付后返回内存目标和状态；零 SQL、零写入，不等待新的持久状态事件。不能再读旧 active 事件覆盖内存 paused。
 
-无活 owner 的结束分支通过原 TreeCommands.query 读取业务状态并应用结束/重载映射。保持原 GoalRead；through 是本次读/交付覆盖的位置，不是 source_through。历史页表示当时的持久状态，不能代替当前状态 API。
+无活 owner 的结束分支通过原 TimelineTree.query 读取业务状态并应用结束/重载映射。保持原 GoalRead；through 是本次读/交付覆盖的位置，不是 source_through。历史页表示当时的持久状态，不能代替当前状态 API。
 
 新格式普通加载只返回一个 Goal 状态对象，不装载集合节点、不查控制源后缀。本地 opening 定位另需一次位置查询；其他所有者的资源结算不属于 Goal 状态读取。
 
@@ -176,7 +177,7 @@ Pursuit 的请求、评估关系和报告配对只属于发起它的执行。终
 
 | 代码对象 | 修改职责 |
 | --- | --- |
-| branch 状态及生命周期 | 区分最后业务状态与本实例执行；异常/关闭写 paused，重载只映射内存。 |
+| branch 状态及生命周期 | 区分最后业务状态与本实例执行；异常写 paused；可控关闭先追平折叠，追得上才在它读到的 cutoff 上写 paused（head 再动就不写），追不平不写、由加载映射暂停；重载只映射内存。 |
 | 状态写入 | 一个完整业务状态类型，与必要输入原子提交，保持命令配对顺序。 |
 | read / Session 路由 | 活 get 读内存，冷读最后业务状态；保留 Session 身份隔离。 |
 | 当前计算 | 仅推进本实例新事实；不序列化运行对象，不逐事件 checkpoint。 |

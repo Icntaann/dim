@@ -6,6 +6,7 @@ use axum::{
     routing::post,
 };
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
+use dim_agent_capabilities::host_platform::{ShellStatus, testing};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_agent_types::{ContentBlock, ToolContent};
@@ -24,6 +25,7 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     fs,
+    future::Future,
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
@@ -33,6 +35,17 @@ use std::{
 };
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
+
+/// Bounds a flow step that has no deadline of its own; a real hang still
+/// fails instead of holding the test binary.
+const FLOW_GUARD: Duration = Duration::from_secs(60);
+
+/// Waits for `fact` and fails the flow with `what` when it never holds.
+async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
+    tokio::time::timeout(FLOW_GUARD, fact)
+        .await
+        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+}
 
 struct Capture {
     service: Arc<OnceLock<Arc<McpService>>>,
@@ -87,6 +100,11 @@ impl Fixture {
         file.write_all(&serde_json::to_vec(&json!({"mcpServers":{"docs":configuration}})).unwrap())
             .unwrap();
         let root = Ctx::root().unwrap();
+        root.provide(testing::current(ShellStatus::Unavailable {
+            code: "test",
+            reason: "MCP stdio does not need a shell".into(),
+        }))
+        .unwrap();
         mcp_host::provide_credentials(&root);
         let catalog = dim_app_server::catalog();
         let build = Build::default();
@@ -112,14 +130,9 @@ impl Fixture {
                 mcp: dim_app_server::mcp::owner_key(),
             }),
         ];
-        wait_active(
-            &root,
-            &views,
-            Duration::from_secs(5),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        wait_active(&root, &views, FLOW_GUARD, &CancellationToken::new())
+            .await
+            .unwrap();
         let mcp = mcp_host::Directory::new(capture.get().unwrap().clone(), &root, loader);
         Self {
             root,
@@ -369,17 +382,17 @@ async fn http_shutdown_aborts_stalled_get_and_bounds_session_delete() {
         .await
         .unwrap();
     assert_eq!(connection.tools(&cancel).await.unwrap().len(), 2);
-    tokio::time::timeout(Duration::from_secs(5), get_started.notified())
+    tokio::time::timeout(FLOW_GUARD, get_started.notified())
         .await
         .unwrap();
     let closing = {
         let root = fixture.root.clone();
         tokio::spawn(async move { root.shutdown().await })
     };
-    tokio::time::timeout(Duration::from_secs(5), remote.deleting.notified())
+    tokio::time::timeout(FLOW_GUARD, remote.deleting.notified())
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(8), closing)
+    tokio::time::timeout(FLOW_GUARD, closing)
         .await
         .unwrap()
         .unwrap()
@@ -523,7 +536,7 @@ async fn http_plugin_discovers_calls_cancels_and_drains_the_remote_session() {
         .events
         .send(json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}).to_string())
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), changes.changed())
+    tokio::time::timeout(FLOW_GUARD, changes.changed())
         .await
         .unwrap()
         .unwrap();
@@ -542,12 +555,12 @@ async fn http_plugin_discovers_calls_cancels_and_drains_the_remote_session() {
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), remote.slow.notified())
+    tokio::time::timeout(FLOW_GUARD, remote.slow.notified())
         .await
         .unwrap();
     cancelled.cancel();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), worker)
+        tokio::time::timeout(FLOW_GUARD, worker)
             .await
             .unwrap()
             .unwrap(),
@@ -565,12 +578,12 @@ async fn http_plugin_discovers_calls_cancels_and_drains_the_remote_session() {
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), remote.deleting.notified())
+    tokio::time::timeout(FLOW_GUARD, remote.deleting.notified())
         .await
         .unwrap();
     assert!(!closing.is_finished());
     remote.release_delete.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), closing)
+    tokio::time::timeout(FLOW_GUARD, closing)
         .await
         .unwrap()
         .unwrap()
@@ -639,11 +652,11 @@ async fn http_plugin_discovers_calls_cancels_and_drains_the_remote_session() {
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), remote.slow.notified())
+    tokio::time::timeout(FLOW_GUARD, remote.slow.notified())
         .await
         .unwrap();
     remote.release_delete.notify_one();
-    tokio::time::timeout(Duration::from_secs(5), fixture.close())
+    tokio::time::timeout(FLOW_GUARD, fixture.close())
         .await
         .unwrap();
     assert!(matches!(
@@ -661,13 +674,13 @@ async fn http_plugin_discovers_calls_cancels_and_drains_the_remote_session() {
         .await
         .unwrap();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), connection.tools(&cancel))
+        tokio::time::timeout(FLOW_GUARD, connection.tools(&cancel))
             .await
             .unwrap(),
         Err(McpServerError::RequestFailed)
     ));
     assert_eq!(connection.state(), McpServerState::Failed);
-    tokio::time::timeout(Duration::from_secs(5), rejected.close())
+    tokio::time::timeout(FLOW_GUARD, rejected.close())
         .await
         .unwrap();
     fixture.close().await;
@@ -705,7 +718,7 @@ async fn a_tool_call_waits_its_entry_timeout_and_tells_the_server() {
         .unwrap();
     let started = std::time::Instant::now();
     let error = tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         connection.call("sleep".into(), Default::default(), &cancel),
     )
     .await
@@ -872,12 +885,12 @@ async fn an_interrupt_sends_the_cancellation_notice() {
                 .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), remote.slow.notified())
+    tokio::time::timeout(FLOW_GUARD, remote.slow.notified())
         .await
         .unwrap();
     cancelled.cancel();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), worker)
+        tokio::time::timeout(FLOW_GUARD, worker)
             .await
             .unwrap()
             .unwrap(),
@@ -994,32 +1007,28 @@ async fn connection_generations_live_until_the_last_lease_and_force_close_togeth
                 .await
         })
     };
-    let mut returned_early = false;
     for generation in 0..2 {
-        tokio::time::timeout(Duration::from_secs(5), remote.deleting.notified())
+        tokio::time::timeout(FLOW_GUARD, remote.deleting.notified())
             .await
             .unwrap();
         if generation == 0 {
             drop(second.take());
         } else {
-            returned_early = tokio::time::timeout(Duration::from_millis(100), &mut closing)
-                .await
-                .is_ok();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), &mut closing)
+                    .await
+                    .is_err(),
+                "disconnect returned before the second cleanup completed"
+            );
         }
         remote.release_delete.notify_one();
     }
-    if !returned_early {
-        closing.await.unwrap().unwrap();
-    }
+    closing.await.unwrap().unwrap();
     fixture.close().await;
     assert_eq!(first.state(), McpServerState::Closed);
     assert_eq!(*second_state.borrow(), McpServerState::Closed);
     stop.cancel();
     server.await.unwrap().unwrap();
-    assert!(
-        !returned_early,
-        "disconnect returned before the second cleanup completed"
-    );
 }
 
 #[tokio::test]
@@ -1062,19 +1071,19 @@ async fn cancelling_a_stalled_handshake_drains_the_plugin() {
         let cancel = cancel.clone();
         tokio::spawn(async move { connection.tools(&cancel).await })
     };
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+    tokio::time::timeout(FLOW_GUARD, entered.notified())
         .await
         .unwrap();
     cancel.cancel();
     assert!(matches!(
-        tokio::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(FLOW_GUARD, task)
             .await
             .unwrap()
             .unwrap(),
         Err(McpServerError::Cancelled)
     ));
     assert_eq!(connection.state(), McpServerState::Disconnected);
-    tokio::time::timeout(Duration::from_secs(5), fixture.close())
+    tokio::time::timeout(FLOW_GUARD, fixture.close())
         .await
         .unwrap();
     assert_eq!(connection.state(), McpServerState::Closed);
@@ -1276,7 +1285,7 @@ async fn a_failed_http_handshake_bounds_its_diagnostic() {
         .await
         .unwrap();
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), connection.tools(&cancel))
+        tokio::time::timeout(FLOW_GUARD, connection.tools(&cancel))
             .await
             .expect("an explicit initialization rejection finishes")
             .is_err()
@@ -1290,11 +1299,11 @@ async fn a_failed_http_handshake_bounds_its_diagnostic() {
         "the remote message is bounded: {} bytes",
         failure.len()
     );
-    tokio::time::timeout(Duration::from_secs(5), fixture.close())
+    tokio::time::timeout(FLOW_GUARD, fixture.close())
         .await
         .expect("the rejected connection closes");
     stop.cancel();
-    tokio::time::timeout(Duration::from_secs(5), server)
+    tokio::time::timeout(FLOW_GUARD, server)
         .await
         .expect("the rejected connection releases its HTTP request")
         .unwrap()
@@ -1310,7 +1319,7 @@ async fn a_chatty_stderr_is_drained_while_the_server_works() {
         .server(None, "docs".into(), &cancel)
         .await
         .unwrap();
-    let tools = tokio::time::timeout(Duration::from_secs(10), connection.tools(&cancel))
+    let tools = tokio::time::timeout(FLOW_GUARD, connection.tools(&cancel))
         .await
         .expect("the server answers while its stderr fills")
         .unwrap();
@@ -1361,7 +1370,7 @@ async fn an_in_flight_call_fails_when_the_stdio_process_exits() {
         .await
         .unwrap();
     let in_flight = tokio::time::timeout(
-        Duration::from_secs(5),
+        FLOW_GUARD,
         connection.call(
             "slow".into(),
             json!({}).as_object().unwrap().clone(),
@@ -1415,7 +1424,7 @@ async fn cancelling_a_restart_leaves_the_connection_able_to_start_again() {
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     restart.cancel();
-    let cancelled = tokio::time::timeout(Duration::from_secs(8), attempt)
+    let cancelled = tokio::time::timeout(FLOW_GUARD, attempt)
         .await
         .unwrap()
         .unwrap();
@@ -1438,6 +1447,7 @@ async fn a_failed_start_waits_for_its_cooldown() {
     assert!(connection.tools(&cancel).await.is_err());
     assert_eq!(starts(&fixture), 1);
     assert_eq!(connection.state(), McpServerState::Failed);
+    tokio::time::pause();
     let retry = connection.tools(&cancel).await.unwrap_err();
     assert_eq!(
         retry.to_string(),
@@ -1452,7 +1462,25 @@ async fn a_failed_start_waits_for_its_cooldown() {
         1,
         "a request inside the cooldown starts nothing"
     );
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut state = connection.subscribe();
+    tokio::time::advance(Duration::from_millis(100)).await;
+    assert_eq!(
+        *state.borrow_and_update(),
+        McpServerState::Failed,
+        "the cooldown must hold until its deadline"
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    for _ in 0..100 {
+        if state.has_changed().unwrap() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    tokio::time::resume();
+    assert!(
+        state.has_changed().unwrap(),
+        "the cooldown must end at its deadline"
+    );
     assert_ne!(
         connection.state(),
         McpServerState::Failed,
@@ -1493,7 +1521,13 @@ async fn a_failed_restart_replaces_the_reason_and_keeps_it_after_the_cooldown() 
         !failure.contains("first-exit"),
         "a new failure replaces the old reason: {failure}"
     );
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut state = connection.subscribe();
+    settled("the cooldown ends", async {
+        while *state.borrow_and_update() == McpServerState::Failed {
+            state.changed().await.unwrap();
+        }
+    })
+    .await;
     assert_ne!(connection.state(), McpServerState::Failed);
     let failure = connection.failure().expect("the reason stays");
     assert!(failure.contains("restart-failure"), "{failure}");
@@ -1807,7 +1841,7 @@ async fn node_stdio_sdk_discovery_call_cancel_and_process_cleanup() {
             Err(McpServerError::Cancelled)
         ));
         wait_file(&fixture.home.join("pid.cancelled")).await;
-        tokio::time::timeout(Duration::from_secs(10), fixture.close())
+        tokio::time::timeout(FLOW_GUARD, fixture.close())
             .await
             .unwrap();
         assert_eq!(connection.state(), McpServerState::Closed);
@@ -1835,7 +1869,7 @@ async fn node_stdio_failed_or_cancelled_handshake_reaps_process_before_returning
         if mode == "silent" {
             cancel.cancel();
         }
-        let result = tokio::time::timeout(Duration::from_secs(10), task)
+        let result = tokio::time::timeout(FLOW_GUARD, task)
             .await
             .unwrap()
             .unwrap();
@@ -1906,7 +1940,7 @@ async fn legacy_sse_accepts_default_message_events() {
         .server(None, "docs".into(), &cancel)
         .await
         .unwrap();
-    let tools = tokio::time::timeout(Duration::from_secs(3), connection.tools(&cancel)).await;
+    let tools = tokio::time::timeout(FLOW_GUARD, connection.tools(&cancel)).await;
     if tools.is_err() {
         cancel.cancel();
         fixture.close().await;
@@ -2060,7 +2094,7 @@ async fn legacy_sse_rejects_cross_origin_endpoints_and_redirects_without_leaking
             .await
             .unwrap();
         assert!(
-            tokio::time::timeout(Duration::from_secs(5), connection.tools(&cancel))
+            tokio::time::timeout(FLOW_GUARD, connection.tools(&cancel))
                 .await
                 .unwrap()
                 .is_err(),
@@ -2151,10 +2185,10 @@ async fn legacy_sse_cancels_get_endpoint_discovery_and_initialize_post() {
             let cancel = cancel.clone();
             tokio::spawn(async move { connection.tools(&cancel).await })
         };
-        tokio::time::timeout(Duration::from_secs(5), ready.notified())
+        tokio::time::timeout(FLOW_GUARD, ready.notified())
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), fixture.close())
+        tokio::time::timeout(FLOW_GUARD, fixture.close())
             .await
             .unwrap();
         assert!(
@@ -2163,7 +2197,7 @@ async fn legacy_sse_cancels_get_endpoint_discovery_and_initialize_post() {
         );
         assert_eq!(connection.state(), McpServerState::Closed);
         stop.cancel();
-        tokio::time::timeout(Duration::from_secs(5), server)
+        tokio::time::timeout(FLOW_GUARD, server)
             .await
             .unwrap()
             .unwrap()
@@ -2184,7 +2218,7 @@ async fn node_legacy_sse_sdk_discovery_call_notifications_cancel_close_and_no_re
         .spawn()
         .unwrap();
     let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
-    let base = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+    let base = tokio::time::timeout(FLOW_GUARD, lines.next_line())
         .await
         .unwrap()
         .unwrap()
@@ -2230,7 +2264,7 @@ async fn node_legacy_sse_sdk_discovery_call_notifications_cancel_close_and_no_re
                 .iter()
                 .any(|b| matches!(b, ContentBlock::Text { text } if text.contains("page-7")))
         );
-        tokio::time::timeout(Duration::from_secs(5), changes.changed())
+        tokio::time::timeout(FLOW_GUARD, changes.changed())
             .await
             .unwrap()
             .unwrap();
@@ -2308,7 +2342,7 @@ async fn node_legacy_sse_sdk_discovery_call_notifications_cancel_close_and_no_re
     }
     child.stdin.take();
     assert!(
-        tokio::time::timeout(Duration::from_secs(5), child.wait())
+        tokio::time::timeout(FLOW_GUARD, child.wait())
             .await
             .unwrap()
             .unwrap()

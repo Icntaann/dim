@@ -5,7 +5,7 @@
   "type": "module",
   "exports": "./index.ts",
   "dependencies": {
-    "@arcships/rutis": "0.23.0",
+    "@arcships/rutis": "0.25.0",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   },

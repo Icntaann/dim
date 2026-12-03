@@ -9,7 +9,7 @@ Registers the namespace `session.input` with the Session's `sessionMethods`:
 `session.input.pending` ([contract](../../../design/input-state-read.md), including
 the opt-in [block-presence read](../../../design/input-state-read.md#block-presence-extension)) and
 `session.input.withdraw` for every branch of its Session, served through that
-branch's InputQueue. It also provides the Session table `submitChecks`
+branch's InputQueue. It also provides the Session table `submitChecks`, and the check-only face `submitChecksFace` a branch resolves for the same checks
 ([`SubmitChecks`](../../../../crates/dim-agent-capabilities/src/input_queue.rs)):
 Session parts call `submitChecks.register(name, check)` from their own `apply`.
 Native and cross-language callers use `submitChecks.check({entry, branchId, user?, mode}, cancelled)`
@@ -33,7 +33,8 @@ InputQueue decides conditional acceptance in sequence order
 
 | Service | Purpose |
 | --- | --- |
-| `S:TreeCommands` | Find the branch named by a call and read its InputQueue. |
+| `S:TimelineTree` | The Session's lines, read through the tree that owns them. |
+| `S:SessionScope` | Reach the target line's queue by id. |
 | `S:SessionMethods` | Register `session.input` from `apply`, until this part unloads. |
 
 ### Events and lifetime
@@ -61,15 +62,6 @@ covers a check blocking a steer (`a_blocked_steer_writes_nothing_and_the_old_inp
 [submit_checks.rs](../../../../crates/dim-app-server/tests/transport_flow/submit_checks.rs)
 covers the table and the Rpc entries.
 
-<!-- generated:plugin InputMethods — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | Session |
-| 注入 | `S:SessionMethods`、`S:TreeCommands` |
-| 提供 | `S:SubmitChecks`、`S:dyn HostDispatch#submitChecks` |
-| 被注入于 | `HooksSession`、`Skills` |
-<!-- /generated -->
-
 ## InputQueue
 
 Owner: [input_queue.rs](../../../../crates/dim-agent-capabilities/src/input_queue.rs).
@@ -82,8 +74,7 @@ observable input queue.
 | --- | --- |
 | `B:Dispatcher` | Hand off restored queue state to live input/turn/interrupt transitions. |
 | `B:Timeline` | Commit withdrawal commands and atomic application or withdrawal results. |
-| `S:TreeCommands` | Reach the validating branch input entry for `submit`. |
-| `B:TimelineIdentity` | Identify the branch for `submit`. |
+| `S:SessionScope` | Run the Session's submit checks by name (`submitChecksFace.check`) before a Steer candidate is adopted. |
 
 ### Data face
 
@@ -91,26 +82,45 @@ observable input queue.
 operations ([service faces §3.4](../../../design/service-faces.md#34-对象句柄拆成操作加-id)).
 
 ```text
-inputQueue.submit(input: InputMessageData) -> {inputId, sequence}
-inputQueue.withdraw(command: {input_id, reason?})
+inputQueue.withdraw(command: {input_id, reason?, steer?})
   -> {status: "deleted", sequence} | {status: "notHeld"}
+  -> error {code, message}
+
+inputQueue.pending(request: {inputId, publishedCutoff?})
+  -> {pending: boolean}
   -> error {code, message}
 ```
 
-`submit` uses the branch input entry and its submission-id admission. Like
-`sessions.input`, it does not run operator SubmitChecks; operator input uses
-`session.input` above. `withdraw`
-only withdraws: it rejects any `steer` candidate before writing a command, including
-one carrying a submission id. Operator Steer uses `session.input.withdraw` above,
-which validates content, runs submit checks and admits the conditional replacement.
-A `notHeld` decision never creates a replacement. Plain withdrawal waits for its
+`inputQueue.pending` is the process data-face pending read. The owner captures the
+published head, or uses `publishedCutoff`, waits for dispatch through it, then
+reads the queue; an id the branch does not hold answers `false`. An empty
+`inputId` is `InvalidInput`. The wait ends normally when dispatch reaches the
+cutoff; a part unload or branch close before that ends it with the same
+lifecycle errors as the line's own operations.
+
+Writing input is the line's own operation (`timelineContext.input`); a queue
+only decides when a held input is released. A plain withdrawal only withdraws,
+and answers the base reply: `status` and its own fields at the top level. A
+`notHeld` decision never creates a replacement. Plain withdrawal waits for its
 result's publication; an unconfirmed accepted outcome is `PublicationUnknown`.
 Malformed commands are `InvalidInput`; branch-input failures retain `AgentError` codes.
 
-The Rust-only `withdraw_checked` implementation accepts the checked command from
-InputMethods and returns the decision plus its optional committed event. It is
-not a data-face operation; checks, warnings and publication confirmation stay at
-the existing Session entry.
+The optional `steer` candidate makes the call checked. The owner runs the
+Session's submit checks through `submitChecksFace` by name, then withdraws and
+writes the replacement in one commit, answering `input_blocked` when a check
+refuses and writing neither. Only an accepted candidate that wrote a
+replacement adds `replacement` and `warnings` beside `status`; a reply that
+wrote none, `notHeld` included, carries neither. The face belongs to the generation of
+`InputMethods` that provides the table, so a reload of the entry serves the
+checks the Session registered since, never an unloaded generation's. A caller
+that disconnects cancels nothing
+([session-boundary A.1](../../../design/contracts/session-boundary.md#a1-method-contributions)),
+so the check it started runs to completion and the entry writes or refuses the
+input. An interruption of the entry's own call ends the check:
+`session.input.withdraw` drops the withdrawal it asked for, the check's future
+goes with it, and nothing is written (Hooks A.6.2). `session.input.withdraw`
+also validates the candidate's content and confirms publication before
+returning its receipt (A.4).
 
 ### Events and lifetime
 
@@ -171,12 +181,3 @@ are ignored; original facts and native member indexes remain authoritative.
 [context_flow.rs](../../../../crates/dim-agent-capabilities/tests/context_flow.rs):
 `restoring_pending_inputs_runs_each_queued_input_in_its_own_turn`,
 `a_restored_queue_writes_one_owed_deletion_for_a_handover_input`.
-
-<!-- generated:plugin InputQueue — 由 `cargo run -p xtask -- graph` 从真实装配生成，勿手改 -->
-| 项 | 值 |
-| --- | --- |
-| 作用域 | 分支 |
-| 注入 | `B:Dispatcher`、`B:Timeline`、`B:TimelineIdentity`、`S:TreeCommands` |
-| 提供 | `B:InputQueue`、`B:StateCell<InputSnapshot>`、`B:dyn HostDispatch#inputQueue` |
-| 被注入于 | — |
-<!-- /generated -->

@@ -6,7 +6,7 @@ use crate::ui::commands::{COMMANDS, Command, Context};
 use crate::ui::i18n::t;
 use crate::ui::render::Overlay;
 use crate::ui::render::panel::{bordered, follow_window};
-use crate::ui::rows::{Columns, Kind, Row, footer, panel_row, title};
+use crate::ui::rows::{Columns, Kind, Row, footer, panel_row, title_plain};
 use crate::ui::text::truncate_cells;
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
@@ -15,7 +15,11 @@ use crate::ui::theme::ansi::{Paint, fg, paint};
 pub const PAGE_SIZE: usize = 6;
 /// Chrome around the rows: top border, title, footer, bottom border.
 pub const CHROME_ROWS: usize = 4;
-const HINT: &str = "type filter · enter select · esc clear/close";
+const HINT: &str = "type filter · enter select · esc back · closes at /";
+
+fn skill_hint(state: &PaletteState, rows: &[Row]) -> Option<&'static str> {
+    matches!(rows.get(state.current(rows))?.kind, Kind::Skill).then(|| t("Tab / Enter complete"))
+}
 
 /// Listed commands matching `query`, best first: the exact name, a name
 /// prefix, an alias prefix, a name part prefix (`reload-skills` for `sk`),
@@ -196,17 +200,19 @@ pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
                 detail,
                 key: command.key.map(str::to_owned),
                 unavailable: !command.available(context),
+                active: false,
             }
         })
         .collect();
     let skill_rows: Vec<Row> = matched_skills
         .iter()
         .map(|skill| Row {
-            kind: Kind::Skill(skill.name.clone()),
+            kind: Kind::Skill,
             label: skill.label(),
             detail: skill.detail(),
             key: None,
             unavailable: false,
+            active: false,
         })
         .collect();
     if skill_rows.is_empty() {
@@ -299,7 +305,7 @@ impl PaletteState {
 
 /// The panel title: "Suggestions" only when both kinds are listed.
 fn panel_title(rows: &[Row]) -> &'static str {
-    let skills = rows.iter().any(|r| matches!(r.kind, Kind::Skill(_)));
+    let skills = rows.iter().any(|r| matches!(r.kind, Kind::Skill));
     let commands = rows.iter().any(|r| matches!(r.kind, Kind::Command(_)));
     match (skills, commands) {
         (true, true) => "Suggestions",
@@ -324,11 +330,16 @@ pub fn render(
     let page = max_rows.saturating_sub(chrome).clamp(1, PAGE_SIZE);
     let mut content: Vec<String> = Vec::new();
     if title_visible {
-        content.push(title(t(panel_title(rows)), inner, p));
+        content.push(title_plain(t(panel_title(rows)), inner, p));
     }
     content.extend(list(state, rows, inner, page, p));
     if footer_visible {
-        content.push(footer(&position(state, rows), t(HINT), inner, p));
+        content.push(footer(
+            &position(state, rows),
+            skill_hint(state, rows).unwrap_or(t(HINT)),
+            inner,
+            p,
+        ));
     }
     bordered(&content, width, Some(page + chrome), &p.border, None, None)
 }
@@ -381,7 +392,14 @@ pub fn render_overlay(
         },
     );
     Overlay {
-        rows: bordered(&content, width, None, &p.border, Some(&title), None),
+        rows: bordered(
+            &content,
+            width,
+            None,
+            &p.border,
+            Some(&title),
+            skill_hint(state, rows),
+        ),
         cursor: Some((
             if query_in_border {
                 0
@@ -506,6 +524,7 @@ mod tests {
             "loop",
             "tasks",
             "rename",
+            "devices",
             "web",
             "connect",
             "login",
@@ -566,7 +585,7 @@ mod tests {
             names("/se", SCROLLBACK),
             [
                 "settings", "resume", "new", "models", "effort", "fast", "agent", "fork", "lines",
-                "rename", "mcp", "report"
+                "rename", "devices", "mcp", "report"
             ]
         );
         assert_eq!(names("/stg", SCROLLBACK), ["settings"]);
@@ -805,13 +824,14 @@ mod tests {
         let panel = render(&PaletteState::default(), &rows, 80, 18, &theme.palette);
         assert_eq!(panel.len(), PAGE_SIZE + CHROME_ROWS);
         let plain: Vec<String> = panel.iter().map(|r| strip(r)).collect();
-        assert!(plain[1].contains("Commands") && plain[1].contains("esc close"));
+        assert!(plain[1].contains("Commands"), "{plain:#?}");
         assert!(plain[2].starts_with("│   /new"), "{:?}", plain[2]);
         assert!(
             plain[8].contains(&format!("1 / {}", rows.len())),
             "{:?}",
             plain[8]
         );
+        assert!(plain[8].contains("esc back"), "{:?}", plain[8]);
         assert!(plain.iter().all(|r| display_width(r) == 80), "{plain:#?}");
     }
 
@@ -839,10 +859,10 @@ mod tests {
         let rows = rows_for("timeline", SCROLLBACK, &skills);
         assert_eq!(rows.len(), 3);
         assert!(matches!(rows[0].kind, Kind::Command(_)));
-        assert!(rows[1..].iter().all(|r| matches!(r.kind, Kind::Skill(_))));
+        assert!(rows[1..].iter().all(|r| matches!(r.kind, Kind::Skill)));
         assert_eq!(panel_title(&rows), "Suggestions");
         let only = rows_for("claude", SCROLLBACK, &skills);
-        assert!(only.iter().all(|r| matches!(r.kind, Kind::Skill(_))));
+        assert!(only.iter().all(|r| matches!(r.kind, Kind::Skill)));
         assert_eq!(panel_title(&only), "Skills");
         let lead = rows_for("codex", SCROLLBACK, &skills);
         assert_eq!(lead.len(), 1);
@@ -867,8 +887,7 @@ mod tests {
                 rows[0].label
             );
             assert!(
-                rows.iter()
-                    .any(|row| matches!(&row.kind, Kind::Skill(name) if name == "new")),
+                rows.iter().any(|row| row.label == "/skill:new"),
                 "{query}: the skill is offered too"
             );
         }

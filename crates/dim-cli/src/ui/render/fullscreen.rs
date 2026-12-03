@@ -30,11 +30,13 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::time::{Duration, Instant};
 
+use ratatui::layout::{Position, Rect};
+
 use crate::ui::render::Frame;
 use crate::ui::render::panel::{clip, escape_len, strip_escapes};
 use crate::ui::render::screen::scrub;
 use crate::ui::terminal::{MouseEvent, MouseKind};
-use crate::ui::text::{MARGIN_MARKS, display_width};
+use crate::ui::text::{MARGIN_MARKS, THINKING_BAR, display_width};
 use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 
@@ -108,6 +110,10 @@ pub trait Document {
     ) -> Option<(String, usize)> {
         None
     }
+    /// Whether a leading `│` in these row coordinates is a detail gutter rather than content.
+    fn has_detail_rail(&self, _block: Option<usize>, _row: usize) -> bool {
+        false
+    }
     /// Whether a panel thought identity is current; body rows must still be expanded.
     fn panel_thought(&self, _key: &str, _body: bool) -> bool {
         false
@@ -129,6 +135,7 @@ pub trait Document {
 pub enum MouseOutcome {
     Ignored,
     Redraw,
+    Earlier,
     /// A selection ended: its text, ready for the clipboard.
     Copy(String),
     /// The wheel turned over an overlay: the list in it moves (+ down).
@@ -139,6 +146,10 @@ pub enum MouseOutcome {
     Task(String),
     /// A click landed on the composer's model label.
     Models,
+    Composer {
+        cell: Position,
+        area: Rect,
+    },
     /// A click landed on a branch panel thought header or expanded body.
     Thought {
         key: String,
@@ -207,8 +218,10 @@ impl PanelThought {
         let text = content.strip_prefix(' ').unwrap_or(&content);
         let inset = MARGIN_MARKS
             .iter()
+            .copied()
+            .chain(self.body.then_some(THINKING_BAR))
             .find_map(|mark| {
-                text.strip_prefix(*mark)
+                text.strip_prefix(mark)
                     .map(|rest| margin + display_width(mark) + usize::from(rest.starts_with(' ')))
             })
             .unwrap_or(margin);
@@ -296,7 +309,7 @@ impl Selection {
     }
 
     /// The columns `[start, end)` selected on `row`, if any. `inset` is that
-    /// row's chrome ([`text_inset`]); text before it is not selected.
+    /// row's chrome ([`FullScreen::text_inset`]); text before it is not selected.
     fn columns(&self, row: usize, inset: usize) -> Option<(usize, usize)> {
         let ((r0, c0), (r1, c1)) = self.ordered();
         if row < r0 || row > r1 {
@@ -305,27 +318,6 @@ impl Selection {
         let start = if row == r0 { c0 } else { 0 };
         let end = if row == r1 { c1 + 1 } else { usize::MAX };
         Some((start.max(inset), end))
-    }
-}
-
-/// Columns of chrome before the copyable text of a plain row.
-///
-/// Committed rows have one margin space. This fallback recognizes
-/// [`MARGIN_MARKS`] after it. Ambiguous marks after the margin are kept, including shell/status chrome;
-/// content starting with a margin mark is stripped. Per-row chrome metadata
-/// is needed to distinguish those cases.
-fn text_inset(plain: &str) -> usize {
-    use unicode_segmentation::UnicodeSegmentation;
-    let mut glyphs = plain.graphemes(true);
-    let Some(first) = glyphs.next() else {
-        return 0;
-    };
-    if first != " " {
-        return 0;
-    }
-    match glyphs.next() {
-        Some(mark) if MARGIN_MARKS.contains(&mark) => 1 + display_width(mark),
-        _ => 1,
     }
 }
 
@@ -351,6 +343,7 @@ pub struct FullScreen {
     task_rows: HashMap<usize, String>,
     thought_rows: HashMap<usize, PanelThought>,
     model_label: Option<(usize, std::ops::Range<usize>)>,
+    composer: Option<(Rect, usize)>,
     /// Where the last press landed and the row it showed: a click counts
     /// only while that row still shows the same text at the release, so
     /// output that moves the transcript in between cannot redirect it.
@@ -410,6 +403,7 @@ impl FullScreen {
             task_rows: HashMap::new(),
             thought_rows: HashMap::new(),
             model_label: None,
+            composer: None,
             press: None,
             pointer: None,
             hovered: None,
@@ -449,6 +443,7 @@ impl FullScreen {
         self.task_rows.clear();
         self.thought_rows.clear();
         self.model_label = None;
+        self.composer = None;
         self.invalidate();
         true
     }
@@ -654,12 +649,16 @@ impl FullScreen {
         self.selection = None;
     }
 
-    /// Cancels a deferred body click, including an unreleased body press.
+    /// Cancels a deferred body click or an unreleased body or composer press.
     /// Call when disabling mouse input or changing the active view.
     pub fn cancel_click(&mut self) {
         self.pending = None;
         if self.press.as_ref().is_some_and(|press| {
-            press.body.is_some() || matches!(press.spot, MouseOutcome::Thought { .. })
+            press.body.is_some()
+                || matches!(
+                    press.spot,
+                    MouseOutcome::Thought { .. } | MouseOutcome::Composer { .. }
+                )
         }) {
             self.press = None;
         }
@@ -746,14 +745,18 @@ impl FullScreen {
         self.reveal_focus(doc);
     }
 
-    /// Scrolls so block `id` starts at the top of the view.
-    pub fn show_block(&mut self, id: usize, doc: &dyn Document) {
+    /// Shows the previous screenful with two rows of context at the join.
+    pub fn show_before_block(&mut self, id: usize, doc: &dyn Document) {
         self.sync(doc);
         if let Some(start) = id
             .checked_sub(self.base)
             .and_then(|index| self.starts.get(index))
         {
-            self.pin((*start).min(self.max_top()));
+            self.pin(
+                start
+                    .saturating_sub(self.view_rows.saturating_sub(2))
+                    .min(self.max_top()),
+            );
         }
     }
 
@@ -924,6 +927,26 @@ impl FullScreen {
         self.pin(next);
     }
 
+    fn dock_action(&self, column: usize, row: usize) -> Option<MouseOutcome> {
+        if self
+            .model_label
+            .as_ref()
+            .is_some_and(|(y, columns)| *y == row && columns.contains(&column))
+        {
+            return Some(MouseOutcome::Models);
+        }
+        if column < content_width(self.size.0 as usize)
+            && let Some(task) = self.task_rows.get(&row)
+        {
+            return Some(MouseOutcome::Task(task.clone()));
+        }
+        let (area, skipped_rows) = self.composer?;
+        let dock_row = row.checked_sub(self.view_rows)? + skipped_rows;
+        let cell = Position::new(column as u16, u16::try_from(dock_row).ok()?);
+        area.contains(cell)
+            .then_some(MouseOutcome::Composer { cell, area })
+    }
+
     fn hover(&mut self, doc: &dyn Document) -> bool {
         let next = if self.overlay_open || self.selecting() {
             None
@@ -1011,6 +1034,9 @@ impl FullScreen {
             }
             MouseKind::WheelUp => {
                 self.press = None;
+                if row < self.view_rows && self.at_top() {
+                    return MouseOutcome::Earlier;
+                }
                 let rows = self.wheel.rows(Instant::now());
                 self.scroll(-rows);
                 MouseOutcome::Redraw
@@ -1032,20 +1058,7 @@ impl FullScreen {
                     || hovered
                     || self.press.as_ref().is_some_and(|p| p.target.is_some());
                 self.press = None;
-                let action = if self
-                    .model_label
-                    .as_ref()
-                    .is_some_and(|(y, columns)| *y == row && columns.contains(&column))
-                {
-                    Some(MouseOutcome::Models)
-                } else if column < content_width(self.size.0 as usize)
-                    && let Some(task) = self.task_rows.get(&row)
-                {
-                    Some(MouseOutcome::Task(task.clone()))
-                } else {
-                    None
-                };
-                if let Some(spot) = action {
+                if let Some(spot) = self.dock_action(column, row) {
                     self.clicks = None;
                     self.press = Some(Press {
                         spot,
@@ -1113,7 +1126,7 @@ impl FullScreen {
                 let bounds = if panel {
                     self.thought_rows[&row].copy_columns()
                 } else {
-                    text_inset(&plain)..width
+                    self.text_inset(index, &plain, doc)..width
                 };
                 let inset = bounds.start;
                 let span = match count {
@@ -1150,12 +1163,8 @@ impl FullScreen {
                 }
             }
             MouseKind::Drag => {
-                if self.press.as_ref().is_some_and(|press| {
-                    matches!(press.spot, MouseOutcome::Task(_) | MouseOutcome::Models)
-                }) {
-                    self.press = None;
-                }
                 let Some(selection) = self.selection else {
+                    self.press = None;
                     return MouseOutcome::Ignored;
                 };
                 if selection.panel {
@@ -1205,34 +1214,12 @@ impl FullScreen {
             }
             MouseKind::Release => {
                 let press = self.press.take();
-                if let Some(Press {
-                    spot: MouseOutcome::Models,
-                    cell,
-                    ..
-                }) = &press
+                if let Some(press) = &press
+                    && press.cell == (column, row)
+                    && let Some(action) = self.dock_action(column, row)
+                    && action == press.spot
                 {
-                    return if *cell == (column, row)
-                        && self
-                            .model_label
-                            .as_ref()
-                            .is_some_and(|(y, columns)| *y == row && columns.contains(&column))
-                    {
-                        MouseOutcome::Models
-                    } else {
-                        MouseOutcome::Ignored
-                    };
-                }
-                if let Some(Press {
-                    spot: MouseOutcome::Task(task),
-                    cell,
-                    ..
-                }) = &press
-                {
-                    return if *cell == (column, row) && self.task_rows.get(&row) == Some(task) {
-                        MouseOutcome::Task(task.clone())
-                    } else {
-                        MouseOutcome::Ignored
-                    };
+                    return action;
                 }
                 let changed = hovered || press.as_ref().is_some_and(|p| p.target.is_some());
                 let Some(selection) = self.selection else {
@@ -1311,6 +1298,7 @@ impl FullScreen {
             .max(1);
         let dock_skip = dock.len().saturating_sub(dock_rows);
         self.view_rows = rows - dock_rows.min(rows);
+        self.composer = frame.composer.map(|area| (area, dock_skip));
         let model_label = frame.model_label.as_ref().and_then(|(row, columns)| {
             row.checked_sub(split + dock_skip)
                 .filter(|row| *row < dock_rows)
@@ -1410,9 +1398,12 @@ impl FullScreen {
             if press.spot == MouseOutcome::Models {
                 return false;
             }
-            let (_, row) = press.cell;
-            if let MouseOutcome::Task(task) = &press.spot {
-                return self.task_rows.get(&row) != Some(task);
+            let (column, row) = press.cell;
+            if matches!(
+                press.spot,
+                MouseOutcome::Task(_) | MouseOutcome::Composer { .. }
+            ) {
+                return self.dock_action(column, row).as_ref() != Some(&press.spot);
             }
             if let MouseOutcome::Thought { key, body } = &press.spot {
                 return self.thought_rows.get(&row).is_none_or(|thought| {
@@ -1517,8 +1508,9 @@ impl FullScreen {
                         _ => match self
                             .selection
                             .filter(|s| s.dragged && !s.panel)
-                            .and_then(|s| s.columns(index, text_inset(&strip_escapes(row))))
-                        {
+                            .and_then(|s| {
+                                s.columns(index, self.text_inset(index, &strip_escapes(row), doc))
+                            }) {
                             Some(range) => highlight(row, range, width),
                             None => {
                                 let row = clip(row, width).0;
@@ -1972,6 +1964,24 @@ impl FullScreen {
         Some((start + first, start + last))
     }
 
+    /// Columns of chrome before the copyable text of a transcript row.
+    fn text_inset(&self, index: usize, plain: &str, doc: &dyn Document) -> usize {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(content) = plain.strip_prefix(' ') else {
+            return 0;
+        };
+        match content.graphemes(true).next() {
+            Some(mark) if MARGIN_MARKS.contains(&mark) => 1 + display_width(mark),
+            Some(THINKING_BAR)
+                if let MouseOutcome::Click { block, row } = self.spot(index)
+                    && doc.has_detail_rail(block, row) =>
+            {
+                1 + display_width(THINKING_BAR)
+            }
+            _ => 1,
+        }
+    }
+
     fn selected_text(&self, selection: &Selection, doc: &dyn Document) -> String {
         let ((r0, _), (r1, _)) = selection.ordered();
         let width = content_width(self.layout_cols);
@@ -2005,7 +2015,7 @@ impl FullScreen {
             };
             let plain = strip_escapes(&row);
             let (start, end) = selection
-                .columns(index, text_inset(&plain))
+                .columns(index, self.text_inset(index, &plain, doc))
                 .unwrap_or((0, 0));
             lines.push(columns_of(&plain, start, end).trim_end().to_owned());
         }
@@ -2597,9 +2607,9 @@ mod tests {
             let mut doc = Self::new();
             doc.say(&[
                 " ◆ Thinking",
-                " ▎ alpha beta",
-                " ▎",
-                " ▎ https://example.com",
+                " │ alpha beta",
+                " │",
+                " │ https://example.com",
             ]);
             doc.headers.insert((Some(0), 1), "thought".into());
             for row in 2..=4 {
@@ -2663,6 +2673,9 @@ mod tests {
                 .max()
                 .unwrap_or(1);
             Some((key, header))
+        }
+        fn has_detail_rail(&self, block: Option<usize>, row: usize) -> bool {
+            self.bodies.contains_key(&(block, row))
         }
         fn panel_thought(&self, key: &str, body: bool) -> bool {
             self.panel
@@ -2818,7 +2831,7 @@ mod tests {
             &[
                 "  ╭──────────────────────╮",
                 "  │ ◆ Thinking           │",
-                "  │ ▎alpha beta          │",
+                "  │ │alpha beta          │",
                 "  ╰──────────────────────╯",
                 "> x",
             ],
@@ -2837,7 +2850,7 @@ mod tests {
         doc.panel.insert("panel/thought".into(), true);
         let mut f = thought_panel();
         draw(&mut screen, &mut emu, &f, &doc);
-        assert!(emu.row(5).contains("▎alpha beta"));
+        assert!(emu.row(5).contains("│alpha beta"));
         let at = |kind, column, row| MouseEvent { kind, column, row };
         screen.mouse(at(MouseKind::Press, 7, 4), &doc);
         assert_eq!(
@@ -2861,7 +2874,7 @@ mod tests {
         );
         f.live.push("status".into());
         draw(&mut screen, &mut emu, &f, &doc);
-        assert!(emu.row(4).contains("▎alpha beta"));
+        assert!(emu.row(4).contains("│alpha beta"));
         assert_eq!(
             screen.pending_click(&doc, due),
             Some(MouseOutcome::Thought {
@@ -2958,7 +2971,7 @@ mod tests {
             assert_eq!(screen.click_wait(Instant::now()), None);
         }
         let link = crate::ui::render::osc8::hyperlink("https://example.com", "alpha beta");
-        f.live[2] = format!("  │ ▎{link}          │");
+        f.live[2] = format!("  │ │{link}          │");
         draw(&mut screen, &mut emu, &f, &doc);
         screen.mouse(at(MouseKind::Press, 7, 5), &doc);
         assert_eq!(
@@ -3155,7 +3168,7 @@ mod tests {
             let (mut screen, mut emu) = setup();
             let doc = Doc::thought();
             draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
-            assert_eq!(emu.row(3).trim_end(), " ▎ alpha beta");
+            assert_eq!(emu.row(3).trim_end(), " │ alpha beta");
             let at = |kind| MouseEvent { kind, column, row };
             let before = Instant::now();
             screen.mouse(at(MouseKind::Press), &doc);
@@ -3850,7 +3863,7 @@ mod tests {
             " $ cargo test",
             " $10 kept",
             " ✓ installed",
-            " - kept",
+            " │ kept",
         ]);
         let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
         let dock = ["> x"];
@@ -3861,7 +3874,7 @@ mod tests {
         assert_eq!(
             screen.mouse(at(MouseKind::Release, 24, 11), &doc),
             MouseOutcome::Copy(
-                " Thought for 3.2s\n something failed\n status note\n$ cargo test\n$10 kept\n✓ installed\n- kept"
+                " Thought for 3.2s\n something failed\n status note\n$ cargo test\n$10 kept\n✓ installed\n│ kept"
                     .to_owned()
             )
         );

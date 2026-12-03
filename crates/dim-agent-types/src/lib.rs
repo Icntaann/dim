@@ -2,6 +2,7 @@
 
 mod activity;
 mod checkpoint;
+pub mod compaction_settings;
 mod content;
 mod events;
 mod goal;
@@ -16,6 +17,7 @@ mod prompt;
 mod question;
 pub mod skill_token;
 mod tool;
+mod tool_mode;
 pub mod v1;
 
 pub use activity::*;
@@ -27,10 +29,12 @@ pub use input::*;
 pub use member_approval::*;
 pub use model::*;
 pub use permission::*;
+pub mod native_files;
 pub use profile::*;
 pub use prompt::*;
 pub use question::*;
 pub use tool::*;
+pub use tool_mode::*;
 
 /// Open JSON object fields at external extension boundaries.
 pub type JsonObject = serde_json::Map<String, serde_json::Value>;

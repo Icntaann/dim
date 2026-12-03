@@ -1,10 +1,14 @@
 # Session access: Agents and Session public-interface supplement
 
+`timelineContext` is a line's own data face: a process caller reaches it as
+`sessions.call({ sessionId, lineId, service: "timelineContext", method, args })`
+([ADR 027](../../adr/027-cross-scope-access-by-id.md)).
+
 Status: Draft. Overall design: [overview §3 integration](../overview.md#3-integration-by-existing-mechanisms), [Appendix B Agents and InputQueue](../overview.md#appendix-b-supplements-to-existing-plugins); rules: [ADR 002](../../adr/002-plugin-scope.md) D1–D3, D5. Phase: P0. Language: neutral contract; Rust binding in [Appendix E](#appendix-e-rust-binding).
 
 > **Offline resource nodes.** Rows about an offline resource node describe P3 multi-node behaviour. #5 is withdrawn (rutis is an external dependency, and it withdraws imported services when a link drops), so these rows are redesigned in P3 following overview §6.3: node services are looked up on each call by the Session's resource node, which P3 adds to `SessionConfig` ([A.3](#a3-sessionconfig-fields)). In P1/P2 every Session uses the control node.
 
-Process plugins reach Sessions the way Collaboration already does: through Agents and the public Session interface. This document defines that access as the language-neutral process service `sessions` (ADR 002 D5), provided by Agents, so a TypeScript or Python process plugin (Scheduler, Workflow) uses it by name. Its methods are `launch`, `input`, `lookup`, `exists`, `history`, `withdraw`, `pending`, `stop`, `idle` and `delete`, with request and reply as data ([A.1](#a1-the-sessions-service)). In Rust it is `AgentIndex` plus the `Session` facade ([Appendix E](#appendix-e-rust-binding)). It adds no host or facade plugin. Agents provides it from its directory part, which does not reload, so an Agents reload ends cancellable calls, retains own-outcome calls, and never reloads a caller (D3, #35); the binding, the lifecycle and the spike behind them are in the [sessions service](../appserver/sessions-service.md) design.
+Process plugins reach Sessions the way Collaboration already does: through Agents and the public Session interface. This document defines that access as the language-neutral process service `sessions` (ADR 002 D5), provided by Agents, so a TypeScript or Python process plugin (Scheduler, Workflow) uses it by name. Its methods are `launch`, `exists`, `history`, `delete` and `call`; a line's input, lookup, stop, idle and withdrawal are that line's own operations, reached through `call`, with request and reply as data ([A.1](#a1-the-sessions-service)). In Rust it is `AgentIndex` plus the `Session` facade ([Appendix E](#appendix-e-rust-binding)). It adds no host or facade plugin. Agents provides it from its directory part, which does not reload, so an Agents reload ends cancellable calls, retains own-outcome calls, and never reloads a caller (D3, #35); the binding, the lifecycle and the spike behind them are in the [sessions service](../appserver/sessions-service.md) design.
 
 | Supplement | Owner | Used by |
 | --- | --- | --- |
@@ -54,7 +58,7 @@ flowchart LR
 | Session facade ([agent.rs](../../../crates/dim-agent-runtime/src/agent.rs), [branch.rs](../../../crates/dim-agent-runtime/src/branch.rs)) | Session, branch | Existing |
 | InputQueue | Branch | Change: consumes `input/withdraw`, writes `input/deleted`; withdrawal service |
 
-Contracts defined here are the `sessions` service with `LaunchRequest`, `InputWrite`, `RawBlock`, `HistoryRequest`, `HistoryPage`, `LookupReply`, `WithdrawRequest`, `WithdrawReply`, `PendingRequest`, `PendingReply` and `SessionsError`; the live keyed-block projection `session.keys` (Rpc built-in, `KeysRequest`, `KeysResult`, `KeyEntry`); the `SessionConfig` field `interactive` and the `interactive` parameter of `session.create`; the source marker, key and `submissionId` conventions; and the withdrawal contract. Contracts used are the runtime facade, Agents loading, the `input/message` data and consumption contract, the existing context-block element format and the Session input path.
+Contracts defined here are the `sessions` service with `LaunchRequest`, `InputWrite`, `RawBlock`, `HistoryRequest`, `HistoryPage`, `LookupReply` and `SessionsError`; InputQueue defines `InputWithdrawData` and `Withdrawal` for `inputQueue.withdraw`, and `PendingRequest`/`PendingReply` for `inputQueue.pending` (Appendix E); the live keyed-block projection `session.keys` (Rpc built-in, `KeysRequest`, `KeysResult`, `KeyEntry`); the `SessionConfig` field `interactive` and the `interactive` parameter of `session.create`; the source marker, key and `submissionId` conventions; and the withdrawal contract. Contracts used are the runtime facade, Agents loading, the `input/message` data and consumption contract, the existing context-block element format and the Session input path.
 
 ## 2. Data and state
 
@@ -66,7 +70,7 @@ Contracts defined here are the `sessions` service with `LaunchRequest`, `InputWr
 | Keyed block effect | History projection ([history.rs](../../../crates/dim-agent-capabilities/src/history.rs)) | From the fixed prefix and compaction facts |
 | Caller progress (runs, pending `submissionId`s) | Caller's process storage | Caller's document |
 
-An input is pending from its `input/message` until either `input/applied` followed by `input/consumed`, or `input/deleted`, references its event id. `input/withdraw` alone never changes whether an input is pending; only InputQueue's result fact does. Every "pending input" derivation (Goal, AcpGateway, Scheduler, Workflow) uses exactly this rule. The `sessions.pending` read captures the branch's published sequence after acquisition, waits for dispatch through that sequence, and then reads the current InputQueue. It does not wait for the turn to end or read history; later dispatched consumption or deletion may already be reflected. Abandoning the wait stops only that call. An id the branch does not hold answers `pending: false`, so a caller that lost a round to a restart reads the same answer as one whose round was consumed.
+An input is pending from its `input/message` until either `input/applied` followed by `input/consumed`, or `input/deleted`, references its event id. `input/withdraw` alone never changes whether an input is pending; only InputQueue's result fact does. Every "pending input" derivation (Goal, AcpGateway, Scheduler, Workflow) uses exactly this rule. The `inputQueue.pending` read on the branch captures the branch's published head, waits for dispatch through it, and then reads the queue. It does not wait for the turn to end or read history; later dispatched consumption or deletion may already be reflected. Abandoning the wait stops only that call. An id the branch does not hold answers `pending: false`, so a caller that lost a round to a restart reads the same answer as one whose round was consumed.
 
 ## 3. Flows
 
@@ -118,7 +122,7 @@ sequenceDiagram
   end
 ```
 
-`input/withdraw { input_id, reason? }` is a command event, and `input/deleted { input_id }` is InputQueue's result fact. Legitimate producers write the command: clients through `session.input.withdraw`, which InputQueue provides through `sessionMethods` ([session-boundary](session-boundary.md#a1-method-contributions)), and process callers through `sessions.withdraw`. InputQueue consumes commands in sequence order and decides from its own decision state only ([time bus §4](../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)): the command takes effect only if InputQueue still holds that `input/message` unapplied. Once InputQueue has written `input/applied` for an input, the input belongs to Loop and cannot be withdrawn; Loop needs no change. For one input, at most one of `input/applied` and `input/deleted` exists.
+`input/withdraw { input_id, reason? }` is a command event, and `input/deleted { input_id }` is InputQueue's result fact. Legitimate producers write the command: clients through `session.input.withdraw`, which InputQueue provides through `sessionMethods` ([session-boundary](session-boundary.md#a1-method-contributions)), and process callers through `sessions.call` to `inputQueue.withdraw`. InputQueue consumes commands in sequence order and decides from its own decision state only ([time bus §4](../../architecture/rust-agent/time-bus.md#4-写入前的复核归各状态机)): the command takes effect only if InputQueue still holds that `input/message` unapplied. Once InputQueue has written `input/applied` for an input, the input belongs to Loop and cannot be withdrawn; Loop needs no change. For one input, at most one of `input/applied` and `input/deleted` exists.
 
 ## 4. Timing and conflicts
 
@@ -152,16 +156,18 @@ Queue inputs are consumed when Loop starts the turn they drive. Steer inputs are
 | Interface | Mode | Purpose |
 | --- | --- | --- |
 | `sessions.launch(LaunchRequest) -> {sessionId, policy, worktree?}` | async | Create a non-interactive Session for automation with a capped policy |
-| `sessions.input(InputWrite) -> {inputId, sequence}` | async | Write input with source raw blocks |
-| `sessions.lookup({sessionId, branchId, submissionId}) -> LookupReply` | async | Find a committed input after an uncertain outcome |
+| `timelineContext.input(InputMessageData) -> InputWrite {event, written}` | async | Write input with source raw blocks; `written` is false when the line already held the submission id and `event` is that first input. The reply does not wait for publication: a caller that reads history next calls `timelineContext.waitPublished(event.sequence)` first. `submissionId` is optional and must not be empty when present |
+| `timelineContext.lookup(submissionId) -> BranchEvent \| null` | async | Find a committed input after an uncertain outcome; waits for its publication |
 | `sessions.history(HistoryRequest) -> HistoryPage` | async | Read history, optionally as a fixed prefix bounded by the published head |
 | `session.input.withdraw {sessionId, branchId, inputId, reason?}` | RPC | Client withdrawal; InputQueue's `sessionMethods` (namespace `session.input`) |
-| `sessions.withdraw(WithdrawRequest) -> WithdrawReply` | async | Write `input/withdraw` for an input the caller wrote, by its `input_id`, and return InputQueue's decision |
-| `sessions.stop({sessionId, branchId, reason?}) -> {sequence}` | async | Interrupt the branch's turn |
-| `sessions.idle({sessionId, branchId}) -> {sequence}` | async | Wait until the branch is idle; the returned sequence is the last committed one, a whole-batch boundary |
+| `inputQueue.withdraw(InputWithdrawData) -> Withdrawal` | async | Write `input/withdraw` for an input the caller wrote, by its `input_id`, and return InputQueue's decision; a process caller reaches it as `sessions.call({sessionId, lineId, service: "inputQueue", method: "withdraw", args})` |
+| `timelineContext.stop(reason) -> sequence` | async | Interrupt the branch's turn and answer its confirmed dispatched sequence |
+| `timelineContext.idle() -> sequence` | async | Wait until the branch is idle; the returned sequence is the last committed one, a whole-batch boundary |
 | `sessions.delete({sessionId}) -> {}` | async | Delete a Session: Agents closes it and removes its rows and files ([session deletion](../appserver/session-deletion-and-fork.md#3-deletion)) |
 | `SessionConfig.interactive` | data | Creation-time configuration |
 | `session.create {interactive}` | RPC | Non-interactive creation |
+
+The `timelineContext` rows are operations of the line's data face, not methods of `sessions`: a process caller reaches them as `sessions.call({sessionId, lineId, service: "timelineContext", method, args})`, and a Session part as `sessionScope.lineCall({lineId, service: "timelineContext", method, args})`. The call names the Session and the line, so the operations take neither ([ADR 027](../../adr/027-cross-scope-access-by-id.md), [#2027](https://github.com/arcships/dim/issues/2027)).
 
 ## 7. Security
 
@@ -228,34 +234,32 @@ Withdrawn ([#24](https://github.com/arcships/dim/issues/24)): a caller withdraws
 | Method | Mode | Request | Reply | Errors |
 | --- | --- | --- | --- | --- |
 | `launch` | async | `LaunchRequest` | `{sessionId, policy, worktree?}` | `rejected`, `agent_unknown`, `session_closed`, `branch_missing` (the starter), `branch_ended` (the starter), `reloading`, `failed` |
-| `input` | async | `InputWrite` | `{inputId, sequence}` | `rejected`, `ambiguous`, `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `publication_unknown`, `failed` |
-| `lookup` | async | `{sessionId, branchId, submissionId}` | `LookupReply` | `ambiguous`, `session_closed`, `branch_missing`, `branch_ended`, `reloading` |
 | `exists` | async | `{sessionId}` | `{exists}` | `rejected`, `reloading` |
 | `history` | async | `HistoryRequest` | `HistoryPage` | `rejected`, `future_sequence`, `session_closed`, `branch_missing`, `reloading` |
-| `pending` | async | `{sessionId, branchId, inputId}` | `{pending: boolean}` | [S2 §6.10](../appserver/sessions-service.md#610-pending) |
-| `withdraw` | async | `WithdrawRequest` | `WithdrawReply` | `rejected`, `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `publication_unknown` |
-| `stop` | async | `{sessionId, branchId, reason?}` | `{sequence}` | `session_closed`, `branch_missing`, `branch_ended`, `reloading` |
-| `idle` | async | `{sessionId, branchId}` | `{sequence}` | `session_closed`, `branch_missing`, `branch_ended`, `reloading` |
 | `delete` | async | `{sessionId}` | `{}` | `rejected`, `reloading`, `failed` |
+| `defaultBranchId` | async | `{sessionId}` | `{defaultBranchId}` | `session_closed`, `reloading` |
+| `call` | async | `{sessionId, lineId?, service, method, args}` | the target operation's own reply | Selection: `no_session`, `session_closing`, `session_reloading` (retryable), `session_unavailable`, `no_line`, `no_service`, `not_data_face`, `method_not_routable`, `wrong_scope`. The target owner's failure: `routed`, with the owner's `name`, `message`, `owner_code` and `retryable` |
+
+Input, lookup, stop, idle and withdrawal on a line are that line's own operations, not `sessions` methods: `call` reaches them as `timelineContext.input`, `lookup`, `stop`, `idle` and `inputQueue.withdraw` (§6). `call` selects the target by id at each call and holds no result of the selection ([ADR 027](../../adr/027-cross-scope-access-by-id.md), [#2127](https://github.com/arcships/dim/issues/2127)).
 
 ```text
 // LaunchRequest
-{ "agent?": "string",                // Agent profile id; absent: Agents' default profile
+{ "launchId?": "string",             // stable retry key; absent: create every time
+  "agent?": "string",                // Agent profile id; absent: Agents' default profile
   "cwd": "string",
   "model?": { "providerId": "string", "modelId": "string" },  // takes precedence over the profile's model
   "policy?": { /* PermissionPolicy data */ },  // narrowed request; absent: starter's or read-only default
   "starter?": { "sessionId": "string", "branchId": "string" }, // upper bound; absent: host configuration bound
   "worktree?": { /* managed worktrees §3 request */ } }
-// InputWrite
-{ "sessionId": "string", "branchId": "string",
-  "mode": "queue" | "steer" | "append",
-  "submissionId": "<source>:<uuid>",
-  "rawBlocks": [ RawBlock ],         // first block is the caller's marker (A.2)
-  "content": [ { "type": "text", "text": "..." } | { "type": "image", "...": "..." } ] }
-// RawBlock
-{ "text": "string", "key?": { "use": "live" | "retire", "name": "string" } }
-// LookupReply
-{ "status": "accepted", "inputId": "string", "sequence": 0 } | { "status": "unknown" }
+// timelineContext.input argument: InputMessageData
+{ "mode": "queue" | "steer" | "append",
+  "submission_id?": "<source>:<uuid>",   // optional; not empty when present
+  "blocks": [ { "type": "raw", "text": "string", "key?": "string", "retire?": true } ],
+                                        // first block is the caller's marker (A.2)
+  "user?": { "content": [ { "type": "text", "text": "..." } | { "type": "image", "...": "..." } ] } }
+// timelineContext.input reply: InputWrite
+{ "event": { /* the committed input/message event */ }, "written": true | false }
+// timelineContext.lookup(submissionId) reply: the published input/message event, or null
 // HistoryRequest
 { "sessionId": "string", "branchId": "string",
   "after?": 0,                        // exclusive lower bound; absent: from the start of the branch
@@ -278,12 +282,6 @@ Withdrawn ([#24](https://github.com/arcships/dim/issues/24)): a caller withdraws
   "sequence": 0,                      // the carrying input/message event's sequence
   "inputId": "string",                // that event's id
   "text": "string" }                  // RawBlock.text, byte for byte
-// WithdrawRequest
-{ "sessionId": "string", "branchId": "string", "inputId": "string",
-  "reason?": "string" }                 // copied into input/withdraw; shown by clients
-// WithdrawReply
-{ "status": "deleted", "sequence": 0 }   // sequence of input/deleted
-| { "status": "notHeld" }                  // unknown, already applied or already deleted; InputQueue wrote nothing
 // SessionsError
 { "code": "rejected" | ..., "message": "string", "retryable": false }
 ```
@@ -296,7 +294,7 @@ The optional `worktree` request and reply members follow [managed worktrees §3]
 
 `delete` is Agents' Session delete (S5c): it closes the Session if it is loaded, then removes its rows and files. An absent or already deleted Session replies `{}`, so a caller deletes again after any error ([sessions service §6.8](../appserver/sessions-service.md#68-delete)). The caller that launched a Session deletes it when it drops the last record that names it ([§8.7](../appserver/sessions-service.md#87-deleting-run-sessions)).
 
-Implemented: every method above, served by Agents' directory part (S2, [#98](https://github.com/arcships/dim/pull/98); `delete` after S5c, [#97](https://github.com/arcships/dim/pull/97)). `input` and a `withdraw` that deletes reply once their event is published.
+Implemented: every method above, served by Agents' directory part (S2, [#98](https://github.com/arcships/dim/pull/98); `delete` after S5c, [#97](https://github.com/arcships/dim/pull/97)). A `withdraw` that deletes replies once its event is published. A line's `timelineContext.input`, reached through `call`, replies once its input is committed, before publication: a caller that must not record a delivery ahead of the store confirms publication with `timelineContext.waitPublished(event.sequence)` or `timelineContext.lookup(submissionId)` first.
 
 ### A.2 Source input conventions
 
@@ -304,7 +302,7 @@ Implemented: every method above, served by Agents' directory part (S2, [#98](htt
 | --- | --- |
 | Marker | The first raw block is the element `<dim-<source> kind="..." ...>body</dim-<source>>` in the existing context-block format. It is model-facing text written by the producing plugin; shared components never parse it, and only the producing plugin may interpret its own content (for example Goal folding its own blocks) |
 | Keys | `RawBlock.key` with `use: live` or `retire`, per branch Timeline. The writer chooses the full key; by convention it starts with the writer's own prefix (overview constraint 14), and nothing checks it |
-| Submission identity | `<source>:<uuid>`, generated per logical submission. A branch accepts each identity once: a resubmission writes nothing and replies the first input's receipt, also after the input is consumed or withdrawn. `sessions.lookup` (same semantics as `session.input_lookup`) finds a committed input (`accepted`, `unknown`) without writing. Error `ambiguous` (from `input` or `lookup`) means several inputs share the identity, written before branches accepted each once. The identity is the `submission_id` field of the committed `input/message`, so it commits, forks and is deleted with the input; no separate record exists ([sessions service §6.3](../appserver/sessions-service.md#where-the-submission-identity-lives), #32) |
+| Submission identity | `<source>:<uuid>`, generated per logical submission. A branch accepts each identity once: a resubmission writes nothing and replies the first input's receipt, also after the input is consumed or withdrawn. `timelineContext.lookup` (same semantics as `session.input_lookup`) finds a committed input (`accepted`, `unknown`) without writing. Error `ambiguous` (from `input` or `lookup`) means several inputs share the identity, written before branches accepted each once. The identity is the `submission_id` field of the committed `input/message`, so it commits, forks and is deleted with the input; no separate record exists ([sessions service §6.3](../appserver/sessions-service.md#where-the-submission-identity-lives), #32) |
 | Never possible | Writing events other than `input/message`, `input/withdraw` through `withdraw` and `stop/interrupt` through `stop`; writing `input/deleted`; editing history |
 
 ### A.3 SessionConfig fields
@@ -313,6 +311,7 @@ Implemented: every method above, served by Agents' directory part (S2, [#98](htt
 // SessionConfig (new field; existing: permissionPolicy, cwd, model, systemPrompt, tools?, collaborationRole)
 { "interactive": true }             // false: exec, automation; absent: true
 { "language": "zh-CN" }             // absent: no selection, the base rule stands
+{ "toolMode": "shell" }             // absent: normal
 ```
 
 `interactive` means the Session has an interaction counterpart that can answer its questions and approvals: the user through a client, or another Session's or branch's agent (for example a Collaboration leader). It does not require a human. An ACP Session is interactive: the editor answers its approvals. `interactive` is fixed at creation. Assembly never reads it (ADR 002 D3, #30), so the tool set stays the same and a fork keeps the prompt prefix and its KV cache. Plugins that care read it from the Session's config directly: Questions (`ask_user` stays declared and answers that no one is available to answer) and SessionTitle (titles interactive leader Sessions only).
@@ -334,6 +333,8 @@ Implemented (C2): `session.create` sets the field, and the native store writes i
 
 An update writes the record, replaces the live value and then has Prompt adopt the source. A failure before the record is written leaves the value unchanged. A failure after it, or an `interrupted` reply, leaves the new value stored, and each branch's periodic check delivers it to that branch; a client that receives an error reads the value back with `session.language.get`.
 
+`toolMode` is the Session's working style: `normal`, `codemode` or `shell`, the modes [agent tool modes §2](../agent-tool-modes.md#2-product-behavior) defines. `session.create` accepts `toolMode?`; clients send it only when `hello.features` names `session.create.toolMode`, because older daemons reject unknown fields. `session.tool_mode.get` reports `{mode, effective}` and `session.tool_mode.update {mode}` changes it. The native store omits `normal`, so a record without the member reads as `normal`; a fork copies it. The update writes the record and then replaces ToolRegistry's live value; a failure before the record leaves both unchanged, and after it the new value stays stored and live. The mode's effect on a turn, Goal and admission is the mode design's (§2, §5); this contract only carries the field and the methods.
+
 `tools` is the Session's optional mount list, fixed at creation. `session.create {tools?}` sets it; without the parameter the Session takes its Agent profile's optional `tools`, and a profile without one gives none (the product default). A profile's or member's list limits what that agent sees; a Collaboration member with a list always mounts `agent`. Without a mount list the Session declares every host tool, in the host's order, and every tool a part registers with `toolRegistry`, by name. With one it declares exactly the host and registered tools the list names, in its order; `[]` declares none of them. Other sources' tools (MCP) follow in both cases and are governed by their own configuration. A named tool that nothing has registered is not declared and is reported once; it is declared once something registers it. Duplicate names fail Session creation. Permission decides whether a declared tool's call runs and never changes the declarations ([session-boundary A.5](session-boundary.md#a5-tool-contribution)). The native store writes `tools` only when the Session has a mount list.
 
 Not in this contract: `createdBy` (the Session's origin) and the `client` parameter of `session.create` are added when something decides with them. The resource node is a P3 addition (overview §6.3): an additive optional `SessionConfig` field, where a missing value means the control node.
@@ -347,7 +348,7 @@ Not in this contract: `createdBy` (the Session's origin) and the `client` parame
 | Held | InputQueue holds an input from its `input/message` until it writes `input/applied` or `input/deleted` for it. |
 | No effect | Unknown id, input already applied, or already deleted: InputQueue writes no result fact or replacement input and no failure event exists; the caller's reply is `notHeld` |
 | Client path | `session.input.withdraw {sessionId, branchId, inputId, reason?, steer?}`, provided by InputQueue through `sessionMethods` (namespace `session.input`; Session-scoped part `InputMethods`, implemented in S1, that calls the branch's withdrawal service), so Rpc names no owning service → `{status: "deleted", sequence}` or `{status: "notHeld"}`. With `steer` (a `UserInput`), only a `deleted` reply also carries `steer: {inputId, sequence}` for the committed replacement, and with it `warnings?: [{check, message}]` for the submit checks' work that did not happen (Hooks A.6.2), absent when there is none. The warnings describe the replacement this call wrote, so they appear only with its receipt: a reply that wrote no replacement carries neither |
-| Process and branch-part path | `sessions.withdraw` for process callers, InputQueue's branch withdrawal service for branch parts: by the `input_id` returned when the caller wrote the input |
+| Process and branch-part path | `sessions.call` to `inputQueue.withdraw` for process callers, `lineCall` to the branch's `inputQueue.withdraw` for branch parts: by the `input_id` returned when the caller wrote the input |
 | Write path | The service appends `input/withdraw`, then replies with InputQueue's decision for that command. InputQueue's recheck uses only its own decision state (held set), never a lock on another owner's facts |
 | Withdraw and re-submit as Steer | InputQueue accepts the replacement only when it accepts withdrawal of the old held input. The replacement Steer `input/message` and the old input's `input/deleted` commit in one atomic result batch, with `input/deleted` last. A `notHeld` decision creates no replacement |
 | After apply | An applied input cannot be withdrawn; Loop consumes it as usual and needs no change |
@@ -431,7 +432,7 @@ previous wire shape, and the frozen v1 projection remains unchanged.
 
 ### A.5 Fixed-prefix read
 
-`sessions.history` acquires and holds the Session, restoring it when unloaded. With `atLeast` it fixes `through` as the published head at call time. It fails with `future_sequence` if that head is below `atLeast`, and otherwise returns the branch's own events through that head, paged by `after` and `limit`. It is composed from the existing facade: read the head with `Session::sequence(branch)`, then page with `AgentIndex::history_page`. A live line pages through its query; an ended line pages through `TimelineTree` at its fixed head and batch boundaries. This entry has no store-read fallback for a Session the process does not hold. A branch part that needs the ancestor prefix reads the chain with the same query (§9.2). Every event delivered by the branch Dispatcher or the Session broadcast is published, so `atLeast = event.sequence` succeeds while the branch exists.
+`sessions.history` acquires and holds the Session, restoring it when unloaded. With `atLeast` it fixes `through` as the published head at call time. It fails with `future_sequence` if that head is below `atLeast`, and otherwise returns the branch's own events through that head, paged by `after` and `limit`. It is composed from the holder's line handle: read the head with `RoutedSession::line(branch).sequence()`, then page with `AgentIndex::history_page`. A live line pages through its query; an ended line pages through `TimelineTree` at its fixed head and batch boundaries. This entry has no store-read fallback for a Session the process does not hold. A branch part that needs the ancestor prefix reads the chain with the same query (§9.2). Every event delivered by the branch Dispatcher or the Session broadcast is published, so `atLeast = event.sequence` succeeds while the branch exists.
 
 ### A.6 Errors
 
@@ -444,9 +445,11 @@ previous wire shape, and the frozen v1 projection remains unchanged.
 | `rejected` | Param shape and the method's boundary checks (input validation, a history cursor inside a batch, the withdrawal service's checks); nothing written |
 | `future_sequence` | Fixed-prefix read beyond the published head |
 | `ambiguous` | More than one input has the `submissionId`, written before branches accepted each once; `input` writes nothing |
-| `publication_unknown` | Committed (an `input`, or the `input/deleted` of a `withdraw`), publication failed; resubmit, `lookup` or `history` after recovery |
+| `publication_unknown` | Committed (an `input`), publication failed; resubmit, `lookup` or `history` after recovery. A withdrawal reached through `sessions.call` reports an uncertain deletion as `routed` with `owner_code: "PublicationUnknown"` |
 | `node_unavailable` | Not returned by `sessions`: calls on an offline resource node fail inside the Session's tools |
 | `failed` | Session fault, storage, model resolution, project authorization or Session build |
+
+A withdrawal reached through `sessions.call` (`service: "inputQueue"`, `method: "withdraw"`) follows the `call` selection codes: `no_line`, `no_session`, `session_closing`, `session_reloading`, `reloading`; its owner failures cross as `routed` with `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The direct `sessions` codes above do not describe that routed path.
 
 **Input lifetime.** Under [S2 §6.2](../appserver/sessions-service.md#62-input),
 `reloading` caused by index stop, or by the calling row having stopped, before input
@@ -524,15 +527,15 @@ while the first write is still unpublished.
 
 | Neutral | Rust |
 | --- | --- |
-| `sessions` | Typed `AgentIndex` methods (Agents) over the `Session` facade ([agent.rs](../../../crates/dim-agent-runtime/src/agent.rs), [branch.rs](../../../crates/dim-agent-runtime/src/branch.rs)); Agents' directory part exposes them by name ([sessions service, Appendix A](../appserver/sessions-service.md#appendix-a-rust-binding)) |
+| `sessions` | Typed `AgentIndex` methods (Agents) over the holder's line handle `RoutedSession::line` ([route.rs](../../../crates/dim-agent-runtime/src/route.rs)); Agents' directory part exposes them by name ([sessions service, Appendix A](../appserver/sessions-service.md#appendix-a-rust-binding)) |
 | `launch` | `AgentIndex::launch(LaunchRequest) -> Result<LaunchReply, SessionsError>` |
 | per-call acquire | `AgentIndex::acquire(id)` (existing, crate-internal) returning a `SessionUse` lease |
-| `input` | `Session::input(InputMessageData, branch)` (existing; returns the committed input for an id the branch already holds); a key is `InputBlock::Raw { key: Some(name), retire }` |
-| `lookup` | `Session::lookup(branch, submission_id)`, shared with `session.input_lookup`: a query of the branch's committed input identities; waits for the found input's publication |
-| `history` | `Session::sequence(branch)`, failing `future_sequence` below `at_least`, then `AgentIndex::history_page(id, branch, after, limit, through)` |
-| `withdraw` | `Session::service::<InputQueue>(branch)` then `InputQueue::withdraw(InputWithdrawData { input_id, reason, steer: None }) -> Result<Withdrawal, AgentError>`. The data face permits only plain withdrawal and returns `Deleted { sequence }` or `NotHeld`. `InputMethods` uses the Rust-only `withdraw_checked` for an already checked Steer candidate, retains its committed event, and confirms publication before returning the receipt (A.4). |
-| `pending` | Capture `Session::publication(branch).sequence()`, wait through it with `Session::dispatch_watch(branch)` while observing publication closure, then `Session::service::<InputQueue>(branch)` and `InputQueue::pending(input_id) -> bool`: the branch's queue answers §2's rule; an id it does not hold is `false` |
-| `stop`, `idle` | `Session::stop`, `Session::idle` (existing) |
+| `input` | `timelineContext.input(InputMessageData)` on the line's face, answering `InputWrite { event, written }` (the committed input for an id the line already holds, with `written: false`); a key is `InputBlock::Raw { key: Some(name), retire }` |
+| `lookup` | `timelineContext.lookup(submission_id)`, shared with `session.input_lookup`: a query of the line's committed input identities; waits for the found input's publication |
+| `history` | `RoutedSession::line(branch).sequence()`, failing `future_sequence` below `at_least`, then `AgentIndex::history_page(id, branch, after, limit, through)` |
+| `withdraw` | The line's `InputQueue`: `withdraw(InputWithdrawData { input_id, reason, steer }) -> Result<WithdrawalOutcome, AgentError>` answers the withdrawal's own fields at the top level — `status` `deleted` with its `sequence`, or `notHeld` — so a plain withdrawal answers what the base `Withdrawal` reply answered. A Steer candidate runs the Session's submit checks in the owner, through `submitChecksFace.check`, before the withdrawal and the replacement commit; a refused candidate answers `input_blocked` and writes neither. Only an accepted candidate that wrote a replacement adds `replacement` and `warnings` beside `status`: a reply that wrote none, `notHeld` included, carries neither. `InputMethods` retains the committed event and confirms publication before returning the receipt (A.4). |
+| `pending` | The branch's `InputQueue`: `pending(PendingRequest { input_id, published_cutoff? }) -> PendingReply { pending }` captures the published head (or uses `published_cutoff`), waits for dispatch through it, then answers §2's rule; an id it does not hold is `false` |
+| `stop`, `idle` | `timelineContext.stop(reason)`, `timelineContext.idle()` on the line's face |
 | `delete` | `AgentIndex::delete(id)` (S5c, crate-internal): admission gate, close, `SessionStore::delete_session`, forget |
 | `SessionConfig` | Rust struct below |
 | Errors | `SessionsError` with the codes of A.6, mapped from `AgentError`: `Closed` → `session_closed`, `UnknownBranch` → `branch_missing`, `BranchEnded` → `branch_ended`, `Reloading` → `reloading`, `InvalidInput` → `rejected`, others → `failed` |

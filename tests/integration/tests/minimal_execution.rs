@@ -3,6 +3,7 @@
 
 use crate::compaction_support;
 use crate::process_support;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
@@ -10,7 +11,10 @@ use dim_agent_capabilities::{
     file_storage::FileStoragePlugin,
     history::HistoryRenderer,
     host::*,
-    host_platform::{HostPlatform, HostPlatformConfig, HostPlatformPlugin, resolve_shell},
+    host_platform::{
+        ExecShellRuntime, HostFacts, HostPlatform, HostPlatformConfig, HostPlatformPlugin,
+        OutputEncoding, ShellEdition, ShellSource, ShellStatus, resolve_shell, testing,
+    },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
     skill_settings::SkillSettingsHost,
@@ -20,7 +24,7 @@ use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::{branch_events, chain_events};
 use dim_agent_runtime::*;
 use dim_agent_types::*;
-use process_support::{gone, pid_in};
+use process_support::{alive, gone, pid_in};
 use rutis::host::CtxHost;
 use rutis::{Ctx, Plugin};
 use serde_json::{Value, json};
@@ -148,19 +152,18 @@ fn scratch(name: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
-async fn platform(extra: &[(&str, &str)]) -> HostPlatform {
+async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     let mut env: Vec<_> = std::env::vars_os().collect();
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
-    let mut platform = HostPlatform::current(resolve_shell(Ok(None), &env).await)
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.env.extend(
+    let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.env.extend(
         extra
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value))),
     );
-    platform
+    facts
 }
 
 struct Harness {
@@ -173,22 +176,26 @@ struct Harness {
 }
 
 impl Harness {
-    async fn new(platform: HostPlatform) -> Self {
-        Self::with_context(platform, false).await
+    async fn new(facts: HostFacts) -> Self {
+        Self::with_context(facts, false).await
     }
     /// The same assembly with a context model and a strategy bound, so a flow
     /// test can compact (`local_support/compaction.rs`).
-    async fn new_compacting(platform: HostPlatform) -> Self {
-        Self::with_context(platform, true).await
+    async fn new_compacting(facts: HostFacts) -> Self {
+        Self::with_context(facts, true).await
     }
-    async fn with_context(mut platform: HostPlatform, compacting: bool) -> Self {
+    async fn with_context(mut facts: HostFacts, compacting: bool) -> Self {
         let home = scratch("home");
-        platform.home = home.clone();
+        facts.home = home.clone();
         let cwd = scratch("cwd");
-        platform.env.retain(|(name, _)| name != "HOME");
-        platform.env.push(("HOME".into(), cwd.as_os_str().into()));
-        let mut harness =
-            Self::with_platform_context(test_platform(platform), cwd, compacting).await;
+        facts.env.retain(|(name, _)| name != "HOME");
+        facts.env.push(("HOME".into(), cwd.as_os_str().into()));
+        let mut harness = Self::with_platform_context(
+            test_platform(testing::platform_with(facts)),
+            cwd,
+            compacting,
+        )
+        .await;
         harness.owned_dirs.push(home);
         harness
     }
@@ -268,6 +275,7 @@ impl Harness {
         let mut config = SessionConfig {
             cwd: self.cwd.to_string_lossy().into_owned(),
             tools: Some(vec!["execute".into()]),
+            tool_mode: dim_agent_runtime::ToolMode::Shell,
             permission_policy: PermissionPolicy {
                 preset: PermissionPreset::FullAccess,
                 ..Default::default()
@@ -286,7 +294,10 @@ impl Harness {
         config
     }
     async fn session(&self) -> Session {
-        self.agent.create_session(self.config()).await.unwrap()
+        self.agent
+            .create_session(self.config(), Default::default())
+            .await
+            .unwrap()
     }
     async fn run(&self, session: &Session, calls: &[(&str, Value)]) {
         self.model.push(calls);
@@ -307,159 +318,46 @@ async fn local_events(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..).await.unwrap()
 }
 
-/// Ceiling on [`until_settled`] polls, twice the old 30 s bound.
-const MAX_SETTLE_POLLS: u32 = 3000;
-/// Consecutive polls without a single new output byte before
-/// [`until_settled`] gives up: 10 s of a shell that writes nothing.
-const SETTLE_IDLE_POLLS: u32 = 500;
-/// The seconds [`SETTLE_IDLE_POLLS`] and [`MAX_SETTLE_POLLS`] stand for, for
-/// the two failure messages: at 20 ms a poll they must stay in step with the
-/// poll counts above, because each message states what its exit observed.
-const SETTLE_IDLE_SECS: u32 = SETTLE_IDLE_POLLS / 50;
-const SETTLE_CEILING_SECS: u32 = MAX_SETTLE_POLLS / 50;
+/// Ceiling on one [`until`] wait, the bound the old polls already had.
+const WAIT_GUARD: Duration = Duration::from_secs(60);
+/// How long [`until_settled`] reads while the shell writes nothing before it
+/// calls the consumer stuck: the #1593 bound.
+const SETTLE_IDLE: Duration = Duration::from_secs(10);
+/// How often [`until_settled`] reads the task logs to notice progress. A
+/// publication still settles the wait immediately.
+const SETTLE_TICK: Duration = Duration::from_millis(100);
 
-/// Where [`SettleWait`]'s per-poll bookkeeping says the wait stands.
-#[derive(Debug, PartialEq, Eq)]
-enum SettleDecision {
-    KeepWaiting,
-    /// No new byte for [`SETTLE_IDLE_POLLS`] polls.
-    Idle,
-    /// [`MAX_SETTLE_POLLS`] polls without a settlement.
-    Ceiling,
-}
-
-/// What a wait observed, decided once per poll.
-///
-/// The two exits must not share a reading. Reaching the ceiling does not mean
-/// output was still arriving: a stall can begin inside the final idle window,
-/// leaving too few unchanged polls to reach [`SETTLE_IDLE_POLLS`]. So the
-/// bookkeeping keeps the poll of the last growth and reports it, rather than
-/// inferring anything from which exit fired.
-struct SettleWait {
-    /// The highest total observed so far.
-    seen: u64,
-    /// The one-based poll at which `seen` last grew; `None` if it never did.
-    grown_at: Option<u32>,
-    /// Polls completed, including the current one.
-    polls: u32,
-}
-
-impl SettleWait {
-    fn new() -> Self {
-        Self {
-            seen: 0,
-            grown_at: None,
-            polls: 0,
-        }
-    }
-
-    /// Records one observed total and says what the wait should do next.
-    ///
-    /// The two exits are checked in a fixed order on every poll, including one
-    /// that grew. The idle exit wins a tie: if a poll is both one idle window
-    /// after the last growth and the last poll allowed, the shell has been
-    /// silent for that window, which is what the idle exit reports.
-    fn observe(&mut self, written: u64) -> SettleDecision {
-        self.polls += 1;
-        if written > self.seen {
-            self.seen = written;
-            self.grown_at = Some(self.polls);
-        }
-        if self.since_growth() >= SETTLE_IDLE_POLLS {
-            return SettleDecision::Idle;
-        }
-        if self.polls >= MAX_SETTLE_POLLS {
-            return SettleDecision::Ceiling;
-        }
-        SettleDecision::KeepWaiting
-    }
-
-    /// Polls since the last growth, counting the current one; every poll when
-    /// nothing ever grew.
-    fn since_growth(&self) -> u32 {
-        self.polls - self.grown_at.unwrap_or(0)
-    }
-}
-
-fn settle_timeout(what: &str, decision: SettleDecision, wait: &SettleWait) -> String {
-    match decision {
-        SettleDecision::Idle => format!(
-            "timed out waiting for {what}: no new shell output for \
-             {SETTLE_IDLE_SECS} s"
-        ),
-        SettleDecision::Ceiling => {
-            let growth = match (wait.seen, wait.since_growth()) {
-                (0, _) => "nothing was ever written".to_owned(),
-                (_, 0) => "the last growth was this same poll".to_owned(),
-                (_, since) => format!(
-                    "the last growth {} polls ({} s) before it",
-                    since,
-                    seconds(since)
-                ),
-            };
-            format!(
-                "timed out waiting for {what}: settlement did not arrive by the \
-                 {SETTLE_CEILING_SECS} s ceiling; {} bytes written, {growth}",
-                wait.seen
-            )
-        }
-        SettleDecision::KeepWaiting => unreachable!("a wait does not time out while waiting"),
-    }
-}
-
-/// Polls as seconds at the wait's 20 ms poll, to two decimals.
-fn seconds(polls: u32) -> String {
-    format!("{}.{:02}", polls / 50, (polls % 50) * 2)
-}
-
+/// Waits until `done` holds over the facts `main` published, waking on the
+/// branch's next publication instead of polling. The subscription is taken
+/// before the first read, so a publication between the read and the await is
+/// not lost.
 async fn until(
     session: &Session,
     what: &str,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
-    for _ in 0..1500 {
-        let events = local_events(session).await;
-        if done(&events) {
-            return events;
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
+    tokio::time::timeout(WAIT_GUARD, async {
+        loop {
+            let events = local_events(session).await;
+            if done(&events) {
+                return events;
+            }
+            if published.changed().await.is_err() {
+                panic!("the branch closed while waiting for {what}: {events:#?}");
+            }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    panic!(
-        "timed out waiting for {what}: {:#?}",
-        local_events(session).await
-    );
-}
-
-/// Waits for `done` while the shell still consumes the burst it was given.
-///
-/// A burst produces no timeline events until it settles, so `until` alone
-/// cannot tell a slow consumer from a stuck one, and a runner that needs
-/// longer than its bound fails what a faster one passes. This budget runs
-/// down only while no task log grows: a consumer that has stopped reading
-/// writes nothing and exhausts it, while one that is merely slow keeps
-/// refreshing it. The bound is therefore about progress, not about how fast
-/// the machine reads 2.7 MB.
-///
-/// It gives up two ways, and [`settle_timeout`] says which one and what was
-/// observed. Reaching the ceiling is not evidence of ongoing output, so the
-/// ceiling text reports the bytes and the last growth instead.
-async fn until_settled(
-    session: &Session,
-    what: &str,
-    done: impl Fn(&[Arc<AgentEvent>]) -> bool,
-) -> Vec<Arc<AgentEvent>> {
-    let mut wait = SettleWait::new();
-    loop {
-        let events = local_events(session).await;
-        if done(&events) {
-            return events;
-        }
-        match wait.observe(exec_output_bytes(&events)) {
-            SettleDecision::KeepWaiting => {}
-            decision => panic!("{}: {:#?}", settle_timeout(what, decision, &wait), events),
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {what}: no publication at sequence {} for {WAIT_GUARD:?}",
+            published.borrow().0
+        )
+    })
 }
 
 /// Bytes written so far across every task log the branch started.
@@ -472,6 +370,60 @@ fn exec_output_bytes(events: &[Arc<AgentEvent>]) -> u64 {
         })
         .map(|path| std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0))
         .sum()
+}
+
+/// Waits for a shell burst that publishes no fact while it runs.
+///
+/// The settlement is notification-driven, but a burst that stops writing and
+/// one that writes slowly look the same to the publication watch, so this
+/// keeps #1593's growth budget: no new byte in [`SETTLE_IDLE`] fails at once
+/// with the bytes observed, while progress may continue until [`WAIT_GUARD`],
+/// which fails with the bytes observed and the time since the last growth.
+async fn until_settled(
+    session: &Session,
+    what: &str,
+    done: impl Fn(&[Arc<AgentEvent>]) -> bool,
+) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
+    let started = tokio::time::Instant::now();
+    let mut last_growth = started;
+    let mut observed = 0u64;
+    let mut events;
+    loop {
+        events = local_events(session).await;
+        if done(&events) {
+            return events;
+        }
+        let written = exec_output_bytes(&events);
+        if written > observed {
+            observed = written;
+            last_growth = tokio::time::Instant::now();
+        }
+        let idle = last_growth.elapsed();
+        if idle >= SETTLE_IDLE {
+            panic!(
+                "timed out waiting for {what}: no new shell output for {idle:?}, \
+                 {observed} bytes written: {events:#?}"
+            );
+        }
+        if started.elapsed() >= WAIT_GUARD {
+            panic!(
+                "timed out waiting for {what}: no settlement within {WAIT_GUARD:?}, \
+                 {observed} bytes written, {idle:?} since the last growth: {events:#?}"
+            );
+        }
+        tokio::select! {
+            changed = published.changed() => {
+                if changed.is_err() {
+                    panic!("the branch closed while waiting for {what}: {events:#?}");
+                }
+            }
+            _ = tokio::time::sleep(SETTLE_TICK) => {}
+        }
+    }
 }
 
 fn results(events: &[Arc<AgentEvent>]) -> Vec<ToolResult> {
@@ -737,7 +689,12 @@ async fn new_persistent_shells_and_environment_refresh_use_current_preferences()
         .await;
     session.idle("main").await.unwrap();
     let events = local_events(&session).await;
-    assert!(text(results(&events).last().unwrap()).contains(&format!("selected={alternate}")));
+    let call_results = results(&events);
+    let selected = text(call_results.last().unwrap());
+    assert!(
+        selected.contains(&format!("selected={alternate}")),
+        "expected selected={alternate}: {selected}"
+    );
     let environment = events
         .iter()
         .rev()
@@ -956,6 +913,131 @@ async fn timeout_occupies_shell_and_wakes() {
     harness.shutdown().await;
 }
 
+/// An ended command no longer occupies the shell: the next call runs its
+/// command instead of asking for a resend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_after_the_occupying_command_ends_runs() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({"command": "sleep 0.4 && echo occupied", "timeoutMs": 100}),
+            )],
+        )
+        .await;
+    let events = until(&session, "occupying admission", |events| {
+        count(events, "exec/started") == 1 && tool_results(events) == 1
+    })
+    .await;
+    assert!(
+        text(&results(&events)[0]).contains("occupies the shell"),
+        "{}",
+        text(&results(&events)[0])
+    );
+    until(&session, "occupying wake", |events| {
+        !notifications(events).is_empty()
+    })
+    .await;
+    harness
+        .run(&session, &[("execute", json!({"command": "echo next"}))])
+        .await;
+    let events = until(&session, "next result", |events| tool_results(events) == 2).await;
+    let result = &results(&events)[1];
+    assert!(text(result).contains("next"), "{}", text(result));
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// A command that moves to the background keeps the exit status it ended with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_handed_off_command_keeps_its_exit_code() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({"command": "sleep 0.3; sh -c 'exit 7'", "timeoutMs": 100}),
+            )],
+        )
+        .await;
+    let events = until(&session, "occupying admission", |events| {
+        count(events, "exec/started") == 1 && tool_results(events) == 1
+    })
+    .await;
+    let task_id = task_of(&results(&events)[0]);
+    let events = until(&session, "exec ended", |events| ended(events).len() == 1).await;
+    let (_, end) = &ended(&events)[0];
+    assert_eq!(end.task_id, task_id);
+    assert_eq!(end.status, ExecStatus::Failed);
+    let fields = end.result.structured_content.as_ref().unwrap();
+    assert_eq!(fields.get("exitCode").and_then(Value::as_i64), Some(7));
+    assert_eq!(
+        fields.get("summary").and_then(Value::as_str),
+        Some("Command exited with code 7.")
+    );
+    assert!(
+        text(&end.result).contains("Command exited with code 7."),
+        "{}",
+        text(&end.result)
+    );
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// A detached shell job keeps the exit status it ended with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_detached_job_keeps_its_exit_code() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({"command": "sh -c 'exit 7'", "runInBackground": true}),
+            )],
+        )
+        .await;
+    let events = until(&session, "exec started", |events| tool_results(events) == 1).await;
+    let task_id = task_of(&results(&events)[0]);
+    let events = until(&session, "exec ended", |events| ended(events).len() == 1).await;
+    let (_, end) = &ended(&events)[0];
+    assert_eq!(end.task_id, task_id);
+    assert_eq!(end.status, ExecStatus::Failed);
+    let fields = end.result.structured_content.as_ref().unwrap();
+    assert_eq!(fields.get("exitCode").and_then(Value::as_i64), Some(7));
+    assert_eq!(
+        fields.get("summary").and_then(Value::as_str),
+        Some("Command exited with code 7.")
+    );
+    assert!(
+        text(&end.result).contains("Command exited with code 7."),
+        "{}",
+        text(&end.result)
+    );
+
+    let stop = session
+        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .unwrap();
+    let stopped = stop.stop(task_id.clone()).await.unwrap();
+    let stopped_fields = stopped.result.structured_content.as_ref().unwrap();
+    assert_eq!(
+        stopped_fields.get("exitCode").and_then(Value::as_i64),
+        Some(7)
+    );
+    assert_eq!(
+        stopped_fields.get("summary").and_then(Value::as_str),
+        Some("Command exited with code 7.")
+    );
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_background_task() {
     let harness = Harness::new(platform(&[]).await).await;
@@ -978,13 +1060,241 @@ async fn stop_background_task() {
     let pid = pid_in(&pid_file).await;
 
     let stop = session
-        .service::<dyn dim_agent_capabilities::exec_stop::ExecStop>("main")
+        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
         .unwrap();
     let ended = stop.stop(task_id.clone()).await.unwrap();
     assert_eq!(ended.status, ExecStatus::Cancelled);
     assert!(gone(&pid).await);
+    let repeated = stop.stop(task_id).await.unwrap();
+    assert_eq!(repeated.status, ExecStatus::Cancelled);
     session.close().await.unwrap();
     harness.shutdown().await;
+}
+
+/// Stopping a command that converted to the background returns a terminal and
+/// leaves the shell usable. A shell may abort the wrapper line on the interrupt,
+/// in which case the owner terminates the shell and the command ends as a reset;
+/// a shell that prints the end marker ends it with the interrupted status. For
+/// this command both are a failed terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_an_occupying_command_returns_and_the_shell_keeps_working() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[("execute", json!({"command": "sleep 60", "timeoutMs": 100}))],
+        )
+        .await;
+    let events = until(&session, "occupying admission", |events| {
+        count(events, "exec/started") == 1 && tool_results(events) == 1
+    })
+    .await;
+    let task_id = task_of(&results(&events)[0]);
+
+    let stop = session
+        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), stop.stop(task_id.clone()))
+        .await
+        .expect("the stop returns once the owner confirms the terminal")
+        .unwrap();
+    assert_eq!(ended.task_id, task_id);
+    assert_eq!(ended.status, ExecStatus::Failed);
+
+    harness
+        .run(
+            &session,
+            &[("execute", json!({"command": "echo after-stop"}))],
+        )
+        .await;
+    let events = until(&session, "next result", |events| tool_results(events) == 2).await;
+    let result = &results(&events)[1];
+    assert!(text(result).contains("after-stop"), "{}", text(result));
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// A command that ignores the interrupt is released by the owner. The command
+/// runs in the terminal's foreground process group, not the shell's, and macOS
+/// has no `/proc` tree to walk, so the owner signals that group itself before
+/// it terminates the shell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_a_command_that_ignores_the_interrupt_leaves_no_process() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    let pid_file = harness.cwd.join("stubborn.pid");
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({
+                    "command": format!(
+                        "sh -c 'echo $$ > {}; trap \"\" INT TERM HUP; while true; do sleep 1; done'",
+                        pid_file.display()
+                    ),
+                    "timeoutMs": 100
+                }),
+            )],
+        )
+        .await;
+    let events = until(&session, "occupying admission", |events| {
+        count(events, "exec/started") == 1 && tool_results(events) == 1
+    })
+    .await;
+    let task_id = task_of(&results(&events)[0]);
+    let pid = pid_in(&pid_file).await;
+
+    let stop = session
+        .service::<dim_agent_capabilities::workspace_tools::background::BackgroundExec>("main")
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(10), stop.stop(task_id.clone()))
+        .await
+        .expect("the stop returns once the owner confirms the terminal")
+        .unwrap();
+    assert_eq!(ended.task_id, task_id);
+    assert_eq!(ended.status, ExecStatus::Failed);
+    let path = if cfg!(target_os = "macos") {
+        " the foreground-group signal did not release it"
+    } else {
+        ""
+    };
+    assert!(gone(&pid).await, "process {pid} survived the stop;{path}");
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// A shell slower than the init retry still initializes: every written copy is
+/// watched until the deadline, not only the newest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_shell_still_initializes() {
+    let Some(platform) = zsh_platform() else {
+        return;
+    };
+    let harness = Harness::new(platform).await;
+    std::fs::write(harness.cwd.join(".zshrc"), "preexec() { sleep 1.5; }\n").unwrap();
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[("execute", json!({"command": "printf 'ready'"}))],
+        )
+        .await;
+    let events = until(&session, "result", |events| tool_results(events) == 1).await;
+    let call_results = results(&events);
+    let result = text(&call_results[0]);
+    assert!(result.contains("ready"), "{result}");
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// Closing a Session releases the command its shell is running, not only
+/// stopping a task. macOS has no `/proc` tree to walk, so the shell's
+/// termination signals the terminal's foreground process group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_a_session_releases_an_occupying_command() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    let pid_file = harness.cwd.join("closing.pid");
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({
+                    "command": format!(
+                        "sh -c 'echo $$ > {}; trap \"\" INT TERM HUP; while true; do sleep 1; done'",
+                        pid_file.display()
+                    ),
+                    "timeoutMs": 100
+                }),
+            )],
+        )
+        .await;
+    let events = until(&session, "occupying admission", |events| {
+        count(events, "exec/started") == 1 && tool_results(events) == 1
+    })
+    .await;
+    let task_id = task_of(&results(&events)[0]);
+    let pid = pid_in(&pid_file).await;
+
+    session.close().await.unwrap();
+    let events = local_events(&session).await;
+    let (_, end) = ended(&events)
+        .into_iter()
+        .find(|(_, data)| data.task_id == task_id)
+        .expect("closing publishes the occupying task's terminal");
+    assert_eq!(end.status, ExecStatus::Failed);
+    let path = if cfg!(target_os = "macos") {
+        " the foreground-group signal did not release it"
+    } else {
+        ""
+    };
+    assert!(
+        gone(&pid).await,
+        "process {pid} survived the Session close;{path}"
+    );
+    harness.shutdown().await;
+}
+
+/// A startup consumer cannot skip the initialization. The `.zshrc` lives in the
+/// shell's home, consumes the wrapper line up to the boundary before the final
+/// `printf`, and leaves the shell to run that `printf`: the end marker alone
+/// reaches the tail while the init never ran. `/bin/zsh` absent skips the case.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_startup_consumer_cannot_skip_the_init() {
+    let Some(platform) = zsh_platform() else {
+        return;
+    };
+    let harness = Harness::new(platform).await;
+    // The harness makes its cwd the shell's HOME.
+    std::fs::write(
+        harness.cwd.join(".zshrc"),
+        r#"HISTFILE=/tmp/dim-consumer-history
+__dim_buf=
+while true; do
+  read -k 1 __dim_ch || break
+  __dim_buf+=$__dim_ch
+  if [[ $__dim_buf == *"eval $'"* && $__dim_buf == *"'; " ]]; then
+    break
+  fi
+done
+"#,
+    )
+    .unwrap();
+    let session = harness.session().await;
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({"command": "printf 'histfile=%s' \"${HISTFILE-unset}\""}),
+            )],
+        )
+        .await;
+    let events = until(&session, "result", |events| tool_results(events) == 1).await;
+    let call_results = results(&events);
+    let result = text(&call_results[0]);
+    assert!(result.contains("histfile=unset"), "{result}");
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+fn zsh_platform() -> Option<HostFacts> {
+    let zsh = "/bin/zsh";
+    if !Path::new(zsh).is_file() {
+        return None;
+    }
+    let runtime = ExecShellRuntime {
+        executable_path: zsh.into(),
+        edition: ShellEdition::Zsh,
+        source: ShellSource::Fallback,
+        output_encoding: OutputEncoding::Utf8,
+    };
+    let mut facts = HostFacts::from_process(ShellStatus::Available(runtime)).unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    Some(facts)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1246,7 +1556,7 @@ async fn a_call_that_converts_before_its_output_writes_only_the_command_output()
             &session,
             &[(
                 "execute",
-                json!({"command": "echo first; echo second", "timeoutMs": 0}),
+                json!({"command": "sleep 0.1; echo first; echo second", "timeoutMs": 0}),
             )],
         )
         .await;
@@ -1292,13 +1602,69 @@ async fn shell_exit_kills_background_jobs() {
     assert_eq!(end.task_id, task_id);
     assert_eq!(end.status, ExecStatus::Failed);
     assert!(
-        text(&end.result).contains("shell was reset"),
+        text(&end.result).contains("shell exited"),
         "{}",
         text(&end.result)
     );
     assert!(
         gone(&pid).await,
-        "background process {pid} survived the shell reset: result={:?}, process={:?}",
+        "background process {pid} survived the shell exit: result={:?}, process={:?}",
+        end.result,
+        std::process::Command::new("ps")
+            .args(["-o", "pid=,ppid=,pgid=,stat=,comm=", "-p", &pid])
+            .output()
+            .map(|output| (
+                output.status,
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ))
+    );
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+/// A job that ignores SIGTERM is gone before its terminal is published: the
+/// shell confirms each job's release while it ends, instead of a single
+/// unconfirmed signal from the terminal sweep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_term_ignoring_job_is_gone_before_its_terminal() {
+    let harness = Harness::new(platform(&[]).await).await;
+    let session = harness.session().await;
+    let pid_file = harness.cwd.join("ignoring.pid");
+    harness
+        .run(
+            &session,
+            &[(
+                "execute",
+                json!({
+                    "command": format!(
+                        "sh -c 'trap \"\" TERM; echo $$ > {}; sleep 60'",
+                        pid_file.display()
+                    ),
+                    "runInBackground": true
+                }),
+            )],
+        )
+        .await;
+    let events = until(&session, "start", |events| tool_results(events) == 1).await;
+    let task_id = task_of(&results(&events)[0]);
+    let pid = pid_in(&pid_file).await;
+
+    harness
+        .run(&session, &[("execute", json!({"command": "exit 7"}))])
+        .await;
+    let events = until(&session, "job settled", |events| ended(events).len() == 1).await;
+    let (_, end) = &ended(&events)[0];
+    assert_eq!(end.task_id, task_id);
+    assert_eq!(end.status, ExecStatus::Failed);
+    assert!(
+        !alive(&pid),
+        "process {pid} was alive when its terminal was published: result={:?}",
+        end.result
+    );
+    assert!(
+        gone(&pid).await,
+        "background process {pid} survived the shell exit: result={:?}, process={:?}",
         end.result,
         std::process::Command::new("ps")
             .args(["-o", "pid=,ppid=,pgid=,stat=,comm=", "-p", &pid])
@@ -1361,36 +1727,6 @@ async fn execute_declares_the_command_it_ran_in_the_digest() {
     );
     session.close().await.unwrap();
     harness.shutdown().await;
-}
-
-/// Drives [`SettleWait`] with synthetic totals: the poll at index `k`
-/// (zero-based) grows while `k <= grows_through`, and reports `k + 1` bytes;
-/// otherwise it reports zero, which never grows.
-fn drive(grows_through: Option<u32>) -> (SettleDecision, SettleWait) {
-    let mut wait = SettleWait::new();
-    loop {
-        let poll = wait.polls;
-        let grows = grows_through.is_some_and(|last| poll <= last);
-        let total = if grows { u64::from(poll) + 1 } else { 0 };
-        match wait.observe(total) {
-            SettleDecision::KeepWaiting => {}
-            decision => return (decision, wait),
-        }
-    }
-}
-
-/// A stall inside the last idle window: growth through zero-based poll 2501,
-/// then flat for good. Only 498 unchanged polls follow, short of the 500 the
-/// idle exit needs, so it reaches the ceiling — and the ceiling text must
-/// report the 9.96 s of silence rather than claim the shell was still writing.
-#[test]
-fn a_stall_inside_the_last_idle_window_still_exits_at_the_ceiling() {
-    let (decision, wait) = drive(Some(2501));
-    assert_eq!(decision, SettleDecision::Ceiling);
-    assert_eq!(wait.since_growth(), 498);
-    let text = settle_timeout("exec wake", decision, &wait);
-    assert!(text.contains("last growth 498 polls (9.96 s)"), "{text}");
-    assert!(!text.contains("still writing"), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1462,7 +1798,7 @@ async fn restoring_shell_exec_prefixes_settles_orphans_and_reposts_only_missing_
     }
     let restored = harness
         .agent
-        .restore_session(session.id().to_owned())
+        .restore_session(session.id().to_owned(), Default::default())
         .await
         .unwrap();
     let events = until(
@@ -1540,7 +1876,7 @@ async fn restoring_shell_exec_prefixes_settles_orphans_and_reposts_only_missing_
     assert!(restored.unload_if_idle().await.unwrap());
     let again = harness
         .agent
-        .restore_session(session.id().to_owned())
+        .restore_session(session.id().to_owned(), Default::default())
         .await
         .unwrap();
     again.idle("main").await.unwrap();
@@ -1601,10 +1937,12 @@ async fn restarting_exec_recovery_settles_the_live_shell_before_rebuilding() {
         ended(events).len() == 1 && notifications(events).len() == 1
     })
     .await;
+    assert_eq!(ended(&after)[0].1.status, ExecStatus::Failed);
     assert_eq!(count(&after, "exec/started"), 1);
     assert!(
-        text(&ended(&after)[0].1.result).contains("shell was reset"),
-        "the live shell must settle before recovery inspects history"
+        text(&ended(&after)[0].1.result).contains("shell reset"),
+        "the live shell must settle before recovery inspects history: {}",
+        text(&ended(&after)[0].1.result)
     );
     {
         let ready = tokio::time::timeout(

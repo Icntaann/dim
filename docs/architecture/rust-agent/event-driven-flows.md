@@ -97,7 +97,7 @@ sequenceDiagram
 
 | 项目 | 约定 |
 | --- | --- |
-| TreeTimeline | 新增独立 Timeline 级 rutis 插件，订阅本分支 `branch/create`；依赖 Dispatcher、TimelineTree/TreeCommands |
+| TreeTimeline | 新增独立 Timeline 级 rutis 插件，订阅本分支 `branch/create`；依赖 Dispatcher、TimelineTree/TimelineTree |
 | TimelineTree | 拥有所有分支实例、分支身份预留、构建任务、就绪结果和关闭；不限制分支数量 |
 | 首条输入 | 两种来源的子分支，首条输入都是一条 Queue 输入，第一个块是 raw 块 `<dim-branch-line branch="C" parent="P" source="tool">`（宿主来源时为 `source="host"`），写明它是同一 Session 的一条线、由哪条线在其历史的何处开启。工具创建的块内还写目的和该线对父线的协议，没有操作者原文；宿主（RPC `session.branch_create`）创建的块只写身份，创建者的 prompt 作为同一输入的 `user` 原文紧随其后。两者都经输入注入，不另设注入通道 |
 | 创建准入 | 模型的 `branch` 工具与其他工具一样由 ToolExecutor 经 [Approval](plugins/Permission.md#approval) 准入（risk `session`）；宿主 RPC `session.branch_create` 属于外部控制，不经准入，但要求 Session 挂载 `branch`（没有挂载列表即挂载全部工具），否则返回 `Branch tool is not enabled` |
@@ -159,7 +159,7 @@ sequenceDiagram
 | RPC 和通知 | 不增加方法或协议版本；审批请求、取消与应答通知由广播的 `approval/request`、`approval/cancelled`、`approval/respond` 在出站编码时生成（应答通知 `approval.resolved` 仅 v3，v1、v2 通知集合已冻结，[#278](https://github.com/arcships/dim/issues/278)），这些控制事件不进入 `session.event`，其余控制事件不发送到客户端 |
 | 模型历史 | 新增控制事件不渲染成消息；自动唤醒仍通过已有 input 进入上下文；压缩结果仍由既有历史规则采用 |
 | 包边界 | 事件类型由 `dim-agent-types` 定义；审批插件留在 `dim-app-server`，树插件留在 `dim-agent-capabilities`，脱离工作留在各所有者的包内；runtime 不反向依赖它们 |
-| 就绪与图 | 两个新增 Timeline 插件按现有工厂注册，订阅就绪后才启动 Dispatcher；实现时更新 Rust 装配图并运行边界检查 |
+| 装配就绪 | 两个新增 Timeline 插件按现有工厂注册，订阅就绪后才启动 Dispatcher；运行装配边界检查 |
 
 v1 出站转换只在实时通知一处执行。内部 Timeline 仍只有一份事件事实，不建立另一份 v1 历史。
 

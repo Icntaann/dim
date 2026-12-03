@@ -15,6 +15,13 @@ concurrency:
 env:
   # CI only needs pass/fail; skipping debug info shortens compiling and linking.
   CARGO_PROFILE_DEV_DEBUG: "0"
+# Self-hosted runners reuse their workspace. A cancelled checkout can leave
+# .git/config.lock from its temporary credential config and fail the next
+# checkout, so each self-hosted job clears that lock in its own checkout before
+# using it. The step verifies the checkout root and origin before removing the
+# lock and fails rather than touching another checkout. A runner instance runs
+# one job at a time in its own work directory; do not run Git maintenance in a
+# workspace that may accept a job.
 jobs:
   changes:
     # Pull requests run only the groups their paths need; scripts/ci-changes.mjs holds the rules.
@@ -25,6 +32,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.groups.outputs.rust }}
+      sharing: ${{ steps.groups.outputs.sharing }}
       windows: ${{ steps.groups.outputs.windows }}
       windows_native: ${{ steps.groups.outputs.windows_native }}
       static: ${{ steps.groups.outputs.static }}
@@ -32,11 +40,20 @@ jobs:
       node: ${{ steps.groups.outputs.node }}
       eval: ${{ steps.groups.outputs.eval }}
       execution: ${{ steps.groups.outputs.execution }}
+      debug: ${{ steps.groups.outputs.debug }}
       web: ${{ steps.groups.outputs.web }}
       scripts: ${{ steps.groups.outputs.scripts }}
       macos_scripts: ${{ steps.groups.outputs.macos_scripts }}
       dependencies: ${{ steps.groups.outputs.dependencies }}
+      platforms: ${{ steps.groups.outputs.platforms }}
     steps:
+      - &clear-git-lock
+        name: Clear stale git config lock
+        shell: bash
+        run: |
+          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
+          bash "$script"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           # The merge commit and its base parent.
@@ -65,6 +82,13 @@ jobs:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: ""
     steps:
+      - &clear-windows-git-lock
+        name: Clear stale git config lock
+        shell: powershell
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'ci-clear-git-lock.ps1'
+          Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.ps1" -OutFile $script
+          & $script
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -86,6 +110,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTC_WRAPPER: ""
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -101,14 +126,15 @@ jobs:
           cargo run --locked -p xtask-check
   windows-cli:
     needs: changes
-    if: needs.changes.outputs.windows == 'true' || needs.changes.outputs.windows_native == 'true'
+    if: needs.changes.outputs.windows == 'true' || needs.changes.outputs.windows_native == 'true' || needs.changes.outputs.sharing == 'true'
     runs-on: [self-hosted, windows, x64]
-    timeout-minutes: 15
+    timeout-minutes: ${{ needs.changes.outputs.sharing == 'true' && 30 || 15 }}
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.dim-windows-cli-target
       RUSTC_WRAPPER: ""
     steps:
+      - *clear-windows-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -120,34 +146,14 @@ jobs:
         shell: powershell
         env:
           CACHE_STAMP: ${{ hashFiles('rust-toolchain.toml') }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}
-        run: |
-          $targetDir = [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
-          $stampFile = Join-Path $targetDir '.cache-stamp'
-          $maxBytes = 12GB
-          $reset = $false
-          if (Test-Path $targetDir) {
-            $current = if (Test-Path $stampFile) { (Get-Content -Raw $stampFile).Trim() } else { '' }
-            if ($current -ne $env:CACHE_STAMP) {
-              Write-Output 'Resetting Windows target cache (toolchain or profile stamp changed).'
-              $reset = $true
-            } else {
-              $bytes = (Get-ChildItem -LiteralPath $targetDir -Recurse -File -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum).Sum
-              if ($bytes -gt $maxBytes) {
-                Write-Output "Resetting Windows target cache ($([math]::Round($bytes / 1GB, 2)) GiB exceeded 12 GiB budget)."
-                $reset = $true
-              }
-            }
-          }
-          if ($reset) {
-            Remove-Item -LiteralPath $targetDir -Recurse -Force
-          }
-          New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
-          Set-Content -LiteralPath $stampFile -Value $env:CACHE_STAMP -NoNewline
-          "CARGO_TARGET_DIR=$targetDir" >> $env:GITHUB_ENV
+        run: '& "$env:GITHUB_WORKSPACE\scripts\ci-windows-target.ps1"'
       - name: Verify native Windows CLI boundaries
         run: cargo test --locked -p dim-cli --lib
+      - name: Verify independent shared RPC streams on native Windows pipes
+        if: needs.changes.outputs.sharing == 'true'
+        run: cargo test --locked -p dim-terminal-transport --test windows_pipe_flow
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
-        if: needs.changes.outputs.windows_native == 'true'
+        if: needs.changes.outputs.windows_native == 'true' || needs.changes.outputs.sharing == 'true'
         with:
           node-version-file: .node-version
           package-manager-cache: false
@@ -155,48 +161,51 @@ jobs:
         # aws-lc-sys builds C sources on Windows x64 and needs NASM and CMake.
         # The self-hosted runner has no installer rights, so unpack pinned
         # portable archives under RUNNER_TEMP and expose them to this job only.
-        if: needs.changes.outputs.windows_native == 'true'
+        if: needs.changes.outputs.windows_native == 'true' || needs.changes.outputs.sharing == 'true'
         shell: powershell
         env:
           CMAKE_VERSION: '3.31.6'
           CMAKE_SHA256: 'd163cd3ab4959b0a53fa8988f2ddbd2e6c501658201e6a154386bad9dbe4f836'
           NASM_VERSION: '2.16.03'
           NASM_SHA256: '3ee4782247bcb874378d02f7eab4e294a84d3d15f3f6ee2de2f47a46aa7226e6'
-        run: |
-          $ProgressPreference = 'SilentlyContinue'
-          function Add-PortableTool {
-            param([string]$Name, [string]$Version, [string]$Sha256, [string]$Url, [string]$VersionFlag)
-            if (Get-Command $Name -ErrorAction SilentlyContinue) {
-              Write-Output "Using the $Name already on PATH"
-              return
-            }
-            $archive = Join-Path $env:RUNNER_TEMP "$Name-$Version.zip"
-            Invoke-WebRequest -Uri $Url -OutFile $archive -UseBasicParsing
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLowerInvariant()
-            if ($actual -ne $Sha256) { throw "$Name sha256 $actual does not match $Sha256" }
-            $directory = Join-Path $env:RUNNER_TEMP "dim-windows-native-$Name-$Version"
-            if (Test-Path $directory) { Remove-Item -LiteralPath $directory -Recurse -Force }
-            Expand-Archive -LiteralPath $archive -DestinationPath $directory -Force
-            $executable = Get-ChildItem -LiteralPath $directory -Recurse -File -Filter "$Name.exe" | Select-Object -First 1
-            if (-not $executable) { throw "$Name archive holds no $Name.exe" }
-            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$($executable.DirectoryName)`n")
-            & $executable.FullName $VersionFlag
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Output "Provisioned $Name $Version from $Url"
-          }
-          Add-PortableTool -Name 'cmake' -Version $env:CMAKE_VERSION -Sha256 $env:CMAKE_SHA256 -Url "https://github.com/Kitware/CMake/releases/download/v$env:CMAKE_VERSION/cmake-$env:CMAKE_VERSION-windows-x86_64.zip" -VersionFlag '--version'
-          Add-PortableTool -Name 'nasm' -Version $env:NASM_VERSION -Sha256 $env:NASM_SHA256 -Url "https://www.nasm.us/pub/nasm/releasebuilds/$env:NASM_VERSION/win64/nasm-$env:NASM_VERSION-win64.zip" -VersionFlag '-v'
+        run: '& "$env:GITHUB_WORKSPACE\scripts\ci-windows-native-tools.ps1"'
       - name: Verify native Windows boundary flows
         # Scheduled sweeps select every check group, so they run these flows too.
         if: needs.changes.outputs.windows_native == 'true'
         shell: powershell
         run: node scripts/test-windows-native.mjs
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: needs.changes.outputs.sharing == 'true'
+        with:
+          go-version-file: runtime/native-sharing/go.mod
+          cache: false
+      - name: Verify concurrent pairing code redemption on Windows
+        if: needs.changes.outputs.sharing == 'true'
+        working-directory: runtime/native-sharing
+        run: go test -mod=readonly -run '^TestPairingCodesExpireAndCanBeRedeemedOnceAcrossConnections$' .
+      - name: Verify shared daemon shutdown from the Windows CLI
+        if: needs.changes.outputs.sharing == 'true'
+        shell: powershell
+        run: |
+          cargo build --locked -p dimcode -p dim-terminal-transport -p dim-app-server --bin dimcode --bin dim-terminal-transport --example sharing-shutdown-fixture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = New-Item -ItemType Directory (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid()))
+          try {
+            Copy-Item "$env:CARGO_TARGET_DIR/debug/dimcode.exe", "$env:CARGO_TARGET_DIR/debug/dim-terminal-transport.exe" $bin.FullName
+            node scripts/build-sharing.mjs $bin.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $env:DIM_SHARING_TEST_CLI = Join-Path $bin.FullName 'dimcode.exe'
+            node --test scripts/native-sharing-flow.mjs
+          } finally {
+            Remove-Item -Recurse -Force $bin.FullName
+          }
   web:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: [self-hosted, windows, x64]
     timeout-minutes: 15
     steps:
+      - *clear-windows-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -205,29 +214,7 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - name: Build and test the Web workspace
-        run: |
-          $declarations = 'web/src/auto-imports.d.ts', 'web/src/components.d.ts'
-          $original = @{}
-          foreach ($file in $declarations) {
-            $original[$file] = (Get-Content -Raw -Encoding UTF8 $file).Replace("`r`n", "`n")
-          }
-          $version = node -p "require('./npm/package.json').version"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:Path = "$env:WINDIR\System32;$env:Path"
-          node scripts/stage-web.mjs staging/release-web $version $env:GITHUB_SHA
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $notices = tar.exe -xOzf "staging/release-web/dimcode-web-$version.tar.gz" dimcode-web/web/THIRD-PARTY-NOTICES.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($package in 'vue', 'vue-router', 'pinia') {
-            $entry = $notices -cmatch "^${package}@"
-            if (-not $entry) { throw "Missing third-party notice for $package" }
-            Write-Output $entry
-          }
-          foreach ($file in $declarations) {
-            if ((Get-Content -Raw -Encoding UTF8 $file).Replace("`r`n", "`n") -cne $original[$file]) {
-              throw "Generated declaration changed: $file"
-            }
-          }
+        run: '& "$env:GITHUB_WORKSPACE\scripts\ci-web-check.ps1"'
       - name: Test the Web workspace
         run: npm.cmd test --prefix web
       - name: Test the chat-ui package
@@ -249,6 +236,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: ""
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -271,7 +259,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux"]' || github.event_name == 'push' && '["macos"]' || '["linux","macos"]') }}
+        platform: ${{ fromJSON(needs.changes.outputs.platforms) }}
     runs-on: ${{ matrix.platform == 'linux' && fromJSON('["self-hosted","linux","x64","dim-verify"]') || fromJSON('["self-hosted","macOS","ARM64"]') }}
     timeout-minutes: 75
     env:
@@ -280,6 +268,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTC_WRAPPER: ""
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -322,6 +311,11 @@ jobs:
             cargo build --locked -p xtask
           fi
           target/debug/xtask check
+      - name: Derive test concurrency
+        if: needs.changes.outputs.rust == 'true'
+        id: concurrency
+        shell: bash
+        run: node scripts/ci-test-concurrency.mjs >> "$GITHUB_OUTPUT"
       - name: Run compiled workspace tests
         if: needs.changes.outputs.rust == 'true'
         shell: bash
@@ -329,34 +323,22 @@ jobs:
           DIM_TEST_TIMEOUT_MS: "900000"
         run: |
           set -euo pipefail
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            cpus=$(nproc)
-            # Runner hosts may share their physical cores between instances and
-            # report SMT siblings as CPUs; scale by the cores this job can use.
-            if command -v lscpu >/dev/null; then
-              cores=$(lscpu -p=Core,Socket | grep -v '^#' | sort -u | wc -l)
-              logical=$(lscpu -p=CPU | grep -vc '^#')
-              (( cores > 0 )) || cores=1
-              smt=$(( logical / cores ))
-              (( smt < 1 )) && smt=1
-              physical=$(( cpus / smt ))
-            else
-              physical=$cpus
-            fi
-            (( physical < 1 )) && physical=1
-            test_jobs=$(( physical / 3 ))
-            (( test_jobs < 3 )) && test_jobs=3
-            (( test_jobs > 8 )) && test_jobs=8
-            test_threads=$(( physical / 4 ))
-            (( test_threads < 2 )) && test_threads=2
-            (( test_threads > 6 )) && test_threads=6
-          else
-            test_jobs=3
-            test_threads=3
-          fi
-          echo "Workspace tests: DIM_TEST_JOBS=$test_jobs --test-threads=$test_threads"
-          DIM_TEST_JOBS="$test_jobs" node scripts/run-rust-test.mjs target/test-artifacts.jsonl --workspace "--test-threads=$test_threads"
+          echo "Workspace tests: DIM_TEST_JOBS=${{ steps.concurrency.outputs.jobs }} --test-threads=${{ steps.concurrency.outputs.threads }}"
+          DIM_TEST_JOBS='${{ steps.concurrency.outputs.jobs }}' node scripts/run-rust-test.mjs target/test-artifacts.jsonl --workspace "--test-threads=${{ steps.concurrency.outputs.threads }}"
           cargo test --workspace --doc --locked ${{ needs.changes.outputs.eval == 'true' && '--features xtask/eval-tests' || '' }}
+      - name: Verify debug-only CLI tests
+        if: needs.changes.outputs.debug == 'true'
+        shell: bash
+        env:
+          DIM_TEST_TIMEOUT_MS: "600000"
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p dimcode --all-targets --features dev-tests -- -D warnings
+          cargo build --locked -p dimcode --features dev-tests --test cli_daemon_flow --test cli_flow --message-format=json > target/debug-test-artifacts.jsonl
+          node scripts/run-rust-test.mjs target/debug-test-artifacts.jsonl cli_daemon_flow daemon_startup_progress --test-threads=2
+          node scripts/run-rust-test.mjs target/debug-test-artifacts.jsonl cli_daemon_flow daemon_replace::build_identity --test-threads=2
+          node scripts/run-rust-test.mjs target/debug-test-artifacts.jsonl cli_flow staged_update::recovery --test-threads=2
+          node scripts/run-rust-test.mjs target/debug-test-artifacts.jsonl cli_flow staged_update::tui_update --test-threads=2
       - name: Verify wall-clock background handoff
         if: needs.changes.outputs.execution == 'true'
         run: node scripts/run-rust-test.mjs target/test-artifacts.jsonl integration_flow local_execution::a_long_foreground_command_moves_to_the_background_after_30_seconds --ignored --exact
@@ -447,6 +429,25 @@ jobs:
       - name: Verify downloaded Node runtime
         if: needs.changes.outputs.node == 'true' && github.event_name != 'pull_request'
         run: node scripts/run-rust-test.mjs target/test-artifacts.jsonl transport_flow runtime_manager::runtime_switches_from_system_to_downloaded_node --ignored --exact
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        if: needs.changes.outputs.sharing == 'true'
+        with:
+          go-version-file: runtime/native-sharing/go.mod
+          cache: false
+      - name: Verify native sharing and App Server protocol parity
+        if: needs.changes.outputs.sharing == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd runtime/native-sharing && go test -mod=readonly -race ./...)
+          bin=$(mktemp -d)
+          trap 'rm -rf "$bin"' EXIT
+          cp target/debug/{dimcode,dim-terminal-transport} "$bin/"
+          node scripts/build-sharing.mjs "$bin"
+          cargo build --locked -p dim-app-server --example sharing-shutdown-fixture
+          DIM_SHARING_TEST_CLI="$bin/dimcode" node --test scripts/native-sharing-flow.mjs
+          (cd runtime/native-sharing && DIM_SHARING_TEST_CLI="$bin/dimcode" go test -mod=readonly -race -tags rcpintegration -run 'Test(PackagedRCP|AccountDeviceLifecycle)$' -count=1 .)
+          (cd runtime/native-sharing && DIM_SHARING_TEST_CLI="$bin/dimcode" go test -mod=readonly -tags tailnetintegration -run "^TestPackagedTailnet$" -count=1 .)
   macos-native:
     needs: changes
     if: (github.event_name == 'pull_request' && needs.changes.outputs.rust == 'true') || needs.changes.outputs.macos_scripts == 'true'
@@ -458,6 +459,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTC_WRAPPER: ""
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -483,6 +485,116 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       RUSTC_WRAPPER: ""
     steps:
+      - name: Clear stale git config lock
+        shell: bash
+        run: |
+          require_dir() {
+            if [ ! -d "$1" ] || [ ! -r "$1" ] || [ ! -x "$1" ]; then
+              echo "::error::Not a readable directory: $1" >&2
+              exit 1
+            fi
+          }
+          child_absent() {
+            local parent="$1" name="$2" names status
+            if ! names=$(ls -A "$parent" 2>/dev/null); then
+              return 2
+            fi
+            status=0
+            grep -Fx -- "$name" <<< "$names" >/dev/null || status=$?
+            case "$status" in
+              0) return 1 ;;
+              1) return 0 ;;
+              *) return 2 ;;
+            esac
+          }
+          if [ ! -e "$GITHUB_WORKSPACE" ] && [ ! -L "$GITHUB_WORKSPACE" ]; then
+            parent=$(dirname "$GITHUB_WORKSPACE")
+            name=$(basename "$GITHUB_WORKSPACE")
+            if [ -e "$parent" ] || [ -L "$parent" ]; then
+              require_dir "$parent"
+              if child_absent "$parent" "$name"; then
+                exit 0
+              fi
+              echo "::error::Cannot confirm whether the workspace exists: $GITHUB_WORKSPACE" >&2
+              exit 1
+            fi
+            if [ -n "${RUNNER_WORKSPACE:-}" ] && [ -d "$RUNNER_WORKSPACE" ] &&
+               [ -r "$RUNNER_WORKSPACE" ] && [ -x "$RUNNER_WORKSPACE" ]; then
+              if child_absent "$RUNNER_WORKSPACE" "$(basename "$parent")"; then
+                exit 0
+              fi
+            fi
+            echo "::error::Cannot confirm whether the workspace exists: $GITHUB_WORKSPACE" >&2
+            exit 1
+          fi
+          registry_remote="https://github.com/agentclientprotocol/registry"
+          for entry in \
+            "$GITHUB_WORKSPACE/.git|https://github.com/$GITHUB_REPOSITORY" \
+            "$GITHUB_WORKSPACE/.acp-registry/.git|$registry_remote"; do
+            git_dir="${entry%%|*}"
+            expected="${entry#*|}"
+            checkout_root="${git_dir%/.git}"
+            if [ ! -e "$checkout_root" ] && [ ! -L "$checkout_root" ]; then
+              if child_absent "$GITHUB_WORKSPACE" "$(basename "$checkout_root")"; then
+                continue
+              fi
+              echo "::error::Cannot confirm whether the checkout exists: $checkout_root" >&2
+              exit 1
+            fi
+            require_dir "$checkout_root"
+            if [ ! -e "$git_dir" ] && [ ! -L "$git_dir" ]; then
+              if child_absent "$checkout_root" ".git"; then
+                continue
+              fi
+              echo "::error::Cannot confirm whether .git exists: $git_dir" >&2
+              exit 1
+            fi
+            require_dir "$git_dir"
+            lock_file="$git_dir/config.lock"
+            if [ ! -e "$lock_file" ] && [ ! -L "$lock_file" ]; then
+              if child_absent "$git_dir" "config.lock"; then
+                continue
+              fi
+              echo "::error::Cannot confirm whether the lock exists: $lock_file" >&2
+              exit 1
+            fi
+            if [ -L "$git_dir" ]; then
+              echo "::error::Refusing to remove a lock from a linked checkout: $git_dir" >&2
+              exit 1
+            fi
+            actual_git=$(git -C "$checkout_root" rev-parse --git-dir 2>/dev/null) || {
+              echo "::error::Cannot resolve the git directory for $git_dir" >&2
+              exit 1
+            }
+            if [ "$actual_git" != ".git" ]; then
+              echo "::error::Refusing to remove a lock from a different checkout: $git_dir resolves to $actual_git" >&2
+              exit 1
+            fi
+            prefix=$(git -C "$checkout_root" rev-parse --show-prefix 2>/dev/null) || {
+              echo "::error::Cannot resolve the checkout root for $git_dir" >&2
+              exit 1
+            }
+            if [ -n "$prefix" ]; then
+              echo "::error::Refusing to remove a lock from a different checkout: $git_dir is not the checkout root" >&2
+              exit 1
+            fi
+            actual_remote=$(git -C "$checkout_root" config --local --get remote.origin.url 2>/dev/null) || {
+              echo "::error::Cannot read the checkout origin for $git_dir" >&2
+              exit 1
+            }
+            if [ "$actual_remote" != "$expected" ] && [ "$actual_remote" != "$expected.git" ]; then
+              echo "::error::Refusing to remove a lock from a different checkout: $git_dir has origin ${actual_remote:-<none>}, expected $expected" >&2
+              exit 1
+            fi
+            if ! rm -f "$lock_file"; then
+              echo "::error::Cannot remove stale git lock: $lock_file" >&2
+              exit 1
+            fi
+            if ! child_absent "$git_dir" "config.lock"; then
+              echo "::error::Stale git lock remains or cannot be confirmed removed: $lock_file" >&2
+              exit 1
+            fi
+          done
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false

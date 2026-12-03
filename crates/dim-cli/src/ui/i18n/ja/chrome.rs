@@ -1,5 +1,103 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完了",
+        "Account sharing changed." => "アカウントの共有状態が変わりました。",
+        "Dim account remote access" => "Dim アカウントのリモートアクセス",
+        "Add device" => "デバイスを追加",
+        "Authorized devices" => "許可済みデバイス",
+        "Allow connections" => "接続を許可",
+        "Revoke all local pairings" => "ローカルのペアリングをすべて解除",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN と Tailscale の端末を切断して再ペアリングを求めますか？"
+        }
+        "Account sharing is unavailable in this build." => {
+            "このビルドではアカウント共有を利用できません。"
+        }
+        "Authorize and enable" => "許可して有効化",
+        "Enable a connection method first." => "先に接続方法を有効にしてください。",
+        "No authorized devices" => "許可済みデバイスはありません",
+        "Revoke access" => "許可を取り消す",
+        "Device authorization" => "デバイスの許可",
+        "Revoke access?" => "許可を取り消しますか？",
+        "Show QR code" => "QR コードを表示",
+        "Account invitation" => "アカウントの招待",
+        "Generate a new code" => "コードを再生成",
+        "Device authorized" => "デバイスを許可しました",
+        "Enlarge the terminal to show the QR code." => {
+            "QR コードを表示するには端末を広げてください。"
+        }
+        "Space toggle · Enter open · Esc back" => "Space 切替 · Enter 詳細 · Esc 戻る",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 移動 · Enter 選択 · Esc 戻る",
+        "Sharing helper stopped." => "共有プロセスが停止しました。",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dim プランの有効期限が切れたため、Dim がホストするモデルは利用できません。"
+        }
+        "Renew your Dim plan: {url}" => "Dim プランを更新: {url}",
+        "Computers" => "コンピューター",
+        "Reconnect {name}" => "{name} に再接続",
+        "Resume this view" => "この画面に戻る",
+        "Current" => "現在",
+        "Ctrl+X forget pairing" => "Ctrl+X ペアリングを削除",
+        "Forget the saved pairing for {name}?" => "{name} との保存済みのペアリングを削除しますか？",
+        "Remembered" => "保存済み",
+        "Pairing required" => "ペアリングが必要",
+        "New pairing code" => "新しいペアリングコード",
+        "Pairing code" => "ペアリングコード",
+        "Revoke all pairings" => "すべてのペアリングを解除",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "すべての共有端末を切断し、再ペアリングを要求しますか？"
+        }
+        "Valid for five minutes and one computer." => {
+            "5 分間有効で、1 台のコンピューターに使用できます。"
+        }
+        "Pairing code expired." => "ペアリングコードの有効期限が切れました。",
+        "Enter the pairing code shown on the other computer" => {
+            "もう一方のコンピューターに表示されたペアリングコードを入力してください"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "コードが無効か期限切れです。もう一方のコンピューターで新しいコードを発行してください。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "ペアリングがリセットされました。もう一方のコンピューターで新しいコードを発行してください。"
+        }
+        "Add by address…" => "アドレスで追加…",
+        "Connection method" => "接続方式",
+        "Backend" => "バックエンド",
+        "Allowed node or tag" => "許可するノードまたはタグ",
+        "Backend (system or node hostname)" => "バックエンド（system またはノードのホスト名）",
+        "Pairing" => "ペアリング",
+        "Terminal" => "端末",
+        "Ready" => "利用可能",
+        "Starting…" => "起動中…",
+        "Tailscale is not running" => "Tailscale が停止しています",
+        "Sign in to Tailscale" => "Tailscale にログインしてください",
+        "Tailscale node key expired" => "Tailscale のノードキーの有効期限が切れました",
+        "Choose an allowed node or tag" => "許可するノードまたはタグを選択してください",
+        "LAN or Tailscale" => "LAN または Tailscale",
+        "Connecting…" => "接続中…",
+        "New session…" => "新しいセッション…",
+        "Choose a directory" => "ディレクトリを選択",
+        "Drives" => "ドライブ",
+        "Parent" => "親ディレクトリ",
+        "Start a session here" => "ここでセッションを開始",
+        "Enter a path…" => "パスを入力…",
+        "Computer address" => "コンピューターのアドレス",
+        "Directory path" => "ディレクトリのパス",
+        "Remember on this computer" => "このコンピューターに保存",
+        "Enter confirm · Esc back" => "Enter 確認 · Esc 戻る",
+        "choose a computer and session" => "コンピューターとセッションを選択",
+        "Finding computers…" => "コンピューターを検索中…",
+        "No computers" => "コンピューターがありません",
+        "This computer" => "このコンピューター",
+        "Remote access" => "リモートアクセス",
+        "Allow connections to this computer" => "このコンピューターへの接続を許可",
+        "Computer name" => "コンピューター名",
+        "Addresses" => "アドレス",
+        "y confirm · Esc cancel" => "y 確定 · Esc キャンセル",
+        "Enter save · Esc cancel" => "Enter 保存 · Esc キャンセル",
+        "Loading…" => "読み込み中…",
+        "Beginning of conversation" => "会話の先頭です",
+        "Tab / Enter complete" => "Tab / Enter 補完",
         "Queue" => "キュー",
         "Export session" => "セッションをエクスポート",
         "Enter steer · x delete held · Esc close" => {
@@ -231,6 +329,23 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Opened link" => "リンクを開きました",
         "Link: {url}" => "リンク：{url}",
         "Not available" => "利用不可",
+        "Compaction window" => "圧縮ウィンドウ",
+        "Enter edit · r reset" => "Enter 編集 · r リセット",
+        "↑↓ move · Esc close" => "↑↓ 移動 · Esc 閉じる",
+        "Compaction window: {error}" => "圧縮ウィンドウ: {error}",
+        "Enter save the saved preference · Esc cancel" => {
+            "Enter 保存済みの設定を保存 · Esc キャンセル"
+        }
+        "set at startup" => "起動時に設定",
+        "raised to the floor" => "下限まで引き上げ",
+        "over capacity" => "容量超過",
+        "{effective} · saved {literal} ({reason})" => {
+            "{effective} · 保存済み {literal}（{reason}）"
+        }
+        "Compaction settings are not available" => "圧縮設定は利用できません",
+        "Compaction window {configured} raised to the shaping floor {tokens} for the current model" => {
+            "圧縮ウィンドウ {configured} は現在のモデルのシェーピング下限 {tokens} に引き上げられました"
+        }
         "files changed  {count}" => "変更ファイル  {count}",
         "active session" => "アクティブセッション",
         "new-session draft" => "新規セッション下書き",
@@ -281,8 +396,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Files" => "ファイル",
         "Searching…" => "検索中…",
-        "type filter · enter select · esc clear/close" => {
-            "フィルタを入力 · enter 選択 · esc 消去/閉じる"
+        "type filter · enter select · esc back · closes at /" => {
+            "フィルタを入力 · enter 選択 · esc 戻る · / で閉じる"
         }
         "↑↓ select · enter/tab insert · esc close" => "↑↓ 選択 · enter/tab 挿入 · esc 閉じる",
         "not sent to the model" => "モデルへ未送信",
@@ -306,7 +421,8 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Only in fullscreen (/tui)" => "全画面のみ（/tui）",
         "new session" => "新規セッション",
         "resumed {id} · {count} messages" => "{id} を再開 · {count} 件",
-        " · earlier history: /timeline" => " · 過去の履歴：/timeline",
+        "Earlier messages · {key}" => "以前のメッセージ · {key}",
+        "Clears terminal output from before Dim started" => "Dim 起動前の端末出力は消去されます",
         "Error: {message}" => "エラー：{message}",
         "working…  {elapsed}" => "処理中…  {elapsed}",
         "thinking…  {elapsed}" => "思考中…  {elapsed}",
@@ -410,7 +526,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Thinking details" => "思考詳細",
         "expanded" => "展開",
         "collapsed" => "折りたたみ",
-        "Mouse (fullscreen)" => "マウス（全画面）",
+        "Mouse" => "マウス",
         "Permissions" => "権限",
         "Tool approvals" => "ツール承認",
         "Execution" => "実行",
@@ -433,6 +549,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "セッション",
+        "Recent sessions unavailable: {error}" => "最近のセッションを取得できません: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "添付ファイルを準備中です。コンピューターを切り替える前に待つかキャンセルしてください。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "下書きが 2 つ残っています。コマンドパレットを開く前に 1 つ消してください。"
+        }
         "Sessions · This workspace" => "セッション · このワークスペース",
         "Sessions · This repository" => "セッション · このリポジトリ",
         "Sessions · All workspaces" => "セッション · すべてのワークスペース",
@@ -923,6 +1046,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "{field}: {error}" => "{field}：{error}",
         "Prompts: {error}" => "プロンプト：{error}",
+        "Tools" => "ツール",
+        "Tool mode" => "ツールモード",
+        "Normal" => "通常",
+        "Code Mode" => "コードモード",
+        "Shell" => "シェル",
         _ => return None,
     })
 }

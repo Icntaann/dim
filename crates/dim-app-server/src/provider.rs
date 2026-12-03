@@ -10,6 +10,7 @@ pub(crate) mod naming;
 mod new_api;
 pub(crate) mod persistence;
 mod preferences;
+pub(crate) use preferences::expresses_service_tier;
 mod query;
 #[cfg(feature = "testing")]
 pub mod read_work;
@@ -32,7 +33,7 @@ pub use legacy::{
 pub use models::PreferencesPatch;
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
-pub use startup::{StartupInput, StartupSelection};
+pub use startup::{AutoCompactWindowElevation, StartupInput, StartupSelection};
 pub use view::{
     ManagementInfo, ManagementModelPage, ManagementPage, ManagementPageRequest, ManagementProvider,
     ManagementView, ModelsListed,
@@ -43,13 +44,14 @@ use crate::{
     grok_oauth::GrokOAuthService,
     managed_oauth,
     managed_provider::{
-        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, reason_excludes_modality,
+        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, SubscriptionExpiration,
+        reason_excludes_modality,
     },
     model_catalog::{
         BundledCatalog, CatalogCapabilities, CatalogProvider, ModelEdit, ModelEntry, ModelMetadata,
         ModelSource, NewApiEndpoint, ProviderProjection, declarations_hold, declare,
-        declare_supplied_limits, declared_limit_values, drop_undeclared_limits, inherit_limits,
-        limit_valid, limits_valid,
+        declare_supplied_limits, declared_limit_values, drop_undeclared_limits,
+        infer_capability_edits, limit_valid, limits_valid, rebase_override,
     },
     storage::SqliteStorage,
 };
@@ -58,7 +60,7 @@ use dim_agent_capabilities::host::*;
 use dim_agent_runtime::{AgentError, Names};
 use dim_agent_types::{
     MessageContent, MessagePart, ModalityModelSnapshot, ModelCapabilitySnapshot, ModelConfig,
-    ModelId, ModelRequest, ModelSelection,
+    ModelId, ModelRequest, ModelSelection, in_word_family,
 };
 use futures_util::future::BoxFuture as SharedFuture;
 use reqwest::Client;
@@ -570,10 +572,15 @@ impl ProviderRecord {
                     .iter()
                     .find(|entry| entry.model_id == source.entry.model_id);
                 let mut entry = match replacement {
-                    Some(replacement) => inherit_limits(replacement.clone(), &source.entry),
+                    Some(replacement) => {
+                        let mut pinned = replacement.clone();
+                        infer_capability_edits(&source.entry, &mut pinned);
+                        rebase_override(&source.entry, &pinned)
+                    }
                     None => source.entry.clone(),
                 };
                 bundled.identify_entry(&projection, &mut entry);
+                entry.resolve_service_tier(Some(source.protocol));
                 let missing_limits = entry.capabilities.missing_limits();
                 let unavailable = if source.excluded_from_every_use() {
                     // A stored limits reason is the weaker derived fact and
@@ -778,10 +785,33 @@ const KNOWN_IMAGE_MODELS: &[&str] = &[
 impl ProviderModel {
     /// The `<category>.<operation>` ids this entry serves for modality
     /// (Modality §9.2, provider management §3.6); `None` when it serves none.
-    /// An explicit `modalityCapabilities` list is the answer, an empty one
-    /// included. Without one, an image model is recognized from its id or its
-    /// kind and output: `image.generate`, and `image.edit` when it also reads
-    /// images; `imageGeneration: false` recognizes nothing.
+    /// An explicit `modalityCapabilities` list is the whole answer, an empty
+    /// one included; nothing below it is read. Without one, the entry's kind
+    /// is read as the catalog reads it — lowercased, `_` as `-`, `model` as
+    /// unspecified — and answers by its own rule alone: `video` or
+    /// `video-generation` declares `video.generate`, `speech`,
+    /// `speech-synthesis` or `tts` declares `speech.synthesize`,
+    /// `transcription`, `speech-transcription` or `stt` declares
+    /// `speech.transcribe`, `image` or `image-generation` with image or no
+    /// stated output declares the image operations, and `image-edit` declares
+    /// `image.edit` alone. `imageGeneration: false` opts the entry out of
+    /// image generation, and the opt-out wins over every inferred image
+    /// operation, a declared image kind included. The legacy flag says the
+    /// model is not an image model at all, so `image.edit` falls with the
+    /// generation it serves through; an edit-only model declares
+    /// `modalityCapabilities: ["image.edit"]` instead. Only a conversational or
+    /// unspecified kind (`chat`, `other` or no `type`) is neutral about
+    /// generation, so no output, id or `imageGeneration` marker adds a use a
+    /// declared kind contradicts: a transcription entry with a stale image
+    /// marker transcribes alone. On a neutral kind the output and the id
+    /// speak: a video-only output, or an id naming the `seedance` word
+    /// family — a whole word, so `seedancechat` names none — or both `minimax`
+    /// and `h3` words without `image` declares `video.generate`, an audio-only
+    /// output declares `speech.synthesize`, and the image inference reads the
+    /// known ids, the `seedream` family, a true `imageGeneration` flag and an
+    /// image-only output, always subject to the opt-out. Image operations are
+    /// `image.generate`, plus `image.edit` when the entry also reads images
+    /// or is a known or seedream id.
     fn modality_operations(&self) -> Option<Vec<String>> {
         let raw = self.metadata.as_ref().map(|metadata| &metadata.raw);
         let field = |name: &str| raw.and_then(|raw| raw.get(name));
@@ -792,9 +822,6 @@ impl ProviderModel {
                 .map(str::to_owned)
                 .collect();
             return (!operations.is_empty()).then_some(operations);
-        }
-        if field("imageGeneration") == Some(&serde_json::Value::Bool(false)) {
-            return None;
         }
         let modalities = |direction: &str| -> Vec<&str> {
             field("modalities")
@@ -809,30 +836,74 @@ impl ProviderModel {
                 .unwrap_or_default()
         };
         let (input, output) = (modalities("input"), modalities("output"));
-        let kind = field("type").and_then(serde_json::Value::as_str);
-        let operations: &[&str] = if KNOWN_IMAGE_MODELS.contains(&self.id.as_str())
-            || self
-                .id
-                .split(['.', '/', '_', '-'])
-                .any(|part| part == "seedream")
-        {
-            &["image.generate", "image.edit"]
-        } else if kind == Some("image-edit") {
-            &["image.edit"]
-        } else if field("imageGeneration") == Some(&serde_json::Value::Bool(true))
-            || (matches!(kind, Some("image" | "image-generation"))
-                && (output.is_empty() || output.contains(&"image")))
-            || (output == ["image"])
-        {
-            if input.contains(&"image") {
-                &["image.generate", "image.edit"]
-            } else {
-                &["image.generate"]
+        let kind = field("type")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::model_catalog::kind_of);
+        let image_opt_out = field("imageGeneration") == Some(&serde_json::Value::Bool(false));
+        let image_operations = || -> Vec<&'static str> {
+            let mut operations = vec!["image.generate"];
+            if input.contains(&"image")
+                || KNOWN_IMAGE_MODELS.contains(&self.id.as_str())
+                || in_word_family(&self.id, "seedream")
+            {
+                operations.push("image.edit");
             }
-        } else {
-            return None;
+            operations
         };
-        Some(operations.iter().map(|id| (*id).to_owned()).collect())
+        match kind.as_deref() {
+            Some("video" | "video-generation") => Some(vec!["video.generate".to_owned()]),
+            Some("speech" | "speech-synthesis" | "tts") => {
+                Some(vec!["speech.synthesize".to_owned()])
+            }
+            Some("transcription" | "speech-transcription" | "stt") => {
+                Some(vec!["speech.transcribe".to_owned()])
+            }
+            Some("image" | "image-generation")
+                if output.is_empty() || output.contains(&"image") =>
+            {
+                (!image_opt_out)
+                    .then(|| image_operations().into_iter().map(str::to_owned).collect())
+            }
+            // The opt-out swallows this arm too: the legacy
+            // `imageGeneration: false` says the model is no image model at
+            // all, and an edit-only model declares
+            // `modalityCapabilities: ["image.edit"]` instead.
+            Some("image-edit") => (!image_opt_out).then_some(vec!["image.edit".to_owned()]),
+            // `chat`, `other` and an absent or `model` kind are neutral about
+            // generation: the output and the id speak here.
+            Some("chat" | "other") | None => {
+                let mut operations: Vec<&str> = Vec::new();
+                if !image_opt_out {
+                    let image = KNOWN_IMAGE_MODELS.contains(&self.id.as_str())
+                        || in_word_family(&self.id, "seedream")
+                        || field("imageGeneration") == Some(&serde_json::Value::Bool(true))
+                        || output == ["image"];
+                    if image {
+                        operations.extend(image_operations());
+                    }
+                }
+                // Recognition reads its own whole-word table: it shares no
+                // family table with the adapter routing, and the two layers
+                // can disagree — a recognized seedance video stays refused
+                // there. `minimax-h3max` names no h3 word, and the `image`
+                // variants are image models.
+                let minimax_h3 = in_word_family(&self.id, "minimax")
+                    && in_word_family(&self.id, "h3")
+                    && !in_word_family(&self.id, "image");
+                if output == ["video"] || in_word_family(&self.id, "seedance") || minimax_h3 {
+                    operations.push("video.generate");
+                }
+                if output == ["audio"] {
+                    operations.push("speech.synthesize");
+                }
+                (!operations.is_empty())
+                    .then_some(operations.iter().map(|id| (*id).to_owned()).collect())
+            }
+            // Any other declared kind answers by its own rule alone, and
+            // none of the kinds above infers another: a row whose kind
+            // contradicts the output and id guesses serves nothing.
+            Some(_) => None,
+        }
     }
 
     /// The realtime transport this entry's `metadata.raw.realtime` declares,
@@ -1128,6 +1199,15 @@ fn static_entries(
     provider_id: &str,
     record: &StaticProviderRecord,
 ) -> Vec<ModelEntry> {
+    static_entries_with_overrides(bundled, provider_id, record, &record.model_config_overrides)
+}
+
+fn static_entries_with_overrides(
+    bundled: &BundledCatalog,
+    provider_id: &str,
+    record: &StaticProviderRecord,
+    overrides: &[ModelEntry],
+) -> Vec<ModelEntry> {
     let models: Vec<_> = record
         .models
         .iter()
@@ -1154,7 +1234,7 @@ fn static_entries(
                 ..Default::default()
             },
             &models,
-            &record.model_config_overrides,
+            overrides,
         )
         .into_iter()
         .filter(|entry| {
@@ -1167,32 +1247,126 @@ fn static_entries(
         .collect()
 }
 
+/// The overrides a row-replacing write keeps, rebased onto the rows the write
+/// stores (#2189): what the user never edited follows the row it was written
+/// against, so the clone the record keeps is never older than the row itself.
+/// `before` is the effective base entries the replaced rows served and `after`
+/// the ones the replacement serves, in the same shape the read path rebases
+/// on. A legacy clone is compared against the entry it was taken from before
+/// its pins are applied: a capability value that differs there can only be
+/// the user's edit, so it is pinned first. The comparison runs wherever a row
+/// remains to compare against — including when the replacement drops the
+/// row, which is the last chance to record the pins before the old row is
+/// gone — and the override then carries `normalizedOverride`: its pin set
+/// is complete, so a later write or read applies exactly those pins and no
+/// difference the row's own movement left in the clone. A legacy clone whose
+/// row neither side of the replacement lists keeps what it had unflagged:
+/// nothing can tell its captured values from the user's edits yet, so the
+/// conservative inference stays open until a row returns to compare against.
+fn normalize_overrides(
+    before: &[ModelEntry],
+    after: &[ModelEntry],
+    overrides: Vec<ModelEntry>,
+) -> Vec<ModelEntry> {
+    overrides
+        .into_iter()
+        .map(|mut pinned| {
+            let base = after.iter().find(|entry| entry.model_id == pinned.model_id);
+            let old = before
+                .iter()
+                .find(|entry| entry.model_id == pinned.model_id);
+            let normalized = old.or(base).is_some();
+            if let Some(comparison) = old.or(base) {
+                infer_capability_edits(comparison, &mut pinned);
+            }
+            let mut result = match base {
+                Some(base) => rebase_override(base, &pinned),
+                None => pinned,
+            };
+            // The record the write stores is what later reads and writes
+            // compare, so the completion mark belongs on the stored clone
+            // itself: the rebase output is built from the row, which never
+            // carries it.
+            if normalized {
+                result.normalized_override = true;
+            }
+            result
+        })
+        .collect()
+}
+
+/// The normalized overrides of a static record whose listed rows the write
+/// replaces, computed with the effective entries both sides of the
+/// replacement: the record's raw rows are not the base the edit cloned,
+/// because the edit starts from the entries identification and the bundle
+/// filled in.
+fn normalize_static_overrides(
+    bundled: &BundledCatalog,
+    provider_id: &str,
+    before: &StaticProviderRecord,
+    after: &StaticProviderRecord,
+) -> Vec<ModelEntry> {
+    if before.model_config_overrides.is_empty() {
+        return before.model_config_overrides.clone();
+    }
+    let before_entries = static_entries_with_overrides(bundled, provider_id, before, &[]);
+    let after_entries = static_entries_with_overrides(bundled, provider_id, after, &[]);
+    normalize_overrides(
+        &before_entries,
+        &after_entries,
+        before.model_config_overrides.clone(),
+    )
+}
+
 fn static_models(
     bundled: &BundledCatalog,
     provider_id: &str,
     record: &StaticProviderRecord,
     account_available: bool,
+    chat_destination: Option<&str>,
 ) -> Vec<ProviderModel> {
     let entries = static_entries(bundled, provider_id, record);
-    static_models_from_entries(record, account_available, entries)
+    let chat_unavailable = bundled_chat_unavailable(bundled, provider_id, record, chat_destination);
+    static_models_from_entries(record, account_available, entries, &chat_unavailable)
+}
+
+/// The bundled route's chat statement. It belongs to the destination the
+/// selection actually uses: the connection's temporary route when one is
+/// configured, otherwise the record's own base URL. A record the user created
+/// has no such statement. At the bundled destination the given model id is
+/// refused; another destination, or another model id, follows its own route.
+fn bundled_chat_unavailable(
+    bundled: &BundledCatalog,
+    provider_id: &str,
+    record: &StaticProviderRecord,
+    chat_destination: Option<&str>,
+) -> BTreeSet<String> {
+    if record.kind == StaticRecordKind::Builtin {
+        bundled.chat_unavailable(provider_id, chat_destination.unwrap_or(&record.base_url))
+    } else {
+        BTreeSet::new()
+    }
 }
 
 fn static_models_from_entries(
     record: &StaticProviderRecord,
     account_available: bool,
     entries: Vec<ModelEntry>,
+    chat_unavailable: &BTreeSet<String>,
 ) -> Vec<ProviderModel> {
     let names = naming::unique(&entries);
     entries
         .into_iter()
         .zip(names)
-        .map(|(entry, name)| {
+        .map(|(mut entry, name)| {
+            entry.resolve_service_tier(record.routes.get(&entry.model_id).copied());
             let missing_limits = entry.capabilities.missing_limits();
             let status_unavailable =
                 matches!(entry.status, crate::model_catalog::ModelStatus::Unavailable);
-            // Rules that exclude a model from execution but not from a
-            // non-conversational use: it needs neither a text modality, nor
-            // the chat kind, nor the two chat limits.
+            let chat_route_unavailable = chat_unavailable.contains(&entry.model_id);
+            // Rules that exclude a model from chat but not from a
+            // non-conversational use: a non-text modality, a non-chat kind, or
+            // the bundled route's statement that it does not serve the id.
             let chat_only_unavailable = !entry.capabilities.modalities.iter().any(|m| m == "text")
                 || (record.driver_kind != "new-api-router"
                     && entry
@@ -1208,7 +1382,7 @@ fn static_models_from_entries(
                     && record.credential.is_none());
             let unavailable = if status_unavailable || provider_unavailable {
                 Some(Unavailable::every_use("provider_unavailable"))
-            } else if chat_only_unavailable {
+            } else if chat_only_unavailable || chat_route_unavailable {
                 Some(Unavailable::conversational("provider_unavailable"))
             } else if !missing_limits.is_empty() {
                 Some(Unavailable::conversational("limits_undeclared"))
@@ -1321,10 +1495,17 @@ fn static_catalog(
     provider_id: &str,
     record: &StaticProviderRecord,
     account_available: bool,
+    chat_destination: Option<&str>,
 ) -> ProviderCatalog {
     ProviderCatalog {
         account: None,
-        models: static_models(bundled, provider_id, record, account_available),
+        models: static_models(
+            bundled,
+            provider_id,
+            record,
+            account_available,
+            chat_destination,
+        ),
         disabled_model_ids: record.disabled_model_ids.clone(),
         version: record.version,
     }
@@ -1342,7 +1523,7 @@ pub fn stored_selection(
     if record.credential_authority != CredentialAuthority::Static {
         return Err(StoredSelectionError::AccountOwned);
     }
-    let catalog = static_catalog(bundled, provider_id, record, true);
+    let catalog = static_catalog(bundled, provider_id, record, true, None);
     let model = catalog
         .models
         .iter()
@@ -1882,8 +2063,9 @@ impl ProviderService {
         self.owned(cancel, move |_| {
             Box::pin(async move {
                 db.run_read(move |connection| {
-                    Ok(read_stored_static(connection, &provider_id)?
-                        .map(|record| static_catalog(&bundled, &provider_id, &record, available)))
+                    Ok(read_stored_static(connection, &provider_id)?.map(|record| {
+                        static_catalog(&bundled, &provider_id, &record, available, None)
+                    }))
                 })
                 .await
                 .map_err(failure)
@@ -1891,10 +2073,49 @@ impl ProviderService {
         })
         .await
     }
+    /// The persisted route of a selection made before the protocol was recorded in its metadata.
+    pub(crate) async fn stored_protocol(
+        self: &Arc<Self>,
+        provider_id: &str,
+        model_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ModelProtocol>, HostError> {
+        self.adopt_provider(provider_id, cancel).await?;
+        let provider_id = provider_id.to_owned();
+        let model_id = model_id.to_owned();
+        let db = self.db.clone();
+        self.owned(cancel, move |_| {
+            Box::pin(async move {
+                db.run_read(move |connection| {
+                    let Some(record) = read_model_record(connection, &provider_id, &model_id)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(match record {
+                        PersistedProviderRecord::Static(record) => record
+                            .routes
+                            .get(&model_id)
+                            .copied()
+                            .or_else(|| drivers::protocol(&record.driver_kind, &model_id)),
+                        PersistedProviderRecord::Managed(record) => record
+                            .models
+                            .iter()
+                            .find(|source| source.entry.model_id == model_id)
+                            .map(|source| source.protocol),
+                    })
+                })
+                .await
+                .map_err(failure)
+            })
+        })
+        .await
+    }
+
     async fn catalog_target(
         self: &Arc<Self>,
         provider_id: String,
         model_id: String,
+        chat_destination: Option<String>,
         cancel: &CancellationToken,
     ) -> Result<Option<ProviderCatalog>, HostError> {
         self.adopt_provider(&provider_id, cancel).await?;
@@ -1924,9 +2145,13 @@ impl ProviderService {
                         return Ok(None);
                     };
                     let mut catalog = match record {
-                        PersistedProviderRecord::Static(record) => {
-                            Some(static_catalog(&bundled, &provider_id, &record, available))
-                        }
+                        PersistedProviderRecord::Static(record) => Some(static_catalog(
+                            &bundled,
+                            &provider_id,
+                            &record,
+                            available,
+                            chat_destination.as_deref(),
+                        )),
                         PersistedProviderRecord::Managed(record) => account
                             .filter(|a| a.account.is_some() && same_account(&record.account, a))
                             .map(|_| record.catalog(&bundled)),
@@ -2055,7 +2280,7 @@ impl ProviderService {
         for target in candidates {
             let provider_id = target.provider_id;
             let catalog = match self
-                .catalog_target(provider_id.clone(), target.model_id, cancel)
+                .catalog_target(provider_id.clone(), target.model_id, None, cancel)
                 .await
             {
                 Ok(Some(catalog)) => catalog,
@@ -2098,7 +2323,7 @@ impl ProviderService {
         for target in candidates {
             let provider_id = target.provider_id;
             let catalog = match self
-                .catalog_target(provider_id.clone(), target.model_id, cancel)
+                .catalog_target(provider_id.clone(), target.model_id, None, cancel)
                 .await
             {
                 Ok(Some(catalog)) => catalog,
@@ -2114,12 +2339,17 @@ impl ProviderService {
                 let Some(operations) = model.modality_operations() else {
                     continue;
                 };
+                // A selectable model routes: a missing route already
+                // excludes the entry from a non-conversational use, so the
+                // endpoint of a selectable one is always present.
+                let protocol = model.endpoint.expect("a modality-selectable model routes");
                 models.push(ModalityModelSnapshot {
                     target: ModelId {
                         provider_id: provider_id.clone(),
                         model_id: model.id.clone(),
                     },
                     operations,
+                    protocol,
                 });
             }
         }
@@ -2258,6 +2488,47 @@ impl ProviderService {
         })
         .await
     }
+
+    pub(crate) async fn expired_subscription(
+        self: &Arc<Self>,
+        provider_id: String,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> Option<SubscriptionExpiration> {
+        let account = self.oauth.status(&provider_id, cancel).await.ok()?;
+        account.account.as_ref()?;
+        let db = self.db.clone();
+        let catalog_account = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        Ok(
+                            match persistence::read(
+                                connection,
+                                &provider_id,
+                                persistence::Models::Header,
+                            )? {
+                                Some(PersistedProviderRecord::Managed(catalog)) => {
+                                    Some(catalog.account)
+                                }
+                                _ => None,
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(failure)
+                })
+            })
+            .await
+            .ok()??;
+        if !same_account(&catalog_account, &account) {
+            return None;
+        }
+        self.oauth
+            .expired_subscription(account, deadline, cancel)
+            .await
+    }
+
     pub async fn refresh(
         self: &Arc<Self>,
         provider_id: String,
@@ -2308,6 +2579,16 @@ impl ProviderService {
                                 .ok_or(ProviderError::Failed)?;
                             let old = old
                                 .filter(|record| same_account(&record.account, &catalog.account));
+                            let old_rows: Vec<ModelEntry> = old
+                                .as_ref()
+                                .map(|record| {
+                                    record
+                                        .models
+                                        .iter()
+                                        .map(|model| model.entry.clone())
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             let (
                                 disabled_model_ids,
                                 model_config_overrides,
@@ -2337,6 +2618,17 @@ impl ProviderService {
                                     )
                                 },
                             );
+                            // The overrides the refresh keeps are rebased onto
+                            // the rows it writes, so the clone never falls
+                            // behind the row and an edit the clone cannot mark
+                            // is pinned before the row moves (#2189).
+                            let new_rows: Vec<ModelEntry> = catalog
+                                .models
+                                .iter()
+                                .map(|model| model.entry.clone())
+                                .collect();
+                            let model_config_overrides =
+                                normalize_overrides(&old_rows, &new_rows, model_config_overrides);
                             let record = ProviderRecord {
                                 kind: ManagedRecordKind::Managed,
                                 account: catalog.account,
@@ -2384,7 +2676,12 @@ impl ProviderService {
     ) -> Result<ProviderSelection, ProviderError> {
         let scope = selection_scope(cwd)?;
         let catalog = self
-            .catalog_target(target.provider_id.clone(), target.model_id.clone(), cancel)
+            .catalog_target(
+                target.provider_id.clone(),
+                target.model_id.clone(),
+                None,
+                cancel,
+            )
             .await?
             .ok_or(ProviderError::NotFound)?;
         if !catalog
@@ -2421,7 +2718,7 @@ impl ProviderService {
         preferences: ModelPreferences,
         cancel: &CancellationToken,
     ) -> Result<ModelSelection, HostError> {
-        self.configuration_with_preference_update(explicit, cwd, preferences.into(), cancel)
+        self.configuration_with_preference_update(explicit, cwd, preferences.into(), None, cancel)
             .await
     }
 
@@ -2430,6 +2727,7 @@ impl ProviderService {
         explicit: Option<ModelId>,
         cwd: Option<&Path>,
         preferences: crate::protocol::ModelPreferenceUpdate,
+        selection_scope: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelSelection, HostError> {
         self.configuration_with_limits(
@@ -2441,6 +2739,7 @@ impl ProviderService {
                 clear_service_tier: preferences.clears_service_tier(),
             },
             (None, None),
+            selection_scope,
             cancel,
         )
         .await
@@ -2465,6 +2764,7 @@ impl ProviderService {
             ModelPreferences::default(),
             Saved::Withhold,
             (None, None),
+            None,
             cancel,
         )
         .await
@@ -2551,6 +2851,10 @@ impl ProviderService {
         .await
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one selection carries its target, saved policy, limits and route together"
+    )]
     async fn configuration_with_limits(
         self: &Arc<Self>,
         explicit: Option<ModelId>,
@@ -2558,12 +2862,14 @@ impl ProviderService {
         preferences: ModelPreferences,
         saved: Saved,
         limits: (Option<u64>, Option<u64>),
+        selection_scope: Option<&str>,
         cancel: &CancellationToken,
     ) -> Result<ModelSelection, HostError> {
         self.check(cancel)?;
         let explicit_target = explicit.is_some();
         let mut candidates = std::collections::VecDeque::new();
         let mut providers = std::collections::VecDeque::new();
+        let mut selection_failed = false;
         let mut after = None;
         if let Some(id) = explicit {
             candidates.push_back(id);
@@ -2579,6 +2885,7 @@ impl ProviderService {
                         preferences.clone(),
                         saved,
                         limits,
+                        selection_scope,
                         cancel,
                     ))
                     .await
@@ -2587,7 +2894,14 @@ impl ProviderService {
                         Err(HostError::Cancelled(message)) => {
                             return Err(HostError::Cancelled(message));
                         }
-                        Err(_) => self.check(cancel)?,
+                        Err(HostError::Failed {
+                            kind: HostErrorKind::NoAvailableModel,
+                            ..
+                        }) => {}
+                        Err(_) => {
+                            self.check(cancel)?;
+                            selection_failed = true;
+                        }
                     }
                 }
             }
@@ -2638,13 +2952,19 @@ impl ProviderService {
             };
             let id = target.provider_id;
             let model_id = target.model_id;
+            let chat_destination =
+                selection_scope.and_then(|scope| self.scoped_route_destination(scope, &id));
             let read = self
-                .catalog_target(id.clone(), model_id.clone(), cancel)
+                .catalog_target(id.clone(), model_id.clone(), chat_destination, cancel)
                 .await;
             let mut catalog = match read {
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
-                Err(_) if !explicit_target => continue,
+                Err(HostError::Cancelled(message)) => return Err(HostError::Cancelled(message)),
+                Err(_) if !explicit_target => {
+                    selection_failed = true;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             catalog.apply_startup_limits(limits.0, limits.1);
@@ -2701,11 +3021,18 @@ impl ProviderService {
                 }),
             });
         }
-        Err(failure(if explicit_target {
-            "Explicit model is unavailable"
-        } else {
-            "No available model"
-        }))
+        Err(HostError::classified(
+            if selection_failed {
+                HostErrorKind::Other
+            } else {
+                HostErrorKind::NoAvailableModel
+            },
+            if explicit_target {
+                "Explicit model is unavailable"
+            } else {
+                "No available model"
+            },
+        ))
     }
 
     /// Applies a preference patch to the adopted model without reselecting
@@ -2737,6 +3064,7 @@ impl ProviderService {
                 .catalog_target(
                     current.provider_id.clone(),
                     current.model_id.clone(),
+                    None,
                     cancel,
                 )
                 .await?
@@ -2956,7 +3284,7 @@ impl ProviderService {
                 .await?
                 .ok_or_else(|| failure("Provider not found"))?;
             self.check(cancel)?;
-            let mut catalog = static_catalog(&self.bundled, provider_id, &record, true);
+            let mut catalog = static_catalog(&self.bundled, provider_id, &record, true, None);
             if let Some((window, output)) = use_.startup_limits() {
                 catalog.apply_startup_limits(Some(window), Some(output));
             }
@@ -3126,7 +3454,7 @@ impl ProviderService {
             }
         }
         let mut catalog = self
-            .catalog_target(provider_id.to_owned(), model_id.to_owned(), cancel)
+            .catalog_target(provider_id.to_owned(), model_id.to_owned(), None, cancel)
             .await?
             .ok_or_else(|| failure("No current managed catalog"))?;
         if let Some((window, output)) = use_.startup_limits() {
@@ -3198,6 +3526,11 @@ impl ResolveModelConnection for ProductResolver {
                         "Temporary model connection identity does not match request",
                     ));
                 }
+                // A stored binding is the route the user configured, whatever
+                // its base URL: it may be a dedicated deployment on the
+                // vendor's official URL. The bundled statement applies to the
+                // provider record's own route, which selection has already
+                // judged; resolution carries the configured route.
                 return Ok(ResolvedModelConnection {
                     connection: ModelConnection::Http(self.0.startup_connection(source)?),
                     recovery: None,
@@ -3605,6 +3938,23 @@ impl DynPlugin for ProviderPlugin {
             Ok(Effect::Done)
         })
     }
+}
+
+pub(crate) fn image_destination(
+    provider_id: &str,
+    metadata: Option<&dim_agent_types::RequestMetadata>,
+) -> dim_agent_capabilities::images::ImageDestination<'static> {
+    let provider_id = scoped_routes::logical_provider(metadata).unwrap_or(provider_id);
+    let preset = match provider_id {
+        "xai" | "grok-build" => Some("xai"),
+        _ => None,
+    };
+    let protocol = metadata
+        .and_then(|m| m.startup.as_ref()?.connection.as_ref())
+        .map(|source| source.api_format)
+        .or_else(|| provider_protocol(metadata))
+        .or_else(|| preset.map(|_| ModelProtocol::OpenaiCompatible));
+    dim_agent_capabilities::images::ImageDestination { protocol, preset }
 }
 
 /// The model protocol recorded on an adopted selection, when it carries a
