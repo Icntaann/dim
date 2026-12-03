@@ -38,7 +38,8 @@ use crate::model::session::{
     SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage, stored_title,
 };
 use crate::model::view::{
-    Earlier, LineState, LineView, SideLine, TaskOutputState, TaskTarget, WorkflowInventory,
+    Earlier, LineState, LineView, LoopCount, SideLine, TaskOutputState, TaskTarget,
+    WorkflowInventory,
 };
 use crate::projection::Projection;
 use crate::wire::{
@@ -358,6 +359,9 @@ struct Worker {
     model_through: u64,
     task_stops: Option<StopBatch>,
     workflow: WorkflowReads,
+    active_loops: LoopCount,
+    loop_stale: bool,
+    loop_request: Option<u64>,
     members: Members,
     compaction: compaction::CompactionReads,
     output: Option<OutputWatch>,
@@ -627,6 +631,7 @@ async fn run(
         }
         worker.poll_task_stops().await;
         worker.poll_workflow().await;
+        worker.poll_loops().await;
         worker.poll_context().await;
         worker.poll_compaction().await;
         let workflow_poll = worker.workflow.next_at.filter(|_| worker.workflow_ready());
@@ -977,6 +982,9 @@ impl Worker {
             model_through: 0,
             task_stops: None,
             workflow: WorkflowReads::default(),
+            active_loops: LoopCount::Hidden,
+            loop_stale: false,
+            loop_request: None,
             members: Members::default(),
             compaction: Default::default(),
             output: None,
@@ -1332,6 +1340,7 @@ impl Worker {
         // The method table is read once per Session, before anything can ask
         // for an offer or probe the settings source: a Session that does not
         // list the methods is never asked.
+        self.methods.clear();
         let offered = self.suggestion_offered().await;
         self.suggestion_methods = Some(offered);
         self.send(Update::SuggestionMethods(offered));
@@ -1386,6 +1395,7 @@ impl Worker {
         // reads it starts belong to this generation (design §14).
         self.moves += 1;
         self.focus = self.default_branch.clone();
+        self.reset_loops();
         let conversation_line = self.focus.clone();
         self.discover_branch(&conversation_line);
         let conversation_cursor = dim_client::wire::resume_cursor(
@@ -3378,10 +3388,31 @@ impl Worker {
         }
     }
 
-    /// `/loop`: show the shown line's loops, start one, or stop one, and print
-    /// the owner's answer into the transcript. The pattern is `goal` above:
-    /// the command calls a session method and the report is one transcript
-    /// line.
+    fn reset_loops(&mut self) {
+        self.loop_request = None;
+        self.active_loops = LoopCount::Hidden;
+        self.loop_stale = !self.session_id.is_empty() && self.methods.contains("session.loop.list");
+    }
+
+    async fn poll_loops(&mut self) {
+        if self.loop_stale && self.loop_request.is_none() {
+            self.loop_stale = false;
+            self.loop_request = self
+                .client
+                .send(
+                    "session.loop.list",
+                    crate::loop_command::list_request(&self.session_id, &self.focus),
+                )
+                .await
+                .ok();
+            if self.loop_request.is_none() && self.active_loops != LoopCount::Unavailable {
+                self.active_loops = LoopCount::Unavailable;
+                self.changed();
+            }
+        }
+    }
+
+    /// Executes `/loop` on the shown line and prints the owner's report.
     async fn loop_command(&mut self, request: crate::loop_view::Request) {
         if self.session_id.is_empty() {
             self.report(format!("Loop: {NO_SESSION}"), true);
@@ -3702,6 +3733,14 @@ impl Worker {
                         .remove_approval(&notice.branch_id, &notice.request_id);
                     self.changed();
                 }
+            }
+            "session.notice"
+                if params["sessionId"] == self.session_id
+                    && params["source"] == "Scheduler"
+                    && params["kind"] == "loop"
+                    && params["data"]["branchId"] == self.focus =>
+            {
+                self.loop_stale = true;
             }
             "session.notice"
                 if params["sessionId"] == self.session_id
@@ -5404,6 +5443,23 @@ impl Worker {
         id: u64,
         result: Result<serde_json::Value, client::RpcError>,
     ) -> crate::Result<()> {
+        if self.loop_request == Some(id) {
+            self.loop_request = None;
+            if !self.loop_stale {
+                let active = result.as_ref().map_or(LoopCount::Unavailable, |reply| {
+                    LoopCount::Known(
+                        crate::loop_command::read_loops(reply)
+                            .filter(crate::loop_view::Loop::is_live)
+                            .count(),
+                    )
+                });
+                if active != self.active_loops {
+                    self.active_loops = active;
+                    self.changed();
+                }
+            }
+            return Ok(());
+        }
         if let Some((request, picker)) = self.repository_request
             && request == id
         {
@@ -6041,7 +6097,10 @@ impl Worker {
         if line != ROOT_BRANCH_ID {
             self.line_projection(&line);
         }
-        self.focus = line;
+        if self.focus != line {
+            self.focus = line;
+            self.reset_loops();
+        }
         self.side = None;
         self.publish();
         if self.focus != ROOT_BRANCH_ID && self.client.supports(&["session.branch.get"]) {
@@ -6091,6 +6150,7 @@ impl Worker {
                     .any(|line| line.projection.held_input(id).is_some())
         });
         let mut snapshot = self.shown().snapshot();
+        snapshot.active_loops = self.active_loops;
         snapshot.lines = self.line_views();
         snapshot.unread_lines = snapshot
             .lines
