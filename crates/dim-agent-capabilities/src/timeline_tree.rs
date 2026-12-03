@@ -807,7 +807,7 @@ impl TimelineTree {
         let branch = info.id.clone();
         let create_event = info.create_anchor.expect("child creation anchor");
         match error {
-            AgentError::Cancelled(_) => BranchCreateFailedData::Cancelled {
+            AgentError::Cancelled(_) | AgentError::Closed(_) => BranchCreateFailedData::Cancelled {
                 branch,
                 create_event,
                 reason: "branch creation cancelled".into(),
@@ -819,8 +819,91 @@ impl TimelineTree {
             },
         }
     }
+    fn log_create_settled(&self, info: &TimelineInfo, parent: &str, error: &AgentError) {
+        let cancelled = matches!(error, AgentError::Cancelled(_) | AgentError::Closed(_));
+        let create_event = info.create_anchor.expect("child creation anchor");
+        match (&info.source, cancelled) {
+            (
+                Some(BranchSource::Tool {
+                    turn_id,
+                    request_id,
+                    call_id,
+                }),
+                false,
+            ) => tracing::error!(
+                session_id = %self.session_id,
+                branch = %info.id,
+                parent,
+                turn_id,
+                request_id,
+                call_id,
+                create_event,
+                %error,
+                "branch creation failed"
+            ),
+            (
+                Some(BranchSource::Tool {
+                    turn_id,
+                    request_id,
+                    call_id,
+                }),
+                true,
+            ) => tracing::info!(
+                session_id = %self.session_id,
+                branch = %info.id,
+                parent,
+                turn_id,
+                request_id,
+                call_id,
+                create_event,
+                %error,
+                "branch creation cancelled"
+            ),
+            (
+                Some(BranchSource::Host { operation_id } | BranchSource::User { operation_id }),
+                false,
+            ) => tracing::error!(
+                session_id = %self.session_id,
+                branch = %info.id,
+                parent,
+                operation_id,
+                create_event,
+                %error,
+                "branch creation failed"
+            ),
+            (
+                Some(BranchSource::Host { operation_id } | BranchSource::User { operation_id }),
+                true,
+            ) => tracing::info!(
+                session_id = %self.session_id,
+                branch = %info.id,
+                parent,
+                operation_id,
+                create_event,
+                %error,
+                "branch creation cancelled"
+            ),
+            (None, false) => tracing::error!(
+                session_id = %self.session_id,
+                branch = %info.id,
+                parent,
+                create_event,
+                %error,
+                "branch creation failed"
+            ),
+            (None, true) => tracing::info!(
+                session_id = %self.session_id,
+                branch = %info.id,
+                parent,
+                create_event,
+                %error,
+                "branch creation cancelled"
+            ),
+        }
+    }
     fn record_create_failed(&self, info: &TimelineInfo, error: &AgentError) -> Result<()> {
         let parent = info.parent.as_deref().expect("failed child has parent");
+        self.log_create_settled(info, parent, error);
         let parent = self
             .owned_context(parent)
             .ok_or_else(|| AgentError::UnknownBranch(parent.into()))?;
@@ -1318,7 +1401,11 @@ impl TimelineTree {
                     );
                     let boundary = tokio::select! {
                         result = validation =>
-                            result.map_err(|_| AgentError::Build("branch opening timed out".into()))??,
+                            result.map_err(|_| {
+                                AgentError::Build(
+                                    "branch opening timed out during boundary validation".into(),
+                                )
+                            })??,
                         _ = owner.cancel.cancelled() => return Err(AgentError::Cancelled("branch creation".into())),
                     };
                     boundary.map_err(AgentError::InvalidInput)?;
@@ -1372,7 +1459,11 @@ impl TimelineTree {
                     });
                     let (roster, above) = tokio::select! {
                         result = live =>
-                            result.map_err(|_| AgentError::Build("branch opening timed out".into()))??,
+                            result.map_err(|_| {
+                                AgentError::Build(
+                                    "branch opening timed out during parent read".into(),
+                                )
+                            })??,
                         _ = owner.cancel.cancelled() => return Err(AgentError::Cancelled("branch creation".into())),
                     };
                     if roster {
