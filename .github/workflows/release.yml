@@ -35,6 +35,14 @@ jobs:
         run: |
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
           bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - &clear-git-lock
+        name: Clear stale git config lock
+        if: runner.environment == 'self-hosted' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          script=$(mktemp "$RUNNER_TEMP/ci-clear-git-lock.XXXXXXXX")
+          curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.sh" -o "$script"
+          bash "$script"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
@@ -175,6 +183,14 @@ jobs:
       CARGO_BUILD_JOBS: '2'
       CARGO_PROFILE_RELEASE_LTO: ${{ (matrix.platform == 'darwin-arm64' || matrix.platform == 'linux-arm64') && 'thin' || 'fat' }}
     steps:
+      - *clear-git-lock
+      - name: Clear stale git config lock
+        if: runner.environment == 'self-hosted' && runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP 'ci-clear-git-lock.ps1'
+          Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.ps1" -OutFile $script
+          & $script
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -360,6 +376,7 @@ jobs:
     runs-on: [self-hosted, Linux, X64]
     timeout-minutes: 30
     steps:
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}
@@ -419,6 +436,7 @@ jobs:
         run: |
           curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_WORKFLOW_SHA/scripts/ci-linux-gh.sh" -o "$RUNNER_TEMP/ci-linux-gh.sh"
           bash "$RUNNER_TEMP/ci-linux-gh.sh"
+      - *clear-git-lock
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ needs.preflight.outputs.sha }}
