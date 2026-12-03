@@ -37,10 +37,10 @@ function lastTurnText(model) {
   return userText(turn.body);
 }
 
-async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request'} = {}) {
+async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request', after = 0} = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const found = model.requests.find((entry) => predicate(entry.body));
+    const found = model.requests.find((entry) => entry.index >= after && predicate(entry.body));
     if (found) return found;
     if (Date.now() >= deadline) {
       throw new Error(
@@ -298,14 +298,16 @@ const scenarios = [
         if (!fullscreen) assert(initial.includes(sentinel), initial);
         assert(!/earlier|\/timeline/i.test(initial.slice(initial.indexOf('resumed '))), initial);
         if (fullscreen) {
-          terminal.send('/earlier');
+          terminal.key('Home');
+          await terminal.waitFor(hint);
+          terminal.key('PPage');
         } else {
           terminal.send('draft stays here');
           terminal.key('C-o');
           await terminal.waitFor('Suggestions');
           terminal.send('earlier');
+          terminal.key('Enter');
         }
-        terminal.key('Enter');
         if (!fullscreen) {
           const turns = (text) => [...text.matchAll(/┃ history-turn-(\d+)/g)].map((m) => Number(m[1]));
           let oldest = turns(initial)[0];
@@ -348,6 +350,15 @@ const scenarios = [
         terminal.key('Home');
         await terminal.waitFor('history-turn-01');
         terminal.key('PPage');
+        await sleep(200);
+        assert(!terminal.capture().includes('Beginning of conversation'), terminal.capture());
+        terminal.bytes(Buffer.from('\x1b[<64;5;5M'));
+        await sleep(200);
+        assert(!terminal.capture().includes('Beginning of conversation'), terminal.capture());
+        terminal.key('NPage');
+        await terminal.waitForAbsent('history-turn-01');
+        terminal.send('/earlier');
+        terminal.key('Enter');
         await terminal.waitFor('Beginning of conversation');
         await exitWith(terminal);
       }
@@ -612,6 +623,54 @@ const scenarios = [
     },
   },
   {
+    name: 'fullscreen_thinking_streams_styled_and_collapses',
+    area: 'terminal-modes',
+    title: 'Fullscreen expanded reasoning renders styled markdown and the header click collapses it',
+    async run(tui) {
+      const steps = [
+        'StepA1: inspect **the lock** before waiting',
+        'StepA2: move the `guard` outside the await',
+      ];
+      const thinking = `${steps.join('\n\n')}\n\n\`\`\`rust\nlet fence_row = true;\n\`\`\`\n\nTHINKING-TAIL`;
+      const answer = 'The answer arrives after the reasoning.';
+      await tui.setup({
+        config: {tuiThinkingDetailsExpanded: true},
+        respond: (request) =>
+          (request.tools ?? []).length > 0
+            ? {thinking, text: answer, chunkSize: 4, chunkDelayMs: 60}
+            : {text: ANSWER},
+      });
+      const terminal = await tui.launch(['--fullscreen'], {cols: 70, rows: 30, waitForComposer: true});
+      terminal.send('stream styled reasoning please');
+      terminal.key('Enter');
+      await terminal.waitFor(answer, {describe: 'the answer after the reasoning'});
+
+      // Styling is escape sequences, which plain captures drop: read the
+      // raw terminal output the tap recorded. SGR 1 (bold) must wrap the
+      // emphasized span, and the fence body carries its code indentation.
+      const raw = terminal.raw();
+      assert(/\x1b\[1m/.test(raw), 'the reasoning keeps bold styling in the terminal output');
+      const transcript = terminal.capture({history: true});
+      assert(!transcript.includes('**the lock**'), 'the markup itself never shows');
+      assert(!transcript.includes('`guard`'), 'the inline-code markup never shows');
+      assert(/ {4}let fence_row = true;/.test(transcript), `the fence body keeps its code indentation:\n${transcript}`);
+      assert(transcript.includes('THINKING-TAIL'), `the reasoning tail survives settling:\n${transcript}`);
+
+      // Click the settled thought's header: the expanded rows collapse.
+      const screen = await terminal.waitFor('Thought for', {describe: 'the settled thought header'});
+      const lines = screen.split('\n');
+      const index = lines.findIndex((line) => line.includes('Thought for'));
+      assert(index >= 0, 'the header is on a capturable screen row');
+      const header = {row: index + 1, column: lines[index].indexOf('Thought') + 2};
+      terminal.bytes(Buffer.from(`\x1b[<0;${header.column};${header.row}M`));
+      terminal.bytes(Buffer.from(`\x1b[<0;${header.column};${header.row}m`));
+      await terminal.waitForAbsent('THINKING-TAIL');
+      assert(!terminal.capture({history: true}).includes('THINKING-TAIL'), 'the click collapses the reasoning body');
+      assert(terminal.capture({history: true}).includes('Thought for'), 'the header survives collapsing');
+      await exitWith(terminal);
+    },
+  },
+  {
     name: 'resize_during_thinking_rewraps_multiline_history',
     area: 'terminal-modes',
     title: 'Resizing while expanded reasoning streams keeps every history row and still answers',
@@ -622,7 +681,7 @@ const scenarios = [
         'Second thought: rewrap the reasoning',
         'Third thought: settle into the answer',
       ];
-      const thinking = `${thoughts.join('\n')}\n${'checking the resize barrier '.repeat(16)}REASONING-END`;
+      const thinking = `${thoughts.join('\n\n')}\n\n${'checking the resize barrier '.repeat(16)}REASONING-END`;
       const answer = 'The answer arrives after the reasoning.';
       await tui.setup({
         config: {tuiThinkingDetailsExpanded: true},
@@ -673,6 +732,127 @@ const scenarios = [
         'the model received the multiline prompt once',
       );
       await exitWith(terminal);
+    },
+  },
+  {
+    name: 'resize_during_thinking_renders_markdown_without_markup',
+    area: 'terminal-modes',
+    title: 'Streaming reasoning renders Markdown rows without markup and keeps them across resizes',
+    async run(tui) {
+      const steps = [
+        'Step01: inspect **the lock** before waiting',
+        'Step02: move the `guard` outside the await',
+        'Step03: settle into the answer',
+      ];
+      const thinking = `${steps.join('\n\n')}\n\n- one item\n- two items\n\nTHINKING-TAIL`;
+      const answer = 'The answer arrives after the reasoning.';
+      await tui.setup({
+        config: {tuiThinkingDetailsExpanded: true},
+        respond: (request) =>
+          (request.tools ?? []).length > 0
+            ? {thinking, text: answer, chunkSize: 4, chunkDelayMs: 60}
+            : {text: ANSWER},
+      });
+      const terminal = await tui.launch([], {waitForComposer: true});
+      terminal.send('stream markdown please');
+      terminal.key('Enter');
+      await terminal.waitFor('Step01', {history: true, describe: 'the streamed markdown reasoning'});
+      await terminal.waitFor('THINKING-TAIL', {history: true, describe: 'the reasoning tail'});
+      const unwrap = (text) =>
+        text
+          .split('\n')
+          .map((row) => row.replace(/^\s*[┃│]\s?/, ''))
+          .join('');
+
+      for (const [cols, rows] of [[100, 24], [60, 24], [110, 36]]) {
+        const painted = await terminal.resizeTo(cols, rows, {
+          stable: false,
+          until: (text) => steps.every((line) => unwrap(text).includes(line.replaceAll('**', '').replaceAll('`', ''))),
+        });
+        const unwrapped = unwrap(painted);
+        for (const step of steps) {
+          const plain = step.replaceAll('**', '').replaceAll('`', '');
+          assert(unwrapped.includes(plain), `${cols}x${rows} keeps ${plain}`);
+        }
+        assert(!unwrapped.includes('**the lock**'), `${cols}x${rows} drops the emphasis markup`);
+        assert(!unwrapped.includes('`guard`'), `${cols}x${rows} drops the inline code markup`);
+      }
+
+      await terminal.waitFor(answer, {describe: 'the answer after the reasoning'});
+      const settled = terminal.screen({history: true});
+      for (const step of steps) {
+        const plain = step.replaceAll('**', '').replaceAll('`', '');
+        const occurrences = settled.split(plain).length - 1;
+        assert.equal(occurrences, 1, `the settled transcript keeps ${plain} exactly once`);
+      }
+      assert(!settled.includes('**the lock**'), 'the settled transcript drops the emphasis markup');
+      await exitWith(terminal);
+    },
+  },
+  {
+    name: 'composer_caret_tracks_a_full_final_row',
+    area: 'composer',
+    title: 'An exactly full ASCII or Han row keeps the scrolled caret at the insertion point',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      for (const [cols, rows, width] of [[28, 18, 20], [80, 24, 72]]) {
+        for (const ending of ['ZZ', '界']) {
+          const terminal = await tui.launch(['--fullscreen'], {cols, rows, waitForComposer: true});
+          const prefix = Array.from({length: 9}, (_, i) => String(i).repeat(width)).join('\n') + '\n';
+          const final = 'BND' + 'Z'.repeat(width - 5) + ending;
+          const draft = prefix + final;
+          for (const [index, line] of draft.split('\n').entries()) {
+            if (index) terminal.key('C-j');
+            terminal.paste(line);
+          }
+          await terminal.waitFor(final);
+          const cursor = () => tui.tmuxRun(['display-message', '-p', '-t', terminal.session, '#{cursor_x},#{cursor_y}']).trim().split(',').map(Number);
+          terminal.key('Left');
+          await sleep(150);
+          const before = cursor();
+          terminal.key('Right');
+          await sleep(150);
+          const after = cursor();
+          assert.deepEqual(after, [3, before[1] + 1], `end caret must occupy the next row: ${before} -> ${after}\n${terminal.capture()}`);
+          terminal.key('BSpace');
+          await sleep(150);
+          const beforeFullRow = tui.model.requests.length;
+          terminal.key('Enter');
+          await waitForRequest(tui.model, (request) => userText(request) === draft.slice(0, -1), {after: beforeFullRow});
+          await terminal.waitFor('deterministic.');
+          terminal.paste('0123456789\nab界cd\n0123456789');
+          await terminal.waitFor('ab界cd');
+          terminal.key('Home', 'Right', 'Right', 'Right');
+          await sleep(150);
+          const bottom = cursor();
+          terminal.key('Up');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1] - 1]);
+          terminal.key('Right');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] + 1, bottom[1] - 1]);
+          terminal.key('Left');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1] - 1]);
+          terminal.key('Down');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0] - 1, bottom[1]]);
+          terminal.key('Right', 'Up', 'Up');
+          await sleep(150);
+          assert.deepEqual(cursor(), [bottom[0], bottom[1] - 2]);
+          terminal.key('Down', 'Down');
+          await sleep(150);
+          assert.deepEqual(cursor(), bottom);
+          terminal.send('X');
+          const beforeMixed = tui.model.requests.length;
+          terminal.key('Enter');
+          await waitForRequest(tui.model, (request) => userText(request) === '0123456789\nab界cd\n012X3456789', {after: beforeMixed});
+          await terminal.waitFor('deterministic.');
+          terminal.send('/exit');
+          terminal.key('Enter');
+          assert.equal((await terminal.waitForExit()).status, 0);
+        }
+      }
     },
   },
   {

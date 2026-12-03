@@ -88,8 +88,8 @@ Preserve the owner's cancellation, ordering and lifecycle semantics when moving 
 
 | 名字 | 目标 | 备注 |
 | --- | --- | --- |
-| `scheduleJobs` | `scheduleJobs.call(JobRequest)` | 按 [Scheduler](plugins/Scheduler.md#a2-tool-schedule) 的 flat `JobRequest`/`JobReply`（[#1396](https://github.com/arcships/dim/pull/1396)）。 |
-| `loops` | `loops.start/next/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`next`、`stop` 是迁改，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
+| `scheduleJobs` | `scheduleJobs.call(JobRequest)` | 按 [Scheduler](plugins/Scheduler.md#a2-tool-loop) 的 flat `JobRequest`/`JobReply`（[#1396](https://github.com/arcships/dim/pull/1396)）。 |
+| `loops` | `loops.start/update/list/stop` | 形状按 [Scheduler](plugins/Scheduler.md#126-interfaces) §12.6；`start`、`update`、`stop` 是变更，`list` 是读取。投递 pass、恢复与 `settle_delivering` 不在此面。 |
 | `sessionFiles` | `sessionFiles.put/import/read/size/register/owns/owned_paths` | 形状按 [Session files](appserver/session-files.md) §9.1，`SessionFiles` 是进程内绑定。 |
 | `commandRules` | `commandRules.read` | Session 命令规则读取，按 [命令规则](appserver/permission-command-rules.md#41-language-neutral-adr-002-d5) §4.1。 |
 | `managedSearch` | `managedSearch.search` | 凭据由实现持有，见 §4.6。 |
@@ -137,7 +137,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 | `toolHost` | `execute(call, caller, cancelled)` | ToolDriver、工具声明 |
 | `approval` | `pending()`、`pendingSummary()`、`decide(requestId, decision)` | 待处理请求、批次准入 |
 | `permission` | `check(call, risk, cancelled)` | 预设、权限状态、advisor |
-| `inputQueue` | `withdraw(command)` | 排序、恢复、InputSnapshot；带 Steer 时由 owner 经 `submitChecksFace.check` 跑 Session 的提交检查 |
+| `inputQueue` | `withdraw(command)`、`pending(request)` | 排序、恢复、InputSnapshot；带 Steer 时由 owner 经 `submitChecksFace.check` 跑 Session 的提交检查；`pending` 在 owner 内等待派发到捕获的发布头 |
 | `wait` | `wait(taskId, timeoutMs, cancelled)` | 到达记录、单次等待槽 |
 
 形状与错误见所有者：[Permission](../architecture/rust-agent/plugins/Permission.md#permission-data-face)、
@@ -145,7 +145,7 @@ Proposed target operations: [Resource and repository operations](contracts/resou
 [InputQueue](../architecture/rust-agent/plugins/InputQueue.md#data-face)、
 [Wait](../architecture/rust-agent/plugins/Wait.md#data-face) 与
 [toolHost](../architecture/rust-agent/tool-contributions.md#21-宿主工具的-toolhost-数据面)。
-`inputQueue.withdraw` 是唯一入口：带 Steer 时 owner 自己跑 `submitChecksFace.check`，被拒时答 `input_blocked`，通过则写 replacement 并带回 warnings。
+`inputQueue.withdraw` 是唯一入口：带 Steer 时 owner 自己跑 `submitChecksFace.check`，被拒时答 `input_blocked`，通过则写 replacement 并带回 warnings。`inputQueue.pending` 是待处理读的唯一入口：owner 等待派发到捕获的发布头，再回答 §2 的规则。
 
 `mcpSession` 与 `backgroundExec` 的数据面以 id 加操作暴露：
 
@@ -232,7 +232,7 @@ scheduleJobs.call(JobRequest)
   -> error {code, message}
 ```
 
-本地绑定与 wire 共用 flat `JobRequest` 的操作语义，保留调用者身份及取消。用 Scheduler 的 Session 工具流程验证。
+本地绑定与 wire 共用 flat `JobRequest` 的操作语义，保留调用者身份及取消。`loop` 的持久操作复用此 owner，按有效目标和 `schedule` 权限身份约束访问（Scheduler §7）。用 Scheduler 的 Session 工具流程验证。
 
 ### 4.4 `workflowRuns`：已经是数据面
 
@@ -267,23 +267,19 @@ managedSearch.search {query, count}
 - `ManagedProviders` 在 owner 内处理登录、凭据和租约。搜索调用迁到 `managedSearch` 后，批次按 §2.6 收敛旧登记（[#1398](https://github.com/arcships/dim/pull/1398)）。
 - Web 的搜索使用 `managedSearch`；进程内绑定直接调用同一类型化操作，wire 在边界解码与编码。绑定与 wire 共用取消行为，丢弃调用取消本次搜索，不取消调用方的父 token。Web 的 settings 仍走 `settings`。
 
-### 4.7 `wakeups`
-
-`wakeups` 进程数据面、原生绑定及对应 Session 方法已一并退役。遗留记录和历史输入的兼容合同见 [Scheduler §10](plugins/Scheduler.md#10-session-scoped-wakeup)。
-
 ### 4.7b `loops`
 
 注册为 shared，在 `host_key("loops")` 提供 dispatcher，原生 `Loops` 在类型键继续提供。按 Scheduler §12.6：
 
 ```text
-loops.start {sessionId, branchId?, prompt, everySeconds?} -> {loopId, branchId, state, round, prompt, nextAt?, lastRoundAt?, expiresAt, stoppedReason?, settledAt?}
-loops.next {sessionId, loopId, delaySeconds?} -> 同一记录形状
+loops.start {sessionId, branchId?, prompt, schedule? | everySeconds?} -> {loopId, branchId, state, round, prompt, nextAt?, lastRoundAt?, expiresAt, stoppedReason?, settledAt?}
+loops.update {sessionId, branchId?, loopId, schedule?, prompt?} -> 同一记录形状
 loops.list {sessionId, branchId?} -> {loops: [记录…]}
 loops.stop {sessionId, loopId} -> 记录形状，未结算时另带 {settled: false}
   -> error {code: invalid_params | loop_not_found | loop_limit | loop_invalid | ..., message}
 ```
 
-`branchId` 默认 `main`；`delaySeconds` 缺省取工具的默认值。校验与 `session.loop.*` 共用同一个解析函数，所以两端对同一请求给出同一个错误码。投递 pass、恢复与 `settle_delivering` 是内部实现，不在此面。
+`branchId` 缺省使用 Session 的默认分支。`start` 的 `schedule` 和旧 `everySeconds` 互斥，两者省略时每十分钟重复。现有 v1 服务上的 `next` 在主体实现中退役。校验与 `session.loop.*` 共用同一个解析函数，所以两端对同一请求给出同一个错误码。投递 pass、恢复与 `settle_delivering` 是内部实现，不在此面。
 
 ### 4.8 旧主机端口：`sessionScope` 等五个
 
