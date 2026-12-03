@@ -4385,7 +4385,9 @@ mod tests {
             &[
                 turn_start(1),
                 model_start(2),
-                step_with_id(3, "text-start", "text", "prose "),
+                step_with_id(3, "text-earlier", "text", "earlier answer"),
+                tool_use(4, "c0"),
+                step_with_id(5, "text-start", "text", "prose "),
             ],
         );
         newer.prepend(older);
