@@ -12,7 +12,7 @@ Read [version preparation](../../../docs/release/README.md#version-preparation) 
 ## Requested stage
 
 - A version bump or release-PR request ends with a reviewable PR. It does not authorize merging, tags, builds, GitHub Release publication or npm writes.
-- A build request covers the self-hosted build and draft inspection. npm and container-image publication are separate stages.
+- A build request covers the platform builds and draft inspection. npm and container-image publication are separate stages.
 - An explicit end-to-end publication request may authorize all stages. Honor authorization already given; do not ask again at each stage.
 - A container-image request covers its dry run and, with `publish=true`, GHCR publication; it does not authorize npm or GitHub Release changes.
 - A skill review or configuration check never runs a release. `publish-alpha.mjs --dry-run` builds the targets; it is not a read-only version check.
@@ -68,7 +68,7 @@ Dispatch `gh workflow run release.yml --ref main` for an authorized GitHub alpha
 
 - A `vVERSION` tag push builds the tagged commit; the release PR's merge commit already carries the version, so nothing rewrites the tree. Push the tag only within the requested stage; never force-push `main` or move a release tag.
 - For an existing unchanged tag, use `gh workflow run release.yml --ref main -f tag=vVERSION` only when no run for it is active. Watch the existing run instead of dispatching duplicates.
-- Build and draft assembly use the self-hosted runner matrix in the release guide. Check the draft's seventeen attachments: seven native archives including Web, eight npm tarballs, `release-manifest.json` and `SHA256SUMS`. Verify names, sizes, native digests and npm manifest digests, and review release notes. Each native payload must report the selected version on its target runner.
+- Build and draft assembly use the runner matrix in the release guide. Check the draft's seventeen attachments: seven native archives including Web, eight npm tarballs, `release-manifest.json` and `SHA256SUMS`. Verify names, sizes, native digests and npm manifest digests, and review release notes. Each native payload must report the selected version on its target runner.
 - Publish the GitHub prerelease only within the authorized stage. npm publication requires a non-draft published Release. Original attachments persist independently of one-day Actions artifacts.
 
 ## Publish the original npm packages
