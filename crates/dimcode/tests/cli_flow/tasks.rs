@@ -2572,7 +2572,7 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
-    terminal.until("◐ 2 tasks");
+    terminal.until("◐ 1 task");
     terminal.write(b"/tasks\r");
     terminal.until("Workflow runs unavailable; reopen to retry");
     terminal.until("store busy");
