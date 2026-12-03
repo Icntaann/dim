@@ -1693,6 +1693,17 @@ impl Projection {
             .iter()
             .map(|(row_id, ..)| row_id.clone())
             .collect();
+        // A row this page brings whole — nothing newer holds a fragment of
+        // its block — keeps the start state the page replayed with. The
+        // host's next declaration of an incomplete prefix settles the row,
+        // and a page that shows the start can still group it. A row the two
+        // sides joined took the older fragment's state in `starts` instead.
+        let arrived: HashSet<&str> = older.rows.iter().map(|row| row.row_id.as_str()).collect();
+        for row_id in &older.candidates {
+            if arrived.contains(row_id.as_str()) {
+                self.candidates.insert(row_id.clone());
+            }
+        }
         // The close the newer page carried belongs to the older page's open
         // row when the block never continued there: the tool use or output
         // end crossed the boundary alone, and the row settles the way it
@@ -4343,6 +4354,64 @@ mod tests {
         );
     }
 
+    /// A page the prepend brings whole — no newer page holds a fragment of
+    /// its block — keeps the start state it replayed with. The middle page
+    /// of a three-page read sees its block open without showing where it
+    /// began, so the read's declaration of an incomplete prefix settles its
+    /// tag as the literal bytes it is, and the page that brings the start
+    /// joins the row under the first event's id.
+    #[test]
+    fn a_join_that_brings_a_row_keeps_the_start_state_the_page_replayed() {
+        let mut newer = Projection::default();
+        apply(&mut newer, &[text_step(5, "r2-t1", "r2", "later answer")]);
+        newer.missing_history("main");
+
+        let mut older = Projection::default();
+        apply(
+            &mut older,
+            &[
+                step_with_id(3, "text-2", "text", "<thinking>literal</thinking> tail"),
+                output_end(4),
+            ],
+        );
+        newer.prepend(older);
+        newer.missing_history("main");
+        let rows = newer.snapshot().rows;
+        let a: Vec<(RowKind, String)> = rows
+            .iter()
+            .filter(|row| row.text.contains("literal"))
+            .map(|row| (row.kind, row.text.clone()))
+            .collect();
+        assert_eq!(
+            a,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>literal</thinking> tail".to_owned()
+            )],
+            "the row the page brought alone keeps its unseen start literal: {rows:?}"
+        );
+
+        let mut oldest = Projection::default();
+        apply(&mut oldest, &[step_with_id(2, "text-1", "text", "示例：")]);
+        newer.prepend(oldest);
+        newer.whole_history("main");
+        let rows = newer.snapshot().rows;
+        let a: Vec<(RowKind, String, String)> = rows
+            .iter()
+            .filter(|row| row.text.contains("literal"))
+            .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+            .collect();
+        assert_eq!(
+            a,
+            vec![(
+                RowKind::AssistantMessage,
+                "assistant-text-1".to_owned(),
+                "示例：<thinking>literal</thinking> tail".to_owned()
+            )],
+            "the page that brings the start joins the whole block: {rows:?}"
+        );
+    }
+
     /// A block the prepend does not join keeps the id its first event gave
     /// it, and the thought row under it keeps its own: a display state keyed
     /// by either (a chosen expansion, a running stream) stays with that
@@ -6922,6 +6991,139 @@ mod tests {
                 } else {
                     assert_eq!(rows, expected, "{name} split at {cuts:?}");
                 }
+            }
+        }
+    }
+
+    /// The fixtures the host-order sweep runs: a request whose tagged block
+    /// starts on a page older than the one that shows the tag, and a later
+    /// request on the newest page. The block's two texts carry different
+    /// durable ids, one id on every delta, and a boundary inside the block
+    /// and inside its open tag.
+    fn host_paging_sequences() -> Vec<(&'static str, Vec<serde_json::Value>)> {
+        vec![
+            (
+                "a tag on the second text step whose start is older",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thinking>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "the same block spelled with one durable id",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-1", "text", "<thinking>literal</thinking> tail"),
+                    output_end(4),
+                    text_step(5, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a request whose block spans three pages",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thinking>literal<"),
+                    step_with_id(4, "text-3", "text", "/thinking> tail"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+            (
+                "a page boundary inside the open tag",
+                vec![
+                    step_with_id(2, "text-1", "text", "示例："),
+                    step_with_id(3, "text-2", "text", "<thin"),
+                    step_with_id(4, "text-3", "text", "king>literal</thinking> tail"),
+                    output_end(5),
+                    text_step(6, "r2-t1", "r2", "later answer"),
+                ],
+            ),
+        ]
+    }
+
+    /// Every three-way split of `len` events, both cuts non-empty.
+    fn every_three_way_cuts(len: usize) -> Vec<Vec<usize>> {
+        let mut out = Vec::new();
+        for first in 1..len {
+            for second in first + 1..len {
+                out.push(vec![first, second]);
+            }
+        }
+        out
+    }
+
+    /// The rows the currently loaded suffix shows through the declaration
+    /// the host makes after the page lands: incomplete while older history
+    /// remains, whole once the oldest page arrived.
+    fn suffix_rows(
+        events: &[serde_json::Value],
+        start: usize,
+        at_start: bool,
+    ) -> Vec<(RowKind, String, String, bool)> {
+        let mut projection = Projection::default();
+        apply(&mut projection, &events[start..]);
+        if at_start {
+            projection.whole_history("main");
+        } else {
+            projection.missing_history("main");
+        }
+        shapes(&projection)
+    }
+
+    /// Loads the pages the host loads, in its order: the newest page first,
+    /// then every older page prepended and the loaded prefix declared
+    /// incomplete, or whole at the branch's start. After every step the rows
+    /// equal the loaded suffix projected in one pass through the same
+    /// declaration.
+    fn assert_host_paging(name: &str, events: &[serde_json::Value], cuts: &[usize]) {
+        let mut pages: Vec<&[serde_json::Value]> = Vec::new();
+        let mut start = 0;
+        for cut in cuts {
+            pages.push(&events[start..*cut]);
+            start = *cut;
+        }
+        pages.push(&events[start..]);
+        let mut loaded = Projection::default();
+        apply(&mut loaded, pages[pages.len() - 1]);
+        let mut start = events.len() - pages[pages.len() - 1].len();
+        loaded.missing_history("main");
+        assert_eq!(
+            shapes(&loaded),
+            suffix_rows(events, start, false),
+            "{name} at {cuts:?}: the newest page's suffix is one pass"
+        );
+        for page in pages[..pages.len() - 1].iter().rev() {
+            let mut older = Projection::default();
+            apply(&mut older, page);
+            loaded.prepend(older);
+            start -= page.len();
+            let at_start = start == 0;
+            if at_start {
+                loaded.whole_history("main");
+            } else {
+                loaded.missing_history("main");
+            }
+            assert_eq!(
+                shapes(&loaded),
+                suffix_rows(events, start, at_start),
+                "{name} at {cuts:?}, loaded from {start}: the loaded suffix is one pass"
+            );
+        }
+    }
+
+    /// However the host pages the same events, every forward read leaves the
+    /// rows the loaded suffix projects in one pass: each two-page cut and
+    /// every three-way split of the fixtures, after every prepend.
+    #[test]
+    fn a_host_read_that_prepends_each_page_matches_the_loaded_suffix() {
+        for (name, events) in host_paging_sequences() {
+            let cuts = (1..events.len())
+                .map(|cut| vec![cut])
+                .chain(every_three_way_cuts(events.len()));
+            for cuts in cuts {
+                assert_host_paging(name, &events, &cuts);
             }
         }
     }

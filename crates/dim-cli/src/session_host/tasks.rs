@@ -954,10 +954,28 @@ mod tests {
 
     /// One `step/text` event, as the daemon sends it on the wire and in a page.
     fn text(sequence: u64, request: &str, delta: &str) -> serde_json::Value {
+        text_with_id(sequence, &format!("text-{sequence}"), request, delta)
+    }
+
+    /// A `step/text` event whose durable id the test chooses: the same block
+    /// can arrive as one id on every delta or as one id per event.
+    fn text_with_id(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
         json!({
-            "id": format!("text-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "id": id, "sequence": sequence, "create_at": 2000,
             "type": "step", "name": "text",
             "data": {"turn_id": "t2", "request_id": request, "delta": delta}
+        })
+    }
+
+    /// The end of `request`'s model output, as the daemon sends it.
+    fn output_end(sequence: u64, request: &str) -> serde_json::Value {
+        json!({
+            "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "model-output-end",
+            "data": {
+                "turn_id": "t2", "request_id": request,
+                "status": "completed", "finish_reason": "end_turn"
+            }
         })
     }
 
@@ -1046,6 +1064,18 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    /// Drives one `/earlier` read through the pages that complete its
+    /// window, in the host's order: each reply is pushed and the read
+    /// continues until the window's budget or the branch's start.
+    async fn read_earlier_pages(worker: &mut Worker, pages: Vec<serde_json::Value>) {
+        worker.task_history_queue.clear();
+        worker.earlier(DEFAULT_BRANCH_ID, false);
+        for page in pages {
+            worker.poll_task_history().await.unwrap();
+            answer(worker, page).await;
+        }
     }
 
     /// A `branch/create-failed` event for `branch`, as the daemon sends it.
@@ -2061,6 +2091,110 @@ mod tests {
 
         assert!(receiver.try_iter().any(|update| matches!(update, Update::Snapshot(view)
             if view.earlier == Earlier::Unread && view.rows.iter().any(|row| row.text.contains("the loaded page")))));
+    }
+
+    /// A three-page read: A's opening text is the oldest page, the middle
+    /// page starts at A's next text, and the newest page holds only B. The first forward read cannot see where A began, so it keeps the
+    /// tag literally; the read that brings the start joins the whole block
+    /// under the first event's id, as one pass over the events does. Both
+    /// spellings of the block's durable id are covered: one id per event and
+    /// one id on every delta.
+    #[tokio::test]
+    async fn an_earlier_page_keeps_the_unseen_start_of_the_block_it_brings() {
+        use crate::model::view::RowKind;
+
+        for (first, second) in [("text-2", "text-3"), ("text-2", "text-2")] {
+            let (mut worker, _receiver, _sent) =
+                crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+            worker.session_id = "s1".into();
+            worker.focus = DEFAULT_BRANCH_ID.into();
+            worker.discover_branch(DEFAULT_BRANCH_ID);
+            worker.poll_task_history().await.unwrap();
+            answer(
+                &mut worker,
+                transcript_page(
+                    vec![text_with_id(50, "text-b", "rB", "later answer")],
+                    50,
+                    false,
+                ),
+            )
+            .await;
+            worker.task_history.get_mut(DEFAULT_BRANCH_ID).unwrap().done = true;
+
+            read_earlier_pages(
+                &mut worker,
+                vec![
+                    transcript_page(
+                        vec![
+                            text_with_id(40, second, "rA", "<thinking>literal</thinking> tail"),
+                            output_end(41, "rA"),
+                        ],
+                        40,
+                        false,
+                    ),
+                    transcript_page(vec![], 39, false),
+                    transcript_page(vec![], 38, false),
+                    transcript_page(vec![], 37, false),
+                ],
+            )
+            .await;
+            let rows = worker.projection.snapshot().rows;
+            let literal: Vec<(RowKind, String)> = rows
+                .iter()
+                .filter(|row| row.text.contains("literal"))
+                .map(|row| (row.kind, row.text.clone()))
+                .collect();
+            assert_eq!(
+                literal,
+                vec![(
+                    RowKind::AssistantMessage,
+                    "<thinking>literal</thinking> tail".to_owned()
+                )],
+                "{first}/{second}: the first forward read keeps the tag literal: {rows:?}"
+            );
+
+            read_earlier_pages(
+                &mut worker,
+                vec![
+                    transcript_page(vec![text_with_id(2, first, "rA", "示例：")], 2, false),
+                    transcript_page(vec![], 1, true),
+                ],
+            )
+            .await;
+            let rows = worker.projection.snapshot().rows;
+            let joined: Vec<(RowKind, String, String)> = rows
+                .iter()
+                .filter(|row| row.text.contains("literal"))
+                .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+                .collect();
+            let mut one_pass = crate::projection::Projection::default();
+            for event in [
+                text_with_id(2, first, "rA", "示例："),
+                text_with_id(40, second, "rA", "<thinking>literal</thinking> tail"),
+                output_end(41, "rA"),
+            ] {
+                one_pass.apply(DEFAULT_BRANCH_ID, &tell(event));
+            }
+            let expected: Vec<(RowKind, String, String)> = one_pass
+                .snapshot()
+                .rows
+                .iter()
+                .filter(|row| row.text.contains("literal"))
+                .map(|row| (row.kind, row.row_id.clone(), row.text.clone()))
+                .collect();
+            assert_eq!(
+                expected[0].2, "示例：<thinking>literal</thinking> tail",
+                "{first}/{second}: the tag is never leading in one pass"
+            );
+            assert_eq!(
+                joined, expected,
+                "{first}/{second}: the read that brings the start joins one block: {rows:?}"
+            );
+            assert!(
+                rows.iter().any(|row| row.text == "later answer"),
+                "{first}/{second}: the newer request stays: {rows:?}"
+            );
+        }
     }
 
     /// A creation that fails while the line's first window is in flight
