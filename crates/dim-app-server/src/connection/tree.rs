@@ -17,7 +17,7 @@ use dim_agent_runtime::{
 use dim_agent_types::{
     AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, TimelinePosition,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fn publication_unknown() -> RpcError {
     RpcError::app(
@@ -1579,7 +1579,7 @@ async fn display_transcript(
     }
     more |= candidates.len() > limit;
     let positions: Vec<_> = candidates.into_iter().rev().take(limit).collect();
-    let (Some((newest, _)), Some((oldest, _))) = (positions.first(), positions.last()) else {
+    let (Some((_newest, _)), Some((oldest, _))) = (positions.first(), positions.last()) else {
         return Ok(wire::HistoryResult {
             events: Vec::new(),
             through,
@@ -1594,10 +1594,7 @@ async fn display_transcript(
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
-    let mut resolver = IdentityResolver::new(IdentityWindow {
-        low: *oldest,
-        high: *newest,
-    });
+    let mut resolver = IdentityResolver::new(*oldest);
     'body: for batch in positions.chunks(8) {
         let ordinary: Vec<_> = batch
             .iter()
@@ -1699,7 +1696,7 @@ async fn display_tail(
     let mut next = top;
     let mut bytes = 0;
     let mut kept = Vec::new();
-    let mut resolver = IdentityResolver::new(IdentityWindow { low, high: top });
+    let mut resolver = IdentityResolver::new(low);
     'page: while next >= low && next > 0 {
         let start = next.saturating_sub(7).max(low);
         let items = window_items(read, branch, start, next, true, false, &mut resolver).await?;
@@ -1763,7 +1760,7 @@ async fn window_page(
         .max(1)
         .max(window_start);
     let low = batch_start(read, branch, low, window_start).await?;
-    let mut resolver = IdentityResolver::new(IdentityWindow { low, high: end });
+    let mut resolver = IdentityResolver::new(low);
     window_items(read, branch, low, end, display, true, &mut resolver).await
 }
 
@@ -2101,41 +2098,41 @@ fn history_items(
     Ok(items)
 }
 
-/// The sequence range one history read resolves adopted identities over: the
-/// configurations inside it and the one adopted at its start.
-#[derive(Clone, Copy)]
-struct IdentityWindow {
-    low: u64,
-    high: u64,
-}
-
 /// The adopted tool identities at each projected tool event's own sequence:
 /// the last `context/configured` at or before it on the branch chain.
 /// `v2` and earlier project none.
 struct IdentityResolver {
-    window: IdentityWindow,
-    loaded: Option<Arc<WindowIdentities>>,
+    low: u64,
+    start: Option<ResolvedConfiguration>,
+    loaded: bool,
+    resolved: BTreeMap<u64, Option<ResolvedConfiguration>>,
 }
 
-/// What a window resolves against: the configuration adopted at its start and
-/// every one inside it, oldest first.
-struct WindowIdentities {
-    predecessor: Option<Arc<ToolIdentities>>,
-    configurations: Vec<(u64, Arc<ToolIdentities>)>,
+/// One `context/configured` row of the chain: where it sits and what tools it
+/// declares.
+#[derive(Clone)]
+struct ResolvedConfiguration {
+    branch: String,
+    sequence: u64,
+    identities: Arc<ToolIdentities>,
 }
 
 impl IdentityResolver {
-    fn new(window: IdentityWindow) -> Self {
+    fn new(low: u64) -> Self {
         Self {
-            window,
-            loaded: None,
+            low,
+            start: None,
+            loaded: false,
+            resolved: BTreeMap::new(),
         }
     }
 
-    /// Resolves each identity-naming event of one read against the same
-    /// window. The window's configurations are read once and every batch of
-    /// the read reuses them, so a small recent window never reads older
-    /// configuration pages again.
+    /// Resolves each identity-naming event of one read at its own sequence.
+    /// The configuration adopted at the read's start is read once; a later
+    /// lookup starts from the nearest resolved call and reads at most the one
+    /// configuration row the call adopted. Calls sharing a predecessor reuse
+    /// it, so a gap of hidden configurations never expands a tool table no
+    /// selected call uses.
     async fn resolve(
         &mut self,
         read: &HistoryRead<'_>,
@@ -2143,98 +2140,165 @@ impl IdentityResolver {
         events: &[Arc<AgentEvent>],
         version: u32,
     ) -> Result<HashMap<u64, Arc<ToolIdentities>>, RpcError> {
-        let tool_sequences: Vec<u64> = events
+        let mut tool_sequences: Vec<u64> = events
             .iter()
             .filter(|event| names_identity(&event.kind))
             .map(|event| event.sequence)
             .collect();
+        tool_sequences.sort_unstable();
+        tool_sequences.dedup();
         if version < 3 || !read.mcp_identity() || tool_sequences.is_empty() {
             return Ok(HashMap::new());
         }
-        let window = match self.loaded.clone() {
-            Some(window) => window,
-            None => {
-                let window = Arc::new(self.window.load(read, branch).await?);
-                self.loaded = Some(window.clone());
-                window
-            }
-        };
-        let mut resolved = HashMap::new();
-        for sequence in tool_sequences {
-            let in_window = window
-                .configurations
-                .partition_point(|(configured, _)| *configured <= sequence);
-            let adopted = match in_window.checked_sub(1) {
-                Some(index) => Some(&window.configurations[index].1),
-                None => window.predecessor.as_ref(),
-            };
-            if let Some(adopted) = adopted {
-                resolved.insert(sequence, adopted.clone());
+        if !self.loaded {
+            self.start = self
+                .configuration(
+                    read,
+                    branch,
+                    configured_query(
+                        TimelineQueryScope::Chain,
+                        branch,
+                        None,
+                        Some(self.low),
+                        1,
+                        TimelineQueryDirection::Descending,
+                    ),
+                )
+                .await?;
+            self.loaded = true;
+        }
+        for sequence in &tool_sequences {
+            if !self.resolved.contains_key(sequence) {
+                let adopted = self.predecessor(read, branch, *sequence).await?;
+                self.resolved.insert(*sequence, adopted);
             }
         }
-        Ok(resolved)
+        let mut identities = HashMap::new();
+        for sequence in tool_sequences {
+            if let Some(Some(adopted)) = self.resolved.get(&sequence) {
+                identities.insert(sequence, adopted.identities.clone());
+            }
+        }
+        Ok(identities)
     }
-}
 
-impl IdentityWindow {
-    /// The configuration adopted at the window's low and the ones inside it.
-    async fn load(
-        self,
+    /// The configuration adopted at the read's start, on the branch chain.
+    async fn configuration(
+        &self,
         read: &HistoryRead<'_>,
         branch: &str,
-    ) -> Result<WindowIdentities, RpcError> {
-        let reply = read
-            .read(
-                branch,
-                configured_query(
-                    TimelineQueryScope::Chain,
-                    branch,
-                    None,
-                    Some(self.low),
-                    1,
-                    TimelineQueryDirection::Descending,
-                ),
-            )
-            .await
-            .map_err(history_error)?;
+        query: TimelineQuery,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        let reply = read.read(branch, query).await.map_err(history_error)?;
         let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("configured predecessor")
+            unreachable!("configured rows")
         };
-        let predecessor = rows.into_iter().next().map(configured_identities);
-        let reply = read
-            .read(
-                branch,
-                configured_query(
-                    TimelineQueryScope::Branch,
-                    branch,
-                    Some(self.low),
-                    Some(self.high),
-                    self.high.saturating_sub(self.low).saturating_add(1),
-                    TimelineQueryDirection::Ascending,
-                ),
-            )
-            .await
-            .map_err(history_error)?;
-        let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("configured window")
-        };
-        let mut configurations = Vec::with_capacity(rows.len());
-        for row in rows {
-            let [_branch, sequence, ..] = row.values.as_slice() else {
-                unreachable!("configured identity fields")
+        Ok(rows.into_iter().next().map(configured_configuration))
+    }
+
+    /// The configuration adopted by `sequence`: the nearest resolved call below
+    /// or above it bounds the lookup; a shared predecessor costs no second read.
+    async fn predecessor(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        if let Some((_, below)) = self.resolved.range(..sequence).next_back() {
+            let Some(below) = below else {
+                return Ok(None);
             };
-            let QueryValue::Value { value } = sequence else {
-                unreachable!("configured event sequence")
-            };
-            configurations.push((
-                value.as_u64().expect("event sequence is unsigned"),
-                configured_identities(row),
-            ));
+            if below.branch == branch {
+                if let Some(found) = self
+                    .branch_between(read, branch, below.sequence, sequence)
+                    .await?
+                {
+                    return Ok(Some(found));
+                }
+                return Ok(Some(below.clone()));
+            }
+            return Ok(self
+                .branch_through(read, branch, sequence)
+                .await?
+                .or_else(|| Some(below.clone())));
         }
-        Ok(WindowIdentities {
-            predecessor,
-            configurations,
-        })
+        if let Some((_, above)) = self.resolved.range(sequence..).next() {
+            let Some(above) = above else {
+                return Ok(None);
+            };
+            if above.branch != branch || above.sequence <= sequence {
+                return Ok(Some(above.clone()));
+            }
+            return self.first_at_or_before(read, branch, sequence).await;
+        }
+        self.first_at_or_before(read, branch, sequence).await
+    }
+
+    /// The newest configuration at or before `sequence`, read from the one
+    /// adopted at the read's start when the branch has no configuration after
+    /// it.
+    async fn first_at_or_before(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        match &self.start {
+            Some(start) if start.branch == branch => Ok(self
+                .branch_between(read, branch, start.sequence, sequence)
+                .await?
+                .or_else(|| Some(start.clone()))),
+            _ => Ok(self
+                .branch_through(read, branch, sequence)
+                .await?
+                .or_else(|| self.start.clone())),
+        }
+    }
+
+    async fn branch_through(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        self.configuration(
+            read,
+            branch,
+            configured_query(
+                TimelineQueryScope::Branch,
+                branch,
+                None,
+                Some(sequence),
+                1,
+                TimelineQueryDirection::Descending,
+            ),
+        )
+        .await
+    }
+
+    async fn branch_between(
+        &self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        below: u64,
+        sequence: u64,
+    ) -> Result<Option<ResolvedConfiguration>, RpcError> {
+        if below >= sequence {
+            return Ok(None);
+        }
+        self.configuration(
+            read,
+            branch,
+            configured_query(
+                TimelineQueryScope::Branch,
+                branch,
+                Some(below + 1),
+                Some(sequence),
+                1,
+                TimelineQueryDirection::Descending,
+            ),
+        )
+        .await
     }
 }
 
@@ -2286,9 +2350,18 @@ fn configured_query(
     }
 }
 
-fn configured_identities(row: QueryRow) -> Arc<ToolIdentities> {
-    let [_branch, _sequence, names, servers, originals]: [_; 5] =
+fn configured_configuration(row: QueryRow) -> ResolvedConfiguration {
+    let [branch, sequence, names, servers, originals]: [_; 5] =
         row.values.try_into().expect("configured identity fields");
+    let QueryValue::Value {
+        value: serde_json::Value::String(branch),
+    } = branch
+    else {
+        unreachable!("configured branch")
+    };
+    let QueryValue::Value { value } = sequence else {
+        unreachable!("configured event sequence")
+    };
     let names = match names {
         QueryValue::Missing => Vec::new(),
         QueryValue::Elements { values } => values,
@@ -2325,7 +2398,11 @@ fn configured_identities(row: QueryRow) -> Arc<ToolIdentities> {
             identities.insert(name.clone(), identity);
         }
     }
-    Arc::new(identities)
+    ResolvedConfiguration {
+        branch,
+        sequence: value.as_u64().expect("event sequence is unsigned"),
+        identities: Arc::new(identities),
+    }
 }
 
 fn names_identity(kind: &EventKind) -> bool {
@@ -2467,10 +2544,7 @@ async fn forward_page(
             Err(error) => return Err(history_error(error)),
         }
     }
-    let mut resolver = IdentityResolver::new(IdentityWindow {
-        low: after + 1,
-        high: end,
-    });
+    let mut resolver = IdentityResolver::new(after + 1);
     let items = if end > after {
         window_items(read, branch, after + 1, end, display, true, &mut resolver).await?
     } else {

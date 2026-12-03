@@ -1301,6 +1301,175 @@ async fn fixed_window_query_steps(
     (steps, display)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum IdentityPage {
+    Transcript,
+    Tail,
+    Window,
+    Forward,
+}
+
+impl IdentityPage {
+    fn request(self, session: &str) -> Value {
+        match self {
+            Self::Transcript => {
+                json!({"sessionId":session,"branchId":"main","tail":true,"transcript":true,"limit":32})
+            }
+            Self::Tail => json!({"sessionId":session,"branchId":"main","tail":true,"limit":512}),
+            Self::Window => json!({"sessionId":session,"branchId":"main","limit":512}),
+            Self::Forward => json!({"sessionId":session,"branchId":"main","after":0,"limit":512}),
+        }
+    }
+}
+
+const GAP_NAME: &str = "mcp_docs_gap_def";
+
+async fn call_marked(client: &mut Client, session: &Session, tool: &str, marker: &str) {
+    assert_ok(
+        &client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session.id(),"branchId":"main","text":format!("tool:{tool} {{\"marker\":\"{marker}\"}}")}),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":session.id(),"branchId":"main"}),
+            )
+            .await,
+    );
+}
+
+struct GapTools;
+impl ToolDriver for GapTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![
+            declaration(MCP_NAME, Some(("left", Some("left-tool")))),
+            declaration(GAP_NAME, Some(("right", Some("right-tool")))),
+            declaration("plain", None),
+            declaration("half", Some(("docs", None))),
+        ]
+    }
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async { Ok(ToolResult::text("ok")) })
+    }
+}
+
+fn gap_declaration(name: &str, server: &'static str, tool: &'static str) -> Vec<ToolDefinition> {
+    vec![declaration(name, Some((server, Some(tool))))]
+}
+
+async fn gap_window_steps(gap: usize, page: IdentityPage) -> (i64, Value) {
+    let store = Store::new();
+    let timeline = Arc::new(std::sync::Mutex::new(None));
+    let (config, socket_dir) = stored_config(&store);
+    let (server, agent) = launch_stored(Arc::new(GapTools), config, timeline.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["branch","plain","half",MCP_NAME,GAP_NAME],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let timeline = timeline.lock().unwrap().clone().unwrap();
+    record_configured(
+        &timeline,
+        Some(gap_declaration(MCP_NAME, "left", "left-tool")),
+        "left",
+    );
+    call_marked(&mut client, &session, MCP_NAME, "first").await;
+    for index in 0..gap {
+        record_configured(
+            &timeline,
+            Some(gap_declaration(GAP_NAME, "right", "right-tool")),
+            &format!("gap-{index}"),
+        );
+    }
+    call_marked(&mut client, &session, GAP_NAME, "second").await;
+    let storage = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap();
+    storage.timeline_diagnostics().record_query_statistics();
+    let display = client
+        .rpc("session.history.display", page.request(&id))
+        .await;
+    assert_ok(&display);
+    let steps = storage
+        .timeline_diagnostics()
+        .take_query_statistics()
+        .iter()
+        .map(|stat| stat.rows as i64)
+        .sum();
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&store.0).unwrap();
+    std::fs::remove_dir_all(&socket_dir).unwrap();
+    (steps, display)
+}
+
+fn expected_gap_identity(marker: &str) -> Value {
+    match marker {
+        "first" => json!({"serverId":"left","toolName":"left-tool"}),
+        "second" => json!({"serverId":"right","toolName":"right-tool"}),
+        other => panic!("unexpected call marker {other}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fixed_window_reads_only_the_configurations_its_calls_adopt() {
+    let mut rows = Vec::new();
+    for page in [
+        IdentityPage::Transcript,
+        IdentityPage::Tail,
+        IdentityPage::Window,
+        IdentityPage::Forward,
+    ] {
+        let (short, short_display) = gap_window_steps(2, page).await;
+        let (long, long_display) = gap_window_steps(300, page).await;
+        println!("{page:?}: short={short}, long={long}");
+        rows.push((page, short, long, short_display, long_display));
+    }
+    for (page, short, long, short_display, long_display) in rows {
+        assert!(
+            long <= short,
+            "{page:?}: a 300-row gap changed the configuration rows a fixed window reads: short={short}, long={long}"
+        );
+        for (size, display) in [("short", &short_display), ("long", &long_display)] {
+            let uses = tool_uses(display["result"]["items"].as_array().unwrap());
+            assert_eq!(
+                uses.len(),
+                2,
+                "{page:?} {size}: both calls stay in the fixed page: {display}"
+            );
+            for event in uses {
+                let marker = event["data"]["call"]["input"]["marker"]
+                    .as_str()
+                    .expect("call marker");
+                assert_eq!(
+                    event["data"]["call"]["mcp"],
+                    expected_gap_identity(marker),
+                    "{page:?} {size}: {event}"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recent_transcript_window_does_not_read_older_configuration_pages() {
     let (short, _) = fixed_window_query_steps(0, 4, true).await;
