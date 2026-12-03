@@ -5,7 +5,8 @@ ToolExecution owns the nonmutating `session.tool.get` method. Parameters are
 `branchId`, the fixed published `through`, and nullable `call`. A present call is
 the outward `ToolUseView`: its turn, request and complete `ToolCallView`, which
 carries the call's optional structured MCP identity `mcp` (`serverId` and the
-server's own `toolName`) beside `id`, `name` and `input`. The identity is
+server's own `toolName`) beside `id`, `name` and `input` only when the connection
+declared `session.mcp.identity` in its `hello`; otherwise the old shape is unchanged. The identity is
 derived at this boundary from the last `context/configured` at or before the
 call's own sequence on the branch chain; a non-MCP call or a declaration whose
 metadata is incomplete carries no `mcp` key. Null means no committed complete

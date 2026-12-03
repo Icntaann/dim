@@ -242,7 +242,6 @@ async fn restore_cancels_only_unsettled_approvals_across_pages_without_running_t
                     call: ApprovalCallData {
                         name: "write".into(),
                         input: JsonObject::from_iter([("unused".into(), "x".repeat(4096).into())]),
-                        mcp: None,
                     },
                     reason: "needs approval".into(),
                 })
@@ -464,7 +463,6 @@ async fn verdict(permission: &Permission, name: &str, risk: Option<&str>) -> &'s
     let call = ApprovalCallData {
         name: name.into(),
         input: JsonObject::new(),
-        mcp: None,
     };
     match permission
         .decide(&call, risk, &CancellationToken::new())
@@ -485,7 +483,6 @@ async fn decide_write(permission: &Permission, path: &Path) -> Decision {
             &ApprovalCallData {
                 name: "write".into(),
                 input,
-                mcp: None,
             },
             Some("write_filesystem"),
             &CancellationToken::new(),
@@ -513,7 +510,6 @@ async fn decide_read(permission: &Permission, name: &str, path: Option<&Path>) -
             &ApprovalCallData {
                 name: name.into(),
                 input,
-                mcp: None,
             },
             Some("read_filesystem"),
             &CancellationToken::new(),
@@ -2104,7 +2100,6 @@ fn exec_call(command: &str) -> AdmitCall {
         call: ApprovalCallData {
             name: "exec".into(),
             input,
-            mcp: None,
         },
     }
 }

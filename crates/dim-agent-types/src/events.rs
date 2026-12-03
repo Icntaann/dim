@@ -40,14 +40,6 @@ pub enum ApprovalDecision {
 pub struct ApprovalCallData {
     pub name: String,
     pub input: JsonObject,
-    /// The call's structured MCP identity in an outward projection; absent
-    /// on persisted approval facts and every non-MCP call.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::optional_non_null"
-    )]
-    pub mcp: Option<Box<crate::McpToolIdentity>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

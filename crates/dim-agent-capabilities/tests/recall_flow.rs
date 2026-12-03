@@ -1525,7 +1525,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         call: ApprovalCallData {
             name: "shell".into(),
             input: JsonObject::new(),
-            mcp: None,
         },
         reason: "writes outside the workspace".into(),
     }));
@@ -1767,7 +1766,6 @@ fn every_call_ending_is_folded_onto_its_one_line() {
         call: ApprovalCallData {
             name: "shell".into(),
             input: JsonObject::new(),
-            mcp: None,
         },
         reason: "runs a command".into(),
     }));

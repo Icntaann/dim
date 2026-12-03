@@ -231,6 +231,14 @@ struct Fixture {
 }
 impl Fixture {
     async fn new(version: u32, permitted: bool) -> Self {
+        Self::new_with_features(version, permitted, true).await
+    }
+
+    async fn new_without_features(version: u32, permitted: bool) -> Self {
+        Self::new_with_features(version, permitted, false).await
+    }
+
+    async fn new_with_features(version: u32, permitted: bool, features: bool) -> Self {
         let timeline = Arc::new(std::sync::Mutex::new(None));
         let capture = timeline.clone();
         let progress = ProgressCells::default();
@@ -257,7 +265,11 @@ impl Fixture {
             },
         )
         .await;
-        let mut client = Client::new_version(&server, false, version).await;
+        let mut client = if features {
+            Client::new_version(&server, false, version).await
+        } else {
+            Client::new_version_without_features(&server, false, version).await
+        };
         let policy = if permitted {
             json!({"preset":"full-access"})
         } else {
@@ -629,6 +641,164 @@ async fn live_progress_tools_name_the_identity() {
         "{notice}"
     );
     fixture.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unopted_connection_keeps_the_strict_v3_shape() {
+    for version in [3, 4] {
+        let mut fixture = Fixture::new_without_features(version, false).await;
+        fixture.append_configured();
+        fixture
+            .client
+            .send(
+                "session.submit",
+                json!({"sessionId":fixture.session.id(),"branchId":"main","text":format!("tool:{MCP_NAME} {{}}")}),
+            )
+            .await;
+        let request = fixture.client.notice("approval.request").await;
+        assert_eq!(request["params"]["call"]["name"], MCP_NAME, "{request}");
+        assert!(
+            request["params"]["call"].get("mcp").is_none(),
+            "unopted approval: {request}"
+        );
+        serde_json::from_value::<dim_agent_types::ApprovalCallData>(
+            request["params"]["call"].clone(),
+        )
+        .expect("a base v3 decoder reads the approval call");
+        let request_id = request["params"]["requestId"].as_str().unwrap().to_owned();
+        assert_ok(
+            &fixture
+                .client
+                .rpc(
+                    "approval.respond",
+                    json!({"sessionId":fixture.session.id(),"branchId":"main","requestId":request_id,"decision":"allow"}),
+                )
+                .await,
+        );
+        assert_ok(
+            &fixture
+                .client
+                .rpc(
+                    "session.idle",
+                    json!({"sessionId":fixture.session.id(),"branchId":"main"}),
+                )
+                .await,
+        );
+        let events = fixture.drain_turn().await;
+        for event in &events {
+            match event["name"].as_str().unwrap_or("") {
+                "tool-use-start" => {
+                    serde_json::from_value::<dim_agent_types::ToolUseStartData>(
+                        event["data"].clone(),
+                    )
+                    .expect("a base v3 decoder reads tool-use-start");
+                }
+                "tool-use" => {
+                    serde_json::from_value::<dim_agent_types::ToolUseData>(event["data"].clone())
+                        .expect("a base v3 decoder reads tool-use");
+                }
+                "tool-call" => {
+                    serde_json::from_value::<dim_agent_types::ToolCallData>(event["data"].clone())
+                        .expect("a base v3 decoder reads tool-call");
+                }
+                _ => {}
+            }
+        }
+        let use_event = event(&events, "tool-use");
+        let read = fixture
+            .client
+            .rpc(
+                "session.tool.get",
+                json!({"sessionId":fixture.session.id(),"branchId":"main","requestId":use_event["data"]["request_id"],"callId":use_event["data"]["call"]["id"]}),
+            )
+            .await;
+        assert_ok(&read);
+        assert!(
+            read["result"]["call"]["call"].get("mcp").is_none(),
+            "unopted tool.get: {read}"
+        );
+        let history = fixture
+            .client
+            .rpc(
+                "session.history",
+                json!({"sessionId":fixture.session.id(),"branchId":"main","after":0,"limit":256}),
+            )
+            .await;
+        assert_ok(&history);
+        for event in history["result"]["events"].as_array().unwrap() {
+            match event["name"].as_str() {
+                Some("tool-use-start") => {
+                    assert!(event["data"].get("mcp").is_none());
+                    serde_json::from_value::<dim_agent_types::ToolUseStartData>(
+                        event["data"].clone(),
+                    )
+                    .expect("a base v3 decoder reads historical tool-use-start");
+                }
+                Some("tool-use") => {
+                    assert!(event["data"]["call"].get("mcp").is_none());
+                    serde_json::from_value::<dim_agent_types::ToolUseData>(event["data"].clone())
+                        .expect("a base v3 decoder reads historical tool-use");
+                }
+                Some("tool-call") => {
+                    for call in event["data"]["calls"].as_array().unwrap() {
+                        assert!(call.get("mcp").is_none());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for event in history["result"]["events"].as_array().unwrap() {
+            match event["name"].as_str() {
+                Some("tool-use-start") => {
+                    serde_json::from_value::<dim_agent_types::ToolUseStartData>(
+                        event["data"].clone(),
+                    )
+                    .expect("a base v3 decoder reads historical tool-use-start");
+                }
+                Some("tool-use") => {
+                    serde_json::from_value::<dim_agent_types::ToolUseData>(event["data"].clone())
+                        .expect("a base v3 decoder reads historical tool-use");
+                }
+                Some("tool-call") => {
+                    serde_json::from_value::<dim_agent_types::ToolCallData>(event["data"].clone())
+                        .expect("a base v3 decoder reads historical tool-call");
+                }
+                _ => {}
+            }
+        }
+        let configured = history["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "context" && event["name"] == "configured")
+            .expect("the configured event is in history");
+        assert!(
+            configured["data"].get("tools").is_none(),
+            "unopted configured: {configured}"
+        );
+        let cell = fixture.progress_cell();
+        cell.set(dim_agent_runtime::ModelProgress {
+            tools: vec![dim_agent_runtime::ToolProgress {
+                call_id: "call".into(),
+                name: MCP_NAME.into(),
+                arguments: "{".into(),
+            }],
+            ..Default::default()
+        });
+        let progress = loop {
+            let notice = fixture.client.notice("session.model.progress").await;
+            if !notice["params"]["tools"].as_array().unwrap().is_empty() {
+                break notice;
+            }
+        };
+        assert!(
+            !serde_json::to_string(&progress)
+                .unwrap()
+                .contains("\"mcp\""),
+            "unopted progress: {progress}"
+        );
+        fixture.stop().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1055,4 +1225,74 @@ async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(&store.0).unwrap();
     std::fs::remove_dir_all(&socket_dir).unwrap();
+}
+
+async fn recent_window_query_steps(configurations: usize) -> i64 {
+    let store = Store::new();
+    let timeline = Arc::new(std::sync::Mutex::new(None));
+    let (config, socket_dir) = stored_config(&store);
+    let (server, agent) = launch_stored(
+        Arc::new(StoredTools { mcp: true }),
+        config,
+        timeline.clone(),
+    )
+    .await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["branch","plain","half",MCP_NAME],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let timeline = timeline.lock().unwrap().clone().unwrap();
+    for index in 0..configurations {
+        record_configured(
+            &timeline,
+            Some(vec![declaration(
+                MCP_NAME,
+                Some((MCP_SERVER, Some(MCP_TOOL))),
+            )]),
+            &format!("old-{index}"),
+        );
+    }
+    call_on(&mut client, &session, "main", MCP_NAME).await;
+    let storage = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap();
+    storage.timeline_diagnostics().record_query_statistics();
+    let display = client
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"limit":32}),
+        )
+        .await;
+    assert_ok(&display);
+    let steps = storage
+        .timeline_diagnostics()
+        .take_query_statistics()
+        .iter()
+        .map(|stat| i64::from(stat.vm_steps))
+        .sum();
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&store.0).unwrap();
+    std::fs::remove_dir_all(socket_dir).unwrap();
+    steps
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recent_transcript_window_does_not_read_older_configuration_pages() {
+    let short = recent_window_query_steps(0).await;
+    let long = recent_window_query_steps(300).await;
+    assert!(
+        long <= short.saturating_mul(2),
+        "300 older configurations multiplied the query work: short={short}, long={long}"
+    );
 }

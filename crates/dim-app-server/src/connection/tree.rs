@@ -11,8 +11,8 @@ use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
 use dim_agent_runtime::{
     AgentError, BranchOptions, InputCommit, QueryComparison, QueryFilter, QueryOperand, QueryOrder,
-    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue,
-    TimelineQuery, TimelineQueryDirection,
+    QueryOrderKey, QueryOutput, QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec, QueryValue,
+    TimelineQuery, TimelineQueryDirection, TimelineQueryScope,
 };
 use dim_agent_types::{
     AgentEvent, BranchSource, EventKind, InputBlock, InputMode, McpToolIdentity, TimelinePosition,
@@ -434,8 +434,8 @@ impl Connection {
                 },
             };
             let read = match &open {
-                Some(line) => HistoryRead::Open(line, self.protocol_version()),
-                None => HistoryRead::Ended(&tree, self.protocol_version()),
+                Some(line) => HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
+                None => HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
             };
             let reply = if transcript {
                 display_transcript(&read, branch, before, limit, through).await
@@ -454,7 +454,8 @@ impl Connection {
                         .as_ref()
                         .is_some_and(|data| data.app_error == "branch_ended") =>
                 {
-                    let ended = HistoryRead::Ended(&tree, self.protocol_version());
+                    let ended =
+                        HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity());
                     if transcript {
                         display_transcript(&ended, branch, before, limit, through).await
                     } else if tail {
@@ -484,8 +485,8 @@ impl Connection {
             },
         };
         let read = match &open {
-            Some(line) => HistoryRead::Open(line, self.protocol_version()),
-            None => HistoryRead::Ended(&tree, self.protocol_version()),
+            Some(line) => HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
+            None => HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
         };
         let reply = forward_page(&read, branch, after, limit, through, display).await;
         let reply = match reply {
@@ -496,7 +497,7 @@ impl Connection {
                     .is_some_and(|data| data.app_error == "branch_ended") =>
             {
                 forward_page(
-                    &HistoryRead::Ended(&tree, self.protocol_version()),
+                    &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
                     branch,
                     after,
                     limit,
@@ -652,7 +653,7 @@ impl Connection {
         };
         let entries = if let Some(line) = &line {
             match scan_keys(
-                &HistoryRead::Open(line, self.protocol_version()),
+                &HistoryRead::Open(line, self.protocol_version(), self.mcp_identity()),
                 branch,
                 through,
             )
@@ -670,7 +671,7 @@ impl Connection {
                         .session_service::<TimelineTree>()
                         .map_err(keys_error)?;
                     scan_keys(
-                        &HistoryRead::Ended(&tree, self.protocol_version()),
+                        &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
                         branch,
                         through,
                     )
@@ -683,7 +684,7 @@ impl Connection {
                 .session_service::<TimelineTree>()
                 .map_err(keys_error)?;
             scan_keys(
-                &HistoryRead::Ended(&tree, self.protocol_version()),
+                &HistoryRead::Ended(&tree, self.protocol_version(), self.mcp_identity()),
                 branch,
                 through,
             )
@@ -1239,8 +1240,8 @@ async fn turn_window(
 /// Timeline, through its Session, or an ended line's stored history, through
 /// the tree that owns its fixed head (ADR 021 D2).
 enum HistoryRead<'a> {
-    Open(&'a dim_agent_runtime::Line, u32),
-    Ended(&'a TimelineTree, u32),
+    Open(&'a dim_agent_runtime::Line, u32, bool),
+    Ended(&'a TimelineTree, u32, bool),
 }
 
 impl HistoryRead<'_> {
@@ -1250,15 +1251,21 @@ impl HistoryRead<'_> {
         query: TimelineQuery,
     ) -> Result<dim_agent_runtime::TimelineQueryReply, AgentError> {
         match self {
-            Self::Open(line, _) => line.query(query).await,
-            Self::Ended(tree, _) => tree.read(branch.to_owned(), query).await,
+            Self::Open(line, _, _) => line.query(query).await,
+            Self::Ended(tree, _, _) => tree.read(branch.to_owned(), query).await,
         }
     }
 
     async fn batch_end(&self, branch: &str, sequence: u64) -> Result<(), AgentError> {
         match self {
-            Self::Open(line, _) => line.batch_end(sequence).await,
-            Self::Ended(tree, _) => tree.batch_end(branch.to_owned(), sequence).await,
+            Self::Open(line, _, _) => line.batch_end(sequence).await,
+            Self::Ended(tree, _, _) => tree.batch_end(branch.to_owned(), sequence).await,
+        }
+    }
+
+    fn mcp_identity(&self) -> bool {
+        match self {
+            Self::Open(_, _, mcp) | Self::Ended(_, _, mcp) => *mcp,
         }
     }
 }
@@ -1573,10 +1580,11 @@ async fn display_transcript(
     more |= candidates.len() > limit;
     let positions: Vec<_> = candidates.into_iter().rev().take(limit).collect();
     let version = match read {
-        HistoryRead::Open(_, v) | HistoryRead::Ended(_, v) => *v,
+        HistoryRead::Open(_, v, _) | HistoryRead::Ended(_, v, _) => *v,
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
+    let mut resolver = IdentityResolver::new();
     'body: for batch in positions.chunks(8) {
         let ordinary: Vec<_> = batch
             .iter()
@@ -1599,8 +1607,13 @@ async fn display_transcript(
                 unreachable!("selected transcript events")
             };
             let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
-            let identities = history_identities(read, branch, &events, version).await?;
-            items.extend(history_items(events, version, &identities)?);
+            let identities = resolver.resolve(read, branch, &events, version).await?;
+            items.extend(history_items(
+                events,
+                version,
+                &identities,
+                read.mcp_identity(),
+            )?);
         }
         let summaries: Vec<_> = batch
             .iter()
@@ -1838,11 +1851,12 @@ async fn window_items(
         unreachable!("event selection returns events")
     };
     let version = match read {
-        HistoryRead::Open(_, version) | HistoryRead::Ended(_, version) => *version,
+        HistoryRead::Open(_, version, _) | HistoryRead::Ended(_, version, _) => *version,
     };
     let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
-    let identities = history_identities(read, branch, &events, version).await?;
-    let mut visible = history_items(events, version, &identities)?;
+    let mut resolver = IdentityResolver::new();
+    let identities = resolver.resolve(read, branch, &events, version).await?;
+    let mut visible = history_items(events, version, &identities, read.mcp_identity())?;
     if display {
         visible.extend(
             compaction_items(
@@ -1899,7 +1913,7 @@ async fn compaction_items(
     filter: QueryFilter,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let version = match read {
-        HistoryRead::Open(_, v) | HistoryRead::Ended(_, v) => *v,
+        HistoryRead::Open(_, v, _) | HistoryRead::Ended(_, v, _) => *v,
     };
     let mut visible = Vec::new();
     let reply = read
@@ -2024,6 +2038,7 @@ async fn compaction_items(
             events.into_iter().map(|event| event.event).collect(),
             version,
             &HashMap::new(),
+            read.mcp_identity(),
         )?);
     }
     visible.sort_unstable_by_key(|item| item.sequence);
@@ -2044,6 +2059,7 @@ fn history_items(
     events: Vec<Arc<AgentEvent>>,
     version: u32,
     identities: &HashMap<u64, Arc<ToolIdentities>>,
+    mcp_identity: bool,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let mut items = Vec::with_capacity(events.len());
     for event in events {
@@ -2052,6 +2068,7 @@ fn history_items(
             event,
             version,
             identities.get(&sequence).cloned(),
+            mcp_identity,
         ) {
             Some(product) => Some(
                 serde_json::value::to_raw_value(&product)
@@ -2072,144 +2089,196 @@ fn history_items(
 /// The adopted tool identities at each projected tool event's own sequence:
 /// the last `context/configured` at or before it on the branch chain.
 /// `v2` and earlier project none.
-async fn history_identities(
-    read: &HistoryRead<'_>,
-    branch: &str,
-    events: &[Arc<AgentEvent>],
-    version: u32,
-) -> Result<HashMap<u64, Arc<ToolIdentities>>, RpcError> {
-    let tool_sequences: Vec<u64> = events
-        .iter()
-        .filter(|event| names_identity(&event.kind))
-        .map(|event| event.sequence)
-        .collect();
-    if version < 3 || tool_sequences.is_empty() {
-        return Ok(HashMap::new());
+struct IdentityResolver {
+    adopted: Option<Arc<ToolIdentities>>,
+}
+
+impl IdentityResolver {
+    fn new() -> Self {
+        Self { adopted: None }
     }
-    let through = *tool_sequences
-        .iter()
-        .max()
-        .expect("a tool event was collected");
-    let mut configured = Vec::new();
-    let mut after = None;
-    loop {
+
+    /// Resolves each tool event from the nearest configuration at or before
+    /// the window start plus the configurations inside the window. The next
+    /// batch of the same display reuses the last adopted configuration, so a
+    /// small recent window never reads older configuration pages again.
+    async fn resolve(
+        &mut self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+        events: &[Arc<AgentEvent>],
+        version: u32,
+    ) -> Result<HashMap<u64, Arc<ToolIdentities>>, RpcError> {
+        let tool_sequences: Vec<u64> = events
+            .iter()
+            .filter(|event| names_identity(&event.kind))
+            .map(|event| event.sequence)
+            .collect();
+        if version < 3 || !read.mcp_identity() || tool_sequences.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let (Some(low), Some(high)) = (events.first(), events.last()) else {
+            return Ok(HashMap::new());
+        };
+        if self.adopted.is_none() {
+            let reply = read
+                .read(
+                    branch,
+                    configured_query(
+                        TimelineQueryScope::Chain,
+                        branch,
+                        None,
+                        Some(low.sequence),
+                        1,
+                        TimelineQueryDirection::Descending,
+                    ),
+                )
+                .await
+                .map_err(history_error)?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("configured predecessor")
+            };
+            if let Some(row) = rows.into_iter().next() {
+                self.adopted = Some(configured_identities(row));
+            }
+        }
         let reply = read
             .read(
                 branch,
-                TimelineQuery {
-                    scope: dim_agent_runtime::TimelineQueryScope::Chain,
-                    from: None,
-                    through: Some(through),
-                    include_publishing: false,
-                    query: QuerySpec {
-                        filter: Some(QueryFilter::In {
-                            value: QueryOperand::Field {
-                                path: "kind".into(),
-                            },
-                            values: vec!["context/configured".into()],
-                        }),
-                        select: QuerySelect::Fields {
-                            fields: [
-                                "position.branch_id",
-                                "position.sequence",
-                                "data.settings.tools[].name",
-                                "data.settings.tools[].metadata.mcpServerId",
-                                "data.settings.tools[].metadata.mcpOriginalToolName",
-                            ]
-                            .map(String::from)
-                            .to_vec(),
-                        },
-                        group_by: vec![],
-                        pick: None,
-                        order_by: vec![QueryOrder {
-                            key: QueryOrderKey::Position,
-                            direction: TimelineQueryDirection::Ascending,
-                        }],
-                    },
-                    page: Some(QueryPage {
-                        limit: std::num::NonZeroU64::new(256).unwrap(),
-                        after,
-                    }),
-                },
+                configured_query(
+                    TimelineQueryScope::Branch,
+                    branch,
+                    Some(low.sequence),
+                    Some(high.sequence),
+                    events.len().max(1) as u64,
+                    TimelineQueryDirection::Ascending,
+                ),
             )
             .await
             .map_err(history_error)?;
         let QueryOutput::Rows { rows } = reply.result else {
-            unreachable!("configured tool fields")
+            unreachable!("configured window")
         };
+        let mut window = Vec::with_capacity(rows.len());
         for row in rows {
-            let [configured_branch, sequence, names, servers, originals]: [_; 5] =
-                row.values.try_into().expect("configured identity fields");
-            let QueryValue::Value {
-                value: serde_json::Value::String(configured_branch),
-            } = configured_branch
-            else {
-                unreachable!("configured event branch")
+            let [_branch, sequence, ..] = row.values.as_slice() else {
+                unreachable!("configured identity fields")
             };
-            let QueryValue::Value { value: sequence } = sequence else {
+            let QueryValue::Value { value } = sequence else {
                 unreachable!("configured event sequence")
             };
-            let sequence = sequence.as_u64().expect("event sequence is unsigned");
-            let names = match names {
-                QueryValue::Missing => Vec::new(),
-                QueryValue::Elements { values } => values,
-                _ => unreachable!("optional adopted tool array"),
-            };
-            let elements = |value: QueryValue| match value {
-                QueryValue::Missing => Vec::new(),
-                QueryValue::Elements { values } => values,
-                _ => unreachable!("optional tool metadata array"),
-            };
-            let servers = elements(servers);
-            let originals = elements(originals);
-            let text = |value: &QueryValue| match value {
-                QueryValue::Value {
-                    value: serde_json::Value::String(value),
-                } => Some(value.clone()),
-                QueryValue::Missing => None,
-                _ => unreachable!("optional tool identity string"),
-            };
-            let mut identities = ToolIdentities::new();
-            for (index, name) in names.iter().enumerate() {
-                let QueryValue::Value {
-                    value: serde_json::Value::String(name),
-                } = name
-                else {
-                    unreachable!("tool name")
-                };
-                let server = servers.get(index).and_then(&text);
-                let original = originals.get(index).and_then(&text);
-                if let Some(identity) = server
-                    .zip(original)
-                    .and_then(|(server, tool)| McpToolIdentity::new(server, tool))
-                {
-                    identities.insert(name.clone(), identity);
-                }
-            }
-            configured.push((configured_branch, sequence, Arc::new(identities)));
+            window.push((
+                value.as_u64().expect("event sequence is unsigned"),
+                configured_identities(row),
+            ));
         }
-        after = reply.next;
-        if after.is_none() {
-            break;
-        }
-    }
-    let mut resolved = HashMap::new();
-    for sequence in tool_sequences {
-        let mut adopted = None;
-        for (configured_branch, configured_sequence, identities) in &configured {
-            if configured_branch == branch {
+        let mut resolved = HashMap::new();
+        for sequence in tool_sequences {
+            let mut adopted = self.adopted.clone();
+            for (configured_sequence, identities) in &window {
                 if *configured_sequence <= sequence {
                     adopted = Some(identities.clone());
                 }
-            } else {
-                adopted = Some(identities.clone());
+            }
+            if let Some(adopted) = adopted {
+                resolved.insert(sequence, adopted);
             }
         }
-        if let Some(adopted) = adopted {
-            resolved.insert(sequence, adopted);
+        if let Some((_, identities)) = window.last() {
+            self.adopted = Some(identities.clone());
+        }
+        Ok(resolved)
+    }
+}
+
+fn configured_query(
+    scope: TimelineQueryScope,
+    branch: &str,
+    from: Option<u64>,
+    through: Option<u64>,
+    limit: u64,
+    direction: TimelineQueryDirection,
+) -> TimelineQuery {
+    TimelineQuery {
+        scope,
+        from: from.map(|sequence| dim_agent_types::TimelinePosition {
+            branch_id: branch.to_owned(),
+            sequence,
+        }),
+        through,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: Some(QueryFilter::In {
+                value: QueryOperand::Field {
+                    path: "kind".into(),
+                },
+                values: vec!["context/configured".into()],
+            }),
+            select: QuerySelect::Fields {
+                fields: [
+                    "position.branch_id",
+                    "position.sequence",
+                    "data.settings.tools[].name",
+                    "data.settings.tools[].metadata.mcpServerId",
+                    "data.settings.tools[].metadata.mcpOriginalToolName",
+                ]
+                .map(String::from)
+                .to_vec(),
+            },
+            group_by: vec![],
+            pick: None,
+            order_by: vec![QueryOrder {
+                key: QueryOrderKey::Position,
+                direction,
+            }],
+        },
+        page: Some(QueryPage {
+            limit: std::num::NonZeroU64::new(limit).unwrap(),
+            after: None,
+        }),
+    }
+}
+
+fn configured_identities(row: QueryRow) -> Arc<ToolIdentities> {
+    let [_branch, _sequence, names, servers, originals]: [_; 5] =
+        row.values.try_into().expect("configured identity fields");
+    let names = match names {
+        QueryValue::Missing => Vec::new(),
+        QueryValue::Elements { values } => values,
+        _ => unreachable!("optional adopted tool array"),
+    };
+    let elements = |value: QueryValue| match value {
+        QueryValue::Missing => Vec::new(),
+        QueryValue::Elements { values } => values,
+        _ => unreachable!("optional tool metadata array"),
+    };
+    let servers = elements(servers);
+    let originals = elements(originals);
+    let text = |value: &QueryValue| match value {
+        QueryValue::Value {
+            value: serde_json::Value::String(value),
+        } => Some(value.clone()),
+        QueryValue::Missing => None,
+        _ => unreachable!("optional tool identity string"),
+    };
+    let mut identities = ToolIdentities::new();
+    for (index, name) in names.iter().enumerate() {
+        let QueryValue::Value {
+            value: serde_json::Value::String(name),
+        } = name
+        else {
+            unreachable!("tool name")
+        };
+        let server = servers.get(index).and_then(&text);
+        let original = originals.get(index).and_then(&text);
+        if let Some(identity) = server
+            .zip(original)
+            .and_then(|(server, tool)| McpToolIdentity::new(server, tool))
+        {
+            identities.insert(name.clone(), identity);
         }
     }
-    Ok(resolved)
+    Arc::new(identities)
 }
 
 fn names_identity(kind: &EventKind) -> bool {

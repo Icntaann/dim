@@ -7,12 +7,31 @@
 use crate::{JsonObject, ToolMetadata};
 use serde::{Deserialize, Serialize};
 
+/// The hello feature a connection declares before any projection carries
+/// structured MCP identities.
+pub const MCP_IDENTITY_FEATURE: &str = "session.mcp.identity";
+
 /// The entry and server-side tool name a published MCP tool was minted from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpToolIdentity {
     pub server_id: String,
     pub tool_name: String,
+}
+
+/// An approval's outward call: the persisted `ApprovalCallData` fields plus the
+/// optional identity the App Server resolves for an opted-in reader.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalCallView {
+    pub name: String,
+    pub input: JsonObject,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub mcp: Option<McpToolIdentity>,
 }
 
 impl McpToolIdentity {

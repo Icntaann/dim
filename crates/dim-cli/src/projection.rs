@@ -888,7 +888,10 @@ impl Projection {
         branch_id: &str,
         request_id: &str,
         detail: Option<
-            Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+            Result<
+                dim_agent_types::MemberApprovalDescriptorView,
+                crate::member_approval::DetailError,
+            >,
         >,
     ) {
         if let Some(approval) = self

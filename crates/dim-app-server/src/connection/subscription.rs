@@ -163,9 +163,11 @@ impl Progress {
             return true;
         }
         self.sent.insert(branch.clone(), progress.clone());
-        let identities = (!progress.tools.is_empty())
-            .then(|| mcp_identity::live(session, &branch))
-            .flatten();
+        let identities = (!progress.tools.is_empty()
+            && connection.protocol_version() >= 3
+            && connection.mcp_identity())
+        .then(|| mcp_identity::live(session, &branch))
+        .flatten();
         connection.notify(
             session.id(),
             generation,
@@ -291,9 +293,10 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    let identities = (version >= 3 && names_identity(&event.kind))
-                        .then(|| mcp_identity::live(&self.session, branch_id))
-                        .flatten();
+                    let identities =
+                        (version >= 3 && connection.mcp_identity() && names_identity(&event.kind))
+                            .then(|| mcp_identity::live(&self.session, branch_id))
+                            .flatten();
                     if let Some(notice) = project(
                         version,
                         self.display,
@@ -301,6 +304,7 @@ impl Forward {
                         branch_id,
                         event.clone(),
                         identities,
+                        connection.mcp_identity(),
                     ) {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
@@ -343,6 +347,7 @@ fn project(
     branch_id: &str,
     event: Arc<AgentEvent>,
     identities: Option<Arc<ToolIdentities>>,
+    mcp_identity: bool,
 ) -> Option<Notification> {
     if display && let Some(item) = wire::CompactionItem::new(&event) {
         return Some(Notification::Display(wire::DisplayNotice {
@@ -392,13 +397,15 @@ fn project(
                     event,
                 })
             }),
-        _ => wire::ProductEvent::with_identities(event, version, identities).map(|event| {
-            Notification::TreeEvent(wire::EventNotice {
-                session_id: session_id.to_owned(),
-                branch_id: branch_id.to_owned(),
-                event,
-            })
-        }),
+        _ => wire::ProductEvent::with_identities(event, version, identities, mcp_identity).map(
+            |event| {
+                Notification::TreeEvent(wire::EventNotice {
+                    session_id: session_id.to_owned(),
+                    branch_id: branch_id.to_owned(),
+                    event,
+                })
+            },
+        ),
     }
 }
 
@@ -420,18 +427,21 @@ fn approval_request(
             reason: request.reason,
         })
     } else {
-        let mut call = request.call;
-        if version >= 3 {
-            call.mcp = identities
-                .and_then(|identities| identities.get(&call.name).cloned())
-                .map(Box::new);
-        }
+        let mcp = if version >= 3 {
+            identities.and_then(|identities| identities.get(&request.call.name).cloned())
+        } else {
+            None
+        };
         Notification::TreeApprovalRequest(wire::ApprovalRequest {
             session_id: session_id.to_owned(),
             branch_id,
             request_id: request.approval_id,
             source: request.source,
-            call,
+            call: dim_agent_types::ApprovalCallView {
+                name: request.call.name,
+                input: request.call.input,
+                mcp,
+            },
             reason: request.reason,
         })
     }
@@ -786,7 +796,7 @@ impl Connection {
         }
         self.hub.notify_clients(&session_id);
         crate::approval::replay(&session, |branch_id, request| {
-            let identities = (version >= 3)
+            let identities = (version >= 3 && self.mcp_identity())
                 .then(|| mcp_identity::live(&session, branch_id))
                 .flatten();
             self.notify(

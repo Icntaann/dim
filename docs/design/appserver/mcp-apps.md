@@ -121,7 +121,9 @@ must apply to render it: the MIME type, the content, and `_meta.ui` (CSP domains
 permissions, dedicated domain, border preference). It also returns the tool's description and input
 schema, which the host needs for `hostContext.toolInfo`.
 
-A `v3+` client does not have to parse the published name to find the entry. The App Server projects
+A `v3+` client opts in by sending `features: ["session.mcp.identity"]` in its `hello`; a connection
+that does not declare the feature keeps the old projection. An opted-in client does not have to parse
+the published name to find the entry. The App Server projects
 the call's adopted declaration as optional `mcp: {serverId, toolName}` on `step/tool-use-start`,
 `step/tool-use`, `step/tool-call`, approval requests, member approval descriptors, model progress
 tools and `session.tool.get`; `toolName` is the server's own name. The identity comes from the last

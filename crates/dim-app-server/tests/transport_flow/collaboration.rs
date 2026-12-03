@@ -8918,6 +8918,24 @@ async fn a_member_approval_descriptor_names_the_mcp_identity() {
     let request = client.notice("approval.request").await;
     assert_eq!(request["params"]["call"]["name"], "member_approval_allow");
     let request_id = request["params"]["requestId"].as_str().unwrap();
+    let mut unopted = Client::new_version_without_features(&server, false, 4).await;
+    assert_ok(
+        &unopted
+            .rpc("session.attach", json!({"sessionId":lead}))
+            .await,
+    );
+    let plain = unopted
+        .rpc(
+            "session.collaboration.approval.get",
+            json!({"sessionId":lead,"branchId":"main","requestId":request_id}),
+        )
+        .await;
+    assert_eq!(plain["result"]["state"], "pending", "{plain}");
+    assert!(
+        plain["result"]["descriptor"]["call"].get("mcp").is_none(),
+        "unopted member approval: {plain}"
+    );
+    drop(unopted);
     let detail = client
         .rpc(
             "session.collaboration.approval.get",

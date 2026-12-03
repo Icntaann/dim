@@ -694,6 +694,7 @@ impl CollaborationSession {
     async fn approval_detail(
         &self,
         p: DetailParams,
+        mcp_identity: bool,
         _cancel: &CancellationToken,
     ) -> Result<MemberApprovalDetail, RpcError> {
         if p.session_id != self.session_id {
@@ -742,19 +743,30 @@ impl CollaborationSession {
         let Some(route) = route else {
             return Ok(MemberApprovalDetail::Ended);
         };
-        let mut descriptor = route.descriptor.clone();
-        if let Some((_, member)) = self
-            .collaboration
-            .index
-            .session(&descriptor.member.session_id)
+        let descriptor = &route.descriptor;
+        let mut call = dim_agent_types::ApprovalCallView {
+            name: descriptor.call.name.clone(),
+            input: descriptor.call.input.clone(),
+            mcp: None,
+        };
+        if mcp_identity
+            && let Some((_, member)) = self
+                .collaboration
+                .index
+                .session(&descriptor.member.session_id)
             && let Some(identities) = mcp_identity::live(&member, &descriptor.member.branch_id)
         {
-            descriptor.call.mcp =
-                mcp_identity::identity(Some(&identities), &descriptor.call.name).map(Box::new);
+            call.mcp = mcp_identity::identity(Some(&identities), &descriptor.call.name);
         }
         Ok(MemberApprovalDetail::Pending {
             approval_id: route.id.clone(),
-            descriptor: Box::new(descriptor),
+            descriptor: Box::new(dim_agent_types::MemberApprovalDescriptorView {
+                delegation_id: descriptor.delegation_id.clone(),
+                member: descriptor.member.clone(),
+                request_id: descriptor.request_id.clone(),
+                call,
+                reason: descriptor.reason.clone(),
+            }),
         })
     }
 }
@@ -880,14 +892,20 @@ pub(super) fn install(
             let MethodCall {
                 method,
                 params: value,
-                ..
+                origin,
             } = call;
+            let mcp_identity = origin
+                .caller
+                .as_ref()
+                .is_some_and(|caller| caller.offers(dim_agent_types::MCP_IDENTITY_FEATURE));
             let owner = owner.clone();
             Box::pin(async move {
                 match method.as_str() {
-                    MEMBER_APPROVAL_GET => {
-                        reply(owner.approval_detail(params(value)?, &cancel).await?)
-                    }
+                    MEMBER_APPROVAL_GET => reply(
+                        owner
+                            .approval_detail(params(value)?, mcp_identity, &cancel)
+                            .await?,
+                    ),
                     CANCEL_MEMBER => reply(owner.cancel_member(params(value)?).await?),
                     _ => Err(RpcError::unknown_method()),
                 }

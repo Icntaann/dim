@@ -123,7 +123,6 @@ impl Probes {
                 .as_object()
                 .unwrap()
                 .clone(),
-            mcp: None,
         }
     }
 }

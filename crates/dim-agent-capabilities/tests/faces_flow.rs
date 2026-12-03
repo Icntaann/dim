@@ -184,7 +184,6 @@ async fn approval_decide_answers_the_admission_the_typed_service_started() {
                         call: ApprovalCallData {
                             name: "echo".into(),
                             input: Default::default(),
-                            mcp: None,
                         },
                     },
                     None,
@@ -269,7 +268,6 @@ async fn permission_check_returns_the_typed_decision() {
     let call_data = ApprovalCallData {
         name: "echo".into(),
         input: Default::default(),
-        mcp: None,
     };
     let typed = permission
         .decide(&call_data, None, &CancellationToken::new())

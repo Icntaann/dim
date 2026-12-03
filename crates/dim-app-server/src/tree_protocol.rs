@@ -3,16 +3,14 @@ use dim_agent_capabilities::session_broadcast::SessionNotice;
 use dim_agent_runtime::{
     BranchDirectoryEntry, BranchDirectoryState, BranchStatus, ModelProgress, TimelineInfo,
 };
-use dim_agent_types::{
-    AgentEvent, ApprovalCallData, ApprovalDecision, BranchSource, EventKind, ModelFailureKind,
-};
+use dim_agent_types::{AgentEvent, ApprovalDecision, BranchSource, EventKind, ModelFailureKind};
 use serde::Serialize;
 use std::sync::Arc;
 
 use crate::mcp_identity::{self, ToolIdentities};
 use dim_agent_types::{
-    McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView, ToolDefinition, ToolUseStartView,
-    ToolUseView,
+    ApprovalCallView, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView, ToolDefinition,
+    ToolUseStartView, ToolUseView,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,6 +94,7 @@ pub struct ProductEvent {
     event: Arc<AgentEvent>,
     version: u32,
     identities: Option<Arc<ToolIdentities>>,
+    mcp_identity: bool,
 }
 const PRODUCT_EVENT_KINDS: &[&str] = &[
     "input/message",
@@ -144,7 +143,7 @@ const V3_EVENT_KINDS: &[&str] = &[
 impl ProductEvent {
     /// `version` is the connection's protocol version (2, 3 or 4).
     pub fn new(event: Arc<AgentEvent>, version: u32) -> Option<Self> {
-        Self::with_identities(event, version, None)
+        Self::with_identities(event, version, None, false)
     }
 
     /// [`Self::new`] with the adopted tool identities this event's projection
@@ -153,6 +152,7 @@ impl ProductEvent {
         event: Arc<AgentEvent>,
         version: u32,
         identities: Option<Arc<ToolIdentities>>,
+        mcp_identity: bool,
     ) -> Option<Self> {
         if event.parent_call_id.is_some() && version < 4 {
             return None;
@@ -167,6 +167,7 @@ impl ProductEvent {
             event,
             version,
             identities,
+            mcp_identity,
         })
     }
 
@@ -201,12 +202,13 @@ impl Serialize for ProductEvent {
                         "model_id": configured.settings.model_id}
                 });
                 if self.version >= 3
+                    && self.mcp_identity
                     && let Some(tools) = configured.settings.tools.as_deref()
                 {
                     view["data"]["tools"] = serde_json::to_value(
                         tools
                             .iter()
-                            .map(ConfiguredToolView::from)
+                            .map(|tool| ConfiguredToolView::from(tool, self.mcp_identity))
                             .collect::<Vec<_>>(),
                     )
                     .map_err(serde::ser::Error::custom)?;
@@ -292,12 +294,14 @@ struct ConfiguredToolView<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp: Option<McpToolIdentity>,
 }
-impl<'a> From<&'a ToolDefinition> for ConfiguredToolView<'a> {
-    fn from(tool: &'a ToolDefinition) -> Self {
+impl<'a> ConfiguredToolView<'a> {
+    fn from(tool: &'a ToolDefinition, mcp_identity: bool) -> Self {
         Self {
             name: &tool.name,
             source: tool.source,
-            mcp: McpToolIdentity::from_metadata(tool.metadata.as_ref()),
+            mcp: mcp_identity
+                .then(|| McpToolIdentity::from_metadata(tool.metadata.as_ref()))
+                .flatten(),
         }
     }
 }
@@ -586,7 +590,7 @@ pub struct ApprovalRequest {
     pub branch_id: String,
     pub request_id: String,
     pub source: BranchSource,
-    pub call: ApprovalCallData,
+    pub call: ApprovalCallView,
     pub reason: String,
 }
 #[derive(Debug, Serialize)]
@@ -824,7 +828,7 @@ mod tests {
         let expected = serde_json::json!({"serverId": "github", "toolName": "read_file"});
         let projected = |event: Arc<AgentEvent>, version| {
             serde_json::to_value(
-                ProductEvent::with_identities(event, version, Some(identities())).unwrap(),
+                ProductEvent::with_identities(event, version, Some(identities()), true).unwrap(),
             )
             .unwrap()
         };
@@ -838,7 +842,7 @@ mod tests {
             expected
         );
         assert!(
-            ProductEvent::with_identities(start, 2, Some(identities())).is_none(),
+            ProductEvent::with_identities(start, 2, Some(identities()), true).is_none(),
             "tool-use-start is a v3 fact"
         );
         for event in [use_event, batch] {

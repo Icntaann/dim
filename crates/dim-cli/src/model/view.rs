@@ -280,7 +280,7 @@ pub enum LineState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalView {
     pub member: Option<
-        Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+        Result<dim_agent_types::MemberApprovalDescriptorView, crate::member_approval::DetailError>,
     >,
     pub request_id: String,
     pub branch_id: String,

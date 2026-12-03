@@ -32,7 +32,6 @@ fn internal_controls_use_the_common_event_envelope() {
                 call: ApprovalCallData {
                     name: "echo".into(),
                     input: JsonObject::new(),
-                    mcp: None,
                 },
                 reason: "permission required".into(),
             }),
@@ -291,4 +290,26 @@ fn permission_history_ignores_removed_policy_keys_and_keeps_the_envelope_strict(
     let mut invalid = value;
     invalid["data"]["unknown"] = json!(true);
     assert!(serde_json::from_value::<EventDraft>(invalid).is_err());
+}
+
+#[test]
+fn an_admission_call_cannot_carry_mcp_into_a_persisted_approval() {
+    let call = serde_json::from_value::<ApprovalCallData>(json!({
+        "name": "exec",
+        "input": {"command": "cargo test"}
+    }))
+    .unwrap();
+    assert!(
+        serde_json::to_value(&call).unwrap().get("mcp").is_none(),
+        "the persisted call has no projection-only identity"
+    );
+    assert!(
+        serde_json::from_value::<ApprovalCallData>(json!({
+            "name": "exec",
+            "input": {},
+            "mcp": {"serverId": "docs", "toolName": "lookup/item"}
+        }))
+        .is_err(),
+        "an extension cannot smuggle mcp through the persisted call type"
+    );
 }

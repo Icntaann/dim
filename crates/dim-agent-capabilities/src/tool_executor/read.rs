@@ -3,7 +3,9 @@ use crate::{
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::*;
-use dim_agent_types::{McpToolIdentity, ToolCallView, ToolRead, ToolUseData, ToolUseView};
+use dim_agent_types::{
+    MCP_IDENTITY_FEATURE, McpToolIdentity, ToolCallView, ToolRead, ToolUseData, ToolUseView,
+};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{num::NonZeroU64, sync::Arc};
@@ -53,6 +55,11 @@ impl DynPlugin for ToolMethodsPlugin {
                     let tree = tree.clone();
                     Box::pin(async move {
                         let p: Params = params(call.params)?;
+                        let mcp_identity = call
+                            .origin
+                            .caller
+                            .as_ref()
+                            .is_none_or(|caller| caller.offers(MCP_IDENTITY_FEATURE));
                         let field = |path: &str, value: serde_json::Value| QueryFilter::In {
                             value: QueryOperand::Field { path: path.into() },
                             values: vec![value],
@@ -186,7 +193,7 @@ impl DynPlugin for ToolMethodsPlugin {
                                         id: data.call.id,
                                         name: data.call.name,
                                         input: data.call.input,
-                                        mcp,
+                                        mcp: mcp.filter(|_| mcp_identity),
                                     },
                                 })
                             }
