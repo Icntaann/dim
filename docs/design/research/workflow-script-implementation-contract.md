@@ -603,7 +603,7 @@ undeliverable
 
 1. 写入 `result.json`。
 2. 在一次 `run.json` 终端写入中写入 `state`、`ended_at`、`result_file`、`report.state = pending` 和报告提交编号。
-3. 通过 `sessions.delete` 删除阶段记录中出现过的每个阶段会话。会话已经不存在算成功，删除被拒绝只记日志并保留编号；报告投递不依赖这一步。
+3. 通过 `sessions.delete` 删除阶段记录中出现过的每个阶段会话。会话已经不存在算成功；删除被拒绝时保持 `stage_sessions_cleaned=false`，由启动恢复在后台重试。报告投递不依赖这一步。
 4. 投递报告。
 5. 投递成功后写入 `report.state = delivered`。
 
