@@ -1,4 +1,4 @@
-use super::reclaim::Reclaimed;
+use super::{files::FileRecords, reclaim::Reclaimed};
 use dim_agent_runtime::{AgentError, Result, panic_message};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rutis::host::{CtxHost, ErrorKind};
@@ -1593,14 +1593,14 @@ impl Drop for Operation {
 }
 impl SqliteStorage {
     pub fn open(path: PathBuf) -> Result<Arc<Self>> {
-        Self::open_reporting(path, None, None)
+        Self::open_reporting(path, None, None, None)
     }
     /// Opens the store with the output root its Sessions write under, when
     /// the host's command-output layout is not `<database directory>/command-output`.
     /// The admission boundary compares resolved output directories against
     /// this root (#2204); every write path of the store shares it.
     pub fn open_with_output_root(path: PathBuf, output_root: PathBuf) -> Result<Arc<Self>> {
-        Self::open_reporting(path, None, Some(output_root))
+        Self::open_reporting(path, None, Some(output_root), None)
     }
 
     pub(crate) fn launch_flights(&self) -> Arc<Mutex<HashMap<String, u64>>> {
@@ -1612,6 +1612,7 @@ impl SqliteStorage {
         path: PathBuf,
         ctx: Option<&Ctx>,
         output_root: Option<PathBuf>,
+        session_postgres_store: Option<&str>,
     ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
@@ -1656,6 +1657,7 @@ impl SqliteStorage {
             std::fs::TryLockError::Error(error) => storage(error),
         })?;
         let admission = DatabaseLease(admission);
+        let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         functions(&connection)?;
         connection.busy_handler(Some(busy)).map_err(storage)?;
@@ -1993,7 +1995,13 @@ impl SqliteStorage {
             )));
         }
         advance(progress.as_ref(), "references");
+        if needs_binding {
+            super::binding::require_empty_sessions(&connection)?;
+        }
         connection.execute_batch("COMMIT").map_err(storage)?;
+        if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
+            super::binding::claim(&path, id)?;
+        }
         advance(progress.as_ref(), "commit");
         if upgraded_from.is_some() {
             connection
@@ -2771,6 +2779,7 @@ pub fn vacuum_store(path: PathBuf) -> Result<Vacuumed> {
         std::fs::TryLockError::Error(error) => storage(error),
     })?;
     let _lease = DatabaseLease(admission);
+    super::binding::needs_binding(&path, None)?;
     let mut connection = Connection::open(&path).map_err(storage)?;
     connection
         .busy_timeout(Duration::from_secs(5))
@@ -3322,6 +3331,7 @@ fn storage_failure(error: AgentError) -> BridgeError {
 
 pub struct SqliteStoragePlugin {
     path: PathBuf,
+    session_postgres_store: Option<String>,
     output_root: Option<PathBuf>,
     assembly: Option<Arc<AssemblyProgress>>,
 }
@@ -3329,9 +3339,14 @@ impl SqliteStoragePlugin {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            session_postgres_store: None,
             output_root: None,
             assembly: None,
         }
+    }
+    pub(crate) fn with_session_postgres_store(mut self, id: String) -> Self {
+        self.session_postgres_store = Some(id);
+        self
     }
     /// The output root the host's Sessions write under, when it is not
     /// `<database directory>/command-output` (#2204): the admission boundary
@@ -3357,8 +3372,14 @@ impl Plugin for SqliteStoragePlugin {
         let path = self.path.clone();
         let reports = ctx.clone();
         let output_root = self.output_root.clone();
+        let session_postgres_store = self.session_postgres_store.clone();
         let storage = tokio::task::spawn_blocking(move || {
-            SqliteStorage::open_reporting(path, Some(&reports), output_root)
+            SqliteStorage::open_reporting(
+                path,
+                Some(&reports),
+                output_root,
+                session_postgres_store.as_deref(),
+            )
         })
         .await
         .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))??;
