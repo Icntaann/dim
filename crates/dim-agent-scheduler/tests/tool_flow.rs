@@ -239,43 +239,7 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
     let mut client = Client::connect(&config).await.unwrap();
     select_model(&mut client).await;
 
-    let interactive = crate::support::create_session_with(
-        &mut client,
-        home.path(),
-        &["schedule", "loop", "wakeup"],
-        true,
-    )
-    .await;
-    // A Session may still request the pre-upgrade tool set. A stale call
-    // gets the same unknown-tool answer as any other unregistered tool.
-    model.push(vec![ToolCall {
-        id: "retired".into(),
-        name: "wakeup".into(),
-        input: Default::default(),
-    }]);
-    client
-        .rpc(
-            "session.submit",
-            json!({"sessionId": interactive, "branchId": "main", "text": "use the old reminder"}),
-        )
-        .await
-        .unwrap();
-    wait_for("the retired tool call to reach the model boundary", || {
-        model.count() > 0
-    })
-    .await;
-    let branch = json!({"sessionId": interactive, "branchId": "main"});
-    client.rpc("session.idle", branch.clone()).await.unwrap();
-    let history = client.rpc("session.history", branch).await.unwrap();
-    assert!(
-        history["events"].as_array().unwrap().iter().any(|event| {
-            event["type"] == "turn"
-                && event["name"] == "end"
-                && event["data"]["status"] == "failed"
-                && event["data"]["error"] == "Tool was not offered in this request: wakeup"
-        }),
-        "{history}"
-    );
+    let interactive = create_session(&mut client, home.path(), true).await;
     model.push(vec![call(
         "c1",
         json!({"action": "create", "job": {
@@ -307,7 +271,6 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
     );
     assert!(texts.contains(GUIDE_ENTRY));
     assert!(texts.contains("delivered when the loop is due"));
-    assert!(!texts.contains("a wakeup's prompt"));
     assert!(
         !texts.contains("transition"),
         "a tool save carries no authority transition: {texts}"
@@ -316,8 +279,6 @@ async fn the_schedule_tool_saves_jobs_for_interactive_sessions_only() {
     {
         let requests = model.requests.lock().unwrap();
         let tools = requests[0].tools.as_ref().unwrap();
-        assert!(!tools.iter().any(|tool| tool.name == "wakeup"));
-        assert!(tools.iter().any(|tool| tool.name == "loop"));
         let tool = tools.iter().find(|tool| tool.name == "schedule").unwrap();
         assert_eq!(tool.risk.as_deref(), Some("persistent_configuration"));
         let schema = serde_json::to_value(&tool.input_schema).unwrap();

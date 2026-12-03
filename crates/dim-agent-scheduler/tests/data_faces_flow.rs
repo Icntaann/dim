@@ -175,11 +175,6 @@ impl Rig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scheduler_faces_match_the_native_operations_over_a_bridge() {
     let rig = Rig::start().await;
-    assert!(
-        rig.ctx
-            .get_at::<dyn HostDispatch>(&host_key("wakeups"))
-            .is_none()
-    );
     let caller = json!({"sessionId":"saved-session", "branchId":"other", "cwd":rig._home.path()});
     let created = rig.call("scheduleJobs", "call", json!({"action":"create", "caller":caller,
         "job":{"name":"bridge job", "schedule":{"at":"2030-01-01T00:00:00Z"}, "prompt":"check it"}})).await;

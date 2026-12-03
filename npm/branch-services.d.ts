@@ -786,6 +786,17 @@ export type WithdrawalOutcome = {
   warnings?: SubmitWarning[]
 } & Withdrawal
 
+/** What one `inputQueue.pending` call asks. */
+export type PendingRequest = {
+  inputId: string
+  publishedCutoff?: number | bigint | null
+}
+
+/** Whether the queue still held the input at the cutoff. */
+export type PendingReply = {
+  pending: boolean
+}
+
 /**
  * Consumes `input/message` and decides by its mode when Loop may consume
  * it, writing `input/applied` with the mode then: steer and append inputs
@@ -806,6 +817,15 @@ export interface InputQueue {
    * @throws {AgentErrorThrown}
    */
   withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
+  /**
+   * Whether `input_id` is still pending: held by this queue and neither
+   * consumed nor deleted (session-access §2). An id this queue does not
+   * hold is not pending. The answer is this queue's state at
+   * `publishedCutoff`, or at the published head this call captures, after
+   * dispatch has consumed through that head.
+   * @throws {AgentErrorThrown}
+   */
+  pending(request: PendingRequest): Promise<PendingReply>
 }
 
 /** The operator-input entry that asks the submit checks (Hooks A.6.2). */
@@ -2447,7 +2467,7 @@ export interface UiResources {
 }
 
 /** What a method returning `Err(AgentError)` throws. */
-export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
