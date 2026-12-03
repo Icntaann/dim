@@ -192,7 +192,7 @@ fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
     let id = run_id.to_string();
     let spawned = shared.spawn(async move {
         let outcome = owner.engine.execute(&id, &control).await;
-        owner.runs.lock().expect("workflow runs").remove(&id);
+        retire(&owner.archive, &owner.events, &owner.runs, &id);
         match outcome {
             Ok(RunOutcome::Completed { .. }) | Ok(RunOutcome::Failed { .. }) => {
                 if !owner.closing.is_cancelled() {
@@ -213,6 +213,29 @@ fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
         shared.runs.lock().expect("workflow runs").remove(run_id);
     }
     spawned
+}
+
+/// Retires one run's control once its task has settled.
+///
+/// A Stop accepted after the engine's final write, but before this point, saw
+/// the control and left the terminal write to this task. The run's own lock
+/// decides that write here, so the run never stays `stopping`.
+fn retire(archive: &RunArchive, events: &Events, runs: &RunControls, run_id: &str) {
+    archive.with_run_lock(run_id, || {
+        runs.lock().expect("workflow runs").remove(run_id);
+        let Ok(mut run) = archive.read_run(run_id) else {
+            return;
+        };
+        if run.state != RunState::Stopping {
+            return;
+        }
+        run.state = RunState::Stopped;
+        run.ended_at = Some(now());
+        run.updated_at = now();
+        if let Err(error) = write(archive, events, &run) {
+            tracing::warn!(run = %run_id, %error, "the stopped run was not written");
+        }
+    });
 }
 
 /// The number of runs that count against admission.
@@ -401,22 +424,27 @@ fn write(archive: &RunArchive, events: &Events, run: &RunRecord) -> Result<(), W
 }
 
 /// One run's summary and one page of its activities.
+///
+/// The event sequence is captured before the record is read, so a change that
+/// lands during the read cannot stamp the state that preceded it.
 pub(crate) fn status(
-    shared: &Shared,
+    archive: &RunArchive,
+    events: &Events,
     run_id: &str,
     cursor: Option<&str>,
     limit: Option<u32>,
     viewer: Option<&Caller>,
 ) -> Result<Value, WorkflowError> {
-    let run = shared.archive.read_run(run_id)?;
+    let sequence = events.sequence(run_id);
+    let run = archive.read_run(run_id)?;
     if let Some(viewer) = viewer
         && !visible(&run, &viewer.session_id)
     {
         return Err(WorkflowError::run_not_found());
     }
-    let activities = shared.archive.list_activities(run_id)?;
+    let activities = archive.list_activities(run_id)?;
     Ok(json!({
-        "run": summary(shared, &run),
+        "run": summary(archive, &run, sequence),
         "activities": page(&activities, cursor, limit)?,
     }))
 }
@@ -426,24 +454,26 @@ pub(crate) fn status(
 /// A read with no Session reads the index summaries only. A Session-scoped
 /// read opens each record because visibility depends on who started the run.
 pub(crate) fn recent(
-    shared: &Shared,
+    archive: &RunArchive,
+    events: &Events,
     limit: Option<u32>,
     viewer: Option<&str>,
 ) -> Result<Value, WorkflowError> {
     let limit = limit_value(limit)? as usize;
-    let index = shared.archive.read_index()?;
+    let index = archive.read_index()?;
     let mut runs = Vec::new();
     let mut total = 0usize;
     for entry in &index.runs {
         let summary = match viewer {
             Some(session_id) => {
-                let Ok(run) = shared.archive.read_run(&entry.run_id) else {
+                let sequence = events.sequence(&entry.run_id);
+                let Ok(run) = archive.read_run(&entry.run_id) else {
                     continue;
                 };
                 if !visible(&run, session_id) {
                     continue;
                 }
-                summary(shared, &run)
+                summary(archive, &run, sequence)
             }
             None => index_summary(entry),
         };
@@ -477,8 +507,8 @@ pub(crate) fn listing(shared: &Shared, cwd: &str) -> Result<Value, WorkflowError
     Ok(json!({"scripts": scripts, "invalid": invalid, "ignored": ignored}))
 }
 
-/// One run's summary, without its activities.
-pub(crate) fn summary(shared: &Shared, run: &RunRecord) -> Value {
+/// One run's summary, without its activities, stamped with `sequence`.
+pub(crate) fn summary(archive: &RunArchive, run: &RunRecord, sequence: u64) -> Value {
     json!({
         "run_id": run.run_id,
         "name": run.name,
@@ -487,9 +517,9 @@ pub(crate) fn summary(shared: &Shared, run: &RunRecord) -> Value {
         "created_at": run.created_at,
         "updated_at": run.updated_at,
         "ended_at": run.ended_at,
-        "event_sequence": shared.events.sequence(&run.run_id),
+        "event_sequence": sequence,
         "report": {"state": run.report.state},
-        "result": result(shared, run),
+        "result": result(archive, run),
         "error": run.error,
     })
 }
@@ -505,11 +535,11 @@ fn index_summary(entry: &RunIndexEntry) -> Value {
     })
 }
 
-fn result(shared: &Shared, run: &RunRecord) -> Value {
+fn result(archive: &RunArchive, run: &RunRecord) -> Value {
     if run.result_file.is_none() {
         return Value::Null;
     }
-    let Ok(result) = shared.archive.read_result(&run.run_id) else {
+    let Ok(result) = archive.read_result(&run.run_id) else {
         return Value::Null;
     };
     let text = serde_json::to_string(&result.value).unwrap_or_default();
@@ -649,10 +679,15 @@ impl From<EngineError> for WorkflowError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_archive::{RESULT_FILE, ReportRecord, ReportState};
+    use crate::run_archive::{
+        ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, RESULT_FILE, ReportRecord,
+        ReportState,
+    };
     use crate::script_definition::source_hash;
     use crate::script_events::{EventSink, Events, WorkflowEvent};
     use std::collections::BTreeMap;
+    use std::io::Write;
+    use std::time::Duration;
 
     const SCRIPT: &str = "export const meta = {\"schema\":\"dim.workflow/script/v1\",\"name\":\"review-changes\",\"description\":\"Review\"};\nreturn 1;";
 
@@ -682,6 +717,32 @@ mod tests {
 
     fn events() -> Events {
         Events::new(Arc::new(Silent))
+    }
+
+    fn queued_activity(run_id: &str, call_index: u32) -> ActivityRecord {
+        ActivityRecord {
+            format: ACTIVITY_FORMAT.to_string(),
+            run_id: run_id.to_string(),
+            call_index,
+            attempt: 0,
+            kind: ActivityKind::Stage,
+            label: None,
+            phase: None,
+            agent: None,
+            model: None,
+            tools: None,
+            skills: None,
+            input_hash: source_hash(b"queued"),
+            state: ActivityState::Queued,
+            session_id: None,
+            submission_id: format!("{run_id}:{call_index}:0"),
+            launch_reserved: false,
+            input_event_id: None,
+            output: None,
+            error: None,
+            created_at: now(),
+            updated_at: now(),
+        }
     }
 
     #[test]
@@ -781,5 +842,121 @@ mod tests {
             .unwrap_err();
         assert_eq!(refused.code, "control_invalid");
         assert!(refused.message.contains("paused"), "{}", refused.message);
+    }
+
+    /// The engine has written its final `paused` record and released the run
+    /// lock, but its worker has not retired the control yet. A Stop accepted in
+    /// that interval writes `stopping`; retiring the worker settles it.
+    #[test]
+    fn a_stop_after_the_paused_write_settles_as_stopped() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = RunArchive::new(product.path());
+        let events = events();
+        let runs = RunControls::new(BTreeMap::new());
+        let record = running_run(&archive, product.path());
+        events.track(&record);
+        let control = Arc::new(RunControl::new());
+        runs.lock()
+            .unwrap()
+            .insert(record.run_id.clone(), control.clone());
+        let mut paused = archive.read_run(&record.run_id).unwrap();
+        paused.state = RunState::Paused;
+        paused.updated_at = now();
+        archive.write_run(&paused).unwrap();
+
+        let stopping = archive
+            .with_run_lock(&record.run_id, || {
+                apply(
+                    &archive,
+                    &events,
+                    &runs,
+                    &record.run_id,
+                    RunState::Paused,
+                    Control::Stop,
+                )
+            })
+            .unwrap();
+        assert_eq!(stopping.state, RunState::Stopping);
+        assert!(control.is_stop_requested());
+
+        retire(&archive, &events, &runs, &record.run_id);
+
+        assert!(!runs.lock().unwrap().contains_key(&record.run_id));
+        let stored = archive.read_run(&record.run_id).unwrap();
+        assert_eq!(stored.state, RunState::Stopped);
+        assert!(stored.ended_at.is_some());
+    }
+
+    /// Opens `fifo` for writing once the status read has it open for reading.
+    #[cfg(unix)]
+    fn wait_for_reader(fifo: &Path) -> std::fs::File {
+        let fifo = fifo.to_path_buf();
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(std::fs::OpenOptions::new().write(true).open(fifo));
+        });
+        receive
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the status read opens the activities page")
+            .expect("the activity file opens for writing")
+    }
+
+    /// A completion that lands while a status read lists its activities must
+    /// not stamp the state read before it with the completion's sequence.
+    #[cfg(unix)]
+    #[test]
+    fn a_status_read_never_stamps_older_state_with_a_newer_sequence() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = Arc::new(RunArchive::new(product.path()));
+        let events = Arc::new(events());
+        let record = running_run(&archive, product.path());
+        events.track(&record);
+        archive
+            .write_activity(&queued_activity(&record.run_id, 0))
+            .unwrap();
+        let fifo = archive.activity_file(&record.run_id, 9, 0).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let reader = {
+            let archive = archive.clone();
+            let events = events.clone();
+            let run_id = record.run_id.clone();
+            std::thread::spawn(move || status(&archive, &events, &run_id, None, None, None))
+        };
+        let mut writer = wait_for_reader(&fifo);
+        std::fs::remove_file(&fifo).unwrap();
+
+        let mut completed = record.clone();
+        completed.state = RunState::Completed;
+        completed.result_file = Some(RESULT_FILE.to_string());
+        completed.ended_at = Some(now());
+        completed.updated_at = now();
+        archive.with_run_lock(&record.run_id, || {
+            archive.write_run(&completed).unwrap();
+            archive.update_index(&completed).unwrap();
+            events.run_changed(&completed);
+        });
+        let completion = events.sequence(&record.run_id);
+        assert_eq!(completion, 1, "the completion is the run's first event");
+
+        let late = queued_activity(&record.run_id, 9);
+        writer
+            .write_all(serde_json::to_string(&late).unwrap().as_bytes())
+            .unwrap();
+        drop(writer);
+
+        let value = reader.join().unwrap().unwrap();
+        assert_eq!(value["run"]["state"], json!("running"));
+        assert_eq!(value["run"]["event_sequence"], json!(0));
+        assert!(
+            value["run"]["event_sequence"].as_u64().unwrap() < completion,
+            "the reply stamps the state it read: {value}"
+        );
     }
 }

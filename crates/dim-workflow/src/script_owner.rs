@@ -8,8 +8,8 @@
 //! archive, so a status read never repairs or rewrites a record.
 
 use crate::run_archive::{
-    ArchiveError, CallerRef, ReportTarget, RunArchive, RunRecord, RunSource, RunState, StartedBy,
-    now,
+    ArchiveError, CallerRef, ReportState, ReportTarget, RunArchive, RunRecord, RunSource, RunState,
+    StartedBy, now,
 };
 use crate::script_definition::LegacyArtifact;
 use crate::script_engine::{RunControl, RunEngine};
@@ -409,7 +409,8 @@ impl WorkflowRuns {
             RunAction::Status => match request.run_id.clone() {
                 Some(run_id) => {
                     let value = script_run::status(
-                        shared,
+                        &shared.archive,
+                        &shared.events,
                         &run_id,
                         request.cursor.as_deref(),
                         request.limit,
@@ -418,8 +419,12 @@ impl WorkflowRuns {
                     Ok(status_reply(&value))
                 }
                 None => {
-                    let value =
-                        script_run::recent(shared, request.limit, Some(&caller.session_id))?;
+                    let value = script_run::recent(
+                        &shared.archive,
+                        &shared.events,
+                        request.limit,
+                        Some(&caller.session_id),
+                    )?;
                     Ok(recent_reply(&value))
                 }
             },
@@ -549,7 +554,7 @@ fn control_reply(shared: &Shared, run: &RunRecord) -> RunReply {
             run.state.name(),
             run.run_id
         ),
-        script_run::summary(shared, run),
+        script_run::summary(&shared.archive, run, shared.events.sequence(&run.run_id)),
     )
 }
 
@@ -659,7 +664,7 @@ impl DynPlugin for WorkflowPlugin {
                     Ok(())
                 }
             })?;
-            let cleanup = recover_archive(&shared.engine, &shared.reports)
+            let cleanup = recover_archive(&shared.engine, &shared.reports, &shared.events)
                 .await
                 .map_err(|error| {
                     Error::from(rutis::host::ErrorKind::PluginFailed(
@@ -838,9 +843,10 @@ impl PendingCleanup {
 /// Reads the archive at startup: rebuilds the index from the run directories so
 /// a crash between a run write and its index update hides nothing, turns
 /// unfinished runs into a resumable state, arms the reports a previous process
-/// left pending and returns the terminal runs whose stage Sessions still need
-/// deleting. A run whose result committed before its terminal write is
-/// completed from that result, unless its starting branch is gone; no run is
+/// left pending, restores event tracking for the runs whose next change must
+/// reach their Session, and returns the terminal runs whose stage Sessions
+/// still need deleting. A run whose result committed before its terminal write
+/// is completed from that result, unless its starting branch is gone; no run is
 /// resumed automatically.
 ///
 /// Cleanup is returned instead of performed here so the owner can make its
@@ -850,6 +856,7 @@ impl PendingCleanup {
 pub async fn recover_archive(
     engine: &RunEngine,
     reports: &Reports,
+    events: &Events,
 ) -> Result<PendingCleanup, ArchiveError> {
     let archive = engine.archive();
     let rebuilt = archive.rebuild_index()?;
@@ -899,6 +906,11 @@ pub async fn recover_archive(
         if changed {
             archive.write_run(&run)?;
             archive.update_index(&run)?;
+        }
+        // A recovered run is not announced now, but the state and report
+        // changes that follow must reach the Session it belongs to.
+        if run.state == RunState::Paused || run.report.state == ReportState::Pending {
+            events.track(&run);
         }
         if run.state.is_terminal() && !run.stage_sessions_cleaned {
             cleanup.runs.push(run.run_id.clone());
@@ -1030,7 +1042,8 @@ async fn dispatch(
             }
             match request.run_id {
                 Some(run_id) => script_run::status(
-                    shared,
+                    &shared.archive,
+                    &shared.events,
                     &run_id,
                     request.cursor.as_deref(),
                     request.limit,
@@ -1038,10 +1051,17 @@ async fn dispatch(
                 )
                 .map_err(rpc)?,
                 None => match request.session_id.as_deref() {
-                    Some(session_id) => {
-                        script_run::recent(shared, request.limit, Some(session_id)).map_err(rpc)?
+                    Some(session_id) => script_run::recent(
+                        &shared.archive,
+                        &shared.events,
+                        request.limit,
+                        Some(session_id),
+                    )
+                    .map_err(rpc)?,
+                    None => {
+                        script_run::recent(&shared.archive, &shared.events, request.limit, None)
+                            .map_err(rpc)?
                     }
-                    None => script_run::recent(shared, request.limit, None).map_err(rpc)?,
                 },
             }
         }
@@ -1050,7 +1070,7 @@ async fn dispatch(
             let run = script_run::control(shared, &request.run_id, request.action.into(), None)
                 .await
                 .map_err(rpc)?;
-            script_run::summary(shared, &run)
+            script_run::summary(&shared.archive, &run, shared.events.sequence(&run.run_id))
         }
         method => {
             return Err(RpcError::service(

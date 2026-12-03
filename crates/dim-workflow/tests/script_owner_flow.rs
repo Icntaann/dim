@@ -1348,3 +1348,77 @@ async fn startup_recovers_an_unfinished_run_as_paused() {
     );
     server.shutdown();
 }
+
+/// A paused run recovery adopted still belongs to the Session it reports to,
+/// so the operator's stop reaches that Session instead of only the record.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_a_recovered_paused_run_announces_itself() {
+    let home = home();
+    let source = script_with("review-changes", "return { ok: true };");
+    let first = start(home.path()).await;
+    let mut client = connect(&first).await;
+    let session = create_session(&mut client, home.path()).await;
+    drop(client);
+    first.shutdown();
+    first.join().await.unwrap();
+
+    let archive = RunArchive::new(home.path());
+    let mut run = RunRecord::new(
+        "run-recovered",
+        "review-changes",
+        RunSource::User,
+        StartedBy::Management,
+        home.path().to_str().unwrap(),
+        CallerRef {
+            session_id: "management".into(),
+            branch_id: "management".into(),
+            call_id: "management".into(),
+        },
+        ScriptSnapshot::new(source_hash(source.as_bytes())),
+    );
+    run.report_to = Some(ReportTarget {
+        session_id: session.clone(),
+        branch_id: "main".into(),
+    });
+    archive.create_run(&run, &source, "{}").unwrap();
+    archive.update_index(&run).unwrap();
+
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    client
+        .rpc("session.attach", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    let stopped: Value = client
+        .typed(
+            "workflow.control",
+            json!({"run_id": "run-recovered", "action": "stop"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopped["state"], json!("stopped"));
+
+    let mut states = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let Message::Notice { method, params } = client.next().await.unwrap() else {
+                continue;
+            };
+            if method != "session.notice" || params["source"] != json!("workflow") {
+                continue;
+            }
+            let event = params["data"].clone();
+            if event["type"] != json!("run.changed") || event["run_id"] != json!("run-recovered") {
+                continue;
+            }
+            states.push(event["state"].as_str().unwrap().to_string());
+            if event["state"] == json!("stopped") {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the recovered run announces its stop");
+    assert_eq!(states, ["stopping", "stopped"]);
+    server.shutdown();
+}

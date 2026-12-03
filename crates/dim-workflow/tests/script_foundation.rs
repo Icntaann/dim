@@ -15,6 +15,7 @@ use dim_workflow::script_engine::{
     RunEngine, StageError, StageFuture, StageLaunch, StageReference, StageRequest, StageRunner,
     StageSession,
 };
+use dim_workflow::script_events::{EventSink, EventType, Events, WorkflowEvent};
 use dim_workflow::script_owner::recover_archive;
 use dim_workflow::script_report::Reports;
 use rutis_bridge::session::{HostDispatch, Reply as DispatchReply, Value as RpcValue};
@@ -55,6 +56,24 @@ impl StageRunner for RecoveryRunner {
         _cancel: CancellationToken,
     ) -> StageFuture<'a, Result<String, StageError>> {
         Box::pin(async { unreachable!("recovery does not settle stages") })
+    }
+}
+
+/// Keeps the events one process publishes, so recovery's tracking can be read.
+#[derive(Default)]
+struct Recorded {
+    events: Mutex<Vec<WorkflowEvent>>,
+}
+
+impl Recorded {
+    fn events(&self) -> Vec<WorkflowEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl EventSink for Recorded {
+    fn emit(&self, _session_id: &str, event: &WorkflowEvent) {
+        self.events.lock().unwrap().push(event.clone());
     }
 }
 
@@ -862,7 +881,13 @@ async fn a_run_outside_the_recent_index_is_still_readable_and_recovered() {
     );
     assert_eq!(archive.read_script("run-old").unwrap(), SCRIPT);
 
-    recover_archive(&engine, &Reports::default()).await.unwrap();
+    recover_archive(
+        &engine,
+        &Reports::default(),
+        &Events::new(Arc::new(Recorded::default())),
+    )
+    .await
+    .unwrap();
     assert!(
         archive
             .read_index()
@@ -871,6 +896,71 @@ async fn a_run_outside_the_recent_index_is_still_readable_and_recovered() {
             .iter()
             .any(|entry| entry.run_id == "run-old"),
         "recovery sees a run the index left out"
+    );
+}
+
+/// Recovery restores the tracking a later change needs: a recovered paused run
+/// still announces its stop, and a recovered pending report still announces
+/// its delivery, to the Session they belong to.
+#[tokio::test]
+async fn startup_restores_tracking_for_recovered_runs_and_pending_reports() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
+    let archive = engine.archive();
+
+    let paused = record("run-paused", SCRIPT);
+    archive.create_run(&paused, SCRIPT, "{}").unwrap();
+
+    let mut completed = record("run-completed", SCRIPT);
+    completed.state = RunState::Completed;
+    completed.ended_at = Some(LATER.into());
+    completed.updated_at = LATER.into();
+    completed.result_file = Some(RESULT_FILE.into());
+    completed.report = ReportRecord {
+        state: ReportState::Pending,
+        submission_id: Some("workflow:run-completed".into()),
+    };
+    archive.create_run(&completed, SCRIPT, "{}").unwrap();
+
+    let sink = Arc::new(Recorded::default());
+    let events = Events::new(sink.clone());
+    recover_archive(&engine, &Reports::default(), &events)
+        .await
+        .unwrap();
+    assert_eq!(
+        archive.read_run("run-paused").unwrap().state,
+        RunState::Paused
+    );
+
+    let mut stopped = archive.read_run("run-paused").unwrap();
+    stopped.state = RunState::Stopped;
+    stopped.ended_at = Some(LATER.into());
+    stopped.updated_at = LATER.into();
+    archive.write_run(&stopped).unwrap();
+    events.run_changed(&stopped);
+
+    let mut delivered = archive.read_run("run-completed").unwrap();
+    delivered.report.state = ReportState::Delivered;
+    delivered.updated_at = LATER.into();
+    archive.write_run(&delivered).unwrap();
+    events.report_changed(&delivered);
+
+    let announced = sink.events();
+    assert!(
+        announced
+            .iter()
+            .any(|event| event.kind == EventType::RunChanged
+                && event.run_id == "run-paused"
+                && event.state == "stopped"),
+        "the recovered run announces its stop: {announced:?}"
+    );
+    assert!(
+        announced
+            .iter()
+            .any(|event| event.kind == EventType::ReportChanged
+                && event.run_id == "run-completed"
+                && event.state == "delivered"),
+        "the recovered report announces its delivery: {announced:?}"
     );
 }
 
@@ -955,7 +1045,13 @@ async fn startup_cleanup_deletes_a_terminal_runs_stage_sessions_once() {
         .unwrap();
 
     let sessions = Deletes::default();
-    let pending = recover_archive(&engine, &Reports::default()).await.unwrap();
+    let pending = recover_archive(
+        &engine,
+        &Reports::default(),
+        &Events::new(Arc::new(Recorded::default())),
+    )
+    .await
+    .unwrap();
     assert_eq!(pending.runs(), ["run-completed".to_string()]);
     pending.run(engine.archive(), &sessions).await;
 
@@ -984,7 +1080,13 @@ async fn startup_cleanup_deletes_a_terminal_runs_stage_sessions_once() {
             .stage_sessions_cleaned
     );
 
-    let pending = recover_archive(&engine, &Reports::default()).await.unwrap();
+    let pending = recover_archive(
+        &engine,
+        &Reports::default(),
+        &Events::new(Arc::new(Recorded::default())),
+    )
+    .await
+    .unwrap();
     assert!(
         pending.is_empty(),
         "a marked run is skipped at the next start"
@@ -1023,7 +1125,13 @@ async fn a_refused_stage_session_delete_stays_pending_and_is_retried() {
 
     let reports = Reports::default();
     let refusing = Deletes::refusing();
-    let pending = recover_archive(&engine, &reports).await.unwrap();
+    let pending = recover_archive(
+        &engine,
+        &reports,
+        &Events::new(Arc::new(Recorded::default())),
+    )
+    .await
+    .unwrap();
     assert_eq!(pending.runs(), ["run-completed".to_string()]);
     let armed = tokio::time::timeout(Duration::from_secs(5), reports.next())
         .await
@@ -1051,7 +1159,13 @@ async fn a_refused_stage_session_delete_stays_pending_and_is_retried() {
     );
 
     let sessions = Deletes::default();
-    let pending = recover_archive(&engine, &Reports::default()).await.unwrap();
+    let pending = recover_archive(
+        &engine,
+        &Reports::default(),
+        &Events::new(Arc::new(Recorded::default())),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         pending.runs(),
         ["run-completed".to_string()],
@@ -1100,7 +1214,13 @@ async fn startup_recovery_reconciles_a_stale_index() {
     archive.write_index(&RunIndex::empty()).unwrap();
 
     let reports = Reports::default();
-    recover_archive(&engine, &reports).await.unwrap();
+    recover_archive(
+        &engine,
+        &reports,
+        &Events::new(Arc::new(Recorded::default())),
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         archive
@@ -1145,7 +1265,13 @@ async fn startup_completes_a_run_whose_result_committed_before_its_terminal_reco
         .unwrap();
 
     let reports = Reports::default();
-    recover_archive(&engine, &reports).await.unwrap();
+    recover_archive(
+        &engine,
+        &reports,
+        &Events::new(Arc::new(Recorded::default())),
+    )
+    .await
+    .unwrap();
 
     let recovered = archive.read_run("run-result").unwrap();
     assert_eq!(recovered.state, RunState::Completed);
