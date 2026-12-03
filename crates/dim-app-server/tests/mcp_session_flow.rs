@@ -1201,7 +1201,7 @@ async fn a_real_mcp_tool_read_names_its_identity() {
 }
 
 #[tokio::test]
-async fn a_temporary_binding_read_keeps_identity_after_detach() {
+async fn a_temporary_binding_read_keeps_identity_after_expiry() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;
     ready(&session).await;
@@ -1270,13 +1270,30 @@ async fn a_temporary_binding_read_keeps_identity_after_detach() {
         "toolName": "lookup/item",
     });
     assert_eq!(read().await.unwrap()["call"]["call"]["mcp"], expected);
-    temporary(
-        &session,
-        "session.mcp_temporary.detach",
-        json!({"bindingId":binding}),
-    )
+    let deleted = env.remote.deletes.load(Ordering::SeqCst);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    tokio::time::timeout(FLOW_GUARD, async {
+        while env.remote.deletes.load(Ordering::SeqCst) == deleted {
+            tokio::task::yield_now().await;
+        }
+    })
     .await
-    .unwrap();
+    .expect("the abandoned temporary binding expires");
+    assert_eq!(
+        temporary(
+            &session,
+            "session.mcp_temporary.renew",
+            json!({"bindingId":binding}),
+        )
+        .await
+        .unwrap_err()
+        .data
+        .unwrap()
+        .app_error,
+        "mcp_binding_missing"
+    );
     assert_eq!(read().await.unwrap()["call"]["call"]["mcp"], expected);
     env.close().await;
 }
