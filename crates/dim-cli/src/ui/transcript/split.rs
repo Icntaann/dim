@@ -78,15 +78,24 @@ fn block_context(line: &str, current: Context) -> Context {
 }
 
 /// An opening fence: up to three spaces, then three or more backticks or
-/// tildes; returns (fence run, info string).
+/// tildes; returns (fence run, info string). A backtick fence's info string
+/// carries no backtick, the same rule `FenceOpen::parse` applies before
+/// pulldown-cmark accepts the opener.
 fn opening_fence(line: &str) -> Option<(&str, &str)> {
-    let body = line.trim_start_matches([' ', '\t']);
-    if line.chars().take_while(|c| c.is_whitespace()).count() > 3 {
+    let body = line.trim_start_matches(' ');
+    if line.len() - body.len() > 3 {
         return None;
     }
     let marker = body.chars().next().filter(|c| matches!(c, '`' | '~'))?;
     let run = body.chars().take_while(|c| *c == marker).count();
-    (run >= 3).then(|| (&body[..run], body[run..].trim()))
+    if run < 3 {
+        return None;
+    }
+    let info = body[run..].trim();
+    if marker == '`' && info.contains('`') {
+        return None;
+    }
+    Some((&body[..run], info))
 }
 
 pub(crate) fn closes_fence(line: &str, fence: &str) -> bool {
@@ -525,6 +534,25 @@ mod tests {
         assert_eq!(
             split_streaming_markdown(open).open_fence_info.as_deref(),
             Some("")
+        );
+    }
+
+    /// A line pulldown-cmark reads as plain text is no opener here either:
+    /// a backtick fence's info string carries no backtick, and indentation
+    /// is at most three spaces — a tab is four columns.
+    #[test]
+    fn fence_openers_reject_backtick_info_and_tab_indentation() {
+        for text in ["```rust`x\nbody\n", "\t```rust\nbody\n"] {
+            let split = split_streaming_markdown(text);
+            assert_eq!(split.open_fence, None, "{text:?}");
+            assert_eq!(split.settled_len, 0, "{text:?}");
+        }
+        assert_eq!(
+            split_streaming_markdown("~~~`x\ncode\n")
+                .open_fence
+                .as_deref(),
+            Some("~~~"),
+            "a tilde fence's info string may carry backticks"
         );
     }
 

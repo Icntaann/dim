@@ -23582,6 +23582,51 @@ mod tests {
         assert!(small > 0, "the uncommitted tail must be retained: {small}");
     }
 
+    /// A line the split and the renderer disagree on is no fence at all:
+    /// with the opener rejected on both sides, the thought's rolling input
+    /// keeps only the uncommitted tail instead of the whole window the
+    /// legacy whole-block path retains (`#2301`).
+    #[test]
+    fn a_fence_the_renderer_rejects_keeps_only_the_uncommitted_tail_in_the_rolling_input() {
+        fn retained(opener: &str, committed_lines: usize) -> usize {
+            let mut drawn = Drawn::new((60, 24), Some(0), true);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut text = String::from(opener);
+            let mut lines = 0usize;
+            while lines < committed_lines {
+                for _ in 0..50.min(committed_lines - lines) {
+                    text.push_str("body paragraph.\n\n");
+                    lines += 1;
+                }
+                show(&mut drawn, vec![thinking_row(&text, true)]);
+            }
+            text.push_str("trailing tail");
+            show(&mut drawn, vec![thinking_row(&text, true)]);
+            for _ in 0..8 {
+                drawn.draw();
+            }
+            drawn
+                .app
+                .thoughts
+                .get("thought")
+                .expect("thought stream")
+                .input
+                .len()
+        }
+        for opener in ["```rust`info\n", "\t```rust\n"] {
+            let small = retained(opener, 4);
+            let large = retained(opener, 4000);
+            assert_eq!(
+                small, large,
+                "{opener:?}: the retained input must not grow with the body: 4 lines={small} 4000 lines={large}",
+            );
+            assert!(
+                small > 0,
+                "{opener:?}: the uncommitted tail must be retained: {small}"
+            );
+        }
+    }
+
     /// The rolling input trusts the producer's signal: text that shrinks
     /// without a revision bump is a contract violation the debug build
     /// rejects instead of silently re-scanning. Release builds restart the
