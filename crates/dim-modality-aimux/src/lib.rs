@@ -875,15 +875,17 @@ fn schema_for(binding: &Binding, model_id: &str, kind: Operation, operation: &st
 /// `seedance-2.5`) name those families and publish no duration contract of
 /// their own, so each reads the range of the family it names.
 ///
-/// An id outside the documented families keeps `durationSeconds` an integer
-/// with no bound: this build has no source for its contract, and a range here
-/// would be the family-wide guess this per-model schema replaces.
+/// An id outside the documented families states no model-specific range: this
+/// build has no source for its contract, and a range here would be the
+/// family-wide guess this per-model schema replaces. Its only bounds are the
+/// wire type's: `durationSeconds` must fit the package's unsigned 32-bit
+/// duration, and no video schema admits zero.
 fn seedance_video_schema(model_id: &str) -> Value {
     let duration = match seedance_duration_seconds(model_id) {
         Some((minimum, maximum)) => {
             json!({"type": "integer", "minimum": minimum, "maximum": maximum})
         }
-        None => json!({"type": "integer"}),
+        None => json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
     };
     json!({
         "type": "object",

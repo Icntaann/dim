@@ -2638,6 +2638,45 @@ async fn the_ark_video_word_family_carries_no_compatible_binding() {
 }
 
 #[tokio::test]
+async fn a_duration_beyond_the_ark_wire_type_is_refused_before_the_create_request() {
+    // Review 6170738534: the Ark body carries `durationSeconds` as an
+    // unsigned 32-bit value. The conversion itself refuses a larger value as
+    // invalid input rather than truncating it into a different duration; this
+    // reaches the adapter directly, past the schema the daemon applies first.
+    let (adapter, requests) = scripted(|_| ok_json(json!({"id": "cgt-1"})));
+    let dir = work_dir("ark-duration-wire");
+    let task = job(
+        "bytedance",
+        "ep-20261203120000-abc123",
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": u32::MAX as u64 + 1}),
+        Vec::new(),
+        &dir,
+    );
+    let error = adapter
+        .submit(
+            task,
+            connection(
+                "https://ark.example.test/api/v3",
+                "ep-20261203120000-abc123",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        AdapterErrorCode::InvalidInput,
+        "a duration beyond u32 is invalid input: {error}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the refused duration starts no create request"
+    );
+}
+
+#[tokio::test]
 async fn a_non_ark_compatible_video_model_still_runs_on_the_family() {
     // minimax-h3 is the compatible family's own shape, so the exclusion does
     // not reach it: video.generate stays listed and submit still starts the
@@ -3559,13 +3598,13 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
         );
     }
 
-    // An id outside the documented families keeps the parameter unconstrained
-    // instead of advertising a range no source states.
-    let opaque = schema_of("bytedance", "any-opaque-relay-shaped-id");
-    assert!(
-        opaque["properties"]["durationSeconds"]["minimum"].is_null()
-            && opaque["properties"]["durationSeconds"]["maximum"].is_null(),
-        "an undocumented seedance id states no duration range: {opaque}"
+    // An id outside the documented families names no model-specific range;
+    // its bounds are the wire type's alone.
+    let opaque = schema_of("bytedance", "ep-20261203120000-abc123");
+    assert_eq!(
+        opaque["properties"]["durationSeconds"],
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+        "an undocumented Ark endpoint id is bounded only by the wire type: {opaque}"
     );
 
     // MiniMax-H3 alone reads the 2K tier; H3-Max's duration floor is five

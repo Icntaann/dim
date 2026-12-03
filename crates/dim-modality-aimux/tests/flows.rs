@@ -2619,6 +2619,113 @@ async fn the_bytedance_seedance_duration_is_gated_by_the_models_own_range() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_ark_endpoint_keeps_its_duration_within_the_wire_range() {
+    // Review 6170738534: an Ark endpoint id outside the documented Seedance
+    // families has no model-specific duration limit, so its schema states
+    // only the wire type's range. An ordinary value reaches the create body
+    // unchanged; a value beyond the wire type is refused at submission with
+    // no create request.
+    let stub = media_stub(1).await;
+    let home = home("ark-endpoint-duration");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let endpoint = "ep-20261203120000-abc123";
+    let list = client.rpc("provider.list", json!({})).await;
+    assert_ok(&list);
+    let version = list["result"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["providerId"] == "bytedance")
+        .unwrap()["version"]
+        .as_u64()
+        .unwrap();
+    let added = client
+        .rpc(
+            "provider.models.create",
+            json!({"providerId": "bytedance", "expectedVersion": version,
+                "model": {"modelId": endpoint, "displayName": endpoint, "status": "active",
+                    "capabilities": {"modalities": ["image"], "toolCalling": false,
+                        "streaming": true, "structuredOutput": false, "vision": false,
+                        "audio": false, "reasoning": false},
+                    "metadata": {"raw": {"modalityCapabilities": ["video.generate"]}}}}),
+        )
+        .await;
+    assert_ok(&added);
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .count()
+    };
+    assert_eq!(creates(), 0, "the endpoint is registered before any create");
+
+    let beyond = u32::MAX as u64 + 1;
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "video", "operation": "generate",
+                "params": {"prompt": "a paper boat on a pond", "durationSeconds": beyond},
+                "files": [], "model": model("bytedance", endpoint)}),
+        )
+        .await;
+    assert_eq!(
+        app_error(&refused),
+        "invalid_input",
+        "durationSeconds={beyond} is beyond the wire range: {refused}"
+    );
+    assert_eq!(
+        creates(),
+        0,
+        "a value beyond the wire range sends no create request"
+    );
+
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": 5}),
+        json!([]),
+        model("bytedance", endpoint),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], endpoint);
+        assert_eq!(
+            body["duration"], 5,
+            "an ordinary duration reaches the create body unchanged: {body}"
+        );
+    }
+    assert_eq!(
+        creates(),
+        1,
+        "the ordinary duration reaches the create path"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_minimax_row_serves_an_h3_video_on_its_native_route() {
     // #1928: the minimax vendor rows' native H3 models execute the
     // `/v2/video_generation` protocol with the credential bridged onto the
