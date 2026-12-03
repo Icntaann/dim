@@ -206,6 +206,153 @@ async fn control_stop_settles_the_run_without_a_report() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_stop_accepted_while_a_paused_attempt_drains_settles_as_stopped() {
+    let home = home();
+    let model = script();
+    model.hold("review a");
+    let server = start_with(home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path()).await;
+    client
+        .rpc("session.attach", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    let submitted: Value = client
+        .typed(
+            "workflow.submit",
+            json!({
+                "script": script_with(
+                    "review-changes",
+                    "const first = await workflow.stage({ prompt: \"review a\" });\nreturn { first };"
+                ),
+                "cwd": home.path(),
+                "report_to": {"session_id": session, "branch_id": "main"},
+            }),
+        )
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap().to_string();
+    wait_for(&mut client, &run_id, |status| {
+        status["activities"]["items"][0]["state"] == json!("running")
+    })
+    .await;
+
+    let paused: Value = client
+        .typed(
+            "workflow.control",
+            json!({"run_id": run_id, "action": "pause"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paused["state"], json!("paused"));
+    let stopping: Value = client
+        .typed(
+            "workflow.control",
+            json!({"run_id": run_id, "action": "stop"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stopping["state"], json!("stopping"));
+
+    model.release();
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["run"]["state"] == json!("stopped")
+    })
+    .await;
+    assert_eq!(status["run"]["state"], json!("stopped"));
+    assert_eq!(status["run"]["report"]["state"], json!("none"));
+    assert!(status["run"]["result"].is_null());
+
+    let mut states = Vec::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let Message::Notice { method, params } = client.next().await.unwrap() else {
+                continue;
+            };
+            if method != "session.notice" || params["source"] != json!("workflow") {
+                continue;
+            }
+            let event = params["data"].clone();
+            if event["type"] != json!("run.changed") {
+                continue;
+            }
+            states.push(event["state"].as_str().unwrap().to_string());
+            if event["state"] == json!("stopped") {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the run announces its stop");
+    assert_eq!(states, ["paused", "stopping", "stopped"]);
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_resumes_admit_one_attempt() {
+    let home = home();
+    let model = script();
+    model.hold("review a");
+    let server = start_with(home.path(), model.clone()).await;
+    let mut first = connect(&server).await;
+    let mut second = connect(&server).await;
+    let _session = create_session(&mut first, home.path()).await;
+    let run_id = submit(
+        &mut first,
+        home.path(),
+        "const first = await workflow.stage({ prompt: \"review a\" });\nreturn { first };",
+    )
+    .await;
+    wait_for(&mut first, &run_id, |status| {
+        status["activities"]["items"][0]["state"] == json!("running")
+    })
+    .await;
+    let _paused: Value = first
+        .typed(
+            "workflow.control",
+            json!({"run_id": run_id, "action": "pause"}),
+        )
+        .await
+        .unwrap();
+    model.release();
+
+    let admitted = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let one = first.typed::<Value>(
+                "workflow.control",
+                json!({"run_id": run_id, "action": "resume"}),
+            );
+            let two = second.typed::<Value>(
+                "workflow.control",
+                json!({"run_id": run_id, "action": "resume"}),
+            );
+            match tokio::join!(one, two) {
+                (Ok(run), Err(error)) | (Err(error), Ok(run)) => {
+                    assert!(
+                        error.to_string().contains("control_invalid"),
+                        "the second resume is refused: {error}"
+                    );
+                    return run;
+                }
+                (Ok(_), Ok(_)) => panic!("two resumes admitted one run"),
+                (Err(_), Err(_)) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("one resume is admitted once the paused attempt settled");
+    assert_eq!(admitted["state"], json!("running"));
+
+    let status = wait_for(&mut first, &run_id, |status| {
+        status["run"]["state"] == json!("completed")
+    })
+    .await;
+    assert_eq!(status["run"]["state"], json!("completed"));
+    assert_eq!(status["activities"]["items"].as_array().unwrap().len(), 1);
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stage_carries_its_marker_and_the_options_it_asks_for() {
     let home = home();
     let model = script();

@@ -241,8 +241,14 @@ pub enum StageLaunch {
     },
     /// No Session exists for the reference; the engine may dispatch again.
     Absent,
-    /// The stage settled before a Session existed.
-    Failed(StageError),
+    /// The stage settled without a usable Session. `session` is the child
+    /// this launch created or attached to, when one exists.
+    Failed {
+        error: StageError,
+        /// The child this launch created or attached to, when one exists, so
+        /// the engine keeps its identity through an interrupted handoff.
+        session: Option<StageSession>,
+    },
 }
 
 /// Why one stage did not return a result.
@@ -303,7 +309,8 @@ pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// or attaches to one stage Session, waits for it, and reports how it settled.
 /// `cancel` is cancelled when the run stops, when the stage deadline passes, or
 /// when the run's attempt is abandoned; a runner that observes it should cancel
-/// its Session and answer [`StageError::Cancelled`].
+/// its Session and answer [`StageError::Cancelled`], or [`StageError::Lost`]
+/// when the owner cannot confirm the release.
 pub trait StageRunner: Send + Sync {
     /// Starts one stage.
     ///
@@ -421,15 +428,23 @@ impl RunEngine {
             Ok(_) => {
                 return self.fail_run(
                     run,
+                    control,
                     "invalid_script",
                     "the script snapshot does not match its recorded hash",
                 );
             }
-            Err(error) => return self.fail_run(run, "invalid_script", &error.to_string()),
+            Err(error) => {
+                return self.fail_run(run, control, "invalid_script", &error.to_string());
+            }
         };
         let args = self.archive.read_args(run_id)?;
         if serde_json::from_str::<Value>(&args).is_err() {
-            return self.fail_run(run, "invalid_args", "the args snapshot is not JSON");
+            return self.fail_run(
+                run,
+                control,
+                "invalid_args",
+                "the args snapshot is not JSON",
+            );
         }
         let records = self.archive.list_activities(run_id)?;
         let attempt = Arc::new(Attempt::new(self, &run, &definition, records, control));
@@ -437,93 +452,130 @@ impl RunEngine {
         if run.policy_cap.is_none() {
             run.policy_cap = attempt.policy_cap();
         }
-        self.settle(run, outcome)
+        self.settle(run, outcome, control)
     }
 
-    fn settle(&self, run: RunRecord, outcome: AttemptOutcome) -> Result<RunOutcome, EngineError> {
+    /// Writes the attempt's outcome against the current record.
+    ///
+    /// The decision is taken under the run's own lock: a control accepted
+    /// while the attempt settled its stages must decide the final state, so a
+    /// pause cannot overwrite `stopping`, and one accepted stop settles once
+    /// as `stopped`.
+    fn settle(
+        &self,
+        run: RunRecord,
+        outcome: AttemptOutcome,
+        control: &RunControl,
+    ) -> Result<RunOutcome, EngineError> {
+        let run_id = run.run_id.clone();
+        let policy = run.policy_cap.clone();
+        self.archive.with_run_lock(&run_id, || {
+            let mut current = self.archive.read_run(&run_id)?;
+            if current.policy_cap.is_none() {
+                current.policy_cap = policy;
+            }
+            let settled = decide(outcome, &current, control);
+            self.settle_locked(current, settled)
+        })
+    }
+
+    /// Writes the outcome `outcome` that the run's lock decided.
+    fn settle_locked(
+        &self,
+        mut run: RunRecord,
+        outcome: AttemptOutcome,
+    ) -> Result<RunOutcome, EngineError> {
         match outcome {
             AttemptOutcome::Completed(result) => {
                 let record = match ResultRecord::new(&run.run_id, result.clone()) {
                     Ok(record) => record,
                     Err(ArchiveError::LimitExceeded { .. }) => {
-                        return self.fail_run(
-                            run,
-                            "limit_exceeded",
-                            "the run result exceeds 64 KiB",
-                        );
+                        let failure = Failure {
+                            code: "limit_exceeded".to_string(),
+                            message: bounded("the run result exceeds 64 KiB"),
+                        };
+                        return self.fail_locked(run, &failure);
                     }
                     Err(error) => return Err(EngineError::Archive(error)),
                 };
                 self.archive.write_result(&record)?;
-                let mut run = run;
                 run.state = RunState::Completed;
                 run.result_file = Some(RESULT_FILE.to_string());
                 run.ended_at = Some(now());
                 run.updated_at = now();
-                self.finish(run, RunOutcome::Completed { result })
+                self.commit(run, RunOutcome::Completed { result })
             }
-            AttemptOutcome::Failed(failure) => self.fail_run(run, &failure.code, &failure.message),
+            AttemptOutcome::Failed(failure) => self.fail_locked(run, &failure),
             AttemptOutcome::Paused => {
-                let mut run = run;
                 run.state = RunState::Paused;
                 run.updated_at = now();
-                self.write_run(&run)?;
+                self.write_locked(&run)?;
                 self.publish(&run);
                 Ok(RunOutcome::Paused)
             }
             AttemptOutcome::Stopped => {
-                let mut run = run;
+                if run.state == RunState::Stopped {
+                    return Ok(RunOutcome::Stopped);
+                }
                 run.state = RunState::Stopped;
                 run.ended_at = Some(now());
                 run.updated_at = now();
-                self.finish(run, RunOutcome::Stopped)
+                self.commit(run, RunOutcome::Stopped)
             }
         }
     }
 
     fn settle_stopped(&self, run: RunRecord) -> Result<RunOutcome, EngineError> {
-        let mut run = run;
-        if run.state != RunState::Stopping {
-            run.state = RunState::Stopping;
-            run.updated_at = now();
-            self.write_run(&run)?;
-            self.publish(&run);
-        }
-        run.state = RunState::Stopped;
-        run.ended_at = Some(now());
-        run.updated_at = now();
-        self.finish(run, RunOutcome::Stopped)
+        let run_id = run.run_id.clone();
+        self.archive.with_run_lock(&run_id, || {
+            let current = self.archive.read_run(&run_id)?;
+            self.settle_locked(current, AttemptOutcome::Stopped)
+        })
     }
 
     fn fail_run(
         &self,
         run: RunRecord,
+        control: &RunControl,
         code: &str,
         message: &str,
     ) -> Result<RunOutcome, EngineError> {
-        let failure = Failure {
-            code: code.to_string(),
-            message: bounded(message),
-        };
-        let mut run = run;
+        let run_id = run.run_id.clone();
+        self.archive.with_run_lock(&run_id, || {
+            let current = self.archive.read_run(&run_id)?;
+            let failure = Failure {
+                code: code.to_string(),
+                message: bounded(message),
+            };
+            let settled = decide(AttemptOutcome::Failed(failure), &current, control);
+            self.settle_locked(current, settled)
+        })
+    }
+
+    fn fail_locked(
+        &self,
+        mut run: RunRecord,
+        failure: &Failure,
+    ) -> Result<RunOutcome, EngineError> {
         run.state = RunState::Failed;
         run.error = Some(failure.clone());
         run.ended_at = Some(now());
         run.updated_at = now();
-        self.finish(
+        self.commit(
             run,
             RunOutcome::Failed {
-                code: failure.code,
-                message: failure.message,
+                code: failure.code.clone(),
+                message: failure.message.clone(),
             },
         )
     }
 
-    fn finish(&self, mut run: RunRecord, outcome: RunOutcome) -> Result<RunOutcome, EngineError> {
+    /// Writes and announces one settled run while its lock is held.
+    fn commit(&self, mut run: RunRecord, outcome: RunOutcome) -> Result<RunOutcome, EngineError> {
         for observer in &self.observers {
             observer.terminal(&mut run, &outcome);
         }
-        self.write_run(&run)?;
+        self.write_locked(&run)?;
         self.publish(&run);
         Ok(outcome)
     }
@@ -536,12 +588,15 @@ impl RunEngine {
         }
     }
 
+    fn write_locked(&self, run: &RunRecord) -> Result<(), EngineError> {
+        self.archive.write_run(run)?;
+        let _ = self.archive.update_index(run);
+        Ok(())
+    }
+
     fn write_run(&self, run: &RunRecord) -> Result<(), EngineError> {
-        self.archive.with_run_lock(&run.run_id, || {
-            self.archive.write_run(run)?;
-            let _ = self.archive.update_index(run);
-            Ok(())
-        })
+        self.archive
+            .with_run_lock(&run.run_id, || self.write_locked(run))
     }
 }
 
@@ -559,6 +614,23 @@ impl AttemptOutcome {
             message: bounded(message),
         })
     }
+}
+
+/// The outcome a settlement records once accepted control and the current
+/// record have decided it.
+///
+/// An accepted stop is final, so it wins over a completion or pause that raced
+/// it; a pause never overwrites a `stopping` or `stopped` record.
+fn decide(outcome: AttemptOutcome, current: &RunRecord, control: &RunControl) -> AttemptOutcome {
+    if control.is_stop_requested()
+        || matches!(current.state, RunState::Stopping | RunState::Stopped)
+    {
+        return AttemptOutcome::Stopped;
+    }
+    if control.is_pause_requested() || current.state == RunState::Paused {
+        return AttemptOutcome::Paused;
+    }
+    outcome
 }
 
 struct Replay {
@@ -733,10 +805,11 @@ impl Attempt {
             self.cancel.cancel();
         }
         self.settle_stages().await;
-        if stopped {
+        // A control accepted while the stages drained decides this attempt.
+        if control.is_stop_requested() {
             return AttemptOutcome::Stopped;
         }
-        if paused {
+        if self.pause.is_cancelled() {
             return AttemptOutcome::Paused;
         }
         if expired {
@@ -1123,7 +1196,12 @@ impl Attempt {
                 StageLaunch::Session { session, .. } => {
                     return self.settle_stage(dispatch, session, timed_out).await;
                 }
-                StageLaunch::Failed(error) => return self.finish(dispatch, error),
+                StageLaunch::Failed { error, session } => {
+                    if let Some(session) = session {
+                        dispatch.base.session_id = Some(session.session_id);
+                    }
+                    return self.finish(dispatch, error);
+                }
                 StageLaunch::Absent => {
                     // A recorded Session that no longer exists is lost for good:
                     // dispatching again would run the stage twice.
@@ -1168,7 +1246,12 @@ impl Attempt {
             StageLaunch::Session { session, .. } => {
                 self.settle_stage(dispatch, session, timed_out).await
             }
-            StageLaunch::Failed(error) => self.finish(dispatch, error),
+            StageLaunch::Failed { error, session } => {
+                if let Some(session) = session {
+                    dispatch.base.session_id = Some(session.session_id);
+                }
+                self.finish(dispatch, error)
+            }
             StageLaunch::Absent => self.finish(dispatch, StageError::Lost),
         }
     }
@@ -1189,7 +1272,10 @@ impl Attempt {
             return self.runner.launch(request, prior, cancel).await;
         }
         let _admission = tokio::select! {
-            _ = cancel.cancelled() => return StageLaunch::Failed(StageError::Cancelled),
+            _ = cancel.cancelled() => return StageLaunch::Failed {
+                error: StageError::Cancelled,
+                session: None,
+            },
             admission = self.first_launch.lock() => admission,
         };
         let launch = self.runner.launch(request, prior, cancel).await;
@@ -1210,10 +1296,9 @@ impl Attempt {
         dispatch.base.session_id = Some(session.session_id.clone());
         dispatch.base.updated_at = now();
         if !self.write(&dispatch.base) {
-            return error_reply(&ScriptError::new(
-                "storage_error",
-                "the activity record could not be written",
-            ));
+            // The child exists, so release it instead of returning with it
+            // unreferenced; the terminal write below keeps its identity.
+            dispatch.cancel.cancel();
         }
         match self.runner.settle(session, dispatch.cancel.clone()).await {
             Ok(text) if text.len() > self.max_stage_output_bytes => {

@@ -207,6 +207,21 @@ pub(crate) async fn lookup(
     }
 }
 
+/// [`lookup`] while the run may abandon the wait: a stage being released
+/// looks the input up again without its cancellation.
+async fn lookup_while(
+    service: &dyn HostDispatch,
+    session_id: &str,
+    branch_id: &str,
+    submission_id: &str,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, WorkflowError> {
+    tokio::select! {
+        _ = cancel.cancelled() => Err(cancelled()),
+        reply = lookup(service, session_id, branch_id, submission_id) => reply,
+    }
+}
+
 pub(crate) async fn withdraw(
     service: &dyn HostDispatch,
     session_id: &str,
@@ -278,30 +293,40 @@ impl SessionStages {
         cancel: &CancellationToken,
     ) -> StageLaunch {
         if cancel.is_cancelled() {
-            return StageLaunch::Failed(StageError::Cancelled);
+            return StageLaunch::Failed {
+                error: StageError::Cancelled,
+                session: None,
+            };
         }
         let args = match serde_json::to_value(stage_launch(run, request)) {
             Ok(args) => args,
             Err(error) => {
-                return StageLaunch::Failed(StageError::failed(format!(
-                    "the stage launch cannot be serialized: {error}"
-                )));
+                return StageLaunch::Failed {
+                    error: StageError::failed(format!(
+                        "the stage launch cannot be serialized: {error}"
+                    )),
+                    session: None,
+                };
             }
         };
         match sessions(self.sessions.as_ref(), "launch", args).await {
             Ok(Ok(Some(value))) => {
                 let Some(session_id) = value["sessionId"].as_str() else {
-                    return StageLaunch::Failed(StageError::failed(
-                        "the launch reply has no session",
-                    ));
+                    return StageLaunch::Failed {
+                        error: StageError::failed("the launch reply has no session"),
+                        session: None,
+                    };
                 };
                 let policy =
                     match serde_json::from_value::<PermissionPolicy>(value["policy"].clone()) {
                         Ok(policy) => policy,
                         Err(error) => {
-                            return StageLaunch::Failed(StageError::failed(format!(
-                                "the launch reply has no effective policy: {error}"
-                            )));
+                            return StageLaunch::Failed {
+                                error: StageError::failed(format!(
+                                    "the launch reply has no effective policy: {error}"
+                                )),
+                                session: None,
+                            };
                         }
                     };
                 StageLaunch::Session {
@@ -312,14 +337,21 @@ impl SessionStages {
                     policy: Some(policy),
                 }
             }
-            Ok(Ok(None)) => {
-                StageLaunch::Failed(StageError::failed("the launch reply has no session"))
-            }
-            Ok(Err(error)) => StageLaunch::Failed(StageError::failed(format!(
-                "the stage Session was not launched: {}",
-                error.detail()
-            ))),
-            Err(message) => StageLaunch::Failed(StageError::failed(message)),
+            Ok(Ok(None)) => StageLaunch::Failed {
+                error: StageError::failed("the launch reply has no session"),
+                session: None,
+            },
+            Ok(Err(error)) => StageLaunch::Failed {
+                error: StageError::failed(format!(
+                    "the stage Session was not launched: {}",
+                    error.detail()
+                )),
+                session: None,
+            },
+            Err(message) => StageLaunch::Failed {
+                error: StageError::failed(message),
+                session: None,
+            },
         }
     }
 
@@ -346,16 +378,18 @@ impl SessionStages {
         if cancel.is_cancelled() {
             return Err(StageError::Cancelled);
         }
-        match lookup(
+        match lookup_while(
             self.sessions.as_ref(),
             session_id,
             DEFAULT_BRANCH_ID,
             &request.submission_id,
+            cancel,
         )
         .await
         {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {}
+            Err(error) if error.code == "cancelled" => return Err(StageError::Cancelled),
             Err(error) if reloading(&error.code) => {}
             Err(error) if error.code == "no_session" || error.code == "no_line" => {
                 return Err(StageError::Lost);
@@ -397,7 +431,10 @@ impl SessionStages {
         session: StageSession,
         cancel: CancellationToken,
     ) -> Result<String, StageError> {
-        let input_id = self.input_id(&session, &cancel).await?;
+        let input_id = match self.input_id(&session, &cancel).await {
+            Ok(input_id) => input_id,
+            Err(error) => return Err(self.released(&session, error).await),
+        };
         let mut history = Turn {
             input_id,
             after: 0,
@@ -412,10 +449,9 @@ impl SessionStages {
         };
         loop {
             if cancel.is_cancelled() {
-                history
+                return Err(history
                     .cancel(self.sessions.as_ref(), &session.session_id)
-                    .await;
-                return Err(StageError::Cancelled);
+                    .await);
             }
             match history
                 .read(self.sessions.as_ref(), &session.session_id)
@@ -438,8 +474,9 @@ impl SessionStages {
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    history.cancel(self.sessions.as_ref(), &session.session_id).await;
-                    return Err(StageError::Cancelled);
+                    return Err(history
+                        .cancel(self.sessions.as_ref(), &session.session_id)
+                        .await);
                 }
                 _ = tokio::time::sleep(POLL) => {}
             }
@@ -456,16 +493,18 @@ impl SessionStages {
             if cancel.is_cancelled() {
                 return Err(StageError::Cancelled);
             }
-            match lookup(
+            match lookup_while(
                 self.sessions.as_ref(),
                 &session.session_id,
                 DEFAULT_BRANCH_ID,
                 &session.submission_id,
+                cancel,
             )
             .await
             {
                 Ok(Some(input_id)) => return Ok(input_id),
                 Ok(None) => return Err(StageError::Lost),
+                Err(error) if error.code == "cancelled" => return Err(StageError::Cancelled),
                 Err(error) if reloading(&error.code) || uncertain_delivery(&error.code) => {}
                 Err(error) if error.code == "session_closed" || error.code == "no_session" => {
                     return Err(StageError::Lost);
@@ -483,6 +522,54 @@ impl SessionStages {
             }
         }
     }
+
+    /// Releases a Session this launch created or attached to, answering
+    /// whether the owner confirmed it: the input is withdrawn or absent, and
+    /// the line stopped. An owner that cannot answer leaves the outcome to
+    /// reconciliation.
+    async fn release(&self, session: &StageSession) -> bool {
+        let withdrawn = match lookup(
+            self.sessions.as_ref(),
+            &session.session_id,
+            DEFAULT_BRANCH_ID,
+            &session.submission_id,
+        )
+        .await
+        {
+            Ok(None) => true,
+            Ok(Some(input_id)) => withdraw(
+                self.sessions.as_ref(),
+                &session.session_id,
+                DEFAULT_BRANCH_ID,
+                &input_id,
+            )
+            .await
+            .is_ok(),
+            Err(_) => false,
+        };
+        let stopped = stop_line(
+            self.sessions.as_ref(),
+            &session.session_id,
+            DEFAULT_BRANCH_ID,
+            "workflow stopping",
+        )
+        .await
+        .is_ok();
+        withdrawn && stopped
+    }
+
+    /// The error a launch answers after releasing `session`: an unconfirmed
+    /// release is uncertain, not cancelled.
+    async fn released(&self, session: &StageSession, error: StageError) -> StageError {
+        if !matches!(error, StageError::Cancelled) {
+            return error;
+        }
+        if self.release(session).await {
+            StageError::Cancelled
+        } else {
+            StageError::Lost
+        }
+    }
 }
 
 impl StageRunner for SessionStages {
@@ -496,10 +583,13 @@ impl StageRunner for SessionStages {
             let run = match self.archive.read_run(&request.run_id) {
                 Ok(run) => run,
                 Err(error) => {
-                    return StageLaunch::Failed(StageError::failed(format!(
-                        "the run record cannot be read: {}",
-                        error.code()
-                    )));
+                    return StageLaunch::Failed {
+                        error: StageError::failed(format!(
+                            "the run record cannot be read: {}",
+                            error.code()
+                        )),
+                        session: None,
+                    };
                 }
             };
             let (session, policy) = match &prior {
@@ -514,9 +604,10 @@ impl StageRunner for SessionStages {
                         ),
                         Some(false) => return StageLaunch::Absent,
                         None => {
-                            return StageLaunch::Failed(StageError::failed(
-                                "the stage Session cannot be checked",
-                            ));
+                            return StageLaunch::Failed {
+                                error: StageError::failed("the stage Session cannot be checked"),
+                                session: None,
+                            };
                         }
                     },
                     None => match self.launch_session(&run, &request, &cancel).await {
@@ -533,7 +624,11 @@ impl StageRunner for SessionStages {
                 .ensure_input(&session.session_id, &request, &cancel)
                 .await
             {
-                return StageLaunch::Failed(error);
+                let error = self.released(&session, error).await;
+                return StageLaunch::Failed {
+                    error,
+                    session: Some(session),
+                };
             }
             StageLaunch::Session { session, policy }
         })
@@ -729,12 +824,23 @@ impl Turn {
     }
 
     /// Releases the stage Session: an unread input is withdrawn, a running
-    /// turn is stopped.
-    async fn cancel(&self, service: &dyn HostDispatch, session_id: &str) {
+    /// turn is stopped; answers [`StageError::Cancelled`] only when the owner
+    /// confirmed both, and [`StageError::Lost`] otherwise.
+    async fn cancel(&self, service: &dyn HostDispatch, session_id: &str) -> StageError {
+        let mut confirmed = true;
         if !self.consumed {
-            let _ = withdraw(service, session_id, DEFAULT_BRANCH_ID, &self.input_id).await;
+            confirmed &= withdraw(service, session_id, DEFAULT_BRANCH_ID, &self.input_id)
+                .await
+                .is_ok();
         }
-        let _ = stop_line(service, session_id, DEFAULT_BRANCH_ID, "workflow stopping").await;
+        confirmed &= stop_line(service, session_id, DEFAULT_BRANCH_ID, "workflow stopping")
+            .await
+            .is_ok();
+        if confirmed {
+            StageError::Cancelled
+        } else {
+            StageError::Lost
+        }
     }
 }
 
