@@ -2155,12 +2155,7 @@ impl IdentityResolver {
                 .configuration(
                     read,
                     branch,
-                    configured_query(
-                        TimelineQueryScope::Chain,
-                        branch,
-                        None,
-                        Some(self.low),
-                    ),
+                    configured_query(TimelineQueryScope::Chain, branch, None, Some(self.low)),
                 )
                 .await?;
             self.loaded = true;
@@ -2262,12 +2257,7 @@ impl IdentityResolver {
         self.configuration(
             read,
             branch,
-            configured_query(
-                TimelineQueryScope::Branch,
-                branch,
-                None,
-                Some(sequence),
-            ),
+            configured_query(TimelineQueryScope::Branch, branch, None, Some(sequence)),
         )
         .await
     }
