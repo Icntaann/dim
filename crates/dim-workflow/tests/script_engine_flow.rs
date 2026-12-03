@@ -966,6 +966,63 @@ async fn the_first_launch_records_its_cap_and_identity_before_the_input() {
 }
 
 #[tokio::test]
+async fn a_pause_accepted_before_the_first_launch_answers_withholds_the_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return await workflow.stage({ prompt: \"first\" });\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    let cap = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    fake.policies([cap.clone(), cap.clone()]);
+    fake.hold_launch();
+    let engine = Arc::new(RunEngine::new(temp.path(), Arc::new(fake.clone())));
+    let control = RunControl::new();
+    let task = {
+        let engine = engine.clone();
+        let control = control.clone();
+        let run_id = run.run_id.clone();
+        tokio::spawn(async move { engine.execute(&run_id, &control).await })
+    };
+    fake.wait_launching(1).await;
+
+    control.pause();
+    let mut paused = archive.read_run("run-1").unwrap();
+    paused.state = RunState::Paused;
+    paused.updated_at = now();
+    archive.write_run(&paused).unwrap();
+    fake.release_launch();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the held launch answers")
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome, RunOutcome::Paused);
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(
+        stored.state,
+        RunState::Paused,
+        "the accepted pause is not turned into a completion or a failure"
+    );
+    assert_eq!(
+        stored.policy_cap,
+        Some(cap),
+        "the cap the launch answered is durable even when Pause won the race"
+    );
+    assert!(
+        fake.deliveries().is_empty(),
+        "a paused run hands no input to the child its launch created"
+    );
+    assert_eq!(fake.released(), vec!["session-0".to_string()]);
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Cancelled);
+    assert_eq!(activity.session_id.as_deref(), Some("session-0"));
+}
+
+#[tokio::test]
 async fn a_failed_cap_write_releases_its_child_without_delivering_its_input() {
     let temp = tempfile::tempdir().unwrap();
     let archive = Arc::new(RunArchive::new(temp.path()));
@@ -2795,6 +2852,136 @@ async fn an_accepted_input_with_unknown_publication_is_reconciled_not_failed() {
         1,
         "the replay reconciles the accepted input instead of launching again"
     );
+}
+
+/// The routed envelope the Sessions face answers for a target owner's failure:
+/// the face's `routed` code beside the code the owner itself reports.
+fn routed(owner_code: &str) -> Value {
+    json!({
+        "ok": false,
+        "error": {
+            "code": "routed",
+            "name": "AgentError",
+            "owner_code": owner_code,
+            "message": format!("the line refused the call: {owner_code}"),
+            "retryable": owner_code == "Reloading",
+        }
+    })
+}
+
+/// The process `sessions` service of a stage whose routed calls the target
+/// owner refuses.
+#[derive(Default)]
+struct OwnerRefuses {
+    lookup: Option<&'static str>,
+    input: Option<&'static str>,
+    stopped: Mutex<usize>,
+    withdrawn: Mutex<usize>,
+}
+
+impl HostDispatch for OwnerRefuses {
+    fn invoke(&self, method: &str, args: RpcValue) -> DispatchReply {
+        let call = args.json().unwrap_or_default();
+        let call = call
+            .as_array()
+            .and_then(|args| args.first())
+            .cloned()
+            .unwrap_or_default();
+        let reply = match call["method"].as_str().unwrap_or(method) {
+            "launch" => json!({
+                "ok": true,
+                "value": {
+                    "sessionId": "stage-1",
+                    "policy": {
+                        "preset": "full-access",
+                        "allowedTools": [],
+                        "disallowedTools": []
+                    }
+                }
+            }),
+            "lookup" => match self.lookup {
+                Some(code) => routed(code),
+                None => json!({"ok": true, "value": null}),
+            },
+            "input" => match self.input {
+                Some(code) => routed(code),
+                None => json!({"ok": true, "value": {"event": {"sequence": 1}}}),
+            },
+            "waitPublished" => json!({"ok": true, "value": null}),
+            "withdraw" => {
+                *self.withdrawn.lock().unwrap() += 1;
+                json!({"ok": true, "value": {"status": "deleted"}})
+            }
+            "stop" => {
+                *self.stopped.lock().unwrap() += 1;
+                json!({"ok": true, "value": 1})
+            }
+            other => panic!("a stage delivery does not call {other}"),
+        };
+        Ok(reply.into())
+    }
+}
+
+#[tokio::test]
+async fn a_routed_reloading_lookup_still_writes_the_stage_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let service = Arc::new(OwnerRefuses {
+        lookup: Some("Reloading"),
+        ..OwnerRefuses::default()
+    });
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
+    let cancel = CancellationToken::new();
+    let request = stage_request(&run.run_id);
+    let session = match runner.launch(request.clone(), None, cancel.clone()).await {
+        StageLaunch::Session { session, .. } => session,
+        other => panic!("the stage Session is launched: {other:?}"),
+    };
+
+    assert_eq!(
+        runner.deliver(request, session, cancel).await,
+        Ok(()),
+        "a routed Reloading lookup is uncertain, not a failed stage"
+    );
+    assert_eq!(*service.stopped.lock().unwrap(), 0);
+    assert_eq!(*service.withdrawn.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_routed_owner_refusal_of_the_input_is_lost_with_its_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    for code in [
+        "PublicationUnknown",
+        "Reloading",
+        "AmbiguousSubmission",
+        "PartialSubmission",
+        "StorageBusy",
+    ] {
+        let service = Arc::new(OwnerRefuses {
+            input: Some(code),
+            ..OwnerRefuses::default()
+        });
+        let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
+        let cancel = CancellationToken::new();
+        let request = stage_request(&run.run_id);
+        let session = match runner.launch(request.clone(), None, cancel.clone()).await {
+            StageLaunch::Session { session, .. } => session,
+            other => panic!("the stage Session is launched: {other:?}"),
+        };
+
+        assert_eq!(
+            runner.deliver(request, session, cancel).await,
+            Err(StageError::Lost),
+            "a routed {code} refusal leaves the input's outcome unknown"
+        );
+        assert_eq!(*service.stopped.lock().unwrap(), 0, "{code}");
+        assert_eq!(*service.withdrawn.lock().unwrap(), 0, "{code}");
+    }
 }
 
 /// A tool-started run belongs to the branch that started it: once that branch

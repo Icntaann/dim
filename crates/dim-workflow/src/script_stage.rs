@@ -108,7 +108,9 @@ async fn line(
     .await
 }
 
-/// A refusal that leaves the input's state unknown and may be retried.
+/// A refusal that leaves the input's state unknown and may be retried: the
+/// Session face's own codes, and the native owner codes a routed call keeps
+/// beside them.
 pub(crate) fn retryable_refusal(code: &str) -> bool {
     matches!(
         code,
@@ -118,6 +120,11 @@ pub(crate) fn retryable_refusal(code: &str) -> bool {
             | "session_closing"
             | "service_unavailable"
             | "ambiguous"
+            | "PublicationUnknown"
+            | "Reloading"
+            | "AmbiguousSubmission"
+            | "PartialSubmission"
+            | "StorageBusy"
     )
 }
 
@@ -578,8 +585,11 @@ impl SessionStages {
                 .await
             {
                 Ok(()) => {}
-                Err(error) if retryable_refusal(&error.code) => {}
-                Err(error) if child_gone(&error.code) || error.code == "session_unavailable" => {
+                Err(error) if retryable_refusal(&error.recorded()) => {}
+                Err(error)
+                    if child_gone(&error.recorded())
+                        || error.recorded() == "session_unavailable" =>
+                {
                     return Err(StageError::Lost);
                 }
                 Err(error) => {

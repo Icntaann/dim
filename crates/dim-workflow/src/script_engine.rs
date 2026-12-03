@@ -1011,6 +1011,10 @@ impl Attempt {
     /// policy cannot raise a stage. Answers whether the cap is durable: a run
     /// whose record already carries one, and a launch that reported no policy,
     /// both count as recorded; a failed archive write does not.
+    ///
+    /// A Pause or Stop accepted while the launch was in flight does not stop
+    /// the write: the run keeps the state the control set, and the stage is not
+    /// handed an input before its cap is durable.
     fn adopt_policy(&self, policy: Option<PermissionPolicy>) -> bool {
         if self.policy_recorded() {
             return true;
@@ -1023,9 +1027,6 @@ impl Attempt {
                 return false;
             };
             if run.policy_cap.is_some() {
-                return true;
-            }
-            if run.state != RunState::Running {
                 return true;
             }
             run.policy_cap = Some(policy);
@@ -1364,6 +1365,14 @@ impl Attempt {
         }
         if !self.adopt_policy(policy) {
             self.fault.store(true, Ordering::Release);
+            let error = self.abandon(&session).await;
+            dispatch.base.session_id = Some(session.session_id);
+            return self.finish(dispatch, error);
+        }
+        if self.pause.is_cancelled() || self.cancel.is_cancelled() {
+            // A control accepted while the launch was in flight decides the
+            // stage: the child is released and its identity recorded instead of
+            // being handed an input this attempt will not settle.
             let error = self.abandon(&session).await;
             dispatch.base.session_id = Some(session.session_id);
             return self.finish(dispatch, error);

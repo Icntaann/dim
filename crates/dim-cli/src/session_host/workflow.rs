@@ -364,7 +364,11 @@ impl Worker {
                         self.workflow.observed = true;
                     }
                     for run in recent.runs {
-                        let branch_id = self.workflow.known.get(&run.run_id).map_or_else(
+                        let known = self.workflow.known.get(&run.run_id);
+                        if known.is_some_and(|known| run.event_sequence < known.applied) {
+                            continue;
+                        }
+                        let branch_id = known.map_or_else(
                             || self.default_branch.clone(),
                             |known| known.branch_id.clone(),
                         );
@@ -845,6 +849,63 @@ mod tests {
         assert!(
             worker.workflow.next_at.is_some(),
             "the newly associated run asks for a status read"
+        );
+    }
+
+    /// A live notice advances a run past the last status read; a recent-runs
+    /// reply sent before that notice must not move the row or the applied
+    /// sequence back to what it knew.
+    #[tokio::test]
+    async fn a_stale_recent_reply_does_not_rewind_a_row_a_notice_advanced() {
+        let mut worker = worker_with_status().await;
+        worker.discover_workflow("main", &call(1, "wf-call"));
+        worker.discover_workflow("main", &completed(2, "wf-call", "run-a"));
+        worker.poll_workflow().await;
+        reply(&mut worker, Ok(status("run-a", "running", 4))).await;
+        assert_eq!(
+            worker
+                .workflow
+                .known
+                .get("run-a")
+                .map(|known| known.applied),
+            Some(4)
+        );
+
+        worker.workflow_notice(&json!({
+            "version": 1, "run_id": "run-a", "sequence": 8, "type": "run.changed",
+            "at": "2026-10-26T10:03:00.000Z", "state": "paused",
+        }));
+        let advanced = worker
+            .projection
+            .workflow("run-a")
+            .expect("the row stays")
+            .run
+            .event_sequence;
+        assert_eq!(advanced, 8, "the notice is shown");
+
+        worker.discover_workflows();
+        worker.poll_workflow().await;
+        reply(
+            &mut worker,
+            Ok(json!({"runs": [run_summary("run-a", "running", 4)]})),
+        )
+        .await;
+
+        let row = worker.projection.workflow("run-a").expect("the row stays");
+        assert_eq!(
+            row.run.state,
+            WorkflowState::Paused,
+            "the reply the notice already covered does not move the row"
+        );
+        assert_eq!(row.run.event_sequence, 8, "the row keeps its sequence");
+        assert_eq!(
+            worker
+                .workflow
+                .known
+                .get("run-a")
+                .map(|known| known.applied),
+            Some(8),
+            "the applied sequence never goes backwards"
         );
     }
 
