@@ -8656,7 +8656,7 @@ fn tui_holds_an_unclosed_tag_in_the_live_region_until_it_settles() {
         wire.event(
             10,
             "text",
-            json!({"turn_id":"t1","request_id":"r1","delta":"<thinking>\nUNCLOSED-ALPHA "}),
+            json!({"turn_id":"t1","request_id":"r1","delta":"<thinking>\nUNCLOSED-ALPHA\n\n"}),
         );
         steps.recv().unwrap();
         wire.event(
@@ -8699,7 +8699,7 @@ fn tui_holds_an_unclosed_tag_in_the_live_region_until_it_settles() {
     terminal.until("\u{1b}[?2026l");
     let reprinted = painted_screen(&terminal.transcript[before..], 72, 30);
     assert_eq!(
-        reprinted.matches("UNCLOSED-BETA").count(),
+        reprinted.matches("UNCLOSED-ALPHA").count(),
         1,
         "the resize re-lays one copy of the literal:\n{reprinted}"
     );
