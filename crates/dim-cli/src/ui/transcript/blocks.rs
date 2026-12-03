@@ -158,31 +158,7 @@ pub(crate) fn thinking_tail_rows(
     let content = width.saturating_sub(gutter_width(width)).max(1);
     let split = split_streaming_markdown(text);
     if split_streaming_diagram(&split) {
-        // Only the unfinished diagram segment is replaced: the text written
-        // before its fence keeps rendering as it would without the diagram,
-        // so an opening diagram fence never hides the rows ahead of it.
-        let before = &text[..split.settled_len.min(text.len())];
-        let mut rows: Vec<String> =
-            render_open(before, None, &|text| markdown.render(text, content, 0))
-                .into_iter()
-                .collect();
-        let lines = text[split.settled_len.min(text.len())..]
-            .lines()
-            .count()
-            .saturating_sub(1);
-        let lead = "    ";
-        rows.push(format!("{lead}{}", "mermaid"));
-        rows.push(format!(
-            "{lead}{}",
-            tf(
-                "drawing diagram… {count} lines",
-                &[("count", &lines.to_string())]
-            )
-        ));
-        return rows
-            .into_iter()
-            .map(|row| thinking_markdown_row(&row, width, p))
-            .collect();
+        return diagram_notice_rows(&split, text, width, p, markdown);
     }
     render_open(text, split.open_fence.as_deref(), &|text| {
         markdown.render(text, content, 0)
@@ -194,17 +170,56 @@ pub(crate) fn thinking_tail_rows(
 
 /// The body rows of a finished or committed thought: the source with a
 /// non-diagram fence still open at its end closed, so it renders as the code
-/// block it is, laid out with the assistant renderer and behind the bar.
+/// block it is, laid out with the assistant renderer and behind the bar. A
+/// diagram fence still open at the end keeps its bounded notice: its lines
+/// never render live, and the settlement must not turn them into source rows.
 pub(crate) fn thinking_body_rows(
     text: &str,
     width: usize,
     p: &Palette,
     markdown: &MarkdownRenderer,
 ) -> Vec<String> {
+    let split = split_streaming_markdown(text);
+    if split_streaming_diagram(&split) {
+        return diagram_notice_rows(&split, text, width, p, markdown);
+    }
     let content = width.saturating_sub(gutter_width(width)).max(1);
     markdown
         .render(&close_open_fence(text), content, 0)
         .into_iter()
+        .map(|row| thinking_markdown_row(&row, width, p))
+        .collect()
+}
+
+/// The bounded notice of a diagram fence still open at the end of `text`:
+/// only that unfinished segment is replaced, so the text written before its
+/// fence keeps rendering as it would without the diagram and an opening
+/// diagram fence never hides the rows ahead of it.
+fn diagram_notice_rows(
+    split: &StreamingSplit,
+    text: &str,
+    width: usize,
+    p: &Palette,
+    markdown: &MarkdownRenderer,
+) -> Vec<String> {
+    let content = width.saturating_sub(gutter_width(width)).max(1);
+    let before = &text[..split.settled_len.min(text.len())];
+    let mut rows: Vec<String> =
+        render_open(before, None, &|text| markdown.render(text, content, 0));
+    let lines = text[split.settled_len.min(text.len())..]
+        .lines()
+        .count()
+        .saturating_sub(1);
+    let lead = "    ";
+    rows.push(format!("{lead}mermaid"));
+    rows.push(format!(
+        "{lead}{}",
+        tf(
+            "drawing diagram… {count} lines",
+            &[("count", &lines.to_string())]
+        )
+    ));
+    rows.into_iter()
         .map(|row| thinking_markdown_row(&row, width, p))
         .collect()
 }

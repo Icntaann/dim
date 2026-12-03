@@ -152,8 +152,9 @@ while a lone `-`, an unfinished `#` heading or an unclosed emphasis span reads
 as its literal characters because that is how the Markdown renderer renders it.
 When the stream ends, the remainder renders once and the thought ends exactly
 as tall as it ran: a non-diagram fence still open at the end renders as closed,
-so it keeps the shape its committed lines already had, and the settled thought
-appends its duration below the body without ever printing the body again. A
+so it keeps the shape its committed lines already had, a diagram fence still
+open at the end keeps its bounded notice, and the settled thought appends its
+duration below the body without ever printing the body again. A
 terminal resize re-lays retained history from source text at the new width,
 thoughts the same as for every other block. Lines already written are never
 rewritten, so a resize never replays them from a copy held for the renderer:

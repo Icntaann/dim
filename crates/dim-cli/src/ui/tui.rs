@@ -62,7 +62,7 @@ use crate::ui::terminal::{
     InputEvent, KeyCode, KeyEvent, Modifiers, Terminal, TerminalError, Wait,
 };
 use crate::ui::text::{
-    RUNNING_MARK, STATUS_MARK, display_width, gutter_width, truncate_cells, truncate_cells_start,
+    RUNNING_MARK, STATUS_MARK, display_width, truncate_cells, truncate_cells_start,
 };
 use crate::ui::theme::ansi::{Paint, fg, paint};
 use crate::ui::theme::{Palette, Theme, detect};
@@ -72,8 +72,7 @@ use crate::ui::title::WindowTitle;
 use crate::ui::transcript::block::{Block, Tone, group_rows, opens_group, project_row};
 use crate::ui::transcript::blocks::{
     SHELL_PREVIEW_LINES, boundary_line, gutter_text, live_thinking, render_block, render_shell,
-    thinking_body_rows, thinking_elapsed_rows, thinking_markdown_row, thinking_open_rows,
-    thinking_tail_rows, width_of,
+    thinking_body_rows, thinking_elapsed_rows, thinking_open_rows, thinking_tail_rows, width_of,
 };
 #[cfg(test)]
 use crate::ui::transcript::blocks::{THINKING_ROWS, settled_thinking};
@@ -8285,14 +8284,7 @@ impl App {
         let expanded = self.thinking_detail == Detail::Expanded;
         let markdown = &self.markdown;
         let p = &self.palette;
-        let render = |source: &str, width: usize| {
-            let content = width.saturating_sub(gutter_width(width)).max(1);
-            markdown
-                .render(source, content, 0)
-                .into_iter()
-                .map(|row| thinking_markdown_row(&row, width, p))
-                .collect()
-        };
+        let render = |source: &str, width: usize| thinking_body_rows(source, width, p, markdown);
         for (index, row) in snapshot.rows.iter().enumerate().skip(self.window_floor) {
             if index >= hold_floor {
                 break;
@@ -23274,6 +23266,204 @@ mod tests {
         );
     }
 
+    /// A thought interrupted inside an unfinished diagram fence settles to
+    /// the bounded notice it showed live: at settlement and across reflows
+    /// at other widths the fence source never becomes rows (`#2301`).
+    #[test]
+    fn a_settled_thought_keeps_the_bounded_notice_for_an_unfinished_diagram() {
+        use crate::projection::Projection;
+        use crate::ui::render::panel::strip_escapes;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        // The paragraph ahead of the fence commits; the diagram itself only
+        // ever shows its bounded notice.
+        project_thinking(
+            &mut projection,
+            &["Read callers.\n\n```mermaid\nflowchart LR\nA --> B\nB --> C"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        assert!(
+            drawn
+                .app
+                .thoughts
+                .values()
+                .next()
+                .is_some_and(|stream| stream.written > 0),
+            "the paragraph ahead of the fence must be in scrollback"
+        );
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        let visible = strip_escapes(&drawn.transcript());
+        assert!(
+            visible.contains("drawing diagram"),
+            "the settled thought keeps the bounded notice: {visible}"
+        );
+        assert!(
+            !visible.contains("flowchart LR") && !visible.contains("A --> B"),
+            "the unfinished diagram source never becomes rows: {visible}"
+        );
+        assert_eq!(
+            visible.matches("Thought for").count(),
+            1,
+            "one footer: {visible}"
+        );
+        for size in [(38u16, 20u16), (96, 20)] {
+            resize_once(&mut drawn, size);
+            let visible = strip_escapes(&drawn.transcript());
+            assert!(
+                visible.contains("drawing diagram"),
+                "{size:?}: the reflow keeps the bounded notice: {visible}"
+            );
+            assert!(
+                !visible.contains("flowchart LR"),
+                "{size:?}: the reflow never renders the diagram source: {visible}"
+            );
+            assert_eq!(
+                visible.matches("Thought for").count(),
+                1,
+                "{size:?}: one footer across the reflow: {visible}"
+            );
+        }
+    }
+
+    /// A thought whose stream committed nothing still settles the same way:
+    /// an unfinished diagram fence keeps its bounded notice instead of
+    /// turning into source rows, in scrollback and fullscreen (`#2301`).
+    #[test]
+    fn a_thought_with_no_written_rows_keeps_the_bounded_notice_for_an_unfinished_diagram() {
+        use crate::projection::Projection;
+        use crate::ui::render::panel::strip_escapes;
+
+        for fullscreen in [false, true] {
+            let mut drawn = Drawn::new((72, 20), Some(0), true);
+            drawn.app.set_fullscreen(fullscreen);
+            drawn.app.thinking_detail = Detail::Expanded;
+            let mut projection = Projection::default();
+            let mut characters = 0u64;
+            project_thinking(
+                &mut projection,
+                &["```mermaid\nflowchart LR\nA --> B"],
+                None,
+                &mut characters,
+            );
+            show(&mut drawn, projection.snapshot().rows);
+            for _ in 0..3 {
+                drawn.draw();
+            }
+            if !fullscreen {
+                assert!(
+                    drawn
+                        .app
+                        .thoughts
+                        .values()
+                        .all(|stream| stream.written == 0),
+                    "nothing may commit while only the diagram streams"
+                );
+            }
+            settle_thinking(&mut projection);
+            show(&mut drawn, projection.snapshot().rows);
+            for _ in 0..2 {
+                drawn.draw();
+            }
+            let visible = strip_escapes(&drawn.transcript());
+            assert!(
+                visible.contains("drawing diagram"),
+                "fullscreen={fullscreen}: the settlement keeps the bounded notice: {visible}"
+            );
+            assert!(
+                !visible.contains("flowchart LR") && !visible.contains("A --> B"),
+                "fullscreen={fullscreen}: no diagram source rows: {visible}"
+            );
+            assert_eq!(
+                visible.matches("Thought for").count(),
+                1,
+                "fullscreen={fullscreen}: one footer: {visible}"
+            );
+        }
+    }
+
+    /// The deep retraction's resumed text stays whole across reflows: after
+    /// settlement a narrow and a wide resize each lay the shared paragraph,
+    /// the rewritten continuation and the tail out exactly once (`#2301`).
+    #[test]
+    fn a_deep_retraction_keeps_its_text_whole_across_narrow_and_wide_reflows() {
+        use crate::projection::Projection;
+
+        let mut drawn = Drawn::new((72, 20), Some(0), true);
+        drawn.app.thinking_detail = Detail::Expanded;
+        let mut projection = Projection::default();
+        let mut characters = 0u64;
+        project_thinking(
+            &mut projection,
+            &[],
+            Some("weighing the options.\n\nprogress fills tail\n\nmore"),
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..3 {
+            drawn.draw();
+        }
+        project_thinking(
+            &mut projection,
+            &["weighing the options.\n\nstill"],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        project_thinking(
+            &mut projection,
+            &[" weighing? yes.\n\nfinal answer."],
+            None,
+            &mut characters,
+        );
+        show(&mut drawn, projection.snapshot().rows);
+        settle_thinking(&mut projection);
+        show(&mut drawn, projection.snapshot().rows);
+        for _ in 0..2 {
+            drawn.draw();
+        }
+        for size in [(54u16, 20u16), (96, 20)] {
+            resize_once(&mut drawn, size);
+            let transcript = drawn.transcript();
+            for line in transcript.lines() {
+                assert!(
+                    !(line.contains("weighing? yes.") && !line.contains("still")),
+                    "{size:?}: no fragment of the rewritten line stands alone: {line:?}"
+                );
+            }
+            assert_eq!(
+                transcript.matches("weighing the options.").count(),
+                1,
+                "{size:?}: the shared paragraph once: {transcript}"
+            );
+            assert_eq!(
+                transcript.matches("still weighing? yes.").count(),
+                1,
+                "{size:?}: the rewritten continuation once: {transcript}"
+            );
+            assert_eq!(
+                transcript.matches("final answer.").count(),
+                1,
+                "{size:?}: the settlement tail once: {transcript}"
+            );
+            assert_eq!(
+                transcript.matches("Thought for").count(),
+                1,
+                "{size:?}: one footer: {transcript}"
+            );
+        }
+    }
     /// An interruption can settle a thought whose durable text is empty
     /// while progress already wrote rows in scrollback: the settlement
     /// must still frame the row and print its footer exactly once — the
