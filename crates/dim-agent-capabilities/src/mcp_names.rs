@@ -265,6 +265,15 @@ mod tests {
         assert_eq!(collision.len(), 57, "{collision}");
         assert!(collision.contains('_'), "{collision}");
         assert!(!is_legacy_spelling(&collision), "{collision}");
+        // The canonical variant of the same collision: a minted shape whose
+        // digest tail decodes cleanly, so without the `_h` exclusion the
+        // predicate would match it. Every byte is mint-shaped; only the tail
+        // exclusion keeps a minted spelling out.
+        let canonical_collision = "mcp_my_server_get_organization_member_state_h000000000000";
+        assert!(
+            !is_legacy_spelling(canonical_collision),
+            "{canonical_collision}"
+        );
         for name in [
             mint("docs", "docs", "read_page"),
             mint("docs", "docs", "lookup/item"),
