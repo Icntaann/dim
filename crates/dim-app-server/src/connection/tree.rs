@@ -2191,15 +2191,20 @@ impl IdentityResolver {
 
     /// The configuration adopted by `sequence`: the nearest resolved call below
     /// or above it bounds the lookup; a shared predecessor costs no second read.
+    /// A resolved call without a configuration only proves that none existed at
+    /// its position, so the lookup still reads the one adopted between it and
+    /// `sequence`.
     async fn predecessor(
         &self,
         read: &HistoryRead<'_>,
         branch: &str,
         sequence: u64,
     ) -> Result<Option<ResolvedConfiguration>, RpcError> {
-        if let Some((_, below)) = self.resolved.range(..sequence).next_back() {
+        if let Some((&below_sequence, below)) = self.resolved.range(..sequence).next_back() {
             let Some(below) = below else {
-                return Ok(None);
+                return self
+                    .branch_between(read, branch, below_sequence, sequence)
+                    .await;
             };
             if below.branch == branch {
                 if let Some(found) = self

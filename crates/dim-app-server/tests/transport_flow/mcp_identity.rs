@@ -197,7 +197,7 @@ fn record_configured(
     timeline: &dim_agent_runtime::Timeline,
     tools: Option<Vec<ToolDefinition>>,
     revision: &str,
-) {
+) -> u64 {
     timeline
         .append(
             dim_agent_types::EventKind::ContextConfigured(dim_agent_types::ContextConfiguredData {
@@ -219,7 +219,8 @@ fn record_configured(
             })
             .into(),
         )
-        .unwrap();
+        .unwrap()
+        .sequence
 }
 
 struct Fixture {
@@ -1430,6 +1431,112 @@ fn expected_gap_identity(marker: &str) -> Value {
     }
 }
 
+const FIRST_ADOPTED_SERVER: &str = "first-adopted-server";
+const FIRST_ADOPTED_TOOL: &str = "first-adopted-tool";
+
+fn expected_first_adoption() -> Value {
+    json!({"serverId": FIRST_ADOPTED_SERVER, "toolName": FIRST_ADOPTED_TOOL})
+}
+
+struct FirstAdoptionTools;
+impl ToolDriver for FirstAdoptionTools {
+    fn definitions(&self) -> Vec<ToolDefinition> {
+        vec![
+            declaration(
+                MCP_NAME,
+                Some((FIRST_ADOPTED_SERVER, Some(FIRST_ADOPTED_TOOL))),
+            ),
+            declaration("plain", None),
+        ]
+    }
+    fn execute(
+        &self,
+        _: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async { Ok(ToolResult::text("ok")) })
+    }
+}
+
+async fn first_adoption_steps(gap: usize, page: IdentityPage) -> (i64, Value, Value) {
+    let store = Store::new();
+    let timeline = Arc::new(std::sync::Mutex::new(None));
+    let (config, socket_dir) = stored_config(&store);
+    let (server, agent) =
+        launch_stored(Arc::new(FirstAdoptionTools), config, timeline.clone()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"cwd":std::env::temp_dir(),"tools":["plain",MCP_NAME],"permissionPolicy":{"preset":"full-access"}}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let timeline = timeline.lock().unwrap().clone().unwrap();
+    call_marked(&mut client, &session, "plain", "first").await;
+    let before = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&before);
+    assert!(
+        !before["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "context" && event["name"] == "configured"),
+        "the first call ran before any adopted configuration: {before}"
+    );
+    let mut after_configuration = 0;
+    for index in 0..gap {
+        after_configuration = record_configured(
+            &timeline,
+            Some(gap_declaration(
+                MCP_NAME,
+                FIRST_ADOPTED_SERVER,
+                FIRST_ADOPTED_TOOL,
+            )),
+            &format!("first-adopted-{index}"),
+        );
+    }
+    call_marked(&mut client, &session, MCP_NAME, "second").await;
+    let separate = client
+        .rpc(
+            "session.history.display",
+            json!({"sessionId":id,"branchId":"main","after":after_configuration,"limit":512}),
+        )
+        .await;
+    assert_ok(&separate);
+    let storage = server
+        .service::<dim_app_server::storage::SessionStore>()
+        .unwrap();
+    storage.timeline_diagnostics().record_query_statistics();
+    let display = client
+        .rpc("session.history.display", page.request(&id))
+        .await;
+    assert_ok(&display);
+    let rows = storage
+        .timeline_diagnostics()
+        .take_query_statistics()
+        .iter()
+        .map(|stat| stat.rows as i64)
+        .sum();
+    drop(client);
+    drop(session);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&store.0).unwrap();
+    std::fs::remove_dir_all(&socket_dir).unwrap();
+    (rows, display, separate)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fixed_window_reads_only_the_configurations_its_calls_adopt() {
     let mut rows = Vec::new();
@@ -1500,5 +1607,91 @@ async fn a_recent_tail_window_does_not_read_older_configuration_pages() {
     assert!(!uses.is_empty(), "{display}");
     for event in uses {
         assert_eq!(event["data"]["call"]["mcp"], expected(), "{display}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_spanning_the_first_adopted_configuration_names_the_later_call() {
+    let mut rows = Vec::new();
+    for page in [
+        IdentityPage::Transcript,
+        IdentityPage::Tail,
+        IdentityPage::Window,
+        IdentityPage::Forward,
+    ] {
+        let (short, short_display, short_separate) = first_adoption_steps(2, page).await;
+        let (long, long_display, long_separate) = first_adoption_steps(300, page).await;
+        let second = |display: &Value| {
+            tool_uses(display["result"]["items"].as_array().unwrap())
+                .into_iter()
+                .nth(1)
+                .and_then(|event| event["data"]["call"].get("mcp"))
+                .map_or_else(|| "none".to_owned(), Value::to_string)
+        };
+        println!(
+            "{page:?}: short={short}, long={long}, second short={} long={}",
+            second(&short_display),
+            second(&long_display)
+        );
+        rows.push((
+            page,
+            short,
+            long,
+            short_display,
+            long_display,
+            short_separate,
+            long_separate,
+        ));
+    }
+    for (page, short, long, short_display, long_display, short_separate, long_separate) in rows {
+        assert!(
+            long <= short,
+            "{page:?}: a 300-row configuration gap changed the rows the page reads: short={short}, long={long}"
+        );
+        for (size, display, separate) in [
+            ("short", &short_display, &short_separate),
+            ("long", &long_display, &long_separate),
+        ] {
+            let separate_uses = tool_uses(separate["result"]["items"].as_array().unwrap());
+            assert_eq!(
+                separate_uses.len(),
+                1,
+                "{page:?} {size}: the separate read holds the later call: {separate}"
+            );
+            let separate_identity = &separate_uses[0]["data"]["call"]["mcp"];
+            assert_eq!(
+                *separate_identity,
+                expected_first_adoption(),
+                "{page:?} {size}: the separate read names the adopted configuration: {separate}"
+            );
+            let uses = tool_uses(display["result"]["items"].as_array().unwrap());
+            assert_eq!(
+                uses.len(),
+                2,
+                "{page:?} {size}: both calls stay in the page: {display}"
+            );
+            assert_eq!(
+                uses[0]["data"]["call"]["input"]["marker"], "first",
+                "{page:?} {size}: the page starts with the earlier call: {display}"
+            );
+            assert_eq!(
+                uses[1]["data"]["call"]["input"]["marker"], "second",
+                "{page:?} {size}: the page holds the later call: {display}"
+            );
+            assert!(
+                uses[0]["data"]["call"].get("mcp").is_none(),
+                "{page:?} {size}: the call before the first configuration has no identity: {display}"
+            );
+            let same_page_identity = uses[1]["data"]["call"].get("mcp").unwrap_or_else(|| {
+                panic!(
+                    "{page:?} {size}: the call after the first adopted configuration lost the identity of the separate read: {display}"
+                )
+            });
+            assert_eq!(
+                serde_json::to_vec(same_page_identity).unwrap(),
+                serde_json::to_vec(separate_identity).unwrap(),
+                "{page:?} {size}: the page and the separate read name the same identity: {display}"
+            );
+        }
     }
 }
