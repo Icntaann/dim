@@ -706,8 +706,8 @@ clients do with them. The command is listed in the palette beside `/goal`.
 | Form | Call |
 | --- | --- |
 | `/loop` | none: usage, then the loops of the shown line, or that it has none |
-| `/loop PROMPT` | `session.loop.start` with the prompt |
-| `/loop INTERVAL PROMPT` | `session.loop.start` with the interval and the prompt |
+| `/loop PROMPT` | `session.loop.start` with the prompt. First round due now, then every ten minutes. The receipt shows the interval. |
+| `/loop INTERVAL PROMPT` | `session.loop.start` with the interval and the prompt. First round due now, then at the rounded interval. |
 | `/loop stop` | `session.loop.stop` for the line's only live loop |
 | `/loop stop ID` | `session.loop.stop` for that loop |
 
@@ -721,7 +721,7 @@ prompt and, when one is armed, its next due time:
 
 ```text
 palette: loop + Enter -> /loop |          (completion only)
-/loop check the deploy + Enter -> start a self-paced loop
+/loop check the deploy + Enter -> first round now, then every 10 minutes
 /loop stop + Enter             -> stop the line's only live loop
 
 Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]
