@@ -8318,6 +8318,13 @@ impl App {
             if row.streaming && !expanded {
                 continue;
             }
+            if row.streaming && row.replaceable {
+                // The scan's thought may still revert to the row's literal
+                // answer when its tag never closes: the live region redraws
+                // it until the scan settles, and no row of it reaches native
+                // history before that.
+                continue;
+            }
             let elapsed_ms = if row.streaming { None } else { row.elapsed_ms };
             if !expanded {
                 // A settled thought whose detail is collapsed commits in the
@@ -17824,6 +17831,7 @@ mod tests {
                 text_revision: 0,
                 display: None,
                 streaming: false,
+                replaceable: false,
                 elapsed_ms: None,
                 tone: None,
                 call_id: None,
@@ -18217,6 +18225,7 @@ mod tests {
                         text_revision: 0,
                         display: None,
                         streaming: false,
+                        replaceable: false,
                         elapsed_ms: None,
                         tone: None,
                         call_id: None,
@@ -19024,6 +19033,7 @@ mod tests {
                 text_revision: 0,
                 display: None,
                 streaming: false,
+                replaceable: false,
                 elapsed_ms: None,
                 tone: None,
                 call_id: None,
@@ -19265,6 +19275,7 @@ mod tests {
                     text_revision: 0,
                     display: None,
                     streaming: false,
+                    replaceable: false,
                     elapsed_ms: None,
                     tone: None,
                     call_id: None,
@@ -19310,6 +19321,7 @@ mod tests {
             text: "find the leak".into(),
             text_revision: 0,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -19344,6 +19356,7 @@ mod tests {
             text: "stopped".into(),
             text_revision: 0,
             streaming: false,
+            replaceable: false,
             elapsed_ms: None,
             tone: None,
             call_id: None,
@@ -29858,6 +29871,7 @@ mod tests {
                     text: format!("ask {n}"),
                     text_revision: 0,
                     streaming: false,
+                    replaceable: false,
                     elapsed_ms: None,
                     tone: None,
                     call_id: None,
