@@ -2216,6 +2216,7 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
                 },
                 branch: "child".into(),
                 prompt: "child".into(),
+                title: None,
             }),
         ),
     ];
@@ -3568,6 +3569,7 @@ async fn query_cursors_reject_changed_logical_scope_and_queries_in_both_stores()
                     },
                     branch: "child".into(),
                     prompt: String::new(),
+                    title: None,
                 }),
             ),
         ];

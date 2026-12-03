@@ -1874,6 +1874,45 @@ impl TimelineTree {
                 .expect("branch source follows its event contract")
         }))
     }
+    /// The `branch/create` fact `parent` recorded at `at`, read while the
+    /// directory is restored. The event is the only stored source of a line's
+    /// title; an older store has none and the directory names the line by its
+    /// prompt's first line.
+    async fn recorded_creation(&self, parent: &str, at: u64) -> Result<BranchCreateData> {
+        let reply = self
+            .store
+            .query(
+                &self.stored_scope(parent, at, at),
+                &QuerySpec {
+                    filter: None,
+                    select: QuerySelect::Fields {
+                        fields: vec!["data".into()],
+                    },
+                    group_by: vec![],
+                    pick: None,
+                    order_by: vec![],
+                },
+                Some(&QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            )
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("field selection returns rows")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Err(AgentError::Storage(format!(
+                "line {parent} holds no branch/create at {at}"
+            )));
+        };
+        let [QueryValue::Value { value }] = row.values.as_slice() else {
+            unreachable!("branch create has data")
+        };
+        serde_json::from_value(value.clone()).map_err(|error| {
+            AgentError::Storage(format!("branch/create at {at} on {parent}: {error}"))
+        })
+    }
     /// The stored head of an ended line, `None` for an open, ending or unknown
     /// one.
     fn ended_head(&self, id: &str) -> Option<u64> {
@@ -2602,6 +2641,13 @@ impl TimelineTree {
         open: Option<ToolOpen>,
     ) -> BoxFuture<'_, Result<Branch>> {
         Box::pin(async move {
+            if let Some(title) = options.title.as_deref()
+                && !dim_agent_types::is_valid_branch_title(title)
+            {
+                return Err(AgentError::InvalidInput(
+                    "branch title must be a single non-empty line".into(),
+                ));
+            }
             if self.state.lock().unwrap().ended.contains_key(&parent) {
                 return Err(AgentError::BranchEnded(parent.clone()));
             }
@@ -2635,6 +2681,7 @@ impl TimelineTree {
                 source: options.source,
                 branch: uuid::Uuid::new_v4().to_string(),
                 prompt: options.prompt,
+                title: options.title,
             };
             if parent_context.is_closing() {
                 return Err(AgentError::Closed(parent.clone()));
@@ -2689,17 +2736,25 @@ impl TimelineTree {
                         }
                         above = node.info.parent.clone();
                     }
-                    ready = Some(self.reserve(
-                        &mut state,
-                        TimelineInfo {
-                            id: final_data.branch.clone(),
-                            parent: Some(parent.clone()),
-                            branch_point: Some(branch_point),
-                            create_anchor: Some(event.sequence),
-                            source: Some(final_data.source.clone()),
-                        },
-                        open.map_or(IdleNotice::Steer, |open| open.idle_notice),
-                    )?);
+                    ready = Some(
+                        self.reserve(
+                            &mut state,
+                            TimelineInfo {
+                                id: final_data.branch.clone(),
+                                parent: Some(parent.clone()),
+                                branch_point: Some(branch_point),
+                                create_anchor: Some(event.sequence),
+                                source: Some(final_data.source.clone()),
+                                title: Some(
+                                    final_data
+                                        .title
+                                        .clone()
+                                        .unwrap_or_else(|| first_line(&final_data.prompt)),
+                                ),
+                            },
+                            open.map_or(IdleNotice::Steer, |open| open.idle_notice),
+                        )?,
+                    );
                     Ok(())
                 })?;
             drop(operations);
@@ -3059,6 +3114,7 @@ impl TimelineLifecycle for TimelineTree {
                         branch_point: None,
                         create_anchor: None,
                         source: None,
+                        title: None,
                     },
                     IdleNotice::Steer,
                 )?;
@@ -3149,6 +3205,18 @@ impl TimelineLifecycle for TimelineTree {
                     .expect("ordered branch directory")
                     .clone();
                 let mut next: TimelineInfo = stored.info.into();
+                if let Some(parent) = next.parent.clone() {
+                    let at = next
+                        .create_anchor
+                        .expect("validated child creation position");
+                    let creation = self.recorded_creation(&parent, at).await?;
+                    self.step_finished().await;
+                    next.title = Some(
+                        creation
+                            .title
+                            .unwrap_or_else(|| first_line(&creation.prompt)),
+                    );
+                }
                 let terminal = if let Some(parent) = &next.parent {
                     let head = self.head(parent).unwrap_or(0);
                     let terminal = self.child_terminal(parent, &next.id, head).await?;
@@ -4212,7 +4280,7 @@ impl BranchLine {
                     query: QuerySpec {
                         filter: None,
                         select: QuerySelect::Fields {
-                            fields: vec!["data.prompt".into()],
+                            fields: vec!["data.title".into(), "data.prompt".into()],
                         },
                         group_by: vec![],
                         pick: None,
@@ -4227,13 +4295,24 @@ impl BranchLine {
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("child purpose")
             };
-            let [
-                QueryValue::Value {
-                    value: serde_json::Value::String(prompt),
-                },
-            ] = rows[0].values.as_slice()
+            let [title, prompt] = rows[0].values.as_slice() else {
+                unreachable!("creation title and prompt")
+            };
+            let QueryValue::Value {
+                value: serde_json::Value::String(prompt),
+            } = prompt
             else {
                 unreachable!("creation prompt")
+            };
+            let title = match title {
+                QueryValue::Missing => None,
+                QueryValue::Value {
+                    value: serde_json::Value::String(title),
+                } => Some(title.clone()),
+                QueryValue::Value {
+                    value: serde_json::Value::Null,
+                } => None,
+                _ => unreachable!("creation title"),
             };
             self.view
                 .lock()
@@ -4242,7 +4321,7 @@ impl BranchLine {
                 .entry(child.id)
                 .or_insert(Child {
                     source: child.source.expect("tool child source"),
-                    purpose: first_line(prompt),
+                    purpose: title.unwrap_or_else(|| first_line(prompt)),
                     opened: at,
                     failed: false,
                     ended: false,
@@ -4286,7 +4365,10 @@ impl BranchLine {
                     data.branch.clone(),
                     Child {
                         source: data.source.clone(),
-                        purpose: first_line(&data.prompt),
+                        purpose: data
+                            .title
+                            .clone()
+                            .unwrap_or_else(|| first_line(&data.prompt)),
                         opened: event.sequence,
                         failed: false,
                         ended: false,
@@ -5499,6 +5581,8 @@ struct BranchInput {
     action: String,
     #[serde(default)]
     prompt: Option<String>,
+    #[serde(default, deserialize_with = "dim_agent_types::optional_non_null")]
+    title: Option<String>,
     #[serde(default)]
     at: Option<u64>,
     #[serde(default, rename = "idleNotice")]
@@ -5556,13 +5640,16 @@ impl BranchTool {
         cancel: CancellationToken,
     ) -> std::result::Result<ToolResult, HostError> {
         let has_idle_notice = call.input.contains_key("idleNotice");
-        if call.input.contains_key("title") {
-            return Err(invalid(
-                "no `title` parameter; a line's name is the first line of `prompt`.",
-            ));
-        }
         let input: BranchInput =
             serde_json::from_value(serde_json::Value::Object(call.input)).map_err(invalid)?;
+        if input.action != "create" && input.title.is_some() {
+            return Err(invalid("title is only available for create"));
+        }
+        if let Some(title) = input.title.as_deref()
+            && !dim_agent_types::is_valid_branch_title(title)
+        {
+            return Err(invalid("title must be a single non-empty line"));
+        }
         if input.action != "create" && has_idle_notice {
             return Err(invalid("idleNotice is only available for create"));
         }
@@ -5742,6 +5829,7 @@ impl BranchTool {
                             request_id: context.request_id.clone(),
                             call_id: call_id.into(),
                         },
+                        title: input.title,
                     },
                     open: Some(ToolOpening {
                         idle_notice: input.idle_notice == IdleNotice::Steer,
@@ -6528,7 +6616,8 @@ fn branch_definition(description: &str) -> ToolDefinition {
             description,
             serde_json::json!({"type":"object","required":["action"],"additionalProperties":false,"properties":{
                 "action":{"type":"string","enum":["create","message","read","end"],"description":"What the call does."},
-                "prompt":{"type":"string","description":"create: the purpose of the new line; its first line is the line's name."},
+                "prompt":{"type":"string","description":"create: the purpose of the new line."},
+                "title":{"type":"string","minLength":1,"description":"create: a short single-line name for the line; defaults to the first line of prompt."},
                 "at":{"type":"number","minimum":0,"description":"create: the position to cut at; defaults to before this request."},
                 "idleNotice":{"type":"string","enum":["steer","none"],"description":"create: automatic notice to the parent after the line goes idle. Use none for a line that should wait quietly. Defaults to steer."},
                 "to":{"type":"string","description":"message: the line to send to."},

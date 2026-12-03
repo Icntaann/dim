@@ -1035,6 +1035,24 @@ pub struct BranchCreateData {
     pub source: BranchSource,
     pub branch: String,
     pub prompt: String,
+    /// The short name the line is shown by; absent means the first line of
+    /// `prompt`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub title: Option<String>,
+}
+
+/// Whether `title` names a line: it is not blank and carries no line break.
+/// The branch tool, `session.branch_create` and `TimelineTree::create_child`
+/// reject a title this refuses before writing any fact.
+pub fn is_valid_branch_title(title: &str) -> bool {
+    !title.trim().is_empty()
+        && !title
+            .chars()
+            .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

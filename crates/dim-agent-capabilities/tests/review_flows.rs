@@ -255,6 +255,7 @@ async fn a_branch_failing_after_its_root_is_built_rolls_it_back_before_releasing
                 source: BranchSource::Host {
                     operation_id: "review".into(),
                 },
+                title: None,
             },
         ))
         .await;

@@ -1186,7 +1186,8 @@ async fn updates_are_versioned_per_branch_take_effect_when_dispatched_and_surviv
                     source: BranchSource::Host {
                         operation_id: "permission-child".into(),
                     },
-                },
+                                    title: None,
+},
             )
             .await
             .unwrap();
@@ -1245,6 +1246,7 @@ async fn full_access_releases_all_waiting_calls_without_user_responses() {
                     source: BranchSource::Host {
                         operation_id: "waiting-child".into(),
                     },
+                    title: None,
                 },
             )
             .await

@@ -965,6 +965,8 @@ pub struct BranchCreate {
     #[serde(deserialize_with = "cursor")]
     pub at: u64,
     pub prompt: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub title: Option<String>,
 }
 
 /// Methods still decoded by the built-in protocol cannot be shadowed by

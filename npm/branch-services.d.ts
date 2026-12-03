@@ -1221,6 +1221,12 @@ export type TimelineInfo = {
   branch_point?: number | bigint | null
   create_anchor?: number | bigint | null
   source?: BranchSource | null
+  /**
+   * The line's short name; `None` for the root and for a line whose
+   * `branch/create` recorded none, which the directory names by the first
+   * line of its prompt.
+   */
+  title?: string | null
 }
 
 /** Whether a line takes input, is finishing a committed end, or has ended. */
@@ -1362,6 +1368,11 @@ export type TimelineQueryReply = {
 export type BranchOptions = {
   prompt: string
   source: BranchSource
+  /**
+   * The short name the line is shown by; absent means the first line of
+   * `prompt`.
+   */
+  title?: string | null
 }
 
 /**

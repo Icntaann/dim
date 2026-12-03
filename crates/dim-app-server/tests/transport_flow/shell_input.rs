@@ -156,6 +156,7 @@ async fn background_exec_output_is_live_bounded_and_scoped() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "output-scope".into(),
                 },
+                title: None,
             },
         )
         .await
@@ -796,6 +797,7 @@ async fn background_exec_output_page_clamps_scopes_and_errors() {
                 source: dim_agent_types::BranchSource::Host {
                     operation_id: "page-scope".into(),
                 },
+                title: None,
             },
         )
         .await

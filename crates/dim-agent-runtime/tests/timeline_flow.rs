@@ -278,6 +278,7 @@ async fn before_pipeline_is_atomic_and_branch_snapshots_share_only_fixed_prefix(
                 },
                 branch: "branch".into(),
                 prompt: "branch prompt".into(),
+                title: None,
             })
             .into(),
         )
@@ -1031,6 +1032,7 @@ fn branch_create(branch: &str, at: u64) -> EventDraft {
         },
         branch: branch.into(),
         prompt: "continue".into(),
+        title: None,
     })
     .into()
 }

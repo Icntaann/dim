@@ -212,3 +212,29 @@ fn conversation_windows_keep_atomic_pages_and_their_raw_cursors() {
     );
     assert_eq!(summary.take().len(), 1);
 }
+
+#[test]
+fn a_branch_entry_reads_an_optional_title_and_refuses_a_non_string() {
+    let titled: dim_client::wire::BranchEntry = serde_json::from_value(json!({
+        "branchId":"b-7c","parentBranchId":"main","branchPoint":3,"createEvent":8,
+        "state":"open","head":9,"purpose":null,"cutMessages":null,"end":null,
+        "title":"ci watch"
+    }))
+    .unwrap();
+    assert_eq!(titled.title.as_deref(), Some("ci watch"));
+    let older: dim_client::wire::BranchEntry = serde_json::from_value(json!({
+        "branchId":"b-7c","parentBranchId":"main","branchPoint":3,"createEvent":8,
+        "state":"open","head":9,"purpose":null,"cutMessages":null,"end":null
+    }))
+    .unwrap();
+    assert_eq!(older.title, None, "a server older than the field has none");
+    assert!(
+        serde_json::from_value::<dim_client::wire::BranchEntry>(json!({
+            "branchId":"b-7c","parentBranchId":"main","branchPoint":3,"createEvent":8,
+            "state":"open","head":9,"purpose":null,"cutMessages":null,"end":null,
+            "title":7
+        }))
+        .is_err(),
+        "a malformed title is a protocol error"
+    );
+}

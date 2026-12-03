@@ -879,6 +879,7 @@ async fn pursuit_5_an_operation_id_that_is_not_a_sequence_names_no_evaluator() {
             },
             branch: "E".into(),
             prompt: "x".into(),
+            title: None,
         }),
     );
     assert!(

@@ -1111,6 +1111,7 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
             },
             branch: "child".into(),
             prompt: "child prompt".into(),
+            title: None,
         }),
     );
     append(&store, key("session", "main"), vec![branch.clone()])
@@ -2361,6 +2362,7 @@ async fn branch_end_events_restore_unchanged_and_the_line_stays_ended() {
                     },
                     branch: "child".into(),
                     prompt: "work".into(),
+                    title: None,
                 }),
             ),
             text(3, "b"),
@@ -2522,6 +2524,7 @@ async fn stored_two_line_session(database: &Database) -> (String, String) {
                 source: BranchSource::Host {
                     operation_id: "restore-progress".into(),
                 },
+                title: None,
             },
         ),
     )
@@ -2882,6 +2885,7 @@ fn request_history() -> Vec<(&'static str, StoredEvent)> {
             },
             branch: branch.into(),
             prompt: String::new(),
+            title: None,
         })
     };
     let started = |parent: &str, create_event| {
@@ -3806,6 +3810,7 @@ async fn failed_session_rolls_back_directory_and_does_not_block_other_sessions()
             },
             branch: "missing".into(),
             prompt: String::new(),
+            title: None,
         }),
     );
     let bad = queue(&store, key("bad", "main"), vec![bad_event]);
@@ -4445,6 +4450,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
                 },
                 branch: "z".into(),
                 prompt: "first".into(),
+                title: None,
             }),
         )],
     )
@@ -4459,6 +4465,7 @@ async fn invalid_ancestor_directory_rejects_only_its_session() {
             },
             branch: "a".into(),
             prompt: "second".into(),
+            title: None,
         }),
     );
     Arc::make_mut(&mut nested.event).id = "nested-create".into();
@@ -6809,6 +6816,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
                     },
                     branch: branch.into(),
                     prompt: String::new(),
+                    title: None,
                 }),
             )],
         )
@@ -6881,6 +6889,7 @@ async fn nested_branches_read_fixed_ancestor_checkpoints_after_their_parents_clo
                 },
                 branch: "grandchild".into(),
                 prompt: String::new(),
+                title: None,
             })
             .into(),
         )
@@ -6998,6 +7007,7 @@ async fn failed_branch_cuts_remain_readable_as_original_durable_facts() {
                     },
                     branch: "failed-child".into(),
                     prompt: "candidate".into(),
+                    title: None,
                 })
                 .into(),
             )
@@ -7609,6 +7619,7 @@ async fn native_continuation_survives_sqlite_checkpoint_request_and_child_restor
                         },
                         branch: "child".into(),
                         prompt: String::new(),
+                        title: None,
                     }),
                 ),
             ],
@@ -7742,6 +7753,7 @@ async fn a_fork_copies_main_through_the_cut_with_its_content_and_snapshots() {
                 },
                 branch: branch.into(),
                 prompt: "child prompt".into(),
+                title: None,
             }),
         )
     };
@@ -9393,6 +9405,7 @@ async fn query_histories(store: Arc<dyn TimelineStore>) -> (Timeline, Timeline) 
                 },
                 branch: "child".into(),
                 prompt: "continue".into(),
+                title: None,
             }),
         )],
     )
@@ -9502,6 +9515,7 @@ async fn tall_chain_histories(
                 },
                 branch: "child".into(),
                 prompt: "continue".into(),
+                title: None,
             }),
         )],
     )
@@ -9996,6 +10010,7 @@ async fn a_fork_copies_the_root_and_its_default_branch_is_the_root() {
                 },
                 branch: "line".into(),
                 prompt: "a line".into(),
+                title: None,
             }),
         ),
         (
@@ -10133,6 +10148,7 @@ async fn the_writer_thread_keeps_recent_activity_on_the_default_branch() {
                 },
                 branch: "line".into(),
                 prompt: "a line".into(),
+                title: None,
             }),
         )],
     )
@@ -10220,6 +10236,7 @@ async fn the_catalog_preview_follows_the_root_after_the_default_branch_moves() {
                 },
                 branch: "line".into(),
                 prompt: "a line".into(),
+                title: None,
             }),
         )],
     )
@@ -10336,6 +10353,65 @@ async fn a_format_52_store_is_refused_by_this_daemon_and_migrated_in_place() {
     );
 }
 
+/// A `FORMAT` 57 store is migrated in place by the v58 marker-only step
+/// (#2000): this daemon opens it and rewrites only the marker, no business
+/// row moves, and a store a newer daemon wrote is refused (design §15).
+#[tokio::test]
+async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(57);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (57)", [])
+        .unwrap();
+    insert_documented_records(&connection, BUSINESS_TABLES);
+    write_documented_context_switches(&connection);
+    let facts = rows(&connection, "timeline_events");
+    let business: Vec<_> = BUSINESS_TABLES
+        .iter()
+        .map(|table| (*table, rows(&connection, table)))
+        .collect();
+    assert_eq!(marker(&connection), [57]);
+    drop(connection);
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(db.upgraded_from(), Some(57), "the marker step ran");
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    assert_eq!(
+        rows(&connection, "timeline_events"),
+        facts,
+        "a marker-only step rewrites no event"
+    );
+    for (table, expected) in &business {
+        assert_eq!(
+            rows(&connection, table),
+            *expected,
+            "a marker-only step rewrites no business row in {table}"
+        );
+    }
+    drop(connection);
+    let future = STORE_FORMAT + 1;
+    let newer = Database::new();
+    Connection::open(&newer.0)
+        .unwrap()
+        .execute_batch(&format!(
+            "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {future}));
+             INSERT INTO agent_store_format VALUES ({future});"
+        ))
+        .unwrap();
+    assert!(
+        SqliteStorage::open(newer.0.clone()).is_err(),
+        "a store a newer daemon wrote is refused"
+    );
+}
 /// A `FORMAT` 53 store is migrated in place by the v54 marker-only step
 /// (#2235 PR 1b): this daemon opens it and rewrites only the marker, no
 /// business row moves (design §15, §20.28).

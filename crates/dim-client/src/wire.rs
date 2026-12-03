@@ -606,6 +606,10 @@ pub struct BranchDirectory {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BranchEntry {
+    /// The line's short name; absent from a server older than the field, and
+    /// on the root.
+    #[serde(default)]
+    pub title: Option<String>,
     pub purpose: Option<String>,
     pub cut_messages: Option<u64>,
     pub end: Option<dim_agent_types::BranchEndData>,

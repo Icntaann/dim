@@ -286,6 +286,7 @@ export function readBranchCreate(value: unknown): BranchCreateResult {
     ...(branch.parentBranchId === undefined || branch.parentBranchId === null ? {} : { parentBranchId: str(branch, "parentBranchId", at) }),
     ...(branch.branchPoint === undefined || branch.branchPoint === null ? {} : { branchPoint: num(branch, "branchPoint", at) }),
     ...(branch.createEvent === undefined || branch.createEvent === null ? {} : { createEvent: num(branch, "createEvent", at) }),
+    ...(branch.title === undefined || branch.title === null ? {} : { title: str(branch, "title", at) }),
   }
 }
 
@@ -672,6 +673,7 @@ function content(type: string, name: string, data: Json, at: string): EventConte
         branchId: str(data, "branch", at),
         at: branchCut(data.at, `${at}.at`),
         prompt: str(data, "prompt", at),
+        ...(data.title === undefined || data.title === null ? {} : { title: str(data, "title", at) }),
         source: branchSource(data.source, `${at}.source`),
       }
     case "branch/create-failed": {
@@ -1013,6 +1015,7 @@ export type BranchEntry = {
   branchId: string
   parentBranchId?: string
   branchPoint?: number
+  title?: string
   state: string
   head: number
   purpose?: string
@@ -1030,6 +1033,7 @@ export function readBranchEntry(value: unknown): BranchEntry {
     parentBranchId: branchId === ROOT_BRANCH_ID ? undefined : str(source, "parentBranchId", at),
     branchPoint: branchId === ROOT_BRANCH_ID ? undefined : num(source, "branchPoint", at),
     state: str(source, "state", at), head: num(source, "head", at),
+    title: optStr(source, "title", at),
     purpose: optStr(source, "purpose", at),
     cutMessages: source.cutMessages === undefined || source.cutMessages === null ? undefined : num(source, "cutMessages", at),
     end: end === undefined ? undefined : {

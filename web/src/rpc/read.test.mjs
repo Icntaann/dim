@@ -15,7 +15,7 @@ registerHooks({
   },
 })
 
-const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog } = await import("./read.ts")
+const { ProtocolError, readAccountProviders, readBranchCreate, readBranchEntry, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog } = await import("./read.ts")
 
 test("model preview reads the model creation would adopt, and an empty pair is no usable model", () => {
   assert.deepEqual(readModelPreview({ model: { providerId: "p", modelId: "alpha" } }), { providerId: "p", modelId: "alpha" })
@@ -132,8 +132,12 @@ test("raw branch messages and input deletions are decoded", () => {
 
 test("branch_create replies and malformed branch facts are read strictly", () => {
   assert.deepEqual(readBranchCreate({
-    branch: { branchId: "b-7c", parentBranchId: "main", branchPoint: 3, createEvent: 8 },
-  }), { branchId: "b-7c", parentBranchId: "main", branchPoint: 3, createEvent: 8 })
+    branch: { branchId: "b-7c", parentBranchId: "main", branchPoint: 3, createEvent: 8, title: "ci watch" },
+  }), { branchId: "b-7c", parentBranchId: "main", branchPoint: 3, createEvent: 8, title: "ci watch" })
+  assert.throws(
+    () => readBranchCreate({ branch: { branchId: "b-7c", title: 7 } }),
+    ProtocolError,
+  )
 
   assert.throws(
     () => page(event("branch", "create", {
@@ -141,6 +145,39 @@ test("branch_create replies and malformed branch facts are read strictly", () =>
       source: { kind: "unknown" },
       branch: "b-7c",
       prompt: "parser race",
+    })),
+    ProtocolError,
+  )
+})
+
+test("branch titles are decoded on directory rows and creation facts", () => {
+  const entry = readBranchEntry({
+    branchId: "b-7c", parentBranchId: "main", branchPoint: 3,
+    state: "open", head: 9, title: "ci watch",
+  })
+  assert.equal(entry.title, "ci watch")
+  assert.throws(
+    () => readBranchEntry({
+      branchId: "b-7c", parentBranchId: "main", branchPoint: 3,
+      state: "open", head: 9, title: 7,
+    }),
+    ProtocolError,
+  )
+  const created = page(event("branch", "create", {
+    at: { kind: "sequence", sequence: 3 },
+    source: { kind: "host", operation_id: "host" },
+    branch: "b-7c",
+    prompt: "watch the tests\nreport once",
+    title: "ci watch",
+  }))
+  assert.equal(created.events[0].content.title, "ci watch")
+  assert.throws(
+    () => page(event("branch", "create", {
+      at: { kind: "sequence", sequence: 3 },
+      source: { kind: "host", operation_id: "host" },
+      branch: "b-7c",
+      prompt: "work",
+      title: 7,
     })),
     ProtocolError,
   )

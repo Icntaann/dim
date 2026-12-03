@@ -1221,6 +1221,7 @@ async fn responses_and_interrupts_follow_the_owning_branch_on_both_transports() 
                     source: dim_agent_types::BranchSource::Host {
                         operation_id: "branch-parent".into(),
                     },
+                    title: None,
                 },
             )
             .await

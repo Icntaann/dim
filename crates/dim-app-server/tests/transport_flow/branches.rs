@@ -1131,3 +1131,331 @@ async fn an_idle_main_does_not_deliver_one_adopted_value_again() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+/// Opens a child of `parent` at its last rest point under `title`.
+async fn open_line_with_title(
+    client: &mut Client,
+    session: &str,
+    parent: &str,
+    prompt: &str,
+    title: &str,
+) -> String {
+    let at = through(client, session, parent).await;
+    let created = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":session,"parentBranchId":parent,"at":at,"prompt":prompt,"title":title}),
+        )
+        .await;
+    assert_ok(&created);
+    assert_eq!(created["result"]["branch"]["title"], title);
+    created["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// #2000: `session.branch_create` takes an optional `title`, its reply and the
+/// directory carry it, the root carries none, and the line's first input and
+/// its `purpose` stay the prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_create_and_the_directory_carry_a_lines_title() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+
+    let child = open_line_with_title(
+        &mut client,
+        &id,
+        "main",
+        "watch the tests\nreport once",
+        "ci watch",
+    )
+    .await;
+    session.idle(&child).await.unwrap();
+
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let create = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) if data.branch == child => Some(data.clone()),
+            _ => None,
+        })
+        .expect("the parent records the creation");
+    assert_eq!(create.title.as_deref(), Some("ci watch"));
+    assert_eq!(create.prompt, "watch the tests\nreport once");
+
+    use dim_agent_runtime::testing::branch_events;
+    let first = branch_events(&session, &child, ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match &event.kind {
+            EventKind::InputMessage(data) => data.user.clone(),
+            _ => None,
+        })
+        .expect("the line's first input");
+    assert_eq!(
+        first.content,
+        vec![dim_agent_types::ContentBlock::Text {
+            text: "watch the tests\nreport once".into(),
+        }],
+        "the first input is the prompt alone"
+    );
+
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(rows[0]["branchId"], "main", "{rows:?}");
+    assert!(
+        rows[0].get("title").is_none(),
+        "the root carries no title: {rows:?}"
+    );
+    assert_eq!(row(&rows, &child)["title"], "ci watch");
+    let detail = client
+        .rpc(
+            "session.branch.get",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["title"], "ci watch");
+    assert_eq!(detail["result"]["purpose"], "watch the tests");
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2000: a line created without a title is named by the prompt's first line in
+/// the directory and the detail read, and its stored `branch/create` omits the
+/// key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_line_without_a_title_is_named_by_its_prompts_first_line() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let child = open_line(&mut client, &id, "main", "watch the tests\nreport once").await;
+    session.idle(&child).await.unwrap();
+
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &child)["title"], "watch the tests");
+    assert!(
+        !row(&rows, &child)["title"]
+            .as_str()
+            .unwrap()
+            .contains("report once"),
+        "later prompt lines do not enter the name: {rows:?}"
+    );
+    let detail = client
+        .rpc(
+            "session.branch.get",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["title"], "watch the tests");
+    assert_eq!(detail["result"]["purpose"], "watch the tests");
+
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":id,"branchId":"main","after":0,"limit":256}),
+        )
+        .await;
+    assert_ok(&history);
+    let create = history["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event["type"] == "branch"
+                && event["name"] == "create"
+                && event["data"]["branch"] == child
+        })
+        .expect("the creation fact");
+    assert!(
+        create["data"].get("title").is_none(),
+        "an absent title writes no key: {create}"
+    );
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2000: `session.branch_create` is served from v2 on and its v2 reply is
+/// frozen, so a v2 connection gets no `title` key even when it sent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_v2_branch_create_reply_carries_no_title() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut v2 = Client::new_version(&server, false, 2).await;
+    let created = v2
+        .rpc(
+            "session.create",
+            json!({"cwd": std::env::temp_dir(), "tools": ["branch"]}),
+        )
+        .await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let at = created["result"]["sequence"].as_u64().unwrap();
+    let opened = v2
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"work","title":"ci watch"}),
+        )
+        .await;
+    assert_ok(&opened);
+    assert!(
+        opened["result"]["branch"].get("title").is_none(),
+        "the frozen v2 reply carries no title: {opened}"
+    );
+    let child = opened["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut v3 = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut v3, &id).await;
+    assert_eq!(row(&rows, &child)["title"], "ci watch");
+
+    drop(v2);
+    drop(v3);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2000: every malformed title is refused before any fact is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_title_rpc_must_name_one_line_before_any_fact() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let at = through(&mut client, &id, "main").await;
+    for title in [
+        "",
+        "   ",
+        "a\nb",
+        "a\rb",
+        "a\u{0085}b",
+        "a\u{2028}b",
+        "a\u{2029}b",
+    ] {
+        let refused = client
+            .rpc(
+                "session.branch_create",
+                json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"work","title":title}),
+            )
+            .await;
+        assert_eq!(refused["error"]["code"], -32602, "{title:?}: {refused}");
+        assert_eq!(
+            refused["error"]["message"], "Branch title must be a single non-empty line",
+            "{title:?}"
+        );
+    }
+    let null = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"work","title":null}),
+        )
+        .await;
+    assert_eq!(null["error"]["code"], -32602, "{null}");
+
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::BranchCreate(_))),
+        "a refused title writes no fact: {events:#?}"
+    );
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2000: after a restart the directory and the detail read keep a line's
+/// title; a line whose stored `branch/create` has none is named by the prompt's
+/// first line, and an ended line keeps its name while its directory `source`
+/// stays null.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_session_keeps_titles_and_names_untitled_lines_by_their_prompts() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let titled = open_line_with_title(
+        &mut client,
+        &id,
+        "main",
+        "watch the tests\nreport once",
+        "ci watch",
+    )
+    .await;
+    session.idle(&titled).await.unwrap();
+    let untitled = open_line(&mut client, &id, "main", "watch the tests\nreport once").await;
+    session.idle(&untitled).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":id,"branchId":untitled}),
+            )
+            .await,
+    );
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &titled)["title"], "ci watch");
+    let ended = row(&rows, &untitled);
+    assert_eq!(ended["title"], "watch the tests");
+    assert_eq!(ended["state"], "ended");
+    assert!(
+        ended["source"].is_null(),
+        "an ended line's directory source stays null: {ended}"
+    );
+    let detail = client
+        .rpc(
+            "session.branch.get",
+            json!({"sessionId":id,"branchId":untitled}),
+        )
+        .await;
+    assert_ok(&detail);
+    assert_eq!(detail["result"]["title"], "watch the tests");
+    assert_eq!(detail["result"]["purpose"], "watch the tests");
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}

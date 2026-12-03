@@ -19,6 +19,10 @@ pub struct BranchInfo {
     pub branch_point: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub create_event: Option<u64>,
+    /// The line's short name; absent for the root. The reply is v3 and later,
+    /// and `session.branch_create` clears it for a frozen v2 connection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 impl From<TimelineInfo> for BranchInfo {
     fn from(info: TimelineInfo) -> Self {
@@ -27,6 +31,7 @@ impl From<TimelineInfo> for BranchInfo {
             parent_branch_id: info.parent,
             branch_point: info.branch_point,
             create_event: info.create_anchor,
+            title: info.title,
         }
     }
 }
@@ -145,7 +150,21 @@ impl ProductEvent {
                 &event.kind,
                 EventKind::ToolResult(data) if version >= 3 || data.call_event_id.is_some()
             );
-        visible.then_some(Self { event })
+        if !visible {
+            return None;
+        }
+        let mut event = event;
+        // The v2 event encoding is frozen: a v2 connection reads the
+        // `branch/create` shape that predates the line's title.
+        if version < 3
+            && let EventKind::BranchCreate(_) = &event.kind
+        {
+            let projected = Arc::make_mut(&mut event);
+            if let EventKind::BranchCreate(data) = &mut projected.kind {
+                data.title = None;
+            }
+        }
+        Some(Self { event })
     }
 
     /// The visible facts of protocol v3 history; earlier protocols reject that method.
@@ -526,6 +545,35 @@ mod tests {
         assert!(ProductEvent::new(event.clone(), 3).is_none());
         let v4 = serde_json::to_value(ProductEvent::new(event, 4).unwrap()).unwrap();
         assert_eq!(v4["parent_call_id"], "c1");
+    }
+
+    /// The v1 and v2 event encodings are frozen: a v2 connection reads the
+    /// `branch/create` shape that predates the line's title.
+    #[test]
+    fn a_v2_branch_create_carries_no_title() {
+        let event = Arc::new(AgentEvent {
+            id: "create".into(),
+            sequence: 9,
+            create_at: 1,
+            tags: None,
+            parent_call_id: None,
+            kind: EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source: BranchSource::Host {
+                    operation_id: "host".into(),
+                },
+                branch: "child".into(),
+                prompt: "work".into(),
+                title: Some("ci watch".into()),
+            }),
+        });
+        let v2 = serde_json::to_value(ProductEvent::new(event.clone(), 2).unwrap()).unwrap();
+        assert!(
+            v2["data"].get("title").is_none(),
+            "the frozen v2 event carries no title: {v2}"
+        );
+        let v3 = serde_json::to_value(ProductEvent::new(event, 3).unwrap()).unwrap();
+        assert_eq!(v3["data"]["title"], "ci watch");
     }
 
     #[test]
