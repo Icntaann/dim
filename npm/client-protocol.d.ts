@@ -172,6 +172,12 @@ export type WithdrawResult =
   | { status: "notHeld"; warnings?: SubmitWarning[] }
 
 /** The Timeline facts the projection folds; every other kind is `other`. */
+/** A published MCP tool's entry and server-side name; v3+ projections only. */
+export type McpToolIdentity = { serverId: string; toolName: string }
+
+/** One tool declaration in `context/configured`'s lightweight projection. */
+export type ConfiguredTool = { name: string; source: string; mcp?: McpToolIdentity }
+
 export type EventContent =
   | { kind: "input"; text?: string; user?: UserInput; content: OperatorBlock[]; skills?: string[]; hooks?: number; blocks: RawBlock[] }
   | { kind: "source-input"; text: string; mode?: string; blocks: RawBlock[] }
@@ -189,13 +195,13 @@ export type EventContent =
   | { kind: "model-start"; requestId: string }
   | { kind: "thinking"; requestId: string; delta: string }
   | { kind: "text"; requestId: string; delta: string }
-  | { kind: "tool-use-start"; requestId: string; callId: string; name: string }
-  | { kind: "tool-use"; requestId: string; callId: string; name: string; input: Record<string, unknown> }
+  | { kind: "tool-use-start"; requestId: string; callId: string; name: string; mcp?: McpToolIdentity }
+  | { kind: "tool-use"; requestId: string; callId: string; name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   | { kind: "tool-call"; requestId: string; asks: AskCall[] }
   | { kind: "tool-completed"; requestId: string; callId: string; result: ToolResult }
   | { kind: "tool-result"; requestId: string; results: Array<{ callId: string; result: ToolResult }> }
   | { kind: "model-end"; requestId: string; error?: string; presentation?: ProviderPresentation; failure?: ModelFailure; cancelled?: string }
-  | { kind: "context-configured"; model: ModelId }
+  | { kind: "context-configured"; model: ModelId; tools?: ConfiguredTool[] }
   | { kind: "other" }
 
 /** A provider's own wording for a failure; it wins over the kind's line. */
@@ -262,7 +268,12 @@ export type ModelProgress = {
   thinkingStartedAt?: number
   /** The retry this request is waiting to make, while it sleeps. */
   retry?: ModelRetryProgress
+  /** Started calls whose arguments are not complete, in start order. */
+  tools?: ModelProgressTool[]
 }
+
+/** A started call whose arguments are not complete. */
+export type ModelProgressTool = { callId: string; name: string; arguments: string; mcp?: McpToolIdentity }
 
 /** A retry a request is waiting for, shown while it sleeps. */
 export type ModelRetryProgress = {
@@ -283,7 +294,7 @@ export type ApprovalRequest = {
   requestId: string
   /** The tool call that asks, when a tool asks. */
   callId?: string
-  call: { name: string; input: Record<string, unknown> }
+  call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
 }
 
@@ -322,7 +333,7 @@ export type MemberApprovalDescriptor = {
   delegationId: string
   member: { agentId: string; sessionId: string; branchId: string }
   requestId: string
-  call: { name: string; input: Record<string, unknown> }
+  call: { name: string; input: Record<string, unknown>; mcp?: McpToolIdentity }
   reason: string
 }
 export type MemberApprovalDetail = { state: "pending"; approvalId: string; descriptor: MemberApprovalDescriptor } | { state: "ended" }

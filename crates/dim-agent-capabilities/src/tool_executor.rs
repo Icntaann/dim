@@ -723,6 +723,7 @@ async fn admit(
                 call: ApprovalCallData {
                     name: call.name.clone(),
                     input: call.input.clone(),
+                    mcp: None,
                 },
             },
             risk,

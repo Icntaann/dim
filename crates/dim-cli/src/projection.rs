@@ -1465,7 +1465,7 @@ impl Projection {
         &mut self,
         request: &str,
         call: &str,
-        origin: Option<dim_agent_types::ToolUseData>,
+        origin: Option<dim_agent_types::ToolUseView>,
     ) {
         if let Some(index) = self.rows.iter().position(|row| {
             row.batch.as_deref() == Some(request) && row.call_id.as_deref() == Some(call)

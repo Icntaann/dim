@@ -7,7 +7,7 @@ use crate::{
 };
 use dim_agent_types::{
     BranchCreateData, BranchCreateFailedData, ContentBlock, InputBlock, InputMessageData, TextData,
-    ToolResultData, ToolUseData, markup,
+    ToolResultData, ToolUseView, markup,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -227,7 +227,7 @@ impl<W: Write> HistorySink for Markdown<'_, W> {
             }
             (Some("step"), Some("tool-use")) => {
                 self.text_request = None;
-                let data = ToolUseData::deserialize(data)?;
+                let data = ToolUseView::deserialize(data)?;
                 write!(
                     self.out,
                     "\n\n### Tool call: {} ({})\n",

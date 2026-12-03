@@ -2725,6 +2725,7 @@ mod tests {
             call: ApprovalCallData {
                 name: "exec".into(),
                 input: JsonObject::new(),
+                mcp: None,
             },
             reason: "needs permission".into(),
         }

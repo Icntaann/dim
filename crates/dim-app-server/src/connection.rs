@@ -14,7 +14,7 @@ use dim_agent_capabilities::{
     skills::SkillsBranch,
     workspace_tools::background::{BackgroundExec, TaskError},
 };
-use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryDirection, TimelineQueryScope};
+use dim_agent_runtime::{AgentError, Names, Session, TimelineQueryScope};
 use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputMessageData, ROOT_BRANCH_ID, UserInput,
 };

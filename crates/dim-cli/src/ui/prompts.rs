@@ -2318,6 +2318,7 @@ mod tests {
             call: dim_agent_types::ApprovalCallData {
                 name: "exec".into(),
                 input: serde_json::Map::new(),
+                mcp: None,
             },
             reason: "member reason".into(),
         })));

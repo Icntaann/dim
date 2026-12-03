@@ -177,6 +177,7 @@ fn origin(family: usize, sequence: u64, other_group: bool) -> EventKind {
             call: ApprovalCallData {
                 name: "shell".into(),
                 input: Default::default(),
+                mcp: None,
             },
             reason: "choose".into(),
         }),

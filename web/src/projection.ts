@@ -13,7 +13,7 @@
  */
 import { failureLine } from "./failures"
 import type { Goal } from "./goal"
-import type { AskQuestion, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
+import type { AskQuestion, McpToolIdentity, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
 
 export type TimelineRow =
   /**
@@ -26,7 +26,7 @@ export type TimelineRow =
   | { kind: "user"; key: string; text: string; images?: import("./rpc/protocol").ImageBlock[]; skills?: string[]; hooks?: number; at: number; sequence: number; cut: number; inputId: string; settled: boolean }
   | { kind: "assistant"; key: string; text: string; streaming: boolean }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
-  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult }
+  | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity }
   | { kind: "line"; key: string; branchId: string; purpose: string; before?: string; failed?: boolean }
   | { kind: "line-ended"; key: string; issuer: "itself" | "operation" | "ancestor"; ancestor?: string }
   | { kind: "source-message"; key: string; from: string; steer: boolean; final: boolean; body: string }
@@ -268,7 +268,7 @@ export class Projection {
         if (this.emptyThought(content.requestId)) this.discardThinking(content.requestId)
         else this.closeThinking(content.requestId, event.createAt)
         this.closeAnswer(content.requestId)
-        this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true }))
+        this.tools.set(content.callId, this.push({ kind: "tool", key: `tool-${content.callId}`, callId: content.callId, name: content.name, input: content.input, pending: true, ...(content.mcp === undefined ? {} : { mcp: content.mcp }) }))
         break
       case "tool-use-start":
         if (this.emptyThought(content.requestId)) {

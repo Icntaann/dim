@@ -1136,6 +1136,71 @@ async fn temporary_mcp_binds_calls_isolates_and_disposes_without_settings_writes
 }
 
 #[tokio::test]
+async fn a_real_mcp_tool_read_names_its_identity() {
+    let env = Env::new().await;
+    let session = env.session(false, PermissionPreset::FullAccess).await;
+    ready(&session).await;
+    env.turn(&session, Action::Text).await;
+    let tool = env
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .tools
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|tool| {
+            tool.metadata
+                .as_ref()
+                .and_then(|metadata| metadata.mcp_original_tool_name.as_deref())
+                == Some("lookup/item")
+        })
+        .expect("the real MCP tool is adopted")
+        .name
+        .clone();
+    env.turn(
+        &session,
+        Action::Call {
+            pause: false,
+            name: Some(tool.clone()),
+        },
+    )
+    .await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let (request_id, call_id) = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolUse(data) if data.call.name == tool => {
+                Some((data.request_id.clone(), data.call.id.clone()))
+            }
+            _ => None,
+        })
+        .expect("the call was written");
+    let read = temporary(
+        &session,
+        "session.tool.get",
+        json!({
+            "sessionId": session.id(),
+            "branchId": "main",
+            "requestId": request_id,
+            "callId": call_id,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read["call"]["call"]["mcp"],
+        json!({"serverId": "docs", "toolName": "lookup/item"}),
+        "{read}"
+    );
+    env.close().await;
+}
+
+#[tokio::test]
 async fn temporary_mcp_failed_setup_cleans_up_and_an_abandoned_binding_expires() {
     let env = Env::new().await;
     let session = env.session(false, PermissionPreset::FullAccess).await;

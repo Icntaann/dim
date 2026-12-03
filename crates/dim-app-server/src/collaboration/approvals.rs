@@ -7,6 +7,8 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::LineCall;
 use sha2::{Digest, Sha256};
 
+use crate::mcp_identity;
+
 #[derive(Clone)]
 pub(super) struct Route {
     id: String,
@@ -740,9 +742,19 @@ impl CollaborationSession {
         let Some(route) = route else {
             return Ok(MemberApprovalDetail::Ended);
         };
+        let mut descriptor = route.descriptor.clone();
+        if let Some((_, member)) = self
+            .collaboration
+            .index
+            .session(&descriptor.member.session_id)
+            && let Some(identities) = mcp_identity::live(&member, &descriptor.member.branch_id)
+        {
+            descriptor.call.mcp =
+                mcp_identity::identity(Some(&identities), &descriptor.call.name).map(Box::new);
+        }
         Ok(MemberApprovalDetail::Pending {
             approval_id: route.id.clone(),
-            descriptor: Box::new(route.descriptor.clone()),
+            descriptor: Box::new(descriptor),
         })
     }
 }

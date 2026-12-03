@@ -103,5 +103,5 @@ pub struct ToolRead {
     pub branch_id: String,
     #[serde(with = "crate::safe_integer")]
     pub through: u64,
-    pub call: Option<crate::ToolUseData>,
+    pub call: Option<crate::ToolUseView>,
 }
