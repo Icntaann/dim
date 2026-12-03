@@ -1798,6 +1798,7 @@ async fn postgres_catalog_and_revisioned_titles_survive_restart() {
         std::fs::create_dir(&cwd).unwrap();
         let mut params = create(json!([]));
         params["cwd"] = json!(cwd);
+        params["systemPrompt"] = json!("Context\0boundary");
         let reply = client.rpc("session.create", params).await;
         assert_ok(&reply);
         let id = reply["result"]["sessionId"].as_str().unwrap().to_owned();

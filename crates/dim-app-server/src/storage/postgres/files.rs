@@ -133,7 +133,8 @@ impl FileRecords for Arc<PostgresStorage> {
             .collect();
         Ok(client.query(
             "SELECT candidate FROM unnest($2::text[]) AS candidate WHERE NOT EXISTS (
-                SELECT 1 FROM session_output_owners WHERE session_id<>$1 AND (path=candidate OR starts_with(path,candidate || $3))
+                SELECT 1 FROM session_output_owners WHERE session_id<>$1 AND
+                   (path=candidate OR starts_with(lower(path COLLATE \"C\"),lower(candidate COLLATE \"C\") || $3))
              ) ORDER BY candidate", &[&session, &paths, &std::path::MAIN_SEPARATOR_STR],
         ).await.map_err(db_error)?.iter().map(|r| PathBuf::from(r.get::<_, &str>(0))).collect())
     }

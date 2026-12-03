@@ -5,7 +5,7 @@
 //! A put is two write transactions around the file write. Txn 1 records the
 //! file as pending under this SessionStore generation `G`; txn 2 makes it
 //! owned only while the Session exists and the row is still pending under
-//! `G`. SQLite orders both against S5c's fork and delete, so no in-memory
+//! `G`. The record store orders both against Session fork and delete, so no in-memory
 //! lock is needed.
 //!
 //! A background sweep removes what no row owns: rows pending under a dead
@@ -956,10 +956,25 @@ impl FileRecords for Arc<SqliteStorage> {
 
     async fn claim_unowned(&self, generation: String) -> StoreResult<Vec<String>> {
         self.run(move |connection| {
-            connection.execute("UPDATE session_files SET writer = NULL WHERE node IS NULL AND writer <> ?1", [generation]).map_err(error)?;
-            connection.prepare("SELECT file_id FROM session_files f WHERE node IS NULL AND writer IS NULL AND NOT EXISTS (SELECT 1 FROM session_file_owners o WHERE o.file_id = f.file_id)")
-                .and_then(|mut query| query.query_map([], |row| row.get(0))?.collect()).map_err(error)
-        }).await
+            connection
+                .execute(
+                    "UPDATE session_files SET writer = NULL WHERE node IS NULL AND writer <> ?1",
+                    [generation],
+                )
+                .map_err(error)?;
+            let mut query = connection
+                .prepare(
+                    "SELECT file_id FROM session_files f WHERE node IS NULL AND writer IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM session_file_owners o WHERE o.file_id = f.file_id)",
+                )
+                .map_err(error)?;
+            query
+                .query_map([], |row| row.get(0))
+                .map_err(error)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(error)
+        })
+        .await
     }
 
     async fn forget_unowned(&self, id: String) -> StoreResult<()> {

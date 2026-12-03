@@ -205,12 +205,13 @@ pub(super) async fn execute(
         inputs.push(filter);
         filter = combine(inputs, false);
     }
-    let ordered = if query.group_by.is_empty()
+    let ungrouped_rows = query.group_by.is_empty()
         && query.pick.is_none()
         && matches!(
             query.select,
             QuerySelect::Fields { .. } | QuerySelect::Events
-        ) {
+        );
+    let ordered = if ungrouped_rows {
         match query.order_by.as_slice() {
             [] => Some(true),
             [o] if o.key == QueryOrderKey::Position => {
@@ -235,20 +236,40 @@ pub(super) async fn execute(
         None
     };
     let limit = page
-        .filter(|_| !correlated && filter.exact && ordered.is_some())
+        .filter(|_| !correlated && filter.exact && ungrouped_rows)
         .map(|p| p.limit.get().saturating_add(1).min(i64::MAX as u64));
-    let sql = format!(
-        "{RECORDS} WHERE e.session_id=$1 AND e.branch_id=$2 AND e.sequence BETWEEN $3 AND $4 AND {} ORDER BY e.sequence {} {}",
-        filter.sql,
-        if ordered == Some(false) {
+    let scope_sql = "e.session_id=$1 AND e.branch_id=$2 AND e.sequence BETWEEN $3 AND $4";
+    let newest_source = matches!(query.order_by.as_slice(), [first, then]
+        if matches!(&first.key, QueryOrderKey::Field { path } if path == "data.current.at.sequence")
+            && first.direction == TimelineQueryDirection::Descending
+            && then.key == QueryOrderKey::Position && then.direction == first.direction);
+    let sql = if newest_source
+        && page.is_some_and(|p| p.after.is_none())
+        && let Some(limit) = limit
+    {
+        // Per-segment top-k is sufficient for the global page. A plugin can store this path with
+        // another JSON type, so let the evaluator rank every candidate without a numeric value.
+        format!("WITH candidates AS NOT MATERIALIZED (
+            SELECT e.sequence,e.source_sequence FROM timeline_events e WHERE {scope_sql} AND {filter})
+            {RECORDS} WHERE {scope_sql} AND e.sequence IN (
+                SELECT sequence FROM candidates WHERE source_sequence IS NULL UNION ALL
+                (SELECT sequence FROM candidates WHERE source_sequence IS NOT NULL
+                 ORDER BY source_sequence DESC,sequence DESC LIMIT {limit})) ORDER BY e.sequence", filter=filter.sql)
+    } else {
+        let direction = if ordered == Some(false) {
             "DESC"
         } else {
             "ASC"
-        },
-        limit
-            .map(|limit| format!("LIMIT {limit}"))
-            .unwrap_or_default()
-    );
+        };
+        let bound = limit
+            .filter(|_| ordered.is_some())
+            .map(|k| format!(" LIMIT {k}"))
+            .unwrap_or_default();
+        format!(
+            "{RECORDS} WHERE {scope_sql} AND {filter} ORDER BY e.sequence {direction}{bound}",
+            filter = filter.sql
+        )
+    };
     let mut client = db.client().await?;
     let tx = client
         .build_transaction()

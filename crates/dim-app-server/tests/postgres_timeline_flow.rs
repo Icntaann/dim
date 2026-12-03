@@ -219,8 +219,33 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
     // A repeated batch can be a committed transaction whose reply was lost.
     publish(pg.as_ref(), &key, &rows[..2]).await.unwrap();
     assert_eq!(pg.head(&key).await.unwrap(), 5);
-    let conflict = event(5, 5, "conflict".into(), "other");
-    assert!(publish(pg.as_ref(), &key, &[conflict]).await.is_err());
+    let other = TimelineKey {
+        session_id: Uuid::new_v4().to_string(),
+        ..key.clone()
+    };
+    pg.create_session(&other.session_id, &SessionConfig::default())
+        .await
+        .unwrap();
+    let conflict = [event(5, 5, "conflict".into(), "other")];
+    let independent = [event(1, 1, "other-session".into(), "independent")];
+    let (rejected, published) = tokio::join!(
+        publish(pg.as_ref(), &key, &conflict),
+        publish(pg.as_ref(), &other, &independent)
+    );
+    assert!(rejected.is_err());
+    published.unwrap();
+    assert_eq!(pg.head(&other).await.unwrap(), 1);
+    assert_eq!(pg.head(&key).await.unwrap(), 5);
+    assert!(
+        publish(
+            pg.as_ref(),
+            &key,
+            &[event(6, 6, "blocked".into(), "not published")]
+        )
+        .await
+        .is_err()
+    );
+    pg.rollback_session(&other.session_id).await.unwrap();
     pg.release_session(&key.session_id).await.unwrap();
     publish(pg.as_ref(), &key, &[event(6, 6, "resumed".into(), "ok")])
         .await
@@ -237,4 +262,90 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
     .unwrap();
     drop(local);
     sqlite.close().await.unwrap();
+}
+
+/// Forward the local, unencrypted test protocol until PostgreSQL acknowledges
+/// COMMIT. Dropping that frame makes the real client lose a successful commit.
+async fn proxy_connection(
+    front: tokio::net::TcpStream,
+    backend: (String, u16),
+    drop_commit: Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let back = tokio::net::TcpStream::connect(backend).await?;
+    let (mut front_read, mut front_write) = front.into_split();
+    let (mut back_read, mut back_write) = back.into_split();
+    let replies = async move {
+        loop {
+            let kind = back_read.read_u8().await?;
+            let len = back_read.read_u32().await?;
+            let mut data =
+                vec![0; len.checked_sub(4).ok_or(std::io::ErrorKind::InvalidData)? as usize];
+            back_read.read_exact(&mut data).await?;
+            if kind == b'C' && data == b"COMMIT\0" && drop_commit.swap(false, Ordering::SeqCst) {
+                return Ok::<(), std::io::Error>(());
+            }
+            front_write.write_u8(kind).await?;
+            front_write.write_u32(len).await?;
+            front_write.write_all(&data).await?;
+        }
+    };
+    tokio::select! {r=replies=>r,r=tokio::io::copy(&mut front_read,&mut back_write)=>r.map(|_|())}
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable loopback PostgreSQL database with sslmode=disable"]
+async fn writer_recovers_when_postgres_commits_but_the_connection_loses_its_reply() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let url_file =
+        std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
+    let secret = std::fs::read_to_string(url_file).unwrap();
+    let mut url = url::Url::parse(secret.trim()).expect("invalid test connection file");
+    assert!(
+        url.query_pairs()
+            .any(|(k, v)| k == "sslmode" && v == "disable")
+    );
+    let host = url.host_str().unwrap().to_owned();
+    assert!(matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]"));
+    let backend = (host, url.port().unwrap_or(5432));
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    url.set_host(Some("127.0.0.1")).unwrap();
+    url.set_port(Some(listener.local_addr().unwrap().port()))
+        .unwrap();
+    let drop_commit = Arc::new(AtomicBool::new(false));
+    let armed = drop_commit.clone();
+    let proxy = tokio::spawn(async move {
+        while let Ok((front, _)) = listener.accept().await {
+            tokio::spawn(proxy_connection(front, backend.clone(), armed.clone()));
+        }
+    });
+    let db = PostgresStorage::open(url.as_str()).await.unwrap();
+    let pg = PostgresTimelineStore::new(db);
+    let key = TimelineKey {
+        session_id: Uuid::new_v4().to_string(),
+        branch_id: "main".into(),
+    };
+    pg.create_session(&key.session_id, &SessionConfig::default())
+        .await
+        .unwrap();
+    let first = event(1, 1, "old-id".into(), "durable before connection loss");
+    drop_commit.store(true, Ordering::SeqCst);
+    publish(pg.as_ref(), &key, std::slice::from_ref(&first))
+        .await
+        .unwrap();
+    assert!(!drop_commit.load(Ordering::SeqCst));
+    let second = event(2, 2, Uuid::now_v7().to_string(), "after reconnect");
+    publish(pg.as_ref(), &key, std::slice::from_ref(&second))
+        .await
+        .unwrap();
+    assert_eq!(
+        json!(pg.read(&key, 1..=2).await.unwrap()),
+        json!([first, second])
+    );
+    pg.rollback_session(&key.session_id).await.unwrap();
+    pg.shutdown().await.unwrap();
+    proxy.abort();
 }

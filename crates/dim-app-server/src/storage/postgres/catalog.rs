@@ -12,7 +12,11 @@ use dim_agent_types::{AgentEvent, EventKind, ModelId, ROOT_BRANCH_ID};
 use tokio_postgres::{Row, Transaction, types::ToSql};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) async fn create(tx: &Transaction<'_>, session: &str, config: &serde_json::Value) -> Result<()> {
+pub(crate) async fn create(
+    tx: &Transaction<'_>,
+    session: &str,
+    config: &serde_json::Value,
+) -> Result<()> {
     let cwd = config["cwd"]
         .as_str()
         .ok_or_else(|| AgentError::Storage("missing Session cwd".into()))?;
@@ -39,7 +43,7 @@ fn model_fields(config: &serde_json::Value) -> (Option<&[u8]>, Option<&[u8]>) {
 // extraction rejects an escaped NUL even in an unrelated configuration field.
 // Decode the original wire in Rust and leave a missing string SQL NULL.
 pub(super) async fn import_models(tx: &Transaction<'_>) -> Result<()> {
-    let query = tx.prepare("SELECT c.session_id, s.config FROM session_catalog c JOIN agent_sessions s USING(session_id) ORDER BY c.session_id").await.map_err(db_error)?;
+    let query = tx.prepare("SELECT c.session_id, s.config FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" ORDER BY c.session_id").await.map_err(db_error)?;
     let cursor = tx.bind(&query, &[]).await.map_err(db_error)?;
     let update = tx
         .prepare("UPDATE session_catalog SET model_provider_id=$2, model_id=$3 WHERE session_id=$1")
@@ -286,13 +290,15 @@ impl PostgresStorage {
         let query = request.query.map(|text| text.to_lowercase().into_bytes());
         let (time, id) = cursor.map(|(time, id)| (time as i64, id)).unzip();
         let limit = request.limit.map(|limit| (limit + 1) as i64);
+        // Directory order uses C, while the Session primary keys use the
+        // database collation. Matching the latter on joins permits index seeks.
         let sql = format!(
             "SELECT c.session_id, c.cwd, s.created_at_ms, b.sequence, o.agent_id, \
             COALESCE(m.revision,0), m.title, m.title_source, c.preview, c.updated_at_ms, \
             c.model_provider_id, c.model_id, s.origin, s.leader_session_id \
-            FROM session_catalog c JOIN agent_sessions s USING(session_id) \
-            JOIN session_owners o USING(session_id) JOIN timeline_branches b USING(session_id) \
-            LEFT JOIN session_metadata m USING(session_id) WHERE b.branch_id='main' \
+            FROM session_catalog c JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" \
+            JOIN session_owners o ON o.session_id=s.session_id JOIN timeline_branches b ON b.session_id=s.session_id \
+            LEFT JOIN session_metadata m ON m.session_id=s.session_id WHERE b.branch_id='main' \
             AND {DECODABLE} AND o.protocol_version<=$1 AND o.agent_id=ANY($2) \
             AND (c.session_id<>ALL($3) OR ($4 AND s.origin='acp')) \
             AND (NOT $5 OR c.preview IS NOT NULL OR ($4 AND s.origin='acp')) \
@@ -360,7 +366,7 @@ impl PostgresStorage {
         let sql = format!(
             "SELECT c.cwd, count(*), count(*) FILTER (WHERE s.origin<>'acp'), \
             min(s.created_at_ms), max(c.updated_at_ms) FROM session_catalog c \
-            JOIN agent_sessions s USING(session_id) JOIN session_owners o USING(session_id) \
+            JOIN agent_sessions s ON s.session_id=c.session_id COLLATE \"default\" JOIN session_owners o ON o.session_id=s.session_id \
             WHERE {DECODABLE} AND o.protocol_version<=$1 AND o.agent_id=ANY($2) \
             AND c.session_id<>ALL($3) AND s.origin<>'internal' AND ($4::text[] IS NULL OR c.cwd=ANY($4)) \
             GROUP BY c.cwd ORDER BY max(c.updated_at_ms) DESC, c.cwd"
@@ -416,6 +422,8 @@ impl PostgresStorage {
         title: Option<&Title>,
     ) -> std::result::Result<u64, MetadataError> {
         let expected = i64::try_from(expected).ok();
+        let text = title.map(|t| t.text.as_bytes());
+        let source = title.map(|t| t.source.as_str());
         let row = self.client().await?.query_opt(
             "WITH stored AS (SELECT session_id FROM agent_sessions WHERE session_id=$1 FOR KEY SHARE), \
              written AS (INSERT INTO session_metadata AS m (session_id,revision,title,title_source) \
@@ -424,7 +432,7 @@ impl PostgresStorage {
                 ON CONFLICT(session_id) DO UPDATE SET revision=EXCLUDED.revision,title=EXCLUDED.title, \
                 title_source=EXCLUDED.title_source WHERE m.revision=$2 RETURNING revision) \
              SELECT (SELECT revision FROM written) FROM stored",
-            &[&session, &expected, &title.map(|t| t.text.as_bytes()), &title.map(|t| t.source.as_str())],
+            &[&session, &expected, &text, &source],
         ).await.map_err(db_error)?.ok_or(MetadataError::NotFound)?;
         row.get::<_, Option<i64>>(0)
             .map(|r| r as u64)

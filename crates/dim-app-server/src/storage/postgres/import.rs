@@ -61,7 +61,7 @@ const CATALOG: Table = table!(session_catalog, "session_id",
 /// Computes the retry identity over the same pinned read snapshot the import uses.
 /// Native content and snapshots are included. Settings, providers, SQLite page layout
 /// and rebuildable search indexes have no bearing on the completed Session import.
-fn fingerprint(connection: &Connection) -> Result<String> {
+fn fingerprint(connection: &mut Connection) -> Result<String> {
     let mut hash = Sha256::new();
     let timelines = [
         ("timeline_branches", "session_id,branch_id"),
@@ -192,7 +192,14 @@ async fn copy_timeline(
                 .sequence;
             append_batch(tx, &key, &records).await?;
         }
-        let target = tx.query_one("SELECT parent,branch_point,create_anchor,sequence FROM timeline_branches WHERE session_id=$1 AND branch_id=$2", &[&session, &key.branch_id]).await.map_err(db_error)?;
+        let target = tx
+            .query_one(
+                "SELECT parent,branch_point,create_anchor,sequence FROM timeline_branches
+             WHERE session_id=$1 AND branch_id=$2",
+                &[&session, &key.branch_id],
+            )
+            .await
+            .map_err(db_error)?;
         if target.get::<_, Option<String>>(0) != branch.info.parent
             || target.get::<_, Option<i64>>(1).map(|n| n as u64) != branch.info.branch_point
             || target.get::<_, Option<i64>>(2).map(|n| n as u64) != branch.info.create_anchor
@@ -203,10 +210,23 @@ async fn copy_timeline(
             ));
         }
         let snapshot_key = key.clone();
-        let anchors = db.run_read(move |c| {
-            c.prepare("SELECT sequence,interpreter FROM timeline_snapshots WHERE session_id=?1 AND branch_id=?2 ORDER BY interpreter,sequence")
-                .and_then(|mut q| q.query_map([&snapshot_key.session_id,&snapshot_key.branch_id], |r|Ok((read_sequence(r,0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()).map_err(error)
-        }).await?;
+        let anchors = db
+            .run_read(move |connection| {
+                let mut query = connection
+                    .prepare(
+                        "SELECT sequence,interpreter FROM timeline_snapshots
+                 WHERE session_id=?1 AND branch_id=?2 ORDER BY interpreter,sequence",
+                    )
+                    .map_err(error)?;
+                query
+                    .query_map([&snapshot_key.session_id, &snapshot_key.branch_id], |row| {
+                        Ok((read_sequence(row, 0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(error)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(error)
+            })
+            .await?;
         for (sequence, interpreter) in anchors {
             let snapshot: RecoverySnapshot = timeline
                 .latest_snapshot(&key, sequence, &interpreter)
@@ -233,7 +253,7 @@ async fn copy_timeline(
     Ok(())
 }
 
-async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &str) -> Result<i64> {
+async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &[u8]) -> Result<i64> {
     let mut client = pg.client().await?;
     let tx = client.transaction().await.map_err(db_error)?;
     tx.batch_execute("LOCK TABLE agent_sessions, agents, worktree_directories, session_files, session_launch_keys IN ACCESS EXCLUSIVE MODE").await.map_err(db_error)?;
@@ -244,17 +264,29 @@ async fn transfer(db: &Arc<SqliteStorage>, pg: &PostgresStorage, path: &str) -> 
         )
         .await
         .map_err(db_error)?;
-    if previous.is_none() && tx.query_one("SELECT EXISTS(SELECT 1 FROM agent_sessions) OR EXISTS(SELECT 1 FROM agents) OR EXISTS(SELECT 1 FROM worktree_directories) OR EXISTS(SELECT 1 FROM session_files) OR EXISTS(SELECT 1 FROM session_launch_keys)", &[]).await.map_err(db_error)?.get::<_,bool>(0) {
-        return Err(error("PostgreSQL already contains Session data; import requires an empty store"));
-    }
-    let digest = db.run_read(|c| fingerprint(c)).await?;
+    let digest = db.run_read(fingerprint).await?;
     if let Some(previous) = previous {
-        if previous.get::<_, &str>(0) != path || previous.get::<_, &str>(1) != digest {
+        if previous.get::<_, &[u8]>(0) != path || previous.get::<_, &str>(1) != digest {
             return Err(error(
                 "PostgreSQL already imported a different SQLite snapshot",
             ));
         }
         return Ok(previous.get(2));
+    }
+    let occupied: bool = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM agent_sessions) OR EXISTS(SELECT 1 FROM agents)
+             OR EXISTS(SELECT 1 FROM worktree_directories) OR EXISTS(SELECT 1 FROM session_files)
+             OR EXISTS(SELECT 1 FROM session_launch_keys)",
+            &[],
+        )
+        .await
+        .map_err(db_error)?
+        .get(0);
+    if occupied {
+        return Err(error(
+            "PostgreSQL already contains Session data; import requires an empty store",
+        ));
     }
     for table in TABLES {
         copy_table(db, &tx, table).await?;
@@ -297,13 +329,7 @@ pub(crate) async fn import_postgres(database: &Path, pg: &PostgresStorage) -> Re
             "SQLite format v{format} must be upgraded to v{STORE_FORMAT} before import"
         )));
     }
-    let result = transfer(
-        &db,
-        pg,
-        path.to_str()
-            .ok_or_else(|| error("SQLite source path must be UTF-8"))?,
-    )
-    .await;
+    let result = transfer(&db, pg, path.as_os_str().as_encoded_bytes()).await;
     db.close().await?;
     let count = result?;
     binding::claim(&path, pg.store_id())?;

@@ -2275,10 +2275,10 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
             },
         ],
     };
-    let relation = QueryFilter::Exists {
-        condition: Box::new(QueryFilter::And {
+    let live_inputs = |deletion: QueryFilter| {
+        let condition = QueryFilter::And {
             conditions: vec![
-                eq("kind", json!("input/deleted")),
+                deletion,
                 QueryFilter::Present {
                     value: QueryOperand::Field {
                         path: "data".into(),
@@ -2292,33 +2292,25 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
                     right: QueryOperand::Outer { path: "id".into() },
                 },
             ],
-        }),
+        };
+        let mut query = fields(&["id", "position"]);
+        query.filter = Some(QueryFilter::And {
+            conditions: vec![
+                eq("kind", json!("input/message")),
+                QueryFilter::Not {
+                    condition: Box::new(QueryFilter::Exists {
+                        condition: Box::new(condition),
+                    }),
+                },
+            ],
+        });
+        query
     };
-    let mut query = fields(&["id", "position"]);
-    query.filter = Some(QueryFilter::And {
-        conditions: vec![
-            eq("kind", json!("input/message")),
-            QueryFilter::Not {
-                condition: Box::new(relation.clone()),
-            },
-        ],
+    let deletion = eq("kind", json!("input/deleted"));
+    let nested = live_inputs(QueryFilter::And {
+        conditions: vec![deletion.clone(), eq("data.status", json!("absent"))],
     });
-    let mut nested = query.clone();
-    let Some(QueryFilter::And { conditions }) = &mut nested.filter else {
-        unreachable!()
-    };
-    let QueryFilter::Not { condition } = &mut conditions[1] else {
-        unreachable!()
-    };
-    let QueryFilter::Exists { condition } = condition.as_mut() else {
-        unreachable!()
-    };
-    let QueryFilter::And { conditions } = condition.as_mut() else {
-        unreachable!()
-    };
-    conditions[0] = QueryFilter::And {
-        conditions: vec![conditions[0].clone(), eq("data.status", json!("absent"))],
-    };
+    let query = live_inputs(deletion);
     async fn ids(
         store: &dyn TimelineStore,
         scope: &TimelineReadScope,
@@ -2347,6 +2339,31 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
         ids(&*store, &range, &nested).await,
         ["event-1", "event-2", "child-1"]
     );
+    async fn verify(
+        store: &dyn TimelineStore,
+        scope: &TimelineReadScope,
+        mut query: QuerySpec,
+        mut expected: Vec<&str>,
+    ) {
+        for direction in [
+            TimelineQueryDirection::Ascending,
+            TimelineQueryDirection::Descending,
+        ] {
+            query.order_by = vec![QueryOrder {
+                key: QueryOrderKey::Position,
+                direction,
+            }];
+            assert_eq!(ids(store, scope, &query).await, expected);
+            expected.reverse();
+        }
+        query.select = QuerySelect::Count;
+        query.order_by.clear();
+        assert!(
+            matches!(store.query(scope, &query, None).await.unwrap().result,
+            dim_agent_runtime::QueryOutput::Count { count } if count == expected.len() as u64)
+        );
+    }
+    verify(&*store, &range, query.clone(), vec!["event-2", "child-1"]).await;
     let mut tail = record(
         4,
         EventKind::InputDeleted(InputDeletedData {
@@ -2354,43 +2371,109 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
         }),
     );
     Arc::make_mut(&mut tail.event).id = "child-4".into();
-    for phase in 0..3 {
-        if phase == 1 {
-            range.through = 4;
-            range.segments[1].through = 4;
-            range.segments[1].tail.push(tail.event.clone());
-        } else if phase == 2 {
-            publish_records(&store, key(&session, "child"), vec![tail.clone()]).await;
-            range.segments[1].stored_through = 4;
-            range.segments[1].tail.clear();
-        }
-        let mut expected = vec![json!("event-2")];
-        if phase == 0 {
-            expected.push(json!("child-1"));
-        }
-        for direction in [
-            TimelineQueryDirection::Ascending,
-            TimelineQueryDirection::Descending,
-        ] {
-            if direction == TimelineQueryDirection::Descending {
-                expected.reverse();
-            }
-            query.order_by = vec![QueryOrder {
-                key: QueryOrderKey::Position,
-                direction,
-            }];
-            assert_eq!(ids(&*store, &range, &query).await, expected);
-        }
-        let count = QuerySpec {
-            select: QuerySelect::Count,
-            order_by: Vec::new(),
-            ..query.clone()
-        };
-        assert!(
-            matches!(store.query(&range, &count, None).await.unwrap().result,
-            dim_agent_runtime::QueryOutput::Count { count } if count == expected.len() as u64)
-        );
+    range.through = 4;
+    range.segments[1].through = 4;
+    range.segments[1].tail.push(tail.event.clone());
+    verify(&*store, &range, query.clone(), vec!["event-2"]).await;
+    publish_records(&store, key(&session, "child"), vec![tail]).await;
+    range.segments[1].stored_through = 4;
+    range.segments[1].tail.clear();
+    verify(&*store, &range, query, vec!["event-2"]).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL Session database"]
+async fn postgres_recovered_positions_rank_numeric_and_extension_values_before_paging() {
+    use dim_app_server::storage::{PostgresStorage, PostgresTimelineStore};
+    let url = std::path::PathBuf::from(std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap());
+    let pg = PostgresTimelineStore::new(PostgresStorage::open_url_file(&url).await.unwrap());
+    let memory = Arc::new(MemoryTimelineStore::default());
+    let session = uuid::Uuid::new_v4().to_string();
+    let mut range = scope(7);
+    range.key.session_id = session;
+    // A third-party or historical event can have a different JSON type at this same path.
+    let positions = [
+        json!(1),
+        json!(9007199254740993u64),
+        json!(1.5),
+        json!(9007199254740992.0),
+        json!(u64::MAX),
+        Value::Null,
+        json!("custom"),
+    ];
+    let records: Vec<_> = positions
+        .into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            record(
+                index as u64 + 1,
+                EventKind::Extension(
+                    ExtensionEvent::new(
+                        "context-usage",
+                        "recovered",
+                        json!({"epoch":"epoch", "current":{"at":{"branch":0, "sequence":value}}}),
+                    )
+                    .unwrap(),
+                ),
+            )
+        })
+        .collect();
+    for store in [pg.clone() as Arc<dyn TimelineStore>, memory.clone()] {
+        store
+            .create_session(&range.key.session_id, &SessionConfig::default())
+            .await
+            .unwrap();
+        publish_records(&store, range.key.clone(), records.clone()).await;
     }
+    let mut query = fields(&["id", "data.current.at.sequence"]);
+    query.order_by = vec![
+        QueryOrder {
+            key: QueryOrderKey::Field {
+                path: "data.current.at.sequence".into(),
+            },
+            direction: TimelineQueryDirection::Descending,
+        },
+        QueryOrder {
+            key: QueryOrderKey::Position,
+            direction: TimelineQueryDirection::Descending,
+        },
+    ];
+    let conditions = vec![
+        eq("kind", json!("context-usage/recovered")),
+        eq("data.epoch", json!("epoch")),
+        eq("data.current.at.branch", json!(0)),
+    ];
+    for ceiling in [None, Some(json!(9007199254740993u64)), Some(json!(1.5))] {
+        let mut predicates = conditions.clone();
+        if let Some(value) = ceiling {
+            predicates.push(QueryFilter::Compare {
+                left: QueryOperand::Field {
+                    path: "data.current.at.sequence".into(),
+                },
+                comparison: QueryComparison::Le,
+                right: QueryOperand::Value { value },
+            });
+        }
+        query.filter = Some(QueryFilter::And {
+            conditions: predicates,
+        });
+        let mut pg_page = page(1);
+        let mut memory_page = page(1);
+        loop {
+            let result = pg.query(&range, &query, Some(&pg_page)).await.unwrap();
+            let expected = memory
+                .query(&range, &query, Some(&memory_page))
+                .await
+                .unwrap();
+            assert_eq!(json!(result), json!(expected));
+            pg_page.after = result.next;
+            memory_page.after = expected.next;
+            if pg_page.after.is_none() {
+                break;
+            }
+        }
+    }
+    pg.shutdown().await.unwrap();
 }
 
 #[tokio::test]

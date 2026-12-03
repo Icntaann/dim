@@ -122,9 +122,16 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
         .await
         .unwrap();
     let child_history = fixture.timeline.read_page(&child, 0, 1, 1).await.unwrap();
+    let log = fixture.home.join("command-output/origin/tools.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "original output").unwrap();
+    fixture
+        .files
+        .register("origin".into(), log.clone())
+        .await
+        .unwrap();
     fixture.connection().execute_batch(
-        "INSERT INTO session_output_owners VALUES ('origin','/tmp/import/output');
-         INSERT INTO session_grants VALUES ('origin','/tmp/import','dir','read');
+        "INSERT INTO session_grants VALUES ('origin','/tmp/import','dir','read');
          INSERT INTO session_file_owners SELECT 'fork',file_id FROM session_file_owners WHERE session_id='origin';
          INSERT INTO session_output_owners SELECT 'fork',path FROM session_output_owners WHERE session_id='origin';
          INSERT INTO worktree_directories VALUES('/repo','/checkout',NULL);
@@ -241,8 +248,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             AND EXISTS(SELECT 1 FROM session_worktrees WHERE root='/checkout' AND source_cwd IS NULL)
             AND EXISTS(SELECT 1 FROM session_owners JOIN agents USING(agent_id) WHERE session_id='origin' AND is_default AND protocol_version=4)
             AND EXISTS(SELECT 1 FROM agent_sessions WHERE session_id='fork' AND is_member AND leader_session_id='origin')
-            AND NOT EXISTS(SELECT 1 FROM session_catalog WHERE session_id='fork')
-            AND (SELECT COUNT(*) FROM session_output_owners WHERE path='/tmp/import/output')=2", &[],
+            AND NOT EXISTS(SELECT 1 FROM session_catalog WHERE session_id='fork')", &[],
     ).await.unwrap().get(0);
     assert!(preserved);
 
@@ -261,6 +267,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
                 .unwrap()
         );
     }
+    assert!(files.owns("fork".into(), log.clone()).await.unwrap());
     assert_eq!(std::fs::read(&attachment.path).unwrap(), b"pasted");
     let new_file = files
         .put(
@@ -277,11 +284,15 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .await
             .unwrap()
     );
+    files.remove_output("fork").await.unwrap();
     round_trip.rollback_session("fork").await.unwrap();
+    assert!(log.is_file());
     assert!(files.0.sweep().await);
     assert!(attachment.path.is_file());
     assert!(!new_file.path.exists());
+    files.remove_output("origin").await.unwrap();
     round_trip.rollback_session("origin").await.unwrap();
+    assert!(!log.exists());
     assert!(files.0.sweep().await);
     assert!(!attachment.path.exists() && !new_file.path.exists());
     files.close().await;

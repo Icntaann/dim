@@ -543,7 +543,8 @@ impl SessionStore {
                 let visibility = Visibility { version, hosts: &hosts, closed: &closed };
                 timeline.db.workspace_summaries(request.cwds, visibility, cancel).await?
             },
-            SessionBackend::Sqlite(timeline) => timeline.db.run_read_cancellable(cancel, move |connection| {
+            SessionBackend::Sqlite(timeline) => {
+                timeline.db.run_read_cancellable(cancel, move |connection| {
             let mut sql = String::from(
                 "SELECT cwd, session_count, non_acp_session_count, created_at, latest_updated_at FROM (\
                  SELECT c.cwd AS cwd, COUNT(*) AS session_count, \
@@ -584,7 +585,8 @@ impl SessionStore {
                 });
             }
             Ok(workspaces)
-        }).await?,
+        }).await?
+            }
         };
         let ordering = ordering_digest(&workspaces);
         if let Some((_, _, stored)) = &cursor

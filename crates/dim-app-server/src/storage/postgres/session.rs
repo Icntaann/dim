@@ -672,7 +672,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(store.led_members(&id).await.unwrap(), [member.clone()]);
+        assert_eq!(
+            store.led_members(&id).await.unwrap(),
+            std::slice::from_ref(&member)
+        );
         assert!(store.delete_session(&member).await.unwrap());
         let (language, mode) = tokio::join!(
             store.set_session_language(&id, Some(ReplyLanguage::Japanese)),
