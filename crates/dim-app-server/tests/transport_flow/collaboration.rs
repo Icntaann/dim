@@ -3160,7 +3160,24 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
     assert_eq!(newest.len(), 50);
     assert_eq!(newest[0]["start"]["request"]["prompt"], "newest failure");
     assert_eq!(&newest[1..], &expected[..49]);
-    let next = client
+    // A terminal row published after the first page's cutoff must not move the
+    // continuation. A fresh connection can still resume that fixed window.
+    say(
+        &mut client,
+        &lead,
+        tool(json!({"action": "request", "agentId": "no-such-agent", "prompt": "after page"})),
+        "queue",
+    )
+    .await;
+    idle(&mut client, &lead).await;
+    drop(client);
+    let mut reconnect = Client::new_version(&server, true, 4).await;
+    assert_ok(
+        &reconnect
+            .rpc("session.attach", json!({"sessionId": lead}))
+            .await,
+    );
+    let next = reconnect
         .rpc(
             "session.collaboration.finished",
             json!({"sessionId": lead, "branchId": "main",
@@ -3169,9 +3186,11 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
         )
         .await;
     assert_ok(&next);
-    assert_eq!(next["result"]["requests"].as_array().unwrap().len(), 1);
+    let next_rows = next["result"]["requests"].as_array().unwrap();
+    assert_eq!(next_rows, &expected[49..]);
+    assert_eq!(next["result"]["through"], newest_value["result"]["through"]);
     assert!(next["result"]["next"].is_null());
-    let mismatched_cutoff = client
+    let mismatched_cutoff = reconnect
         .rpc(
             "session.collaboration.finished",
             json!({"sessionId": lead, "branchId": "main",
@@ -3183,7 +3202,17 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
         mismatched_cutoff["error"]["data"]["appError"] == "session_invalid_input",
         "{mismatched_cutoff}"
     );
-    let cutoff = client
+    let refreshed = reconnect
+        .rpc(
+            "session.collaboration.finished",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&refreshed);
+    let refreshed = refreshed["result"]["requests"].as_array().unwrap();
+    assert_eq!(refreshed[0]["start"]["request"]["prompt"], "after page");
+    assert_eq!(&refreshed[1..], &newest[..49]);
+    let cutoff = reconnect
         .rpc(
             "session.collaboration.finished",
             json!({"sessionId": lead, "branchId": "main", "through": before["result"]["through"]}),
