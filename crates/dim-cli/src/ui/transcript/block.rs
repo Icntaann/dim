@@ -229,7 +229,7 @@ mod tests {
     use crate::ui::render::markdown::MarkdownRenderer;
     use crate::ui::theme::{Appearance, ColorMode, Theme};
     use crate::ui::transcript::blocks::render_block;
-    use crate::ui::transcript::tool_group::{State, project_fullscreen_group, render_group};
+    use crate::ui::transcript::tool_group::{State, render_group};
     use serde_json::json;
 
     fn row(kind: RowKind, text: &str) -> ViewRow {
@@ -313,19 +313,30 @@ mod tests {
         let Block::ToolGroup(group) = project_row(&shared(rows), 0, detail) else {
             panic!("not a group");
         };
-        plain(render_group(
-            &group,
-            width,
-            &theme.palette,
-            crate::ui::text::RUNNING_MARK,
-        ))
+        render_group(&group, width, &theme.palette, crate::ui::text::RUNNING_MARK)
+            .iter()
+            .map(|r| {
+                let mut out = String::new();
+                let mut skip = false;
+                for c in r.chars() {
+                    match (skip, c) {
+                        (false, '\x1b') => skip = true,
+                        (true, 'm') => skip = false,
+                        (false, c) => out.push(c),
+                        _ => {}
+                    }
+                }
+                out
+            })
+            .collect()
     }
 
     /// The same group as fullscreen projects it, with its disclosure arrows.
     fn drawn_fullscreen(rows: &[ViewRow], detail: Detail, width: usize) -> Vec<String> {
         let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
         let rows: Vec<&ViewRow> = rows.iter().collect();
-        let group = project_fullscreen_group(&rows, detail, None);
+        let group =
+            crate::ui::transcript::tool_group::project_fullscreen_group(&rows, detail, None);
         plain(render_group(
             &group,
             width,
