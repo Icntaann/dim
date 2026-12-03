@@ -1499,16 +1499,15 @@ impl TimelineStore for TestStore {
         }
         Box::pin(async move {
             let selected = query.filter.as_ref().map(kinds).unwrap_or_default();
-            let opening_read = selected.as_slice() == ["input/message"];
             let slow = self.slow.lock().unwrap().clone();
-            if opening_read
+            if selected.as_slice() == ["input/message"]
                 && let Some((branch, delay)) = slow
                 && branch == scope.key.branch_id
             {
                 tokio::time::sleep(delay).await;
             }
             if self.armed.lock().unwrap().as_deref() == Some(scope.key.branch_id.as_str())
-                && opening_read
+                && selected.as_slice() == ["input/message"]
             {
                 return Err(AgentError::Storage("injected opening read failure".into()));
             }
