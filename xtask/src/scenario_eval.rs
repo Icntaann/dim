@@ -10130,7 +10130,7 @@ async fn idle(
 /// The view text for the tests rendering it: the refusal of an export no
 /// honest run carries fails the test as a bad fixture instead of writing a
 /// judge call.
-#[cfg(test)]
+#[cfg(all(test, feature = "eval-tests"))]
 fn judge_view(export: &str) -> String {
     production_judge_view(export).expect("the test export carries no folding marks of its own")
 }
