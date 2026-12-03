@@ -102,7 +102,17 @@ jobs:
           done
       - if: ${{ inputs.publish }}
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - name: Read Docker Hub mirrors from the release runner
+        id: registry
+        shell: bash
+        run: |
+          docker info --format '{{json .RegistryConfig.Mirrors}}' |
+            jq -cr '"mirrors=" + ((. // [] | map(select(startswith("https://")) | ltrimstr("https://") | rtrimstr("/"))) | tojson)' >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f7ce87c1d6bead3e36075b2ce75da1f6cc28aaca # v3.9.0
+        with:
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ${{ steps.registry.outputs.mirrors }}
       - name: Log in to GHCR
         if: ${{ inputs.publish }}
         shell: bash
