@@ -588,6 +588,12 @@ struct Attempt {
     /// The effective policy of the first stage launch, which caps every later
     /// stage and settles into the run record.
     policy_cap: Mutex<Option<PermissionPolicy>>,
+    /// Serializes the attempt's first stage launch while its effective policy
+    /// is not yet in the run record; siblings wait on it and then launch under
+    /// the recorded policy.
+    first_launch: tokio::sync::Mutex<()>,
+    /// Set once the first launch has been acknowledged and its policy adopted.
+    admitted: tokio::sync::OnceCell<()>,
     fault: AtomicBool,
 }
 
@@ -641,6 +647,8 @@ impl Attempt {
             stages: Mutex::new(Vec::new()),
             writes: Mutex::new(()),
             policy_cap: Mutex::new(None),
+            first_launch: tokio::sync::Mutex::new(()),
+            admitted: tokio::sync::OnceCell::new(),
             fault: AtomicBool::new(false),
         }
     }
@@ -1095,16 +1103,14 @@ impl Attempt {
         let cancel = dispatch.cancel.clone();
         if let Some(prior) = dispatch.prior.take() {
             let launch = self
-                .runner
-                .launch(
+                .launch_stage(
                     dispatch.request.clone(),
                     Some(prior.clone()),
                     cancel.clone(),
                 )
                 .await;
             match launch {
-                StageLaunch::Session { session, policy } => {
-                    self.adopt_policy(policy);
+                StageLaunch::Session { session, .. } => {
                     return self.settle_stage(dispatch, session, timed_out).await;
                 }
                 StageLaunch::Failed(error) => return self.finish(dispatch, error),
@@ -1141,17 +1147,42 @@ impl Attempt {
             dispatch.queued_written = true;
         }
         match self
-            .runner
-            .launch(dispatch.request.clone(), None, cancel)
+            .launch_stage(dispatch.request.clone(), None, cancel)
             .await
         {
-            StageLaunch::Session { session, policy } => {
-                self.adopt_policy(policy);
+            StageLaunch::Session { session, .. } => {
                 self.settle_stage(dispatch, session, timed_out).await
             }
             StageLaunch::Failed(error) => self.finish(dispatch, error),
             StageLaunch::Absent => self.finish(dispatch, StageError::Lost),
         }
+    }
+
+    /// Launches one stage, admitting the attempt's first launch before any
+    /// sibling so they all carry the recorded policy.
+    ///
+    /// The gate covers the first launch only: once its effective policy is in
+    /// the run record, later stages launch in parallel and read that policy
+    /// themselves.
+    async fn launch_stage(
+        self: &Arc<Self>,
+        request: StageRequest,
+        prior: Option<StageReference>,
+        cancel: CancellationToken,
+    ) -> StageLaunch {
+        if self.admitted.get().is_some() {
+            return self.runner.launch(request, prior, cancel).await;
+        }
+        let _admission = tokio::select! {
+            _ = cancel.cancelled() => return StageLaunch::Failed(StageError::Cancelled),
+            admission = self.first_launch.lock() => admission,
+        };
+        let launch = self.runner.launch(request, prior, cancel).await;
+        if let StageLaunch::Session { policy, .. } = &launch {
+            self.adopt_policy(policy.clone());
+        }
+        let _ = self.admitted.set(());
+        launch
     }
 
     async fn settle_stage(

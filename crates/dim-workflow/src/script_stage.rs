@@ -566,18 +566,20 @@ struct Launch {
 /// the requested tools and offers the requested Skills, and the effective
 /// policy still caps what may run.
 ///
-/// The first stage of a tool-started run names the starting branch, so the
-/// Session service caps it by that branch's current policy; the run then
-/// records the effective policy and every later stage carries it instead. A
-/// later change of the starting branch's policy therefore cannot raise a stage.
+/// Every stage of a tool-started run names the starting branch as its starter,
+/// so the Session service keeps capping it by that branch's current policy, and
+/// carries the policy the run recorded at its first launch. The first launch
+/// records that policy, so a later change of the starting branch can only
+/// narrow a stage, never widen it. A management-started run names no starter:
+/// its first launch takes the host's Session defaults and every later launch
+/// carries the recorded policy.
 fn stage_launch(run: &RunRecord, request: &StageRequest) -> Launch {
-    let policy = run.policy_cap.clone();
     let starter = match run.started_by {
-        StartedBy::Tool if policy.is_none() => Some(Starter {
+        StartedBy::Tool => Some(Starter {
             session_id: run.caller.session_id.clone(),
             branch_id: run.caller.branch_id.clone(),
         }),
-        _ => None,
+        StartedBy::Management => None,
     };
     Launch {
         launch_id: request.submission_id.clone(),
@@ -586,7 +588,7 @@ fn stage_launch(run: &RunRecord, request: &StageRequest) -> Launch {
         model: request.input.model.clone(),
         tools: request.input.tools.clone(),
         skills: request.input.skills.clone(),
-        policy,
+        policy: run.policy_cap.clone(),
         starter,
     }
 }
@@ -756,12 +758,13 @@ mod tests {
     }
 
     #[test]
-    fn the_first_stage_names_the_starter_and_later_stages_carry_the_recorded_policy() {
+    fn every_stage_of_a_tool_run_names_the_starter_and_carries_the_recorded_policy() {
         let first = stage_launch(&run(StartedBy::Tool, None), &request());
-        assert!(
-            first.starter.is_some(),
-            "the first launch is capped by its starter"
-        );
+        let starter = first
+            .starter
+            .expect("the first launch is capped by its starter");
+        assert_eq!(starter.session_id, "session-1");
+        assert_eq!(starter.branch_id, "main");
         assert!(first.policy.is_none());
         assert_eq!(first.launch_id, "run-1:0:0");
 
@@ -770,18 +773,27 @@ mod tests {
             ..PermissionPolicy::default()
         };
         let later = stage_launch(&run(StartedBy::Tool, Some(cap.clone())), &request());
-        assert!(
-            later.starter.is_none(),
-            "a stage after the cap is not re-capped by the starter's current policy"
-        );
+        let starter = later
+            .starter
+            .expect("every stage of a tool run names its starter");
+        assert_eq!(starter.session_id, "session-1");
+        assert_eq!(starter.branch_id, "main");
         assert_eq!(later.policy, Some(cap));
     }
 
     #[test]
     fn a_management_started_stage_never_names_a_starter() {
-        let launch = stage_launch(&run(StartedBy::Management, None), &request());
-        assert!(launch.starter.is_none());
-        assert!(launch.policy.is_none());
+        let first = stage_launch(&run(StartedBy::Management, None), &request());
+        assert!(first.starter.is_none());
+        assert!(first.policy.is_none());
+
+        let cap = PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            ..PermissionPolicy::default()
+        };
+        let later = stage_launch(&run(StartedBy::Management, Some(cap.clone())), &request());
+        assert!(later.starter.is_none());
+        assert_eq!(later.policy, Some(cap));
     }
 
     #[test]

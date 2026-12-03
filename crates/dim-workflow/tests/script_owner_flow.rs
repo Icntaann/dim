@@ -9,7 +9,7 @@ use dim_workflow::run_archive::{
 use dim_workflow::script_definition::source_hash;
 use serde_json::{Value, json};
 use std::time::Duration;
-use support::{connect, create_session, script, start, start_with};
+use support::{connect, create_session, script, start, start_with, start_with_defaults};
 
 fn home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
@@ -662,6 +662,121 @@ async fn a_project_save_needs_a_workspace_and_enabling_guards_the_revision() {
         "a corrupt enabled file is refused, never replaced"
     );
     server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stage_runs_under_the_policy_its_run_captured() {
+    use dim_agent_types::{PermissionPolicy, PermissionPreset, ToolCall};
+
+    let body = "const first = await workflow.stage({ prompt: \"review a\" });\n\
+                const second = await workflow.stage({ prompt: \"review b\" });\n\
+                return { first, second };";
+
+    // A tool-started run: the full-access branch that starts it caps every
+    // stage, although the host Session default is read-only.
+    let tool_home = home();
+    let model = script();
+    let server = start_with(tool_home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, tool_home.path()).await;
+    let mut input = serde_json::Map::new();
+    input.insert("action".into(), json!("submit"));
+    input.insert("script".into(), json!(script_with("review-changes", body)));
+    model.push(vec![ToolCall {
+        id: "call-1".into(),
+        name: "workflow".into(),
+        input,
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "run the review workflow"}),
+        )
+        .await
+        .unwrap();
+    let run_id = wait_for_run(tool_home.path(), "tool").await;
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["run"]["state"] == json!("completed") || status["run"]["state"] == json!("failed")
+    })
+    .await;
+    assert_eq!(status["run"]["state"], json!("completed"), "{status}");
+    assert_eq!(
+        stage_presets(&mut client, &status).await,
+        vec!["full-access", "full-access"],
+        "every stage keeps the policy the first launch captured"
+    );
+    server.shutdown();
+
+    // A management-started run has no starter: its stages run under the host
+    // Session default.
+    let managed = home();
+    let host_default = PermissionPolicy {
+        preset: PermissionPreset::WorkspaceWrite,
+        ..PermissionPolicy::default()
+    };
+    let server = start_with_defaults(managed.path(), script(), host_default).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, managed.path()).await;
+    let submitted: Value = client
+        .typed(
+            "workflow.submit",
+            json!({"script": script_with("review-changes", body), "cwd": managed.path()}),
+        )
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap().to_string();
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["run"]["state"] == json!("completed") || status["run"]["state"] == json!("failed")
+    })
+    .await;
+    assert_eq!(status["run"]["state"], json!("completed"), "{status}");
+    assert_eq!(
+        stage_presets(&mut client, &status).await,
+        vec!["workspace-write", "workspace-write"],
+        "a management-started run runs under the host Session default"
+    );
+    server.shutdown();
+}
+
+/// Waits for the archive's run started by `started_by` and answers its id.
+async fn wait_for_run(home: &std::path::Path, started_by: &str) -> String {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Ok(entries) = std::fs::read_dir(home.join("workflow/runs")) {
+                for entry in entries.flatten() {
+                    let Ok(bytes) = std::fs::read(entry.path().join("run.json")) else {
+                        continue;
+                    };
+                    let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+                        continue;
+                    };
+                    if record["started_by"] == json!(started_by) {
+                        return entry.file_name().to_string_lossy().into_owned();
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the run archive holds the started run")
+}
+
+/// The permission preset each stage Session of a finished run holds.
+async fn stage_presets(client: &mut dim_client::Client, status: &Value) -> Vec<String> {
+    let mut presets = Vec::new();
+    for activity in status["activities"]["items"].as_array().unwrap() {
+        let session = activity["session_id"].as_str().unwrap();
+        let permission: Value = client
+            .typed(
+                "session.permission.get",
+                json!({"sessionId": session, "branchId": "main"}),
+            )
+            .await
+            .unwrap();
+        presets.push(permission["policy"]["preset"].as_str().unwrap().to_owned());
+    }
+    presets
 }
 
 #[tokio::test(flavor = "multi_thread")]

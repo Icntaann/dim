@@ -187,6 +187,81 @@ async fn launch_id_is_idempotent_and_survives_deletion() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_without_a_starter_runs_under_the_host_default_policy() {
+    use crate::agents::sessions::LaunchRequest;
+    use dim_agent_types::{PermissionPolicy, PermissionPreset};
+
+    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/agents-launch-policy")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::install(&mut builder);
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::adapters::MockTools),
+    );
+    let defaults = SessionConfig {
+        permission_policy: PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            ..PermissionPolicy::default()
+        },
+        ..SessionConfig::default()
+    };
+    let server = crate::serve(
+        builder,
+        crate::ServerConfig {
+            database_path: Some(directory.join("dimcode.sqlite")),
+            session_defaults: defaults.clone(),
+            startup_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let request = |launch_id: &str, policy: Option<PermissionPolicy>| LaunchRequest {
+        launch_id: Some(launch_id.into()),
+        agent: None,
+        cwd: directory.to_string_lossy().into_owned(),
+        model: None,
+        policy,
+        starter: None,
+        origin: None,
+        title: None,
+        tools: None,
+        skills: None,
+        worktree: None,
+    };
+
+    let launched = index
+        .launch(request("workflow:default", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        launched.policy, defaults.permission_policy,
+        "a launch that chooses no policy runs under the host Session default"
+    );
+
+    let wider = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let capped = index
+        .launch(request("workflow:capped", Some(wider)))
+        .await
+        .unwrap();
+    assert_eq!(
+        capped.policy, defaults.permission_policy,
+        "the host Session default still caps a wider request"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn launch_id_reclaims_a_stale_reservation() {
     use crate::agents::sessions::{LaunchRequest, launch_fingerprint};
 

@@ -98,7 +98,9 @@ pub struct LaunchRequest {
     /// Replaces the Agent profile's model.
     #[serde(default)]
     pub model: Option<ModelId>,
-    /// Capped by the bound; absent: the starter's policy, else read-only.
+    /// The effective policy: the request capped by the bound; absent: the
+    /// bound itself, which is the starter's policy or the host's Session
+    /// defaults.
     #[serde(default)]
     pub policy: Option<PermissionPolicy>,
     /// The branch whose current policy bounds the launch; absent: the host's
@@ -479,8 +481,8 @@ impl AgentIndex {
     }
 
     /// Creates a non-interactive Session whose policy is the request capped
-    /// by the starter branch's current policy, or by the host's Session
-    /// defaults without a starter.
+    /// by the bound: the starter branch's current policy, or the host's
+    /// Session defaults without a starter.
     pub async fn launch(
         self: &Arc<Self>,
         request: LaunchRequest,
@@ -594,8 +596,7 @@ impl AgentIndex {
                 };
                 let requested = match request.policy {
                     Some(policy) => policy,
-                    None if request.starter.is_some() => bound.clone(),
-                    None => PermissionPolicy::default(),
+                    None => bound.clone(),
                 };
                 let policy = requested.cap(&bound);
                 if let Some(name) = request

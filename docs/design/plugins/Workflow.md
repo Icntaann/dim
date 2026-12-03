@@ -98,6 +98,16 @@ A run owns an immutable `script.js` and `args.json` snapshot. A stage is identif
 `(call_index, attempt)`; `call_index` is assigned when the script invokes `workflow.stage`,
 before dispatch.
 
+**Policy.** A stage Session runs under the policy its run captured. Every stage of a tool-started
+run names the starting branch as its starter, so the Session service caps it by that branch's
+current policy; the first launch records the effective policy in `run.json`, and every later stage
+carries the same starter and the recorded policy. A later change of the starting branch can
+therefore only narrow a stage, never widen it. The first launch of an attempt is admitted alone
+until that policy is recorded: parallel siblings wait for its acknowledgement and then launch
+under the recorded policy. A management-started run names no starter, so its first stage takes
+the host's Session defaults as both the bound and the requested policy, and every later stage
+carries the recorded policy.
+
 Pause terminates the script runtime and stops new dispatch. In-flight stages settle. Resume
 creates a new runtime and replays from the snapshot; completed activities with the same input
 hash return their recorded result. Stop cancels in-flight stages and settles the run.

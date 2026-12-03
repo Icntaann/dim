@@ -112,22 +112,29 @@ pub async fn start(home: &Path) -> RunningServer {
 }
 
 pub async fn start_with(home: &Path, script: Arc<Script>) -> RunningServer {
+    start_with_defaults(home, script, PermissionPolicy::default()).await
+}
+
+/// A Server whose host Session defaults carry `policy`, for the bound a
+/// management-started run inherits.
+pub async fn start_with_defaults(
+    home: &Path,
+    script: Arc<Script>,
+    policy: PermissionPolicy,
+) -> RunningServer {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), script);
     dim_workflow::install(&mut builder, Some(home.to_owned()));
-    serve(
-        builder,
-        ServerConfig {
-            startup_timeout: Duration::from_secs(60),
-            database_path: Some(home.join("dimcode.sqlite")),
-            product_home: Some(home.to_owned()),
-            unix_path: Some(home.join("native.sock")),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap()
+    let mut config = ServerConfig {
+        startup_timeout: Duration::from_secs(60),
+        database_path: Some(home.join("dimcode.sqlite")),
+        product_home: Some(home.to_owned()),
+        unix_path: Some(home.join("native.sock")),
+        ..Default::default()
+    };
+    config.session_defaults.permission_policy = policy;
+    serve(builder, config).await.unwrap()
 }
 
 pub async fn connect(server: &RunningServer) -> Client {

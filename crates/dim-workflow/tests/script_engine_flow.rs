@@ -74,6 +74,11 @@ struct FakeState {
     cancelled: Mutex<usize>,
     hold: Mutex<bool>,
     policies: Mutex<std::collections::VecDeque<PermissionPolicy>>,
+    launch_hold: Mutex<bool>,
+    launching: Mutex<usize>,
+    launch_notify: Notify,
+    observed: Mutex<Vec<Option<PermissionPolicy>>>,
+    archive: Mutex<Option<Arc<RunArchive>>>,
     notify: Notify,
 }
 
@@ -127,6 +132,50 @@ impl Fake {
         queue.extend(policies);
     }
 
+    /// Holds every launch until [`Fake::release_launch`], as a launch the
+    /// Session service has not answered yet.
+    fn hold_launch(&self) {
+        *self.state.launch_hold.lock().unwrap() = true;
+    }
+
+    fn release_launch(&self) {
+        *self.state.launch_hold.lock().unwrap() = false;
+        self.state.launch_notify.notify_waiters();
+    }
+
+    async fn wait_launching(&self, count: usize) {
+        for _ in 0..600 {
+            if *self.state.launching.lock().unwrap() >= count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("the stage runner never reached {count} launching stages");
+    }
+
+    /// The run's recorded policy each launch read, in launch order.
+    fn observed(&self) -> Vec<Option<PermissionPolicy>> {
+        self.state.observed.lock().unwrap().clone()
+    }
+
+    fn launching(&self) -> usize {
+        *self.state.launching.lock().unwrap()
+    }
+
+    fn watching(&self, archive: Arc<RunArchive>) {
+        *self.state.archive.lock().unwrap() = Some(archive);
+    }
+
+    async fn await_launch_hold(&self) {
+        loop {
+            let notified = self.state.launch_notify.notified();
+            if !*self.state.launch_hold.lock().unwrap() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     fn release(&self) {
         *self.state.hold.lock().unwrap() = false;
         self.state.notify.notify_waiters();
@@ -164,6 +213,8 @@ impl StageRunner for Fake {
         _cancel: CancellationToken,
     ) -> StageFuture<'a, StageLaunch> {
         Box::pin(async move {
+            *self.state.launching.lock().unwrap() += 1;
+            self.await_launch_hold().await;
             let mut sessions = self.state.sessions.lock().unwrap();
             if let Some(prior) = prior {
                 let found = prior
@@ -192,6 +243,15 @@ impl StageRunner for Fake {
                 .lock()
                 .unwrap()
                 .push(request.submission_id.clone());
+            let recorded = self
+                .state
+                .archive
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|archive| archive.read_run(&request.run_id).ok())
+                .and_then(|run| run.policy_cap);
+            self.state.observed.lock().unwrap().push(recorded);
             StageLaunch::Session {
                 session: StageSession {
                     submission_id: request.submission_id,
@@ -513,6 +573,59 @@ async fn the_first_stage_policy_is_recorded_and_later_stages_never_replace_it() 
         stored.policy_cap,
         Some(first),
         "the first launch's effective policy caps every later stage"
+    );
+}
+
+#[tokio::test]
+async fn the_first_launch_is_admitted_alone_so_siblings_carry_its_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script(
+        "const [a, b] = await Promise.all([\n\
+           workflow.stage({ prompt: \"Review a\" }),\n\
+           workflow.stage({ prompt: \"Review b\" })\n\
+         ]);\n\
+         return { a, b };\n",
+    );
+    let _run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.watching(archive.clone());
+    let first = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let second = PermissionPolicy {
+        preset: PermissionPreset::ReadOnly,
+        ..PermissionPolicy::default()
+    };
+    fake.policies([first.clone(), second]);
+    fake.hold_launch();
+
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+    let executing = tokio::spawn(async move { engine.execute("run-1", &RunControl::new()).await });
+    fake.wait_launching(1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        fake.launching(),
+        1,
+        "the sibling waits for the first launch acknowledgement"
+    );
+    assert!(
+        fake.launches().is_empty(),
+        "no sibling reaches the stage runner before the first policy is recorded"
+    );
+    fake.release_launch();
+    executing.await.unwrap().unwrap();
+
+    assert_eq!(
+        fake.observed(),
+        vec![None, Some(first.clone())],
+        "the recorded policy caps every later launch"
+    );
+    assert_eq!(
+        archive.read_run("run-1").unwrap().policy_cap,
+        Some(first),
+        "the first effective policy is the recorded cap"
     );
 }
 
