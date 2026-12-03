@@ -360,8 +360,14 @@ pub struct RunEngine {
 
 impl RunEngine {
     pub fn new(product: impl Into<PathBuf>, runner: Arc<dyn StageRunner>) -> Self {
+        Self::with_archive(Arc::new(RunArchive::new(product)), runner)
+    }
+
+    /// Runs scripts of the archive the owner already holds, so run-record
+    /// writes and control requests share one set of locks.
+    pub fn with_archive(archive: Arc<RunArchive>, runner: Arc<dyn StageRunner>) -> Self {
         Self {
-            archive: Arc::new(RunArchive::new(product)),
+            archive,
             runner,
             observers: Vec::new(),
         }
@@ -531,9 +537,11 @@ impl RunEngine {
     }
 
     fn write_run(&self, run: &RunRecord) -> Result<(), EngineError> {
-        self.archive.write_run(run)?;
-        let _ = self.archive.update_index(run);
-        Ok(())
+        self.archive.with_run_lock(&run.run_id, || {
+            self.archive.write_run(run)?;
+            let _ = self.archive.update_index(run);
+            Ok(())
+        })
     }
 }
 
@@ -825,15 +833,17 @@ impl Attempt {
             }
             *adopted = Some(policy.clone());
         }
-        let Ok(mut run) = self.archive.read_run(&self.run_id) else {
-            return;
-        };
-        if run.policy_cap.is_some() || run.state != RunState::Running {
-            return;
-        }
-        run.policy_cap = Some(policy);
-        run.updated_at = now();
-        let _ = self.archive.write_run(&run);
+        self.archive.with_run_lock(&self.run_id, || {
+            let Ok(mut run) = self.archive.read_run(&self.run_id) else {
+                return;
+            };
+            if run.policy_cap.is_some() || run.state != RunState::Running {
+                return;
+            }
+            run.policy_cap = Some(policy);
+            run.updated_at = now();
+            let _ = self.archive.write_run(&run);
+        });
     }
 
     /// The policy this attempt adopted, for the terminal run write.
@@ -1115,17 +1125,22 @@ impl Attempt {
                 }
                 StageLaunch::Failed(error) => return self.finish(dispatch, error),
                 StageLaunch::Absent => {
-                    if prior.session_id.is_some() {
+                    // A recorded Session that no longer exists is lost for good:
+                    // dispatching again would run the stage twice.
+                    if let Some(session_id) = prior.session_id {
                         let mut lost = dispatch.base.clone();
                         lost.state = ActivityState::Lost;
-                        lost.session_id = prior.session_id.clone();
+                        lost.session_id = Some(session_id);
                         lost.error = Some(Failure {
-                            code: "stage_lost".to_string(),
+                            code: StageError::Lost.code().to_string(),
                             message: "the recorded stage Session does not exist".to_string(),
                         });
                         lost.updated_at = now();
                         self.write(&lost);
-                        dispatch.base = lost;
+                        return error_reply(&ScriptError::new(
+                            StageError::Lost.code(),
+                            StageError::Lost.message(),
+                        ));
                     }
                 }
             }

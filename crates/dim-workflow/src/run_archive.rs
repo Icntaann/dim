@@ -16,10 +16,11 @@ use dim_agent_types::{ModelId, PermissionPolicy};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 
 pub const WORKFLOW_DIR: &str = "workflow";
 pub const SCRIPT_FILE: &str = "script.js";
@@ -727,15 +728,45 @@ pub struct RebuiltIndex {
 }
 
 /// One product directory's `workflow` tree.
+///
+/// One process owns a product directory: the mutexes here serialize every
+/// index write and every run-record read-check-write within it.
 pub struct RunArchive {
     product: PathBuf,
+    index: Mutex<()>,
+    runs: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl RunArchive {
     pub fn new(product: impl Into<PathBuf>) -> Self {
         Self {
             product: product.into(),
+            index: Mutex::new(()),
+            runs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Runs `act` while holding one run's record lock.
+    ///
+    /// The lock covers the read, the decision and the write of one run record,
+    /// so a control request cannot overwrite a record the run's own task wrote
+    /// between the two. It is not reentrant: `act` reads and writes through
+    /// [`RunArchive::read_run`] and [`RunArchive::write_run`] directly.
+    pub fn with_run_lock<T>(&self, run_id: &str, act: impl FnOnce() -> T) -> T {
+        let lock = self.run_lock(run_id);
+        let _held = lock.lock().expect("workflow run lock");
+        act()
+    }
+
+    fn run_lock(&self, run_id: &str) -> Arc<Mutex<()>> {
+        let mut runs = self.runs.lock().expect("workflow run locks");
+        if let Some(lock) = runs.get(run_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        runs.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        runs.insert(run_id.to_string(), Arc::downgrade(&lock));
+        lock
     }
 
     /// The product directory this archive belongs to.
@@ -965,13 +996,22 @@ impl RunArchive {
     }
 
     pub fn write_index(&self, index: &RunIndex) -> Result<(), ArchiveError> {
+        let _index = self.index.lock().expect("workflow index");
+        self.store_index(index)
+    }
+
+    fn store_index(&self, index: &RunIndex) -> Result<(), ArchiveError> {
         let path = self.index_path();
         index.validate(&path)?;
         self.write_json(&path, index, MAX_INDEX_BYTES, "run index")
     }
 
     /// Upserts one run's summary, rebuilding a missing or corrupt index first.
+    ///
+    /// The read and the write hold one lock, so simultaneous updates of
+    /// different runs do not lose each other's entry.
     pub fn update_index(&self, run: &RunRecord) -> Result<RunIndex, ArchiveError> {
+        let _index = self.index.lock().expect("workflow index");
         let mut index = match self.read_index() {
             Ok(index) => index,
             Err(ArchiveError::InvalidData { .. }) => self.rebuild_index()?.index,
@@ -987,14 +1027,15 @@ impl RunArchive {
             None => index.runs.push(entry),
         }
         sort_runs(&mut index.runs);
-        self.write_index(&index)?;
+        self.store_index(&index)?;
         Ok(index)
     }
 
-    /// Rebuilds the index from `run.json` files under `runs/`.
+    /// Rebuilds the index from the `run.json` files under `runs/`.
     ///
-    /// A directory without `run.json` is reported as an orphan and is neither
-    /// listed nor deleted.
+    /// A directory without a readable `run.json` is reported as an orphan and
+    /// is neither listed nor deleted; the other runs are indexed, so one
+    /// damaged record does not hide the rest.
     pub fn rebuild_index(&self) -> Result<RebuiltIndex, ArchiveError> {
         let directory = self.runs_dir();
         let entries = match fs::read_dir(&directory) {
@@ -1038,12 +1079,11 @@ impl RunArchive {
                 continue;
             }
             let path = entry.path().join(RUN_FILE);
-            match self.read_json::<RunRecord>(&path, MAX_RUN_BYTES, "run record")? {
-                Some(run) => {
-                    run.validate(&path)?;
+            match self.read_json::<RunRecord>(&path, MAX_RUN_BYTES, "run record") {
+                Ok(Some(run)) if run.validate(&path).is_ok() && run.run_id == run_id => {
                     runs.push(RunIndexEntry::from_run(&run));
                 }
-                None => orphans.push(run_id),
+                _ => orphans.push(run_id),
             }
         }
         sort_runs(&mut runs);

@@ -12,11 +12,13 @@ use dim_workflow::script_engine::{
     stage_input_hash,
 };
 use dim_workflow::script_events::{EVENT_VERSION, EventSink, EventType, Events, WorkflowEvent};
+use dim_workflow::script_stage::SessionStages;
+use rutis_bridge::session::{HostDispatch, Reply as DispatchReply, Value as RpcValue};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -1220,6 +1222,68 @@ async fn a_recorded_session_is_attached_instead_of_launched_again() {
 }
 
 #[tokio::test]
+async fn a_lost_stage_session_is_recorded_and_not_dispatched_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "try {\n\
+           await workflow.stage({ prompt: \"first\" });\n\
+           return { code: null };\n\
+         } catch (error) {\n\
+           return { code: error.code };\n\
+         }\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let record = ActivityRecord {
+        format: ACTIVITY_FORMAT.to_string(),
+        run_id: "run-1".into(),
+        call_index: 0,
+        attempt: 0,
+        kind: ActivityKind::Stage,
+        label: None,
+        phase: None,
+        agent: None,
+        model: None,
+        tools: None,
+        skills: None,
+        input_hash: stage_input_hash(&StageInput {
+            prompt: "first".into(),
+            ..StageInput::default()
+        }),
+        state: ActivityState::Running,
+        session_id: Some("session-gone".into()),
+        submission_id: "run-1:0:0".into(),
+        input_event_id: None,
+        output: None,
+        error: None,
+        created_at: now(),
+        updated_at: now(),
+    };
+    archive.write_activity(&record).unwrap();
+    let fake = Fake::default();
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"code": "stage_lost"})
+        }
+    );
+    assert_eq!(fake.launches(), Vec::<String>::new());
+    assert_eq!(fake.attached(), Vec::<String>::new());
+    let activities = archive.list_activities("run-1").unwrap();
+    assert_eq!(activities.len(), 1, "the lost call is not dispatched again");
+    assert_eq!(activities[0].state, ActivityState::Lost);
+    assert_eq!(activities[0].session_id.as_deref(), Some("session-gone"));
+    assert_eq!(activities[0].error.as_ref().unwrap().code, "stage_lost");
+}
+
+#[tokio::test]
 async fn stage_output_is_bounded() {
     let temp = tempfile::tempdir().unwrap();
     let archive = RunArchive::new(temp.path());
@@ -1337,5 +1401,100 @@ async fn the_script_result_must_be_json() {
     assert_eq!(
         archive.read_run("run-6").unwrap().error.unwrap().code,
         "script_failed"
+    );
+}
+
+/// The process `sessions` service as a stage sees it while the line keeps
+/// answering a reloading error: the input is written and publication never
+/// completes.
+#[derive(Default)]
+struct Reloading {
+    attempts: Mutex<usize>,
+}
+
+impl HostDispatch for Reloading {
+    fn invoke(&self, _method: &str, args: RpcValue) -> DispatchReply {
+        let call = args.json().unwrap_or_default();
+        let call = call
+            .as_array()
+            .and_then(|args| args.first())
+            .cloned()
+            .unwrap_or_default();
+        let reply = match call["method"].as_str().unwrap_or("launch") {
+            "launch" => json!({
+                "ok": true,
+                "value": {
+                    "sessionId": "stage-1",
+                    "policy": {
+                        "preset": "full-access",
+                        "allowedTools": [],
+                        "disallowedTools": []
+                    }
+                }
+            }),
+            "lookup" => json!({"ok": true, "value": null}),
+            "input" => json!({"ok": true, "value": {"event": {"sequence": 1}}}),
+            "waitPublished" => {
+                *self.attempts.lock().unwrap() += 1;
+                json!({
+                    "ok": false,
+                    "error": {
+                        "code": "reloading",
+                        "message": "the line is reloading",
+                        "retryable": true
+                    }
+                })
+            }
+            other => panic!("a stage launch does not call {other}"),
+        };
+        Ok(reply.into())
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_delivery_stops_retrying_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let service = Arc::new(Reloading::default());
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone()));
+    let cancel = CancellationToken::new();
+
+    let request = StageRequest {
+        run_id: run.run_id.clone(),
+        call_index: 0,
+        attempt: 0,
+        submission_id: "run-1:0:0".into(),
+        label: None,
+        phase: None,
+        input: StageInput {
+            prompt: "first".into(),
+            ..StageInput::default()
+        },
+    };
+    let launching = {
+        let runner = runner.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { runner.launch(request, None, cancel).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while *service.attempts.lock().unwrap() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the stage input waits for publication");
+
+    let cancelled_at = Instant::now();
+    cancel.cancel();
+    let launch = tokio::time::timeout(Duration::from_secs(5), launching)
+        .await
+        .expect("the cancelled launch settles")
+        .unwrap();
+    assert_eq!(launch, StageLaunch::Failed(StageError::Cancelled));
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(1),
+        "cancelling breaks the retry wait instead of sleeping through it"
     );
 }

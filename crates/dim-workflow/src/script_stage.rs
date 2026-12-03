@@ -118,16 +118,19 @@ pub(crate) async fn deliver(
     session_id: &str,
     branch_id: &str,
     input: InputMessageData,
+    cancel: &CancellationToken,
 ) -> Result<(), WorkflowError> {
-    let written = line(
-        service,
-        session_id,
-        branch_id,
-        "input",
-        vec![serde_json::to_value(input).unwrap_or(Value::Null)],
-    )
-    .await
-    .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+    let written = tokio::select! {
+        _ = cancel.cancelled() => return Err(cancelled()),
+        written = line(
+            service,
+            session_id,
+            branch_id,
+            "input",
+            vec![serde_json::to_value(input).unwrap_or(Value::Null)],
+        ) => written,
+    };
+    let written = written.map_err(|message| WorkflowError::new("service_unavailable", message))?;
     let event = match written {
         Ok(Some(value)) => value["event"].clone(),
         Ok(None) => {
@@ -139,15 +142,18 @@ pub(crate) async fn deliver(
         return Err(WorkflowError::new("invalid_data", "input has no sequence"));
     };
     loop {
-        let published = line(
-            service,
-            session_id,
-            branch_id,
-            "waitPublished",
-            vec![json!(sequence)],
-        )
-        .await
-        .map_err(|message| WorkflowError::new("service_unavailable", message))?;
+        let published = tokio::select! {
+            _ = cancel.cancelled() => return Err(cancelled()),
+            published = line(
+                service,
+                session_id,
+                branch_id,
+                "waitPublished",
+                vec![json!(sequence)],
+            ) => published,
+        };
+        let published =
+            published.map_err(|message| WorkflowError::new("service_unavailable", message))?;
         match published {
             Ok(_) => return Ok(()),
             Err(error) => {
@@ -159,7 +165,10 @@ pub(crate) async fn deliver(
                     return Err(refusal(error));
                 }
                 if error.retryable {
-                    sleep(POLL).await;
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        _ = sleep(POLL) => {}
+                    }
                     continue;
                 }
                 return Err(WorkflowError::new(
@@ -169,6 +178,11 @@ pub(crate) async fn deliver(
             }
         }
     }
+}
+
+/// A delivery that stopped because the run did.
+fn cancelled() -> WorkflowError {
+    WorkflowError::new("cancelled", "the input delivery was cancelled")
 }
 
 pub(crate) async fn lookup(
@@ -327,7 +341,11 @@ impl SessionStages {
         &self,
         session_id: &str,
         request: &StageRequest,
+        cancel: &CancellationToken,
     ) -> Result<(), StageError> {
+        if cancel.is_cancelled() {
+            return Err(StageError::Cancelled);
+        }
         match lookup(
             self.sessions.as_ref(),
             session_id,
@@ -359,8 +377,17 @@ impl SessionStages {
             }),
             handover: None,
         };
-        match deliver(self.sessions.as_ref(), session_id, DEFAULT_BRANCH_ID, input).await {
+        match deliver(
+            self.sessions.as_ref(),
+            session_id,
+            DEFAULT_BRANCH_ID,
+            input,
+            cancel,
+        )
+        .await
+        {
             Ok(_) => Ok(()),
+            Err(error) if error.code == "cancelled" => Err(StageError::Cancelled),
             Err(error) => Err(StageError::failed(error.message)),
         }
     }
@@ -502,7 +529,10 @@ impl StageRunner for SessionStages {
                     other => return other,
                 },
             };
-            if let Err(error) = self.ensure_input(&session.session_id, &request).await {
+            if let Err(error) = self
+                .ensure_input(&session.session_id, &request, &cancel)
+                .await
+            {
                 return StageLaunch::Failed(error);
             }
             StageLaunch::Session { session, policy }

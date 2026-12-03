@@ -208,6 +208,9 @@ impl RunReply {
     }
 }
 
+/// One control per run this process is executing.
+pub type RunControls = std::sync::Mutex<BTreeMap<String, Arc<RunControl>>>;
+
 /// The state every request of this owner shares.
 pub struct Shared {
     pub archive: Arc<RunArchive>,
@@ -219,7 +222,7 @@ pub struct Shared {
     /// Holds run admission and run creation together.
     pub admission: tokio::sync::Mutex<()>,
     /// One control per run this process is executing.
-    pub runs: std::sync::Mutex<BTreeMap<String, Arc<RunControl>>>,
+    pub runs: RunControls,
     pub reports: Arc<Reports>,
     pub events: Arc<Events>,
 }
@@ -559,8 +562,8 @@ impl DynPlugin for WorkflowPlugin {
             let reports = Arc::new(Reports::default());
             let events = Arc::new(Events::new(Arc::new(SessionNotices::new(ctx))));
             let engine = Arc::new(
-                RunEngine::new(
-                    archive.product(),
+                RunEngine::with_archive(
+                    archive.clone(),
                     Arc::new(SessionStages::new(archive.clone(), sessions.clone())),
                 )
                 .with_observer(Arc::new(ReportSink))
@@ -593,7 +596,7 @@ impl DynPlugin for WorkflowPlugin {
                     Ok(())
                 }
             })?;
-            recover(&shared).await.map_err(|error| {
+            recover_archive(&shared.archive, &shared.reports).map_err(|error| {
                 Error::from(rutis::host::ErrorKind::PluginFailed(
                     format!("workflow runs: {error}").into(),
                 ))
@@ -728,61 +731,41 @@ fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
 }
 
-/// Reads the archive at startup: rebuilds a corrupt index, turns unfinished
-/// runs into a resumable state and arms the reports a previous process left
-/// pending. A run is never resumed automatically.
-async fn recover(shared: &Arc<Shared>) -> Result<(), WorkflowError> {
-    let index = match shared.archive.read_index() {
-        Ok(index) if shared.archive.index_path().exists() => index,
-        Ok(_) | Err(ArchiveError::InvalidData { .. }) => {
-            let rebuilt = shared.archive.rebuild_index()?;
-            for orphan in &rebuilt.orphans {
-                tracing::warn!(
-                    run = %orphan,
-                    "a workflow run directory has no run record and is ignored"
-                );
-            }
-            shared.archive.write_index(&rebuilt.index)?;
-            rebuilt.index
-        }
-        Err(error) => return Err(error.into()),
-    };
-    for entry in &index.runs {
-        if entry.state.is_terminal() {
-            continue;
-        }
-        let Ok(mut run) = shared.archive.read_run(&entry.run_id) else {
+/// Reads the archive at startup: rebuilds the index from the run directories so
+/// a crash between a run write and its index update hides nothing, turns
+/// unfinished runs into a resumable state and arms the reports a previous
+/// process left pending. A run is never resumed automatically.
+pub fn recover_archive(archive: &RunArchive, reports: &Reports) -> Result<(), ArchiveError> {
+    let rebuilt = archive.rebuild_index()?;
+    for orphan in &rebuilt.orphans {
+        tracing::warn!(
+            run = %orphan,
+            "a workflow run directory has no readable run record and is ignored"
+        );
+    }
+    archive.write_index(&rebuilt.index)?;
+    for entry in &rebuilt.index.runs {
+        let Ok(mut run) = archive.read_run(&entry.run_id) else {
             continue;
         };
         match run.state {
             RunState::Running => {
                 run.state = RunState::Paused;
                 run.updated_at = now();
-                shared.archive.write_run(&run)?;
-                shared.archive.update_index(&run)?;
+                archive.write_run(&run)?;
+                archive.update_index(&run)?;
             }
             RunState::Stopping => {
                 run.state = RunState::Stopped;
                 run.ended_at = Some(now());
                 run.updated_at = now();
-                shared.archive.write_run(&run)?;
-                shared.archive.update_index(&run)?;
+                archive.write_run(&run)?;
+                archive.update_index(&run)?;
             }
-            _ => {
-                if entry.state != run.state {
-                    shared.archive.update_index(&run)?;
-                }
-            }
+            _ => {}
         }
-    }
-    for entry in &index.runs {
-        if !entry.state.reports() {
-            continue;
-        }
-        if let Ok(run) = shared.archive.read_run(&entry.run_id)
-            && run.report.state == crate::run_archive::ReportState::Pending
-        {
-            shared.reports.schedule(&run.run_id);
+        if run.state.reports() && run.report.state == crate::run_archive::ReportState::Pending {
+            reports.schedule(&run.run_id);
         }
     }
     Ok(())

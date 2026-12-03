@@ -8,11 +8,12 @@
 
 use crate::run_archive::{
     ActivityRecord, ActivityState, ArchiveError, CallerRef, MAX_ACTIVE_RUNS, ReportTarget,
-    RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
+    RunArchive, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
 };
 use crate::script_definition::{self, ScriptEntry};
 use crate::script_engine::{EngineError, RunControl, RunOutcome};
-use crate::script_owner::{Caller, Shared, WorkflowError};
+use crate::script_events::Events;
+use crate::script_owner::{Caller, RunControls, Shared, WorkflowError};
 use crate::script_report::truncate;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -144,7 +145,7 @@ async fn create_and_run(
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(WorkflowError::new("cancelled", "the start was cancelled"));
     }
-    let active = active_runs(shared)?;
+    let active = active_runs(&shared.archive, &shared.runs)?;
     if active >= MAX_ACTIVE_RUNS {
         return Err(WorkflowError::new(
             "limit_exceeded",
@@ -202,15 +203,15 @@ fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
 }
 
 /// The number of runs that count against admission.
-fn active_runs(shared: &Shared) -> Result<usize, WorkflowError> {
-    let index = shared.archive.read_index()?;
+fn active_runs(archive: &RunArchive, runs: &RunControls) -> Result<usize, WorkflowError> {
+    let index = archive.read_index()?;
     let mut active: BTreeSet<String> = index
         .runs
         .iter()
         .filter(|entry| entry.state.is_active())
         .map(|entry| entry.run_id.clone())
         .collect();
-    for run_id in shared.runs.lock().expect("workflow runs").keys() {
+    for run_id in runs.lock().expect("workflow runs").keys() {
         active.insert(run_id.clone());
     }
     Ok(active.len())
@@ -225,6 +226,10 @@ pub(crate) enum Control {
 }
 
 /// Applies one control action and answers the run after it.
+///
+/// The record is read once for visibility and the state the caller saw, then
+/// re-read under the run's lock: a control that lost the race to the run's own
+/// write is refused instead of overwriting the newer record.
 pub(crate) async fn control(
     shared: &Arc<Shared>,
     run_id: &str,
@@ -232,17 +237,63 @@ pub(crate) async fn control(
     viewer: Option<&Caller>,
 ) -> Result<RunRecord, WorkflowError> {
     shared.available()?;
-    let mut run = shared.archive.read_run(run_id)?;
+    let seen = shared.archive.read_run(run_id)?;
     if let Some(viewer) = viewer
-        && !visible(&run, viewer)
+        && !visible(&seen, viewer)
     {
         return Err(WorkflowError::run_not_found());
+    }
+    // Resume admits a new executing run, so admission is held across the
+    // record's own lock.
+    let _admission = match action {
+        Control::Resume => Some(shared.admission.lock().await),
+        _ => None,
+    };
+    if action == Control::Resume && shared.closing.is_cancelled() {
+        return Err(WorkflowError::service_reloading());
+    }
+    shared.archive.with_run_lock(run_id, || {
+        let run = apply(
+            &shared.archive,
+            &shared.events,
+            &shared.runs,
+            run_id,
+            seen.state,
+            action,
+        )?;
+        if action == Control::Resume && !spawn(shared, run_id, Arc::new(RunControl::new())) {
+            return Err(WorkflowError::service_reloading());
+        }
+        Ok(run)
+    })
+}
+
+/// Applies one control action to the current record, holding its lock.
+///
+/// The record is re-read here, so a control that lost the race to the run's own
+/// write is refused instead of overwriting the newer record.
+fn apply(
+    archive: &RunArchive,
+    events: &Events,
+    runs: &RunControls,
+    run_id: &str,
+    seen: RunState,
+    action: Control,
+) -> Result<RunRecord, WorkflowError> {
+    let mut run = archive.read_run(run_id)?;
+    if run.state != seen {
+        return Err(WorkflowError::new(
+            "control_invalid",
+            format!(
+                "the run is {} now; the control was not applied",
+                run.state.name()
+            ),
+        ));
     }
     match action {
         Control::Pause => {
             require_state(&run, RunState::Running, action)?;
-            let control = shared
-                .runs
+            let control = runs
                 .lock()
                 .expect("workflow runs")
                 .get(run_id)
@@ -256,26 +307,17 @@ pub(crate) async fn control(
             control.pause();
             run.state = RunState::Paused;
             run.updated_at = now();
-            write(shared, &run)?;
+            write(archive, events, &run)?;
         }
         Control::Resume => {
             require_state(&run, RunState::Paused, action)?;
-            if shared
-                .runs
-                .lock()
-                .expect("workflow runs")
-                .contains_key(run_id)
-            {
+            if runs.lock().expect("workflow runs").contains_key(run_id) {
                 return Err(WorkflowError::new(
                     "control_invalid",
                     "the paused run is still settling its stages",
                 ));
             }
-            let _admission = shared.admission.lock().await;
-            if shared.closing.is_cancelled() {
-                return Err(WorkflowError::service_reloading());
-            }
-            if active_runs(shared)? >= MAX_ACTIVE_RUNS {
+            if active_runs(archive, runs)? >= MAX_ACTIVE_RUNS {
                 return Err(WorkflowError::new(
                     "limit_exceeded",
                     format!("at most {MAX_ACTIVE_RUNS} runs may be running at once"),
@@ -283,11 +325,8 @@ pub(crate) async fn control(
             }
             run.state = RunState::Running;
             run.updated_at = now();
-            shared.events.track(&run);
-            write(shared, &run)?;
-            if !spawn(shared, run_id, Arc::new(RunControl::new())) {
-                return Err(WorkflowError::service_reloading());
-            }
+            events.track(&run);
+            write(archive, events, &run)?;
         }
         Control::Stop => {
             if !matches!(run.state, RunState::Running | RunState::Paused) {
@@ -296,22 +335,17 @@ pub(crate) async fn control(
                     format!("a {} run cannot be stopped", run.state.name()),
                 ));
             }
-            if let Some(control) = shared.runs.lock().expect("workflow runs").get(run_id) {
+            if let Some(control) = runs.lock().expect("workflow runs").get(run_id) {
                 control.stop();
             }
             run.state = RunState::Stopping;
             run.updated_at = now();
-            write(shared, &run)?;
-            if !shared
-                .runs
-                .lock()
-                .expect("workflow runs")
-                .contains_key(run_id)
-            {
+            write(archive, events, &run)?;
+            if !runs.lock().expect("workflow runs").contains_key(run_id) {
                 run.state = RunState::Stopped;
                 run.ended_at = Some(now());
                 run.updated_at = now();
-                write(shared, &run)?;
+                write(archive, events, &run)?;
             }
         }
     }
@@ -340,10 +374,10 @@ fn require_state(
     ))
 }
 
-fn write(shared: &Shared, run: &RunRecord) -> Result<(), WorkflowError> {
-    shared.archive.write_run(run)?;
-    let _ = shared.archive.update_index(run);
-    shared.events.run_changed(run);
+fn write(archive: &RunArchive, events: &Events, run: &RunRecord) -> Result<(), WorkflowError> {
+    archive.write_run(run)?;
+    let _ = archive.update_index(run);
+    events.run_changed(run);
     Ok(())
 }
 
@@ -564,5 +598,143 @@ impl From<script_definition::ScriptDefinitionError> for WorkflowError {
 impl From<EngineError> for WorkflowError {
     fn from(error: EngineError) -> Self {
         Self::new(error.code(), error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run_archive::{RESULT_FILE, ReportRecord, ReportState};
+    use crate::script_definition::source_hash;
+    use crate::script_events::{EventSink, Events, WorkflowEvent};
+    use std::collections::BTreeMap;
+
+    const SCRIPT: &str = "export const meta = {\"schema\":\"dim.workflow/script/v1\",\"name\":\"review-changes\",\"description\":\"Review\"};\nreturn 1;";
+
+    struct Silent;
+
+    impl EventSink for Silent {
+        fn emit(&self, _session_id: &str, _event: &WorkflowEvent) {}
+    }
+
+    fn running_run(archive: &RunArchive, product: &Path) -> RunRecord {
+        let run = RunRecord::new(
+            "run-1",
+            "review-changes",
+            RunSource::Submit,
+            StartedBy::Tool,
+            product.to_str().unwrap(),
+            CallerRef {
+                session_id: "session-1".into(),
+                branch_id: "branch-1".into(),
+                call_id: "call-1".into(),
+            },
+            ScriptSnapshot::new(source_hash(SCRIPT.as_bytes())),
+        );
+        archive.create_run(&run, SCRIPT, "{}").unwrap();
+        run
+    }
+
+    fn events() -> Events {
+        Events::new(Arc::new(Silent))
+    }
+
+    #[test]
+    fn a_control_that_lost_the_race_never_overwrites_the_completed_record() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = RunArchive::new(product.path());
+        let events = events();
+        let runs = RunControls::new(BTreeMap::new());
+        let mut record = running_run(&archive, product.path());
+        let seen = record.state;
+        events.track(&record);
+
+        record.state = RunState::Completed;
+        record.result_file = Some(RESULT_FILE.to_string());
+        record.ended_at = Some(now());
+        record.updated_at = now();
+        record.report = ReportRecord {
+            state: ReportState::Pending,
+            submission_id: Some(format!("workflow:{}", record.run_id)),
+        };
+        archive.write_run(&record).unwrap();
+
+        let refused = archive
+            .with_run_lock(&record.run_id, || {
+                apply(
+                    &archive,
+                    &events,
+                    &runs,
+                    &record.run_id,
+                    seen,
+                    Control::Stop,
+                )
+            })
+            .unwrap_err();
+        assert_eq!(refused.code, "control_invalid");
+
+        let refused = archive
+            .with_run_lock(&record.run_id, || {
+                apply(
+                    &archive,
+                    &events,
+                    &runs,
+                    &record.run_id,
+                    seen,
+                    Control::Pause,
+                )
+            })
+            .unwrap_err();
+        assert_eq!(refused.code, "control_invalid");
+
+        let stored = archive.read_run(&record.run_id).unwrap();
+        assert_eq!(stored.state, RunState::Completed);
+        assert_eq!(stored.result_file.as_deref(), Some(RESULT_FILE));
+        assert_eq!(stored.report.state, ReportState::Pending);
+        assert!(stored.ended_at.is_some());
+    }
+
+    #[test]
+    fn a_pause_applies_to_the_run_it_was_read_from_and_never_twice() {
+        let product = tempfile::tempdir().unwrap();
+        let archive = RunArchive::new(product.path());
+        let events = events();
+        let runs = RunControls::new(BTreeMap::new());
+        let record = running_run(&archive, product.path());
+        events.track(&record);
+        let control = Arc::new(RunControl::new());
+        runs.lock()
+            .unwrap()
+            .insert(record.run_id.clone(), control.clone());
+
+        let paused = archive
+            .with_run_lock(&record.run_id, || {
+                apply(
+                    &archive,
+                    &events,
+                    &runs,
+                    &record.run_id,
+                    RunState::Running,
+                    Control::Pause,
+                )
+            })
+            .unwrap();
+        assert_eq!(paused.state, RunState::Paused);
+        assert!(control.is_pause_requested());
+
+        let refused = archive
+            .with_run_lock(&record.run_id, || {
+                apply(
+                    &archive,
+                    &events,
+                    &runs,
+                    &record.run_id,
+                    RunState::Running,
+                    Control::Pause,
+                )
+            })
+            .unwrap_err();
+        assert_eq!(refused.code, "control_invalid");
+        assert!(refused.message.contains("paused"), "{}", refused.message);
     }
 }

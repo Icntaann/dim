@@ -2,17 +2,20 @@
 
 use dim_workflow::run_archive::{
     ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, RESULT_FILE,
-    ResultRecord, RunArchive, RunIndexEntry, RunLimits, RunRecord, RunSource, RunState,
-    SCRIPT_FILE, ScriptSnapshot, StartedBy, activity_file_name, now, parse_activity_file_name,
-    valid_run_id,
+    ReportRecord, ReportState, ReportTarget, ResultRecord, RunArchive, RunIndex, RunIndexEntry,
+    RunLimits, RunRecord, RunSource, RunState, SCRIPT_FILE, ScriptSnapshot, StartedBy,
+    activity_file_name, now, parse_activity_file_name, valid_run_id,
 };
 use dim_workflow::script_definition::{
     self, EnabledConfig, EnabledStore, MAX_ARGS_BYTES, MAX_BODY_BYTES, MAX_META_BYTES,
     MAX_SOURCE_BYTES, ScriptDefinition, ScriptDefinitionError, project_script_path, source_hash,
     user_script_path,
 };
+use dim_workflow::script_owner::recover_archive;
+use dim_workflow::script_report::Reports;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const CREATED: &str = "2026-12-02T00:00:00.000Z";
 const LATER: &str = "2026-12-02T00:00:01.000Z";
@@ -663,7 +666,21 @@ fn index_corruption_and_orphan_directories() {
 
     std::fs::create_dir_all(archive.runs_dir().join("run_broken")).unwrap();
     std::fs::write(archive.runs_dir().join("run_broken/run.json"), b"{").unwrap();
-    assert_eq!(archive.rebuild_index().unwrap_err().code(), "invalid_data");
+    let rebuilt = archive.rebuild_index().unwrap();
+    assert_eq!(
+        rebuilt
+            .index
+            .runs
+            .iter()
+            .map(|entry| entry.run_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["run-1"],
+        "an unreadable record does not hide the runs beside it"
+    );
+    assert_eq!(
+        rebuilt.orphans,
+        vec!["run_broken".to_string(), "run_orphan".to_string()]
+    );
     std::fs::remove_dir_all(archive.runs_dir().join("run_broken")).unwrap();
 
     std::fs::write(archive.index_path(), b"{").unwrap();
@@ -678,6 +695,97 @@ fn index_corruption_and_orphan_directories() {
     )
     .unwrap();
     assert_eq!(archive.read_index().unwrap_err().code(), "invalid_data");
+}
+
+#[test]
+fn simultaneous_index_updates_keep_every_run() {
+    let home = tempfile::tempdir().unwrap();
+    let archive = std::sync::Arc::new(RunArchive::new(home.path()));
+    let runs = [record("run-a", SCRIPT), record("run-b", SCRIPT)];
+    let barrier = std::sync::Barrier::new(runs.len());
+    std::thread::scope(|scope| {
+        for run in &runs {
+            let archive = std::sync::Arc::clone(&archive);
+            let barrier = &barrier;
+            scope.spawn(move || {
+                for _ in 0..25 {
+                    barrier.wait();
+                    archive.update_index(run).unwrap();
+                }
+            });
+        }
+    });
+
+    let index = archive.read_index().unwrap();
+    assert_eq!(
+        index
+            .runs
+            .iter()
+            .map(|entry| entry.run_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["run-b", "run-a"],
+        "neither update may read an index the other one has not written yet"
+    );
+}
+
+#[tokio::test]
+async fn startup_recovery_reconciles_a_stale_index() {
+    let home = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(home.path());
+
+    let running = record("run-running", SCRIPT);
+    archive.create_run(&running, SCRIPT, "{}").unwrap();
+
+    let mut completed = record("run-completed", SCRIPT);
+    completed.created_at = LATER.into();
+    completed.updated_at = LATER.into();
+    completed.state = RunState::Completed;
+    completed.ended_at = Some(LATER.into());
+    completed.result_file = Some(RESULT_FILE.into());
+    completed.report_to = Some(ReportTarget {
+        session_id: "session-1".into(),
+        branch_id: "branch-1".into(),
+    });
+    completed.report = ReportRecord {
+        state: ReportState::Pending,
+        submission_id: Some("workflow:run-completed".into()),
+    };
+    archive.create_run(&completed, SCRIPT, "{}").unwrap();
+    archive
+        .write_result(&ResultRecord::new("run-completed", json!({ "ok": true })).unwrap())
+        .unwrap();
+
+    // A crash after both records committed but before either index update.
+    archive.write_index(&RunIndex::empty()).unwrap();
+
+    let reports = Reports::default();
+    recover_archive(&archive, &reports).unwrap();
+
+    assert_eq!(
+        archive
+            .read_index()
+            .unwrap()
+            .runs
+            .iter()
+            .map(|entry| entry.run_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["run-completed", "run-running"]
+    );
+    assert_eq!(
+        archive.read_run("run-running").unwrap().state,
+        RunState::Paused
+    );
+    assert_eq!(
+        archive.read_run("run-completed").unwrap().report.state,
+        ReportState::Pending
+    );
+    let armed = tokio::time::timeout(Duration::from_secs(5), reports.next())
+        .await
+        .expect("the pending report is armed");
+    assert_eq!(
+        armed.map(|(run_id, _)| run_id).as_deref(),
+        Some("run-completed")
+    );
 }
 
 #[test]

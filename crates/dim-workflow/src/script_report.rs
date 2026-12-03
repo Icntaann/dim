@@ -148,10 +148,10 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
         return Delivery::Delivered;
     }
     let Some(address) = run.report_to.clone() else {
-        return settle(shared, run, ReportState::Undeliverable).await;
+        return settle(shared, &run, ReportState::Undeliverable).await;
     };
     let Some(submission_id) = run.report.submission_id.clone() else {
-        return settle(shared, run, ReportState::Undeliverable).await;
+        return settle(shared, &run, ReportState::Undeliverable).await;
     };
     let text = report_text(shared, &run);
     let input = InputMessageData {
@@ -170,12 +170,13 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
         &address.session_id,
         &address.branch_id,
         input,
+        &shared.closing,
     )
     .await
     {
-        Ok(_) => settle(shared, run, ReportState::Delivered).await,
+        Ok(_) => settle(shared, &run, ReportState::Delivered).await,
         Err(error) if undeliverable(&error.code) => {
-            settle(shared, run, ReportState::Undeliverable).await
+            settle(shared, &run, ReportState::Undeliverable).await
         }
         Err(_) => Delivery::Retry,
     }
@@ -244,14 +245,20 @@ pub fn report_text(shared: &Shared, run: &RunRecord) -> String {
     )
 }
 
-async fn settle(shared: &Shared, mut run: RunRecord, state: ReportState) -> Delivery {
-    run.report.state = state;
-    run.updated_at = now();
-    if shared.archive.write_run(&run).is_err() {
+/// Records how one delivery ended on the current record.
+async fn settle(shared: &Shared, run: &RunRecord, state: ReportState) -> Delivery {
+    let settled = shared.archive.with_run_lock(&run.run_id, || {
+        let mut current = shared.archive.read_run(&run.run_id).ok()?;
+        current.report.state = state;
+        current.updated_at = now();
+        shared.archive.write_run(&current).ok()?;
+        let _ = shared.archive.update_index(&current);
+        Some(current)
+    });
+    let Some(settled) = settled else {
         return Delivery::Retry;
-    }
-    let _ = shared.archive.update_index(&run);
-    shared.events.report_changed(&run);
+    };
+    shared.events.report_changed(&settled);
     match state {
         ReportState::Delivered => Delivery::Delivered,
         _ => Delivery::Undeliverable,
