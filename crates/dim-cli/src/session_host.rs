@@ -337,6 +337,10 @@ struct Worker {
     cursors: std::collections::HashMap<String, u64>,
     tool_origins: std::collections::VecDeque<(String, String, String)>,
     projection_id: u64,
+    /// Bumped when an `/earlier` page prepends older rows: a duplicated row's
+    /// head is rewritten in place, so streaming planners can no longer trust
+    /// the bytes they already consumed (`ViewSnapshot::stream_revision`).
+    stream_revision: u64,
     /// The line the Session's conversation is on: the target a request that
     /// names no line reaches, and the line the top bar folds (design §4, §14).
     default_branch: String,
@@ -960,6 +964,7 @@ impl Worker {
             cursors: Default::default(),
             tool_origins: Default::default(),
             projection_id: 0,
+            stream_revision: 0,
             default_branch: ROOT_BRANCH_ID.into(),
             focus: DEFAULT_BRANCH_ID.into(),
             side: None,
@@ -6120,6 +6125,7 @@ impl Worker {
         }
         snapshot.session_id = self.session_id.clone();
         snapshot.projection_id = self.projection_id;
+        snapshot.stream_revision = self.stream_revision;
         let shown = self.task_history.get(&self.focus);
         snapshot.history_complete = shown.is_some_and(|branch| branch.window_complete);
         snapshot.window_error = shown.and_then(|branch| branch.window_error.clone());

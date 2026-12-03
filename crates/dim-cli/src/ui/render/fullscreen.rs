@@ -3262,6 +3262,34 @@ mod tests {
     }
 
     #[test]
+    fn thinking_body_selection_keeps_a_literal_bar_inside_the_text() {
+        let (mut screen, mut emu) = setup();
+        let mut doc = Doc::thought();
+        doc.blocks[0].1[1] = " │ alpha │ beta".into();
+        draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
+        let at = |kind, column, row| MouseEvent { kind, column, row };
+        // The gesture sequence of the multi-click test above: a click, a
+        // press inside its window and release (the double click, selecting
+        // the word), then a third pair (the triple click). The line-wide
+        // selection starts at the copyable inset — dropping the rail — and
+        // keeps every character inside the text, a literal `│` with it.
+        screen.mouse(at(MouseKind::Press, 6, 3), &doc);
+        screen.mouse(at(MouseKind::Release, 6, 3), &doc);
+        assert!(screen.click_wait(Instant::now()).is_some());
+        screen.mouse(at(MouseKind::Press, 6, 3), &doc);
+        assert_eq!(screen.click_wait(Instant::now()), None);
+        screen.mouse(at(MouseKind::Release, 6, 3), &doc);
+        assert_eq!(
+            screen.pending_click(&doc, Instant::now() + MULTI_CLICK),
+            None
+        );
+        screen.mouse(at(MouseKind::Press, 6, 3), &doc);
+        let triple = screen.mouse(at(MouseKind::Release, 6, 3), &doc);
+        assert_eq!(triple, MouseOutcome::Copy(" alpha │ beta".into()));
+        assert_eq!(screen.click_wait(Instant::now()), None);
+    }
+
+    #[test]
     fn thinking_body_drag_link_and_header_keep_their_existing_actions() {
         let (mut screen, mut emu) = setup();
         let doc = Doc::thought();
