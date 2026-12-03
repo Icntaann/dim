@@ -2881,27 +2881,29 @@ async fn the_daemon_validation_follows_the_seedream_image_schema() {
         "one generation and one reference edit reach the endpoint"
     );
 
-    let requests = stub.requests.lock().unwrap();
-    let bodies: Vec<Value> = requests
-        .iter()
-        .filter(|request| request.method == "POST" && request.path == "/images/generations")
-        .map(|request| serde_json::from_slice(&request.body).unwrap())
-        .collect();
-    assert!(
-        bodies[0].get("image").is_none(),
-        "a generation sends no reference image: {}",
-        bodies[0]
-    );
-    assert_eq!(
-        bodies[1]["prompt"], "a red cube",
-        "the edit prompt travels: {}",
-        bodies[1]
-    );
-    assert!(
-        bodies[1].get("image").is_some() && bodies[1].get("mask").is_none(),
-        "the reference image travels and no mask does: {}",
-        bodies[1]
-    );
+    {
+        let requests = stub.requests.lock().unwrap();
+        let bodies: Vec<Value> = requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/images/generations")
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert!(
+            bodies[0].get("image").is_none(),
+            "a generation sends no reference image: {}",
+            bodies[0]
+        );
+        assert_eq!(
+            bodies[1]["prompt"], "a red cube",
+            "the edit prompt travels: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].get("image").is_some() && bodies[1].get("mask").is_none(),
+            "the reference image travels and no mask does: {}",
+            bodies[1]
+        );
+    }
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2970,17 +2972,19 @@ async fn the_daemon_validation_follows_the_h3_image_schema() {
     assert_no_credential(&task);
     assert_eq!(creates(), 1, "one generation reaches the endpoint");
 
-    let requests = stub.requests.lock().unwrap();
-    let create = requests
-        .iter()
-        .find(|request| request.method == "POST" && request.path == "/v1/images/generations")
-        .expect("the stub saw the MiniMax image generation");
-    let body: Value = serde_json::from_slice(&create.body).unwrap();
-    assert_eq!(body["model"], "MiniMax-H3-Image");
-    assert_eq!(body["prompt"], "a red cube");
-    assert_eq!(body["n"], 1, "the package sends one image: {body}");
-    assert_eq!(body["aspect_ratio"], "1:1", "the ratio travels: {body}");
-    assert!(body.get("seed").is_none(), "no seed travels: {body}");
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/v1/images/generations")
+            .expect("the stub saw the MiniMax image generation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "MiniMax-H3-Image");
+        assert_eq!(body["prompt"], "a red cube");
+        assert_eq!(body["n"], 1, "the package sends one image: {body}");
+        assert_eq!(body["aspect_ratio"], "1:1", "the ratio travels: {body}");
+        assert!(body.get("seed").is_none(), "no seed travels: {body}");
+    }
 
     server.shutdown();
     server.join().await.unwrap();
