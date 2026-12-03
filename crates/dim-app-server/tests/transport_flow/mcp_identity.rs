@@ -1227,7 +1227,11 @@ async fn branch_fork_and_ended_lines_keep_identity_after_a_restart() {
     std::fs::remove_dir_all(&socket_dir).unwrap();
 }
 
-async fn recent_window_query_steps(configurations: usize) -> i64 {
+async fn fixed_window_query_steps(
+    old_pages: usize,
+    calls: usize,
+    transcript: bool,
+) -> (i64, Value) {
     let store = Store::new();
     let timeline = Arc::new(std::sync::Mutex::new(None));
     let (config, socket_dir) = stored_config(&store);
@@ -1249,17 +1253,27 @@ async fn recent_window_query_steps(configurations: usize) -> i64 {
     let session = agent.get_session(&id).unwrap();
     assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
     let timeline = timeline.lock().unwrap().clone().unwrap();
-    for index in 0..configurations {
+    for index in 0..old_pages {
         record_configured(
             &timeline,
             Some(vec![declaration(
                 MCP_NAME,
-                Some((MCP_SERVER, Some(MCP_TOOL))),
+                Some(("old-server", Some("old-tool"))),
             )]),
             &format!("old-{index}"),
         );
     }
-    call_on(&mut client, &session, "main", MCP_NAME).await;
+    record_configured(
+        &timeline,
+        Some(vec![declaration(
+            MCP_NAME,
+            Some((MCP_SERVER, Some(MCP_TOOL))),
+        )]),
+        "adopted",
+    );
+    for _ in 0..calls {
+        call_on(&mut client, &session, "main", MCP_NAME).await;
+    }
     let storage = server
         .service::<dim_app_server::storage::SessionStore>()
         .unwrap();
@@ -1267,7 +1281,7 @@ async fn recent_window_query_steps(configurations: usize) -> i64 {
     let display = client
         .rpc(
             "session.history.display",
-            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":true,"limit":32}),
+            json!({"sessionId":id,"branchId":"main","tail":true,"transcript":transcript,"limit":32}),
         )
         .await;
     assert_ok(&display);
@@ -1284,15 +1298,38 @@ async fn recent_window_query_steps(configurations: usize) -> i64 {
     server.join().await.unwrap();
     std::fs::remove_dir_all(&store.0).unwrap();
     std::fs::remove_dir_all(socket_dir).unwrap();
-    steps
+    (steps, display)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recent_transcript_window_does_not_read_older_configuration_pages() {
-    let short = recent_window_query_steps(0).await;
-    let long = recent_window_query_steps(300).await;
+    let (short, _) = fixed_window_query_steps(0, 4, true).await;
+    let (long, _) = fixed_window_query_steps(300, 4, true).await;
     assert!(
-        long <= short + 4,
-        "300 older configurations changed the rows a recent window reads: short={short}, long={long}"
+        long <= short,
+        "300 older configurations changed the rows a recent transcript window reads: short={short}, long={long}"
     );
+    assert_eq!(
+        long, 1,
+        "the fixed window reads its start predecessor once: short={short}, long={long}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recent_tail_window_does_not_read_older_configuration_pages() {
+    let (short, _) = fixed_window_query_steps(0, 4, false).await;
+    let (long, display) = fixed_window_query_steps(300, 4, false).await;
+    assert!(
+        long <= short,
+        "300 older configurations changed the rows a recent tail window reads: short={short}, long={long}"
+    );
+    assert_eq!(
+        long, 1,
+        "the fixed tail window reads its start predecessor once: short={short}, long={long}"
+    );
+    let uses = tool_uses(display["result"]["items"].as_array().unwrap());
+    assert!(!uses.is_empty(), "{display}");
+    for event in uses {
+        assert_eq!(event["data"]["call"]["mcp"], expected(), "{display}");
+    }
 }

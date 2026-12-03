@@ -1579,12 +1579,25 @@ async fn display_transcript(
     }
     more |= candidates.len() > limit;
     let positions: Vec<_> = candidates.into_iter().rev().take(limit).collect();
+    let (Some((newest, _)), Some((oldest, _))) = (positions.first(), positions.last()) else {
+        return Ok(wire::HistoryResult {
+            events: Vec::new(),
+            through,
+            next_after: through,
+            done: !more,
+            next_before: None,
+            turn_start: None,
+        });
+    };
     let version = match read {
         HistoryRead::Open(_, v, _) | HistoryRead::Ended(_, v, _) => *v,
     };
     let mut kept = Vec::new();
     let mut bytes = 0;
-    let mut resolver = IdentityResolver::new();
+    let mut resolver = IdentityResolver::new(IdentityWindow {
+        low: *oldest,
+        high: *newest,
+    });
     'body: for batch in positions.chunks(8) {
         let ordinary: Vec<_> = batch
             .iter()
@@ -1686,9 +1699,10 @@ async fn display_tail(
     let mut next = top;
     let mut bytes = 0;
     let mut kept = Vec::new();
+    let mut resolver = IdentityResolver::new(IdentityWindow { low, high: top });
     'page: while next >= low && next > 0 {
         let start = next.saturating_sub(7).max(low);
-        let items = window_items(read, branch, start, next, true, false).await?;
+        let items = window_items(read, branch, start, next, true, false, &mut resolver).await?;
         for item in items.into_iter().rev() {
             if item.bytes > REPLY_FRAME_BYTES {
                 return Err(RpcError::app(
@@ -1749,7 +1763,8 @@ async fn window_page(
         .max(1)
         .max(window_start);
     let low = batch_start(read, branch, low, window_start).await?;
-    window_items(read, branch, low, end, display, true).await
+    let mut resolver = IdentityResolver::new(IdentityWindow { low, high: end });
+    window_items(read, branch, low, end, display, true, &mut resolver).await
 }
 
 /// The greatest atomic-batch end at or below `top`, searching no lower than
@@ -1798,6 +1813,7 @@ async fn window_items(
     end: u64,
     display: bool,
     configuration: bool,
+    resolver: &mut IdentityResolver,
 ) -> Result<Vec<HistoryItem>, RpcError> {
     let limit = end.saturating_sub(low).saturating_add(1).max(1);
     let filter = if display {
@@ -1854,7 +1870,6 @@ async fn window_items(
         HistoryRead::Open(_, version, _) | HistoryRead::Ended(_, version, _) => *version,
     };
     let events: Vec<_> = events.into_iter().map(|row| row.event).collect();
-    let mut resolver = IdentityResolver::new();
     let identities = resolver.resolve(read, branch, &events, version).await?;
     let mut visible = history_items(events, version, &identities, read.mcp_identity())?;
     if display {
@@ -2086,22 +2101,41 @@ fn history_items(
     Ok(items)
 }
 
+/// The sequence range one history read resolves adopted identities over: the
+/// configurations inside it and the one adopted at its start.
+#[derive(Clone, Copy)]
+struct IdentityWindow {
+    low: u64,
+    high: u64,
+}
+
 /// The adopted tool identities at each projected tool event's own sequence:
 /// the last `context/configured` at or before it on the branch chain.
 /// `v2` and earlier project none.
 struct IdentityResolver {
-    adopted: Option<Arc<ToolIdentities>>,
+    window: IdentityWindow,
+    loaded: Option<Arc<WindowIdentities>>,
+}
+
+/// What a window resolves against: the configuration adopted at its start and
+/// every one inside it, oldest first.
+struct WindowIdentities {
+    predecessor: Option<Arc<ToolIdentities>>,
+    configurations: Vec<(u64, Arc<ToolIdentities>)>,
 }
 
 impl IdentityResolver {
-    fn new() -> Self {
-        Self { adopted: None }
+    fn new(window: IdentityWindow) -> Self {
+        Self {
+            window,
+            loaded: None,
+        }
     }
 
-    /// Resolves each tool event from the nearest configuration at or before
-    /// the window start plus the configurations inside the window. The next
-    /// batch of the same display reuses the last adopted configuration, so a
-    /// small recent window never reads older configuration pages again.
+    /// Resolves each identity-naming event of one read against the same
+    /// window. The window's configurations are read once and every batch of
+    /// the read reuses them, so a small recent window never reads older
+    /// configuration pages again.
     async fn resolve(
         &mut self,
         read: &HistoryRead<'_>,
@@ -2117,40 +2151,65 @@ impl IdentityResolver {
         if version < 3 || !read.mcp_identity() || tool_sequences.is_empty() {
             return Ok(HashMap::new());
         }
-        let (Some(low), Some(high)) = (events.first(), events.last()) else {
-            return Ok(HashMap::new());
+        let window = match self.loaded.clone() {
+            Some(window) => window,
+            None => {
+                let window = Arc::new(self.window.load(read, branch).await?);
+                self.loaded = Some(window.clone());
+                window
+            }
         };
-        if self.adopted.is_none() {
-            let reply = read
-                .read(
-                    branch,
-                    configured_query(
-                        TimelineQueryScope::Chain,
-                        branch,
-                        None,
-                        Some(low.sequence),
-                        1,
-                        TimelineQueryDirection::Descending,
-                    ),
-                )
-                .await
-                .map_err(history_error)?;
-            let QueryOutput::Rows { rows } = reply.result else {
-                unreachable!("configured predecessor")
+        let mut resolved = HashMap::new();
+        for sequence in tool_sequences {
+            let in_window = window
+                .configurations
+                .partition_point(|(configured, _)| *configured <= sequence);
+            let adopted = match in_window.checked_sub(1) {
+                Some(index) => Some(&window.configurations[index].1),
+                None => window.predecessor.as_ref(),
             };
-            if let Some(row) = rows.into_iter().next() {
-                self.adopted = Some(configured_identities(row));
+            if let Some(adopted) = adopted {
+                resolved.insert(sequence, adopted.clone());
             }
         }
+        Ok(resolved)
+    }
+}
+
+impl IdentityWindow {
+    /// The configuration adopted at the window's low and the ones inside it.
+    async fn load(
+        self,
+        read: &HistoryRead<'_>,
+        branch: &str,
+    ) -> Result<WindowIdentities, RpcError> {
+        let reply = read
+            .read(
+                branch,
+                configured_query(
+                    TimelineQueryScope::Chain,
+                    branch,
+                    None,
+                    Some(self.low),
+                    1,
+                    TimelineQueryDirection::Descending,
+                ),
+            )
+            .await
+            .map_err(history_error)?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("configured predecessor")
+        };
+        let predecessor = rows.into_iter().next().map(configured_identities);
         let reply = read
             .read(
                 branch,
                 configured_query(
                     TimelineQueryScope::Branch,
                     branch,
-                    Some(low.sequence),
-                    Some(high.sequence),
-                    events.len().max(1) as u64,
+                    Some(self.low),
+                    Some(self.high),
+                    self.high.saturating_sub(self.low).saturating_add(1),
                     TimelineQueryDirection::Ascending,
                 ),
             )
@@ -2159,7 +2218,7 @@ impl IdentityResolver {
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("configured window")
         };
-        let mut window = Vec::with_capacity(rows.len());
+        let mut configurations = Vec::with_capacity(rows.len());
         for row in rows {
             let [_branch, sequence, ..] = row.values.as_slice() else {
                 unreachable!("configured identity fields")
@@ -2167,27 +2226,15 @@ impl IdentityResolver {
             let QueryValue::Value { value } = sequence else {
                 unreachable!("configured event sequence")
             };
-            window.push((
+            configurations.push((
                 value.as_u64().expect("event sequence is unsigned"),
                 configured_identities(row),
             ));
         }
-        let mut resolved = HashMap::new();
-        for sequence in tool_sequences {
-            let mut adopted = self.adopted.clone();
-            for (configured_sequence, identities) in &window {
-                if *configured_sequence <= sequence {
-                    adopted = Some(identities.clone());
-                }
-            }
-            if let Some(adopted) = adopted {
-                resolved.insert(sequence, adopted);
-            }
-        }
-        if let Some((_, identities)) = window.last() {
-            self.adopted = Some(identities.clone());
-        }
-        Ok(resolved)
+        Ok(WindowIdentities {
+            predecessor,
+            configurations,
+        })
     }
 }
 
@@ -2420,8 +2467,12 @@ async fn forward_page(
             Err(error) => return Err(history_error(error)),
         }
     }
+    let mut resolver = IdentityResolver::new(IdentityWindow {
+        low: after + 1,
+        high: end,
+    });
     let items = if end > after {
-        window_items(read, branch, after + 1, end, display, true).await?
+        window_items(read, branch, after + 1, end, display, true, &mut resolver).await?
     } else {
         Vec::new()
     };
