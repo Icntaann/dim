@@ -2160,8 +2160,6 @@ impl IdentityResolver {
                         branch,
                         None,
                         Some(self.low),
-                        1,
-                        TimelineQueryDirection::Descending,
                     ),
                 )
                 .await?;
@@ -2269,8 +2267,6 @@ impl IdentityResolver {
                 branch,
                 None,
                 Some(sequence),
-                1,
-                TimelineQueryDirection::Descending,
             ),
         )
         .await
@@ -2294,8 +2290,6 @@ impl IdentityResolver {
                 branch,
                 Some(below + 1),
                 Some(sequence),
-                1,
-                TimelineQueryDirection::Descending,
             ),
         )
         .await
@@ -2307,8 +2301,6 @@ fn configured_query(
     branch: &str,
     from: Option<u64>,
     through: Option<u64>,
-    limit: u64,
-    direction: TimelineQueryDirection,
 ) -> TimelineQuery {
     TimelineQuery {
         scope,
@@ -2340,11 +2332,11 @@ fn configured_query(
             pick: None,
             order_by: vec![QueryOrder {
                 key: QueryOrderKey::Position,
-                direction,
+                direction: TimelineQueryDirection::Descending,
             }],
         },
         page: Some(QueryPage {
-            limit: std::num::NonZeroU64::new(limit).unwrap(),
+            limit: std::num::NonZeroU64::MIN,
             after: None,
         }),
     }
