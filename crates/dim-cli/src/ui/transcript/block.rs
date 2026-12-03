@@ -419,6 +419,84 @@ mod tests {
     }
 
     #[test]
+    fn a_single_command_shows_its_title_on_the_header_and_summary_row() {
+        let mut rows = [call(
+            "exec",
+            json!({"command": "cargo check -p dim-cli", "title": "Check the CLI"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Ran 1 command · Check the CLI"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Summary, 80),
+            ["✓ Ran 1 command", "  ✓ Exec · Check the CLI"]
+        );
+        assert_eq!(
+            drawn(&rows, Detail::Expanded, 80),
+            ["✓ Ran 1 command", "  $ cargo check -p dim-cli", "    ok"]
+        );
+        rows[0].pending = true;
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["· Running 1 command · Check the CLI"]
+        );
+    }
+
+    #[test]
+    fn a_title_shows_only_its_first_line_and_a_blank_title_falls_back() {
+        let titled = [call(
+            "exec",
+            json!({"command": "npm test", "title": "\n  Run the tests  \nand then some"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&titled, Detail::Collapsed, 80),
+            ["✓ Ran 1 command · Run the tests"]
+        );
+        assert_eq!(
+            drawn(&titled, Detail::Summary, 80)[1],
+            "  ✓ Exec · Run the tests"
+        );
+
+        let blank = [call(
+            "exec",
+            json!({"command": "npm test", "title": " \n\t "}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn(&blank, Detail::Collapsed, 80),
+            ["✓ Ran 1 command · npm"]
+        );
+        assert_eq!(
+            drawn(&blank, Detail::Summary, 80),
+            ["✓ Ran 1 command", "  ✓ Exec · npm test"]
+        );
+    }
+
+    #[test]
+    fn a_group_of_several_commands_keeps_its_program_names() {
+        let rows = [
+            call(
+                "exec",
+                json!({"command": "npm test", "title": "Run the tests"}),
+                Some("ok"),
+            ),
+            call(
+                "bash",
+                json!({"command": "npm run build", "title": "Build the app"}),
+                Some("ok"),
+            ),
+        ];
+        assert_eq!(
+            drawn(&rows, Detail::Collapsed, 80),
+            ["✓ Ran 2 commands · npm ×2"]
+        );
+        assert_eq!(drawn(&rows, Detail::Summary, 80)[0], "✓ Ran 2 commands");
+    }
+
+    #[test]
     fn a_call_waiting_on_approval_keeps_its_group_running() {
         let mut parked = call("bash", json!({ "command": "rm x" }), None);
         parked.pending = true;

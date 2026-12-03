@@ -245,6 +245,14 @@ impl<'a> Call<'a> {
         self.input?.get(key)?.as_str().filter(|s| !s.is_empty())
     }
 
+    /// The model-written title, first line only and trimmed; `None` when the
+    /// call has no title or only whitespace.
+    fn title(&self) -> Option<String> {
+        let title = first_line(self.string("title"));
+        let title = title.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    }
+
     fn path(&self) -> &'a str {
         self.string("path")
             .or_else(|| self.string("file_path"))
@@ -500,20 +508,26 @@ fn project(
         append_summary(&mut summary, item);
     }
 
+    let mut commands: Vec<&Call<'_>> = Vec::new();
     let mut programs: Vec<(String, usize)> = Vec::new();
     for item in &roots {
         let call = item.call();
-        if matches!(call.name.as_str(), "exec" | "execute" | "bash")
-            && let Some(program) = call.string("command").and_then(command_program)
-        {
-            if let Some((_, count)) = programs.iter_mut().find(|(name, _)| *name == program) {
-                *count += 1;
-            } else {
-                programs.push((program, 1));
+        if matches!(call.name.as_str(), "exec" | "execute" | "bash") {
+            commands.push(call);
+            if let Some(program) = call.string("command").and_then(command_program) {
+                if let Some((_, count)) = programs.iter_mut().find(|(name, _)| *name == program) {
+                    *count += 1;
+                } else {
+                    programs.push((program, 1));
+                }
             }
         }
     }
-    if !programs.is_empty() {
+    if let [command] = commands.as_slice()
+        && let Some(title) = command.title()
+    {
+        header.push(span(format!(" · {title}"), Tone::Muted));
+    } else if !programs.is_empty() {
         let names = programs
             .into_iter()
             .map(|(name, count)| {
@@ -832,14 +846,14 @@ fn append_summary(lines: &mut Vec<Line>, item: &Item<'_>) {
                 detail.clone()
             } else {
                 match call.name.as_str() {
-                    "exec" | "execute" | "bash" => {
+                    "exec" | "execute" | "bash" => call.title().unwrap_or_else(|| {
                         let command = normalize(call.string("command").unwrap_or(""));
                         let mut preview = first_line(Some(&command));
                         if command.trim().lines().count() > 1 {
                             preview.push_str(" …");
                         }
                         preview
-                    }
+                    }),
                     "read" => call.path().to_owned(),
                     "grep" => [
                         call.path().to_owned(),
