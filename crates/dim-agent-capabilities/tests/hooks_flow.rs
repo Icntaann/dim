@@ -324,7 +324,7 @@ impl Model {
 }
 
 /// What a tool declaration in the test's assembly is known by.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Extra {
     /// The host's tools only.
     #[default]
@@ -334,8 +334,6 @@ enum Extra {
     /// A tool source offering an MCP-style `lookup` tool, so `ToolBinding`
     /// adopts a tool part.
     Served,
-    /// The same source, whose tool list the test replaces while a call runs.
-    Rotating(Arc<RotatingServed>),
 }
 
 /// The handler of the test's registered `deploy` tool.
@@ -383,47 +381,17 @@ impl DynPlugin for RegisteredTool {
     }
 }
 
-/// The handler of the test's MCP-style `lookup` tool. A call carrying
-/// `"fail"` answers an error result, so one batch covers both post-tool
-/// events.
+/// The handler of the test's MCP-style `lookup` tool.
 struct Lookup;
 impl ToolHandler for Lookup {
     fn execute(
         &self,
-        call: ToolCall,
+        _: ToolCall,
         _: ToolExecutionContext,
         _: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
-        Box::pin(async move {
-            Ok(if call.input.contains_key("fail") {
-                ToolResult::error("lookup failed")
-            } else {
-                ToolResult::text("looked up")
-            })
-        })
+        Box::pin(async move { Ok(ToolResult::text("looked up")) })
     }
-}
-
-/// The MCP-style set the `served` source offers.
-fn served_set(version: &str) -> Arc<ToolSourceSet> {
-    let mut definition = dim_agent_capabilities::tool_registry::definition(
-        "lookup",
-        "Look up an item",
-        serde_json::json!({"type": "object"}),
-    );
-    definition.metadata = Some(ToolMetadata {
-        mcp_server_id: Some("server".into()),
-        mcp_original_tool_name: Some("lookup_item".into()),
-        ..Default::default()
-    });
-    Arc::new(ToolSourceSet {
-        key: "served".into(),
-        version: version.into(),
-        tools: vec![Arc::new(ToolContribution {
-            definition,
-            handler: Arc::new(Lookup),
-        })],
-    })
 }
 
 /// A tool source offering one tool with MCP metadata, which names it
@@ -431,52 +399,24 @@ fn served_set(version: &str) -> Arc<ToolSourceSet> {
 struct Served;
 impl ToolProvider for Served {
     fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
-        vec![served_set("1")]
-    }
-}
-
-/// A source whose offered set a test replaces and announces, as an MCP
-/// server's `tools/list_changed` does. Every offer is a new source version:
-/// the registry adopts a version once.
-struct RotatingServed {
-    sets: Mutex<Vec<Arc<ToolSourceSet>>>,
-    version: Mutex<u32>,
-    emitter: Mutex<Option<(Ctx, rutis::host::InstanceId)>>,
-}
-impl RotatingServed {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            sets: Mutex::new(vec![served_set("1")]),
-            version: Mutex::new(1),
-            emitter: Mutex::new(None),
-        })
-    }
-    fn offer(&self, serving: bool) {
-        let (ctx, session) = self
-            .emitter
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the rotating source started");
-        let version = {
-            let mut version = self.version.lock().unwrap();
-            *version += 1;
-            version.to_string()
-        };
-        *self.sets.lock().unwrap() = if serving {
-            vec![served_set(&version)]
-        } else {
-            Vec::new()
-        };
-        ctx.emit(dim_agent_capabilities::tool_registry::ToolProviderChanged {
-            name: dim_agent_capabilities::tool_registry::tool_provider_changes(session),
-        })
-        .unwrap();
-    }
-}
-impl ToolProvider for RotatingServed {
-    fn sets(&self) -> Vec<Arc<ToolSourceSet>> {
-        self.sets.lock().unwrap().clone()
+        let mut definition = dim_agent_capabilities::tool_registry::definition(
+            "lookup",
+            "Look up an item",
+            serde_json::json!({"type": "object"}),
+        );
+        definition.metadata = Some(ToolMetadata {
+            mcp_server_id: Some("server".into()),
+            mcp_original_tool_name: Some("lookup_item".into()),
+            ..Default::default()
+        });
+        vec![Arc::new(ToolSourceSet {
+            key: "served".into(),
+            version: "1".into(),
+            tools: vec![Arc::new(ToolContribution {
+                definition,
+                handler: Arc::new(Lookup),
+            })],
+        })]
     }
 }
 
@@ -495,30 +435,6 @@ impl DynPlugin for ServedSource {
         Box::pin(async move {
             let registry = ctx.require_at(&self.registry)?;
             registry.register_source(ctx, "served", Arc::new(Served))?;
-            Ok(Effect::Done)
-        })
-    }
-}
-
-/// Registers the rotating `served` source and keeps the handle a test
-/// rotates it with.
-struct RotatingServedSource {
-    source: Arc<RotatingServed>,
-    session: rutis::host::InstanceId,
-    registry: Key<ToolRegistry>,
-}
-impl DynPlugin for RotatingServedSource {
-    fn name(&self) -> &str {
-        "RotatingServedSource"
-    }
-    fn injects(&self) -> Vec<TypeKey> {
-        vec![self.registry.erase()]
-    }
-    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
-        Box::pin(async move {
-            *self.source.emitter.lock().unwrap() = Some((ctx.clone(), self.session));
-            let registry = ctx.require_at(&self.registry)?;
-            registry.register_source(ctx, "served", self.source.clone())?;
             Ok(Effect::Done)
         })
     }
@@ -607,19 +523,6 @@ impl Env {
     }
 
     /// A Session with an MCP-style source whose tool list a test replaces.
-    async fn with_rotating(source: Arc<RotatingServed>) -> Self {
-        let mut env = Self::build(
-            Arc::new(Model::default()),
-            None,
-            false,
-            Extra::Rotating(source),
-            Duration::from_secs(10),
-        )
-        .await;
-        env.mounted = vec!["read".into(), "exec".into()];
-        env
-    }
-
     async fn build(
         model: Arc<Model>,
         strategy: Option<Arc<Small>>,
@@ -716,18 +619,6 @@ impl Env {
                     "ServedSource",
                     |names| {
                         Ok(Box::new(ServedSource {
-                            registry: names.key()?,
-                        }))
-                    },
-                ));
-            }
-            Extra::Rotating(source) => {
-                builder.require_feature(Feature::new("RotatingServedSource").session(
-                    "RotatingServedSource",
-                    move |names| {
-                        Ok(Box::new(RotatingServedSource {
-                            source: source.clone(),
-                            session: names.instance(SESSION_GROUP)?,
                             registry: names.key()?,
                         }))
                     },
@@ -4474,6 +4365,20 @@ fn allowing(path: &Path) -> String {
     )
 }
 
+/// A `PermissionRequest` handler that answers allow, and denies a call whose
+/// input asks for `deny`, so one document covers a call that runs and one
+/// whose result is an error.
+fn deciding(path: &Path) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; input=$(cat); case \"$input\" in \
+         *'\"query\":\"deny\"'*) printf '%s' '{deny}';; *) printf '%s' '{allow}';; esac",
+        path = path.display(),
+        deny =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
+        allow = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
+    )
+}
+
 /// G.2: a Session with no MCP server adopts no tool part, and the built-in
 /// alias still selects `exec` at `PermissionRequest`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4784,15 +4689,13 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
 /// it at every tool point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
-    let source = RotatingServed::new();
-    let env = Env::with_rotating(source.clone()).await;
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
     let claude = "mcp__server__lookup_item";
     let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
-    let (pre, permission, post, failure) = (
+    let (pre, permission, post) = (
         [env.path("pre-claude"), env.path("pre-former")],
         [env.path("permission-claude"), env.path("permission-former")],
         [env.path("post-claude"), env.path("post-former")],
-        [env.path("failure-claude"), env.path("failure-former")],
     );
     let marked = |matcher: &str, command: String| {
         serde_json::json!({
@@ -4813,10 +4716,6 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
             marked(claude, marking(&post[0], "post")),
             marked(&former, marking(&post[1], "post")),
         ],
-        "PostToolUseFailure": [
-            marked(claude, marking(&failure[0], "failure")),
-            marked(&former, marking(&failure[1], "failure")),
-        ],
     })));
     let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
     let release = env.model.hold(1);
@@ -4828,33 +4727,13 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
         )
         .await
         .unwrap();
-    let (_first, first_config) = wait_event(&session, |kind| match kind {
-        EventKind::ModelCall(data) => Some((
-            data.request_id.clone(),
-            data.configuration
-                .as_ref()
-                .map(|configuration| configuration.revision.clone()),
-        )),
-        _ => None,
+    wait_event(&session, |kind| {
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
     })
     .await;
-    let first_config = first_config.expect("the first request bound a configuration");
-    // The source drops `lookup` after the request bound its declarations and
-    // before the call's result settles.
-    source.offer(false);
-    let _without = wait_event(&session, |kind| {
-        let EventKind::ContextConfigured(data) = kind else {
-            return None;
-        };
-        (data.revision != first_config
-            && data
-                .settings
-                .tools
-                .as_ref()
-                .is_some_and(|tools| !tools.iter().any(|tool| tool.name == "lookup")))
-        .then(|| data.revision.clone())
-    })
-    .await;
+    // The configuration loses `lookup` after the request bound its
+    // declarations and before the call's result settles.
+    env.declare_tools(&session, &["read", "exec"]).await;
     release.send(()).unwrap();
     wait_file(
         &pre[0],
@@ -4886,84 +4765,65 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
         "the former opaque spelling stopped selecting lookup at PostToolUse",
     )
     .await;
-    wait_file(
-        &post[1],
-        "the former opaque spelling stopped selecting lookup at PostToolUse",
-    )
-    .await;
     session.idle("main").await.unwrap();
-    // The same refresh around a failing call, whose result settles at
-    // `PostToolUseFailure`.
-    let seen: Vec<Arc<AgentEvent>> = events(&session).await;
-    let known: Vec<String> = seen
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::ContextConfigured(data) => Some(data.revision.clone()),
-            _ => None,
+    env.close().await;
+}
+
+/// G.2: the same refresh around a call the permission hook denies, whose
+/// error result settles at `PostToolUseFailure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (permission, failure) = (
+        [env.path("permission-claude"), env.path("permission-former")],
+        [env.path("failure-claude"), env.path("failure-former")],
+    );
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
         })
-        .collect();
-    let known_requests: Vec<String> = seen
-        .iter()
-        .filter_map(|event| match &event.kind {
-            EventKind::ModelCall(data) => Some(data.request_id.clone()),
-            _ => None,
-        })
-        .collect();
-    source.offer(true);
-    wait_event(&session, |kind| {
-        let EventKind::ContextConfigured(data) = kind else {
-            return None;
-        };
-        (!known.contains(&data.revision)
-            && data
-                .settings
-                .tools
-                .as_ref()
-                .is_some_and(|tools| tools.iter().any(|tool| tool.name == "lookup")))
-        .then_some(())
-    })
-    .await;
-    let next = env.model.requests().len() + 1;
-    let release = env.model.hold(next);
+    };
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [
+            marked(claude, deciding(&permission[0])),
+            marked(&former, deciding(&permission[1])),
+        ],
+        "PostToolUseFailure": [
+            marked(claude, marking(&failure[0], "failure")),
+            marked(&former, marking(&failure[1], "failure")),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let release = env.model.hold(1);
     session
         .submit(
-            "tool:lookup {\"fail\":true}".into(),
+            "tool:lookup {\"query\":\"deny\"}".into(),
             InputMode::Queue,
             "main",
         )
         .await
         .unwrap();
-    wait_event(&session, |kind| match kind {
-        EventKind::ModelCall(data) if !known_requests.contains(&data.request_id) => Some(()),
-        _ => None,
-    })
-    .await;
-    source.offer(false);
     wait_event(&session, |kind| {
-        let EventKind::ContextConfigured(data) = kind else {
-            return None;
-        };
-        (!known.contains(&data.revision)
-            && data
-                .settings
-                .tools
-                .as_ref()
-                .is_some_and(|tools| !tools.iter().any(|tool| tool.name == "lookup")))
-        .then_some(())
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
     })
     .await;
+    env.declare_tools(&session, &["read", "exec"]).await;
     release.send(()).unwrap();
     wait_file(
         &failure[0],
-        "the Claude spelling stopped selecting lookup at PostToolUseFailure",
+        "the Claude spelling stopped selecting a denied lookup at PostToolUseFailure",
     )
     .await;
     wait_file(
         &failure[1],
-        "the former opaque spelling stopped selecting lookup at PostToolUseFailure",
+        "the former opaque spelling stopped selecting a denied lookup at PostToolUseFailure",
     )
     .await;
     session.idle("main").await.unwrap();
+    assert_eq!(last_result(&session).await.is_error, Some(true));
     env.close().await;
 }
 
