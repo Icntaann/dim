@@ -31,9 +31,11 @@ Collapsed tool groups retain their existing header and member cards. The header
 appends the first program name of each shell call, without arguments, executable
 paths, script bodies or output. Names stay in first-call order, with repetitions
 counted (`python ×2, rg`), including shell calls classified as reads or searches.
-A group with a single shell call whose `title` is nonblank appends that title's
-first line instead of the program name (`✓ Ran 1 command · check the CLI
-builds`); a group with several shell calls keeps the program-name list. The
+A group whose only call is a command card with a nonblank `title` leads with that
+title's first line and keeps the program name after it (`✓ Run CLI tests ·
+cargo`); its expanded header shows the title alone (`✓ Run CLI tests`). A group
+of several calls, or a batch that mixes a command with other tools, keeps the
+aggregate phrase and the program-name list. The
 header remains one terminal row. Scrollback tool headers and their child
 rows show no disclosure arrows in any detail mode; compaction rows follow the
 same rule. Their details remain controlled by `/tools` and Settings, not by
@@ -54,6 +56,26 @@ the same preference as a default for independently expandable nodes.
 Scrollback                         Fullscreen
 ✓ Ran 1 command · du                ▸ ✓ Ran 1 command
 ✓ Context compacted                ✓ Context compacted ▸
+```
+
+A single titled command card:
+
+```text
+Scrollback, collapsed
+✓ Run CLI tests · cargo
+
+Scrollback, expanded
+✓ Run CLI tests
+  $ cargo test -p dim-cli --lib
+      ...test output...
+
+Fullscreen, collapsed
+▸ ✓ Run CLI tests
+
+Fullscreen, expanded
+▾ ✓ Run CLI tests
+  ▾ $ cargo test -p dim-cli --lib
+      ...test output...
 ```
 
 In fullscreen, collapsed closes the batch; summary opens its call list with

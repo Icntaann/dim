@@ -229,7 +229,7 @@ mod tests {
     use crate::ui::render::markdown::MarkdownRenderer;
     use crate::ui::theme::{Appearance, ColorMode, Theme};
     use crate::ui::transcript::blocks::render_block;
-    use crate::ui::transcript::tool_group::{State, render_group};
+    use crate::ui::transcript::tool_group::{State, project_fullscreen_group, render_group};
     use serde_json::json;
 
     fn row(kind: RowKind, text: &str) -> ViewRow {
@@ -313,12 +313,33 @@ mod tests {
         let Block::ToolGroup(group) = project_row(&shared(rows), 0, detail) else {
             panic!("not a group");
         };
-        render_group(&group, width, &theme.palette, crate::ui::text::RUNNING_MARK)
-            .iter()
-            .map(|r| {
+        plain(render_group(
+            &group,
+            width,
+            &theme.palette,
+            crate::ui::text::RUNNING_MARK,
+        ))
+    }
+
+    /// The same group as fullscreen projects it, with its disclosure arrows.
+    fn drawn_fullscreen(rows: &[ViewRow], detail: Detail, width: usize) -> Vec<String> {
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let rows: Vec<&ViewRow> = rows.iter().collect();
+        let group = project_fullscreen_group(&rows, detail, None);
+        plain(render_group(
+            &group,
+            width,
+            &theme.palette,
+            crate::ui::text::RUNNING_MARK,
+        ))
+    }
+
+    fn plain(rows: Vec<String>) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
                 let mut out = String::new();
                 let mut skip = false;
-                for c in r.chars() {
+                for c in row.chars() {
                     match (skip, c) {
                         (false, '\x1b') => skip = true,
                         (true, 'm') => skip = false,
@@ -427,7 +448,7 @@ mod tests {
         )];
         assert_eq!(
             drawn(&rows, Detail::Collapsed, 80),
-            ["✓ Ran 1 command · Check the CLI"]
+            ["✓ Check the CLI · cargo"]
         );
         assert_eq!(
             drawn(&rows, Detail::Summary, 80),
@@ -435,13 +456,70 @@ mod tests {
         );
         assert_eq!(
             drawn(&rows, Detail::Expanded, 80),
-            ["✓ Ran 1 command", "  $ cargo check -p dim-cli", "    ok"]
+            ["✓ Check the CLI", "  $ cargo check -p dim-cli", "    ok"]
         );
         rows[0].pending = true;
         assert_eq!(
             drawn(&rows, Detail::Collapsed, 80),
-            ["· Running 1 command · Check the CLI"]
+            ["· Check the CLI · cargo"]
         );
+    }
+
+    #[test]
+    fn a_single_command_title_leads_the_fullscreen_headers() {
+        let rows = [call(
+            "exec",
+            json!({"command": "cargo test -p dim-cli --lib", "title": "Run CLI tests"}),
+            Some("ok"),
+        )];
+        assert_eq!(
+            drawn_fullscreen(&rows, Detail::Collapsed, 80),
+            ["▸ ✓ Run CLI tests"]
+        );
+        let expanded = drawn_fullscreen(&rows, Detail::Expanded, 80);
+        assert_eq!(expanded[0], "▾ ✓ Run CLI tests");
+        assert!(
+            expanded[1].contains("$ cargo test -p dim-cli --lib"),
+            "{expanded:?}"
+        );
+    }
+
+    #[test]
+    fn a_command_title_keeps_its_case() {
+        let rows = [call(
+            "exec",
+            json!({"command": "cargo check", "title": "check CLI"}),
+            Some("ok"),
+        )];
+        assert_eq!(drawn(&rows, Detail::Collapsed, 80), ["✓ check CLI · cargo"]);
+        assert_eq!(drawn(&rows, Detail::Expanded, 80)[0], "✓ check CLI");
+        assert_eq!(
+            drawn_fullscreen(&rows, Detail::Collapsed, 80),
+            ["▸ ✓ check CLI"]
+        );
+    }
+
+    #[test]
+    fn a_mixed_batch_keeps_its_header_when_a_command_has_a_title() {
+        let rows = [
+            call(
+                "exec",
+                json!({"command": "cargo check -p dim-cli"}),
+                Some("ok"),
+            ),
+            call("read", json!({"path": "Cargo.toml"}), Some("manifest")),
+        ];
+        let mut titled = rows.clone();
+        titled[0].tool_input = Some(json!({
+            "command": "cargo check -p dim-cli",
+            "title": "Check the CLI"
+        }));
+        let collapsed = drawn(&rows, Detail::Collapsed, 100);
+        assert_eq!(collapsed, ["✓ Ran 1 command, read 1 file · cargo"]);
+        assert_eq!(drawn(&titled, Detail::Collapsed, 100), collapsed);
+        for detail in [Detail::Summary, Detail::Expanded] {
+            assert_eq!(drawn(&titled, detail, 100)[0], drawn(&rows, detail, 100)[0]);
+        }
     }
 
     #[test]
@@ -453,8 +531,9 @@ mod tests {
         )];
         assert_eq!(
             drawn(&titled, Detail::Collapsed, 80),
-            ["✓ Ran 1 command · Run the tests"]
+            ["✓ Run the tests · npm"]
         );
+        assert_eq!(drawn(&titled, Detail::Expanded, 80)[0], "✓ Run the tests");
         assert_eq!(
             drawn(&titled, Detail::Summary, 80)[1],
             "  ✓ Exec · Run the tests"

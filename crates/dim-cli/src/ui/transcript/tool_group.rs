@@ -416,6 +416,7 @@ fn project(
             Tone::Danger,
         ));
     }
+    let title = single_command_title(&roots, &children);
 
     let id = group_id(rows[0]);
     let cards = items
@@ -468,6 +469,10 @@ fn project(
                 line.body_of = Some(id.clone());
             }
         }
+        let header = match &title {
+            Some(title) => vec![span(title.clone(), Tone::Text)],
+            None => header,
+        };
         let mut first = header_line(0, mark, header);
         first.disclosure = (!body.is_empty()).then_some((id.clone(), open));
         let mut expanded = vec![first];
@@ -489,7 +494,11 @@ fn project(
         };
     }
 
-    let mut expanded = vec![header_line(0, mark, header.clone())];
+    let mut expanded_header = header.clone();
+    if let Some(title) = &title {
+        expanded_header = vec![span(title.clone(), Tone::Text)];
+    }
+    let mut expanded = vec![header_line(0, mark, expanded_header.clone())];
     for run in section_runs(&roots) {
         if run[0].section() == Section::Program {
             continue;
@@ -508,25 +517,24 @@ fn project(
         append_summary(&mut summary, item);
     }
 
-    let mut commands: Vec<&Call<'_>> = Vec::new();
     let mut programs: Vec<(String, usize)> = Vec::new();
     for item in &roots {
         let call = item.call();
-        if matches!(call.name.as_str(), "exec" | "execute" | "bash") {
-            commands.push(call);
-            if let Some(program) = call.string("command").and_then(command_program) {
-                if let Some((_, count)) = programs.iter_mut().find(|(name, _)| *name == program) {
-                    *count += 1;
-                } else {
-                    programs.push((program, 1));
-                }
+        if matches!(call.name.as_str(), "exec" | "execute" | "bash")
+            && let Some(program) = call.string("command").and_then(command_program)
+        {
+            if let Some((_, count)) = programs.iter_mut().find(|(name, _)| *name == program) {
+                *count += 1;
+            } else {
+                programs.push((program, 1));
             }
         }
     }
-    if let [command] = commands.as_slice()
-        && let Some(title) = command.title()
-    {
-        header.push(span(format!(" · {title}"), Tone::Muted));
+    let mut collapsed_header = expanded_header;
+    if title.is_some() {
+        if let Some((program, _)) = programs.first() {
+            collapsed_header.push(span(format!(" · {program}"), Tone::Muted));
+        }
     } else if !programs.is_empty() {
         let names = programs
             .into_iter()
@@ -539,9 +547,9 @@ fn project(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        header.push(span(format!(" · {names}"), Tone::Muted));
+        collapsed_header.push(span(format!(" · {names}"), Tone::Muted));
     }
-    let mut collapsed = vec![header_line(0, mark, header)];
+    let mut collapsed = vec![header_line(0, mark, collapsed_header)];
     let now = now_ms();
     for item in &items {
         if let Item::Agent { call, .. } = item
@@ -1932,6 +1940,19 @@ fn command_program(command: &str) -> Option<String> {
             chars.next();
         }
     }
+}
+
+/// The title of a batch that is one command card: one root call, classified as
+/// a command, with no child calls.
+fn single_command_title(roots: &[&Item<'_>], children: &[&Item<'_>]) -> Option<String> {
+    if roots.len() != 1 || !children.is_empty() {
+        return None;
+    }
+    let item = roots[0];
+    if !matches!(item, Item::Command { .. }) {
+        return None;
+    }
+    item.call().title()
 }
 
 /// Shell words in the roles a highlighter gives them: the program after every

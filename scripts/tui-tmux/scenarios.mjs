@@ -2565,7 +2565,7 @@ const scenarios = [
       terminal.key('Enter');
       await terminal.waitFor('Permission required');
       terminal.key('a');
-      await terminal.waitFor('Ran 1 command');
+      await terminal.waitFor('✓ Fixture background work · sleep');
       await terminal.waitFor('◐ 1 task');
 
       terminal.send('/tasks');
