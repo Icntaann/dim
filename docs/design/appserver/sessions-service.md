@@ -43,7 +43,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
 - **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request capped by the
   starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. With a
   starter, the cap matches spellings exactly; a rule written before the readable minting still meets the tool
-  through the legacy alias at admission, in the child as in the starter. Without a starter, the cap is the host's
+  through the legacy alias at admission, in the child as in the starter, and never meets a contribution that
+  merely occupies the spelling. Without a starter, the cap is the host's
   Session defaults and matches exact spellings. Agents applies
   the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
@@ -213,8 +214,9 @@ removed override keys are ignored when the policy object is read.
 
 `cap` matches tool spellings exactly — there is no spelling rewrite. A rule saved before the readable minting
 still meets the same registered tool at admission through the legacy alias: the alias reads the registration's own
-identity, never the spelling's shape, so a lookalike that merely shares the digest is not an alias, and the rule
-meets the registration in any Session whose policy carries it, starter or child. When one side carries the legacy
+identity, never the spelling's shape, so a lookalike that merely shares the digest is not an alias, the legacy
+spelling never matches by name — a contribution that merely occupies it answers only to its own rules or the
+preset — and the rule meets the registration in any Session whose policy carries it, starter or child. When one side carries the legacy
 spelling and the other the current one, neither spelling intersects; that entry is left out and the child falls
 back to the preset for the tool. Without a starter, `cap` binds the host's Session defaults and matches
 spellings exactly. The effective policy carries the spellings as written, never a translated name.

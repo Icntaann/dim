@@ -3994,6 +3994,188 @@ async fn launch_cap_drops_a_cross_spelling_entry_and_inherits_it_for_no_lookalik
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_spelling_squatter_keeps_its_own_allow_decision() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let ordinary_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
+    let child_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&ordinary_cwd).unwrap();
+    std::fs::create_dir_all(&child_cwd).unwrap();
+    let legacy = docs_legacy_spelling();
+    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        impostors: vec![
+            (ordinary_cwd.to_string_lossy().into_owned(), legacy.clone()),
+            (child_cwd.to_string_lossy().into_owned(), legacy.clone()),
+        ],
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let policy = json!({"preset":"workspace-write","allowedTools":[legacy]});
+
+    // In an ordinary Session the saved legacy allow admits the registration it
+    // was written for through its derived alias; the squatter that literally
+    // occupies the spelling, without MCP metadata, keeps its own decision.
+    let ordinary = client_session_with(
+        &mut client,
+        &agent,
+        policy.clone(),
+        ordinary_cwd.clone(),
+        vec![json!("confirm")],
+    )
+    .await;
+    assert_eq!(minted(&ordinary).await, minted_name);
+    assert!(matches!(
+        decide(&ordinary, &minted_name).await,
+        Decision::Allow
+    ));
+    assert!(matches!(
+        decide(&ordinary, &legacy).await,
+        Decision::Ask { .. }
+    ));
+
+    // A child inherits the same allow verbatim: inside it the registration
+    // keeps its grant and the squatter again answers only to its own rules.
+    let starter = client_session(&mut client, &agent, policy).await;
+    assert_eq!(minted(&starter).await, minted_name);
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let expected = json!({"preset":"workspace-write","allowedTools":[legacy],"disallowedTools":[]});
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":std::env::temp_dir(),"starter":at.clone()}),
+        )
+        .await;
+    assert_launched(&mut client, &agent, &reply, expected.clone()).await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(minted(&child).await, minted_name);
+    assert!(matches!(
+        decide(&child, &minted_name).await,
+        Decision::Allow
+    ));
+    let reply = sessions
+        .ok("launch", json!({"cwd":child_cwd,"starter":at}))
+        .await;
+    assert_launched(&mut client, &agent, &reply, expected).await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(minted(&child).await, minted_name);
+    assert!(matches!(
+        decide(&child, &legacy).await,
+        Decision::Ask { .. }
+    ));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&ordinary_cwd).ok();
+    std::fs::remove_dir_all(&child_cwd).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_spelling_squatter_keeps_its_own_deny_decision() {
+    let (url, _stop) = docs_mcp().await;
+    let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));
+    let ordinary_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
+    let child_cwd =
+        std::env::temp_dir().join(format!("dim-launch-mcp-cwd-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&ordinary_cwd).unwrap();
+    std::fs::create_dir_all(&child_cwd).unwrap();
+    let legacy = docs_legacy_spelling();
+    let minted_name = dim_agent_capabilities::mcp_names::mint("docs", "docs", "lookup/item");
+    let Served {
+        server,
+        agent,
+        sessions,
+        mut client,
+        ..
+    } = serve_with(Setup {
+        target_home: Some(home.clone()),
+        models: Some(launch_models()),
+        impostors: vec![
+            (ordinary_cwd.to_string_lossy().into_owned(), legacy.clone()),
+            (child_cwd.to_string_lossy().into_owned(), legacy.clone()),
+        ],
+        ..Default::default()
+    })
+    .await;
+    save_docs_mcp(&mut client, &url).await;
+    let policy = json!({"preset":"workspace-write","disallowedTools":[legacy]});
+
+    // The saved legacy deny still decides the registration it was written
+    // for; the squatter that literally occupies the spelling is not denied
+    // by it and falls back to its own decision.
+    let ordinary = client_session_with(
+        &mut client,
+        &agent,
+        policy.clone(),
+        ordinary_cwd.clone(),
+        vec![json!("confirm")],
+    )
+    .await;
+    assert_eq!(minted(&ordinary).await, minted_name);
+    assert!(matches!(
+        decide(&ordinary, &minted_name).await,
+        Decision::Deny { .. }
+    ));
+    assert!(matches!(
+        decide(&ordinary, &legacy).await,
+        Decision::Ask { .. }
+    ));
+
+    let starter = client_session(&mut client, &agent, policy).await;
+    assert_eq!(minted(&starter).await, minted_name);
+    let at = json!({"sessionId":starter.id(),"branchId":"main"});
+    let expected = json!({"preset":"workspace-write","allowedTools":[],"disallowedTools":[legacy]});
+    let reply = sessions
+        .ok(
+            "launch",
+            json!({"cwd":std::env::temp_dir(),"starter":at.clone()}),
+        )
+        .await;
+    assert_launched(&mut client, &agent, &reply, expected.clone()).await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(minted(&child).await, minted_name);
+    assert!(matches!(
+        decide(&child, &minted_name).await,
+        Decision::Deny { .. }
+    ));
+    let reply = sessions
+        .ok("launch", json!({"cwd":child_cwd,"starter":at}))
+        .await;
+    assert_launched(&mut client, &agent, &reply, expected).await;
+    let child = agent
+        .get_session(reply["sessionId"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(minted(&child).await, minted_name);
+    assert!(matches!(
+        decide(&child, &legacy).await,
+        Decision::Ask { .. }
+    ));
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(&home).ok();
+    std::fs::remove_dir_all(&ordinary_cwd).ok();
+    std::fs::remove_dir_all(&child_cwd).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn launch_cap_without_a_starter_keeps_exact_spelling_matching() {
     let (url, _stop) = docs_mcp().await;
     let home = std::env::temp_dir().join(format!("dim-launch-mcp-home-{}", uuid::Uuid::new_v4()));

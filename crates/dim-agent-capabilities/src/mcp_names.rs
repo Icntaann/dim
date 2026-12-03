@@ -112,6 +112,43 @@ pub fn legacy(id: &str, original: &str) -> String {
     )
 }
 
+/// Whether `name` has the shape `legacy` mints: `mcp_<label>_<43 base64url>`
+/// with a 1..=15 character label. The shape is judged by bytes, never split
+/// on `'_'` — both the label and the base64url digest may contain one. A
+/// minted name never qualifies: its `_h<12 hex>` tail is excluded first, so
+/// an exact rule written for a current spelling always matches by name.
+/// Rules spelled in this shape fail closed: they answer only through the
+/// alias a registration's own identity derives, so a contribution that
+/// merely occupies the spelling answers to its own rules or the preset.
+pub(crate) fn is_legacy_spelling(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    if !(49..=63).contains(&len) || !bytes.starts_with(b"mcp_") {
+        return false;
+    }
+    if bytes[len - 14] == b'_'
+        && bytes[len - 13] == b'h'
+        && bytes[len - 12..]
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return false;
+    }
+    if bytes[len - 44] != b'_' {
+        return false;
+    }
+    if !bytes[4..len - 44]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+    {
+        return false;
+    }
+    matches!(
+        URL_SAFE_NO_PAD.decode(&bytes[len - 43..]),
+        Ok(decoded) if decoded.len() == 32
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +237,66 @@ mod tests {
         );
         let temporary = legacy("temporary:aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa:srv", "tool");
         assert!(temporary.starts_with("mcp_temporary_aaaaa_"), "{temporary}");
+    }
+
+    #[test]
+    fn legacy_spellings_match_the_shape_predicate() {
+        for (id, original) in [
+            ("docs", "lookup/item"),
+            ("docs", "chart"),
+            ("docs", "read_page"),
+        ] {
+            let name = legacy(id, original);
+            assert!(is_legacy_spelling(&name), "{name}");
+        }
+        // The digest of `docs/lookup/item` carries both `-` and `_`, so the
+        // positive case above already covers a digest containing `'_'`.
+        let minimal = format!("mcp_a_{}", URL_SAFE_NO_PAD.encode([0u8; 32]));
+        assert_eq!(minimal.len(), 49, "{minimal}");
+        assert!(is_legacy_spelling(&minimal), "{minimal}");
+    }
+
+    #[test]
+    fn minted_names_never_match_the_shape_predicate() {
+        // A minted name is never a legacy spelling, even when its length and
+        // interior underscore positions satisfy every other condition: the
+        // 57-byte shape collides with the legacy envelope without the tail.
+        let collision = mint("my_server", "my_server", "get_organization_member_state");
+        assert_eq!(collision.len(), 57, "{collision}");
+        assert!(collision.contains('_'), "{collision}");
+        assert!(!is_legacy_spelling(&collision), "{collision}");
+        for name in [
+            mint("docs", "docs", "read_page"),
+            mint("docs", "docs", "lookup/item"),
+        ] {
+            assert!(!is_legacy_spelling(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn off_shape_names_do_not_match_the_predicate() {
+        let digest = URL_SAFE_NO_PAD.encode([0u8; 32]);
+        let off: Vec<String> = vec![
+            // Wrong total lengths.
+            format!("mcp_a_{}", &digest[..42]),
+            format!("mcp_{}_{digest}", "a".repeat(16)),
+            // No `mcp_` prefix.
+            format!("Mcp_a_{digest}"),
+            // A hyphen in the label: the label charset is [A-Za-z0-9_].
+            format!("mcp_ab-c_{digest}"),
+            // A character outside the base64url alphabet in the digest.
+            format!("mcp_a_+{}", &digest[1..]),
+            // No separator before the digest: a 43-character tail of dashes
+            // after a validly shaped label segment.
+            format!("mcp_a{}", "-".repeat(43)),
+        ];
+        for name in off {
+            assert!(!is_legacy_spelling(&name), "{name}");
+        }
+        // Non-canonical trailing bits in the final digest character.
+        let mut noncanonical = format!("mcp_a_{digest}");
+        assert!(noncanonical.ends_with('A'), "{noncanonical}");
+        noncanonical.replace_range(noncanonical.len() - 1.., "B");
+        assert!(!is_legacy_spelling(&noncanonical), "{noncanonical}");
     }
 }

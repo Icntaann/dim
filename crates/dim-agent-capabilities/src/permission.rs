@@ -219,7 +219,9 @@ pub struct Permission {
 /// shape, so a rule written before the readable minting governs only the
 /// tool it was written for. `None` is no alias: a name nothing registered,
 /// a tool that is not an MCP contribution, or a composition without a
-/// registry, and none of those can answer a legacy rule. Only the unpinned
+/// registry, and none of those can answer a legacy rule — the rule never
+/// matches by name either, so nothing without the metadata answers it. Only
+/// the unpinned
 /// public path derives the alias here, from the registry of the moment; an
 /// admission decides from the spelling its pinned contribution derives
 /// instead (`metadata_legacy`), so a rotation mid-admission cannot rebind it.
@@ -446,11 +448,18 @@ impl Permission {
         let policy = dispatched.policy;
         let access = policy.preset.file_access();
         let name = &call.name;
-        // A rule written against the tool's exact name or the former opaque
-        // spelling its registration is bound to governs the call; nothing
-        // else does, however close its spelling.
+        // A rule written against the tool's exact name governs the call,
+        // unless the spelling itself has the former opaque shape: that shape
+        // is reserved for the identity a registration derives, so a
+        // contribution that merely occupies it answers only to its own rules.
+        // The former opaque spelling its registration is bound to governs
+        // the call through the alias; nothing else does, however close its
+        // spelling.
         let aliases = legacy.as_deref();
-        let matches_rule = |item: &String| item == name || Some(item.as_str()) == aliases;
+        let matches_rule = |item: &String| {
+            (item == name && !crate::mcp_names::is_legacy_spelling(item))
+                || Some(item.as_str()) == aliases
+        };
         if policy.disallowed_tools.iter().any(&matches_rule) {
             return Ok(Decision::Deny {
                 reason: format!("Tool `{name}` is disallowed by the permission policy"),
@@ -889,7 +898,8 @@ fn matches(rule: &CommandRule, command: &str) -> bool {
 
 /// `allowedTools`, then the preset by risk; `disallowedTools` comes first.
 /// `matches_rule` is the caller's policy-rule match: the exact call name
-/// and one legacy spelling, nothing else — the spelling the admission's
+/// (never a spelling of the former opaque shape, which only the identity
+/// alias may answer) and one legacy spelling — the spelling the admission's
 /// pinned contribution derives, or the one the registry derives on the
 /// unpinned public path.
 fn decide(
