@@ -3114,6 +3114,127 @@ async fn a_product_build_without_a_provider_reports_configuration() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// A home whose only image model is the bundled generation-only Recraft
+/// preset: generation is served, while edit has no declared candidate and is
+/// a configuration fact in the listing and at submit (#2241 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_generation_only_image_model_leaves_edit_unconfigured() {
+    let stub = stub(0).await;
+    let home = home("availability-image-generation-only");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "recraft", &stub.base_url).await;
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let generate = operation_entry(&capabilities, "image", "generate");
+    assert_eq!(generate["available"], true, "{generate}");
+    assert!(
+        generate["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|option| {
+                option["providerId"] == "recraft"
+                    && option["modelId"] == "recraft"
+                    && option["available"] == true
+            }),
+        "the generation-only preset serves image.generate: {generate}"
+    );
+    let edit = operation_entry(&capabilities, "image", "edit");
+    assert_eq!(edit["available"], false, "{edit}");
+    assert_eq!(
+        edit["reasons"],
+        json!([{"dimension": "configuration",
+            "detail": "No configured model serves image.edit"}]),
+        "no model declares the operation: {edit}"
+    );
+    assert_eq!(edit["options"], json!([]), "{edit}");
+    assert!(edit["effective"].is_null(), "{edit}");
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "image", "operation": "edit",
+                "params": {"prompt": "a cat"}, "files": []}),
+        )
+        .await;
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("configuration: No configured model serves image.edit"),
+        "the submit names the missing configuration, not a binding: {refused}"
+    );
+    assert_eq!(stub.starts("/v1/images/generations"), 0);
+    assert_eq!(stub.starts("/v1/images/edits"), 0);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A compatible provider whose only model declares `image.edit`: generation
+/// has no declared candidate, so the operation and its submit report a
+/// configuration fact rather than the binding's answer (#2241 review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edit_only_compatible_provider_leaves_generation_unconfigured() {
+    let home = home("availability-image-edit-only");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000ca";
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Edit fixture",
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "models": [{
+                        "modelId": "editor",
+                        "displayName": "editor",
+                        "status": "active",
+                        "capabilities": {"modalities":["image"],"toolCalling":false,"streaming":true,
+                            "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+                        "metadata": {"raw": {"modalityCapabilities": ["image.edit"]}}
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let generate = operation_entry(&capabilities, "image", "generate");
+    assert_eq!(generate["available"], false, "{generate}");
+    assert_eq!(
+        generate["reasons"],
+        json!([{"dimension": "configuration",
+            "detail": "No configured model serves image.generate"}]),
+        "{generate}"
+    );
+    assert_eq!(generate["options"], json!([]), "{generate}");
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "image", "operation": "generate",
+                "params": {"prompt": "a cat"}, "files": []}),
+        )
+        .await;
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("configuration: No configured model serves image.generate"),
+        "the submit names the missing configuration: {refused}"
+    );
+    assert!(
+        !message.contains("No available adapter serves"),
+        "no binding error answers for a model that never declared the operation: {refused}"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// The relay's declared media models are candidates, and a category it does
 /// not configure is a configuration fact (#2241).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3188,7 +3309,8 @@ async fn a_candidate_the_family_does_not_serve_reports_the_adapter_reason() {
                     "connection": {"driverKind": "gemini", "baseUrl": "http://127.0.0.1:1/v1beta", "auth": {"type": "anonymous"}},
                     "models": [
                         descriptor("custom-video", json!(["video.generate"])),
-                        descriptor("custom-speech", json!(["speech.synthesize"]))
+                        descriptor("custom-speech", json!(["speech.synthesize"])),
+                        descriptor("custom-edit", json!(["image.edit"]))
                     ],
                     "enabled": true
                 }),
@@ -3216,6 +3338,37 @@ async fn a_candidate_the_family_does_not_serve_reports_the_adapter_reason() {
             "{entry}"
         );
     }
+    let edit = operation_entry(&capabilities, "image", "edit");
+    assert_eq!(edit["available"], false, "{edit}");
+    assert_eq!(
+        edit["reasons"],
+        json!([{"dimension": "adapter",
+            "detail": "The adapter serves no image model Provider lists"}]),
+        "the declared candidate's binding refuses the operation: {edit}"
+    );
+    assert_eq!(
+        edit["options"],
+        json!([{"providerId": created, "modelId": "custom-edit", "available": false,
+            "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+        "{edit}"
+    );
+    assert!(edit["effective"].is_null(), "{edit}");
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "image", "operation": "edit",
+                "params": {"prompt": "a cat"}, "files": [],
+                "model": model(created, "custom-edit")}),
+        )
+        .await;
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("adapter: The adapter serves no image model Provider lists"),
+        "the submit reports the binding fact: {refused}"
+    );
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -3256,11 +3409,16 @@ async fn a_relay_home_without_a_realtime_declaration_reports_configuration() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// A model whose entry declares a realtime operation and its transport is a
-/// candidate: the operation is available, and the other realtime operations
-/// keep the adapter answer instead of becoming configuration (#2241 F1).
+/// A model whose entry declares `realtime.avatar` with a transport is a
+/// candidate, but the binding serves `realtime.voice` alone: the option
+/// follows the transport declaration, the operation reports the adapter fact
+/// and selects no effective model, and the open refuses it before any
+/// provider connection (#2241 F1, review).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_declared_realtime_operation_is_a_candidate() {
+async fn a_declared_realtime_operation_the_binding_does_not_serve_reports_the_adapter_reason() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
     let home = home("availability-realtime-declared");
     let server = start_in(home.clone()).await;
     let mut client = Client::new(&server).await;
@@ -3272,14 +3430,14 @@ async fn a_declared_realtime_operation_is_a_candidate() {
                 json!({
                     "providerId": created,
                     "displayName": "Realtime fixture",
-                    "connection": {"driverKind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "auth": {"type": "anonymous"}},
+                    "connection": {"driverKind": "openai-compatible", "baseUrl": format!("http://{address}/v1"), "auth": {"type": "anonymous"}},
                     "models": [{
-                        "modelId": "voice",
-                        "displayName": "voice",
+                        "modelId": "avatar",
+                        "displayName": "avatar",
                         "status": "active",
                         "capabilities": {"modalities":["audio"],"toolCalling":false,"streaming":true,
                             "structuredOutput":false,"vision":false,"audio":true,"reasoning":false},
-                        "metadata": {"raw": {"modalityCapabilities": ["realtime.voice"],
+                        "metadata": {"raw": {"modalityCapabilities": ["realtime.avatar"],
                             "realtime": {"protocol":"openai-realtime","path":"/realtime"}}}
                     }],
                     "enabled": true
@@ -3289,15 +3447,21 @@ async fn a_declared_realtime_operation_is_a_candidate() {
     );
     let capabilities = client.rpc("modality.capabilities", json!({})).await;
     assert_ok(&capabilities);
-    let voice = operation_entry(&capabilities, "realtime", "voice");
-    assert_eq!(voice["available"], true, "{voice}");
-    assert_eq!(voice["reasons"], json!([]), "{voice}");
+    let avatar = operation_entry(&capabilities, "realtime", "avatar");
+    assert_eq!(avatar["available"], false, "{avatar}");
     assert_eq!(
-        voice["options"],
-        json!([{"providerId": created, "modelId": "voice", "available": true}]),
-        "{voice}"
+        avatar["reasons"],
+        json!([{"dimension": "adapter",
+            "detail": "No available adapter serves realtime.avatar"}]),
+        "{avatar}"
     );
-    for operation in ["transcribe", "avatar"] {
+    assert_eq!(
+        avatar["options"],
+        json!([{"providerId": created, "modelId": "avatar", "available": true}]),
+        "the option follows the transport declaration: {avatar}"
+    );
+    assert!(avatar["effective"].is_null(), "{avatar}");
+    for operation in ["voice", "transcribe"] {
         let entry = operation_entry(&capabilities, "realtime", operation);
         assert_eq!(entry["available"], false, "{entry}");
         assert_eq!(entry["reasons"][0]["dimension"], "adapter", "{entry}");
@@ -3307,6 +3471,27 @@ async fn a_declared_realtime_operation_is_a_candidate() {
             "{entry}"
         );
     }
+    let refused = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.rpc(
+            "modality.realtime.open",
+            json!({"operation": "avatar", "model": {"providerId": created, "modelId": "avatar"}, "params": {}}),
+        ),
+    )
+    .await
+    .expect("the refusal is local, not a connection wait");
+    assert_eq!(app_error(&refused), "unavailable", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("No available adapter serves realtime.avatar"),
+        "{refused}"
+    );
+    assert!(
+        listener.accept().is_err(),
+        "the refused open starts no provider connection"
+    );
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();

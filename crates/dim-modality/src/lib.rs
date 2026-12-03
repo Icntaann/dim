@@ -671,17 +671,21 @@ impl Evaluation {
             })
             .contains(category)
     }
-    /// Whether every model Provider would select comes from a provider whose
-    /// grant admits interactive client sessions only: the ChatGPT plan is the
-    /// one configured provider, so the missing image operation is that plan's
-    /// own limit (#1929). An empty read is no provider at all, never this
+    /// Whether every model either Provider read names comes from a provider
+    /// whose grant admits interactive client sessions only: the ChatGPT plan
+    /// is the one configured provider, so the missing image operation is that
+    /// plan's own limit (#1929). A media-only provider is absent from the chat
+    /// read, so both reads decide. No model at all is no provider, never this
     /// state.
     fn chatgpt_plan_only(&self) -> bool {
-        !self.selectable.is_empty()
-            && self
-                .selectable
-                .iter()
-                .all(|model| SESSION_ONLY_PROVIDERS.contains(&model.target.provider_id.as_str()))
+        let mut any = false;
+        for model in self.candidates() {
+            any = true;
+            if !SESSION_ONLY_PROVIDERS.contains(&model.provider_id.as_str()) {
+                return false;
+            }
+        }
+        any
     }
     fn image_adapter_reason(&self, unserved: &str) -> Reason {
         let detail = if self.implements("image") {
@@ -710,6 +714,26 @@ impl Evaluation {
                     .any(|served| served.category == category)
             })
         })
+    }
+    /// Whether a model that declares this operation has an adapter serving
+    /// it. Realtime options follow the transport declaration, so the
+    /// operation's own answer cannot come from the option list.
+    fn serves_declared_operation(&self, category: &str, row: &OperationRow) -> bool {
+        self.declared
+            .iter()
+            .filter(|model| declares(&model.operations, category, row.operation))
+            .any(|model| {
+                self.adapter(&model.target.provider_id)
+                    .is_some_and(|adapter| {
+                        adapter
+                            .0
+                            .operations(&model.target, self.declared_protocol(&model.target))
+                            .iter()
+                            .any(|served| {
+                                served.category == category && served.operation == row.operation
+                            })
+                    })
+            })
     }
     fn selectable(&self, provider_id: &str, model_id: &str) -> Option<&ModelCapabilitySnapshot> {
         self.selectable.iter().find(|model| {
@@ -945,16 +969,9 @@ impl Evaluation {
                     (false, vec![reason("build", "Not in this build")])
                 } else if !self.category_candidates(category) {
                     (false, vec![self.no_configured_model(category, row)])
-                } else if self.adapter_serves(category) {
+                } else if self.serves_declared_operation(category, row) {
                     match self.adapter_available() {
                         false => (false, vec![reason("runtime", "The adapter is unavailable")]),
-                        true if !served => (
-                            false,
-                            vec![reason(
-                                "adapter",
-                                format!("No available adapter serves {}", row.id(category)),
-                            )],
-                        ),
                         true => (true, vec![]),
                     }
                 } else {
@@ -995,7 +1012,7 @@ impl Evaluation {
                             "The adapter serves no image model Provider lists",
                         )],
                     )
-                } else if !self.category_candidates(category) {
+                } else if !has_candidates {
                     (false, vec![self.no_configured_model(category, row)])
                 } else if self.adapter_serves(category) {
                     (
@@ -1005,15 +1022,13 @@ impl Evaluation {
                             format!("No available adapter serves {}", row.id(category)),
                         )],
                     )
-                } else if has_candidates {
+                } else {
                     (
                         false,
                         vec![self.image_adapter_reason(
                             "The adapter serves no image model Provider lists",
                         )],
                     )
-                } else {
-                    (false, vec![self.no_configured_model(category, row)])
                 }
             } else if !self.implements(category) {
                 (false, vec![reason("build", "Not in this build")])
@@ -1046,39 +1061,43 @@ impl Evaluation {
                     )),
                 })
         });
-        let effective = match &default {
-            Some(default) if default.available => Some(Effective {
-                provider_id: default.provider_id.clone(),
-                model_id: default.model_id.clone(),
-                source: "default",
-            }),
-            Some(_) => None,
-            None => {
-                let automatic = self
-                    .global
-                    .as_ref()
-                    .filter(|global| {
-                        options.iter().any(|option| {
-                            option.available
-                                && option.model()
-                                    == (global.provider_id.as_str(), global.model_id.as_str())
-                        })
-                    })
-                    .cloned()
-                    .or_else(|| {
-                        options
-                            .iter()
-                            .find(|option| option.available)
-                            .map(|option| ModelId {
-                                provider_id: option.provider_id.clone(),
-                                model_id: option.model_id.clone(),
+        let effective = if !available {
+            None
+        } else {
+            match &default {
+                Some(default) if default.available => Some(Effective {
+                    provider_id: default.provider_id.clone(),
+                    model_id: default.model_id.clone(),
+                    source: "default",
+                }),
+                Some(_) => None,
+                None => {
+                    let automatic = self
+                        .global
+                        .as_ref()
+                        .filter(|global| {
+                            options.iter().any(|option| {
+                                option.available
+                                    && option.model()
+                                        == (global.provider_id.as_str(), global.model_id.as_str())
                             })
-                    });
-                automatic.map(|model| Effective {
-                    provider_id: model.provider_id,
-                    model_id: model.model_id,
-                    source: "automatic",
-                })
+                        })
+                        .cloned()
+                        .or_else(|| {
+                            options
+                                .iter()
+                                .find(|option| option.available)
+                                .map(|option| ModelId {
+                                    provider_id: option.provider_id.clone(),
+                                    model_id: option.model_id.clone(),
+                                })
+                        });
+                    automatic.map(|model| Effective {
+                        provider_id: model.provider_id,
+                        model_id: model.model_id,
+                        source: "automatic",
+                    })
+                }
             }
         };
         OperationSnapshot {
@@ -1820,6 +1839,59 @@ mod understand_tests {
                 .first()
                 .map(|reason| reason.detail.as_str()),
             Some("No configured model serves image.generate"),
+            "{snapshot:?}"
+        );
+    }
+
+    /// A video-only or speech-only provider can be absent from the chat read;
+    /// the ChatGPT plan's own missing image generation is not the answer when
+    /// another media provider is configured (#1929).
+    #[tokio::test]
+    async fn a_media_provider_outside_the_chat_read_is_not_a_chatgpt_only_home() {
+        let category = catalog_category("image").unwrap();
+        let row = category
+            .rows
+            .iter()
+            .find(|row| row.operation == "generate")
+            .unwrap();
+        for operation in ["video.generate", "speech.synthesize"] {
+            let (mut mixed, _adapter) =
+                evaluation_with_adapter(vec![vision_model("openai-chatgpt", false)], &["image"]);
+            mixed.declared = vec![ModalityModelSnapshot {
+                target: ModelId {
+                    provider_id: "018ec73f-0000-7000-8000-0000000000aa".into(),
+                    model_id: "media".into(),
+                },
+                operations: vec![operation.into()],
+                protocol: ModelProtocol::OpenaiCompatible,
+            }];
+            let snapshot = mixed.operation("image", row);
+            assert_eq!(
+                snapshot
+                    .reasons
+                    .first()
+                    .map(|reason| reason.detail.as_str()),
+                Some("No configured model serves image.generate"),
+                "{operation}: {snapshot:?}"
+            );
+        }
+
+        // A media model from the plan itself keeps the plan's own answer.
+        let (mut plan_media, _adapter) =
+            evaluation_with_adapter(vec![vision_model("openai-chatgpt", false)], &["image"]);
+        plan_media.declared = vec![ModalityModelSnapshot {
+            target: ModelId {
+                provider_id: "openai-chatgpt".into(),
+                model_id: "plan-media".into(),
+            },
+            operations: vec!["video.generate".into()],
+            protocol: ModelProtocol::OpenaiCompatible,
+        }];
+        let snapshot = plan_media.operation("image", row);
+        assert!(
+            snapshot.reasons[0]
+                .detail
+                .contains("ChatGPT plan preview serves no image generation"),
             "{snapshot:?}"
         );
     }
