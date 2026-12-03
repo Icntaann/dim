@@ -8,7 +8,7 @@
 
 use crate::run_archive::{
     ActivityRecord, ActivityState, ArchiveError, CallerRef, MAX_ACTIVE_RUNS, ReportTarget,
-    RunArchive, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
+    RunArchive, RunIndexEntry, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
 };
 use crate::script_definition::{self, ScriptEntry};
 use crate::script_engine::{EngineError, RunControl, RunOutcome};
@@ -403,6 +403,9 @@ pub(crate) fn status(
 }
 
 /// The recent runs a status read without a run id answers.
+///
+/// The management view reads the index summaries only; the Session view reads
+/// each record because visibility depends on who started the run.
 pub(crate) fn recent(
     shared: &Shared,
     limit: Option<u32>,
@@ -411,23 +414,29 @@ pub(crate) fn recent(
     let limit = limit_value(limit)? as usize;
     let index = shared.archive.read_index()?;
     let mut runs = Vec::new();
-    let mut visible_total = 0usize;
+    let mut total = 0usize;
     for entry in &index.runs {
-        let Ok(run) = shared.archive.read_run(&entry.run_id) else {
-            continue;
+        let summary = match viewer {
+            Some(caller) => {
+                let Ok(run) = shared.archive.read_run(&entry.run_id) else {
+                    continue;
+                };
+                if !visible(&run, caller) {
+                    continue;
+                }
+                summary(shared, &run)
+            }
+            None => index_summary(entry),
         };
-        if viewer.is_some_and(|caller| !visible(&run, caller)) {
-            continue;
-        }
-        visible_total += 1;
+        total += 1;
         if runs.len() < limit {
-            runs.push(summary(shared, &run));
+            runs.push(summary);
         }
     }
     Ok(json!({
         "runs": runs,
-        "total": visible_total,
-        "truncated": visible_total > runs.len(),
+        "total": total,
+        "truncated": total > runs.len(),
     }))
 }
 
@@ -440,7 +449,13 @@ pub(crate) fn listing(shared: &Shared, cwd: &str) -> Result<Value, WorkflowError
         .iter()
         .filter(|entry| entry.problem.is_some())
         .count();
-    Ok(json!({"scripts": scripts, "invalid": invalid}))
+    let ignored = script_definition::legacy_artifacts(shared.archive.product(), workspace);
+    shared.log_legacy(&ignored);
+    let ignored: Vec<_> = ignored
+        .iter()
+        .map(script_definition::LegacyArtifact::report)
+        .collect();
+    Ok(json!({"scripts": scripts, "invalid": invalid, "ignored": ignored}))
 }
 
 /// One run's summary, without its activities.
@@ -457,6 +472,17 @@ pub(crate) fn summary(shared: &Shared, run: &RunRecord) -> Value {
         "report": {"state": run.report.state},
         "result": result(shared, run),
         "error": run.error,
+    })
+}
+
+/// One run's index summary, for a read that must not open run records.
+fn index_summary(entry: &RunIndexEntry) -> Value {
+    json!({
+        "run_id": entry.run_id,
+        "name": entry.name,
+        "state": entry.state,
+        "created_at": entry.created_at,
+        "ended_at": entry.ended_at,
     })
 }
 

@@ -41,6 +41,9 @@ pub const MAX_ENABLED_BYTES: usize = 4 * 1024 * 1024;
 const USER_SCRIPTS: &str = "workflow/scripts";
 const PROJECT_SCRIPTS: &str = ".dimcode/workflows";
 const ENABLED_FILE: &str = "workflow/enabled.json";
+const LEGACY_RUNS_FILE: &str = "workflow/runs.json";
+const LEGACY_SETTINGS_FILE: &str = "workflow.json";
+const LEGACY_PROJECT_SUFFIX: &str = ".yaml";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ScriptDefinitionError {
@@ -211,6 +214,136 @@ pub fn is_valid_name(name: &str) -> bool {
     }
     name.len() <= MAX_NAME_CHARS
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// A legacy artifact this version keeps on disk but never reads.
+///
+/// Detection checks fixed paths under the product home and one flat directory
+/// under the workspace; it never recurses and never opens an artifact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyArtifact {
+    /// `<product>/workflow/runs.json`: the steps implementation's run store.
+    RunsFile { path: PathBuf },
+    /// `<product>/workflow.json`: the steps implementation's Settings document.
+    SettingsFile { path: PathBuf },
+    /// `<workspace>/.dimcode/workflows` holding `.yaml` project definitions.
+    ProjectScripts { path: PathBuf, count: usize },
+}
+
+/// One legacy artifact as `workflow.list` and the startup log report it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LegacyReport {
+    pub kind: &'static str,
+    pub path: PathBuf,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+}
+
+impl LegacyArtifact {
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::RunsFile { path } | Self::SettingsFile { path } => path,
+            Self::ProjectScripts { path, .. } => path,
+        }
+    }
+
+    /// The identity that makes one process report an artifact only once.
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.name(), self.path().display())
+    }
+
+    /// The one-line description `workflow.list` shows and the log carries.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::RunsFile { path } => {
+                format!("{} (old runs store)", path.display())
+            }
+            Self::SettingsFile { path } => {
+                format!("{} (old workflow settings)", path.display())
+            }
+            Self::ProjectScripts { path, count } => format!(
+                "{} ({count} old .yaml project script{})",
+                path.display(),
+                if *count == 1 { "" } else { "s" }
+            ),
+        }
+    }
+
+    /// The artifact as a reply item.
+    pub fn report(&self) -> LegacyReport {
+        LegacyReport {
+            kind: self.name(),
+            path: self.path().to_path_buf(),
+            description: self.describe(),
+            count: match self {
+                Self::ProjectScripts { count, .. } => Some(*count),
+                _ => None,
+            },
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::RunsFile { .. } => "runs_file",
+            Self::SettingsFile { .. } => "settings_file",
+            Self::ProjectScripts { .. } => "project_scripts",
+        }
+    }
+}
+
+/// The legacy artifacts under one product home.
+///
+/// The scan is two existence checks: no directory is listed and no file is
+/// opened.
+pub fn legacy_product_artifacts(product: &Path) -> Vec<LegacyArtifact> {
+    let mut found = Vec::new();
+    let runs = product.join(LEGACY_RUNS_FILE);
+    if runs.is_file() {
+        found.push(LegacyArtifact::RunsFile { path: runs });
+    }
+    let settings = product.join(LEGACY_SETTINGS_FILE);
+    if settings.is_file() {
+        found.push(LegacyArtifact::SettingsFile { path: settings });
+    }
+    found
+}
+
+/// The legacy artifacts under one workspace.
+///
+/// Only the flat project script directory is read, and only to count `.yaml`
+/// entries; the files themselves are never opened.
+pub fn legacy_workspace_artifacts(workspace: &Path) -> Vec<LegacyArtifact> {
+    if !workspace.is_absolute() {
+        return Vec::new();
+    }
+    let directory = workspace.join(PROJECT_SCRIPTS);
+    let count = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(LEGACY_PROJECT_SUFFIX))
+            })
+            .count(),
+        Err(_) => 0,
+    };
+    if count == 0 {
+        return Vec::new();
+    }
+    vec![LegacyArtifact::ProjectScripts {
+        path: directory,
+        count,
+    }]
+}
+
+/// The legacy artifacts `workflow.list` reports for one product and workspace.
+pub fn legacy_artifacts(product: &Path, workspace: &Path) -> Vec<LegacyArtifact> {
+    let mut found = legacy_product_artifacts(product);
+    found.extend(legacy_workspace_artifacts(workspace));
+    found
 }
 
 /// Serializes run arguments and checks the `256 KiB` argument bound.

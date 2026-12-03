@@ -160,6 +160,11 @@ workflow.control
 `submit` is a normal high-risk tool action. Permission presets that ask will ask; `FullAccess`
 allows it without an extra prompt.
 
+`list` reports the saved scripts and, without opening them, the legacy artifacts this version
+keeps: the old `workflow/runs.json` store, the old `workflow.json` Settings document and old
+`.yaml` project scripts. Detection checks fixed paths and lists one directory; it never recurses.
+Each artifact is logged once and appears in the `list` result.
+
 Status returns a run summary, a bounded activity page and the current event sequence. The run
 archive is authoritative. Session events (`run.changed`, `activity.changed`, `progress.log`,
 `progress.phase`, `report.changed`) are notifications for the GUI and never enter model

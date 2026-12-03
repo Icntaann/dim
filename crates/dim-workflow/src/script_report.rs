@@ -127,10 +127,15 @@ impl RunObserver for ReportSink {
         if !run.state.reports() || run.report_to.is_none() {
             return;
         }
-        run.report = ReportRecord {
-            state: ReportState::Pending,
-            submission_id: Some(report_submission(&run.run_id)),
-        };
+        run.report = pending_report(&run.run_id);
+    }
+}
+
+/// The report record a run that reports carries before its first delivery.
+pub(crate) fn pending_report(run_id: &str) -> ReportRecord {
+    ReportRecord {
+        state: ReportState::Pending,
+        submission_id: Some(report_submission(run_id)),
     }
 }
 

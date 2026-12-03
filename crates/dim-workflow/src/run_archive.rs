@@ -1,10 +1,10 @@
 //! The per-run archive under `<product>/workflow/runs`.
 //!
 //! One run owns one directory: `run.json`, the immutable `script.js` and
-//! `args.json` snapshots, `result.json`, `progress.jsonl` and one file per
-//! activity under `activities/<call_index>-<attempt>.json`. `runs/index.json`
-//! is a summary only; `run.json` stays authoritative. Every file is replaced
-//! atomically and read with the bound its format declares.
+//! `args.json` snapshots, `result.json` and one file per activity under
+//! `activities/<call_index>-<attempt>.json`. `runs/index.json` is a summary
+//! only; `run.json` stays authoritative. Every file is replaced atomically and
+//! read with the bound its format declares.
 //!
 //! Run records here are `dim.workflow.run/v1` and carry no step fields. The old
 //! `workflow/runs.json` store is a different format with a different owner and
@@ -27,7 +27,6 @@ pub const SCRIPT_FILE: &str = "script.js";
 pub const ARGS_FILE: &str = "args.json";
 pub const RUN_FILE: &str = "run.json";
 pub const RESULT_FILE: &str = "result.json";
-pub const PROGRESS_FILE: &str = "progress.jsonl";
 pub const ACTIVITIES_DIR: &str = "activities";
 pub const INDEX_FILE: &str = "index.json";
 
@@ -805,10 +804,6 @@ impl RunArchive {
 
     pub fn result_file(&self, run_id: &str) -> Result<PathBuf, ArchiveError> {
         Ok(self.run_dir(run_id)?.join(RESULT_FILE))
-    }
-
-    pub fn progress_file(&self, run_id: &str) -> Result<PathBuf, ArchiveError> {
-        Ok(self.run_dir(run_id)?.join(PROGRESS_FILE))
     }
 
     pub fn activities_dir(&self, run_id: &str) -> Result<PathBuf, ArchiveError> {

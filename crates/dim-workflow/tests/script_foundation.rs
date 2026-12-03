@@ -7,9 +7,9 @@ use dim_workflow::run_archive::{
     activity_file_name, now, parse_activity_file_name, valid_run_id,
 };
 use dim_workflow::script_definition::{
-    self, EnabledConfig, EnabledStore, MAX_ARGS_BYTES, MAX_BODY_BYTES, MAX_META_BYTES,
-    MAX_SOURCE_BYTES, ScriptDefinition, ScriptDefinitionError, project_script_path, source_hash,
-    user_script_path,
+    self, EnabledConfig, EnabledStore, LegacyArtifact, MAX_ARGS_BYTES, MAX_BODY_BYTES,
+    MAX_META_BYTES, MAX_SOURCE_BYTES, ScriptDefinition, ScriptDefinitionError, project_script_path,
+    source_hash, user_script_path,
 };
 use dim_workflow::script_owner::recover_archive;
 use dim_workflow::script_report::Reports;
@@ -785,6 +785,92 @@ async fn startup_recovery_reconciles_a_stale_index() {
     assert_eq!(
         armed.map(|(run_id, _)| run_id).as_deref(),
         Some("run-completed")
+    );
+}
+
+#[tokio::test]
+async fn startup_completes_a_run_whose_result_committed_before_its_terminal_record() {
+    let home = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(home.path());
+    let mut running = record("run-result", SCRIPT);
+    running.report_to = Some(ReportTarget {
+        session_id: "session-1".into(),
+        branch_id: "branch-1".into(),
+    });
+    archive.create_run(&running, SCRIPT, "{}").unwrap();
+    archive
+        .write_result(&ResultRecord::new("run-result", json!({ "ok": true })).unwrap())
+        .unwrap();
+
+    let reports = Reports::default();
+    recover_archive(&archive, &reports).unwrap();
+
+    let recovered = archive.read_run("run-result").unwrap();
+    assert_eq!(recovered.state, RunState::Completed);
+    assert_eq!(recovered.result_file.as_deref(), Some(RESULT_FILE));
+    assert!(recovered.ended_at.is_some());
+    assert_eq!(recovered.report.state, ReportState::Pending);
+    assert_eq!(
+        recovered.report.submission_id.as_deref(),
+        Some("workflow:run-result")
+    );
+    assert_eq!(
+        archive.read_index().unwrap().runs[0].state,
+        RunState::Completed,
+        "the index follows the completed record"
+    );
+
+    let armed = tokio::time::timeout(Duration::from_secs(5), reports.next())
+        .await
+        .expect("the pending report is armed");
+    assert_eq!(
+        armed.map(|(run_id, _)| run_id).as_deref(),
+        Some("run-result")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), reports.next())
+            .await
+            .is_err(),
+        "the pending report is armed once"
+    );
+}
+
+#[test]
+fn legacy_artifacts_are_found_without_reading_them() {
+    let product = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    assert!(
+        script_definition::legacy_artifacts(product.path(), workspace.path()).is_empty(),
+        "a fresh product reports no legacy data"
+    );
+
+    std::fs::create_dir_all(product.path().join("workflow")).unwrap();
+    std::fs::write(product.path().join("workflow/runs.json"), "not json").unwrap();
+    std::fs::write(product.path().join("workflow.json"), "not json").unwrap();
+    let project = workspace.path().join(".dimcode/workflows");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("review.yaml"), "name: review").unwrap();
+    std::fs::write(project.join("second.yaml"), "name: second").unwrap();
+    std::fs::write(project.join("kept.js"), "export const meta = {};").unwrap();
+
+    let found = script_definition::legacy_artifacts(product.path(), workspace.path());
+    assert_eq!(found.len(), 3);
+    assert!(matches!(found[0], LegacyArtifact::RunsFile { .. }));
+    assert!(matches!(found[1], LegacyArtifact::SettingsFile { .. }));
+    assert_eq!(
+        found[2],
+        LegacyArtifact::ProjectScripts {
+            path: project,
+            count: 2,
+        },
+        "only .yaml files are legacy project scripts"
+    );
+    assert_eq!(
+        found[2].describe(),
+        format!(
+            "{} (2 old .yaml project scripts)",
+            workspace.path().join(".dimcode/workflows").display()
+        )
     );
 }
 

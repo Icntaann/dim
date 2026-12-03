@@ -11,6 +11,7 @@ use crate::run_archive::{
     ArchiveError, CallerRef, ReportTarget, RunArchive, RunRecord, RunSource, RunState, StartedBy,
     now,
 };
+use crate::script_definition::LegacyArtifact;
 use crate::script_engine::{RunControl, RunEngine};
 use crate::script_events::{Events, SessionNotices};
 use crate::script_report::{self, Delivery, ReportSink, Reports};
@@ -27,10 +28,10 @@ use rutis::{Ctx, Error};
 use rutis_bridge::session::{HostDispatch, host_key};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -225,6 +226,8 @@ pub struct Shared {
     pub runs: RunControls,
     pub reports: Arc<Reports>,
     pub events: Arc<Events>,
+    /// Legacy artifacts already reported, so one process logs each once.
+    legacy_logged: Mutex<BTreeSet<String>>,
 }
 
 impl Shared {
@@ -262,6 +265,28 @@ impl Shared {
             biased;
             _ = self.closing.cancelled() => false,
             activated = self.activity.activated() => activated,
+        }
+    }
+
+    /// Reports legacy data this version keeps but never reads.
+    ///
+    /// Each artifact is logged once per process; a repeated list does not
+    /// repeat it.
+    pub fn log_legacy(&self, artifacts: &[LegacyArtifact]) {
+        for artifact in artifacts {
+            if !self
+                .legacy_logged
+                .lock()
+                .expect("workflow legacy log")
+                .insert(artifact.key())
+            {
+                continue;
+            }
+            tracing::warn!(
+                path = %artifact.path().display(),
+                "legacy workflow data is kept and ignored: {}",
+                artifact.describe()
+            );
         }
     }
 }
@@ -439,11 +464,21 @@ fn list_reply(value: &Value) -> RunReply {
             )),
         }
     }
-    let content = if lines.is_empty() {
+    let mut content = if lines.is_empty() {
         "workflow: no saved scripts".to_string()
     } else {
         format!("workflow scripts:\n{}", lines.join("\n"))
     };
+    let ignored = value["ignored"].as_array().cloned().unwrap_or_default();
+    if !ignored.is_empty() {
+        content.push_str("\nlegacy workflow data is kept and ignored:");
+        for artifact in &ignored {
+            content.push_str(&format!(
+                "\n  {}",
+                artifact["description"].as_str().unwrap_or_default()
+            ));
+        }
+    }
     RunReply::with_structured(content, value.clone())
 }
 
@@ -580,6 +615,7 @@ impl DynPlugin for WorkflowPlugin {
                 runs: std::sync::Mutex::new(BTreeMap::new()),
                 reports,
                 events,
+                legacy_logged: Mutex::new(BTreeSet::new()),
             });
             let cleanup = shared.clone();
             let withdrawal = Authoring::new(&product, self.skills.clone());
@@ -601,6 +637,9 @@ impl DynPlugin for WorkflowPlugin {
                     format!("workflow runs: {error}").into(),
                 ))
             })?;
+            shared.log_legacy(&crate::script_definition::legacy_product_artifacts(
+                &product,
+            ));
             let owner = Arc::new(WorkflowRuns {
                 shared: shared.clone(),
             });
@@ -734,7 +773,8 @@ fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// Reads the archive at startup: rebuilds the index from the run directories so
 /// a crash between a run write and its index update hides nothing, turns
 /// unfinished runs into a resumable state and arms the reports a previous
-/// process left pending. A run is never resumed automatically.
+/// process left pending. A run whose result committed before its terminal write
+/// is completed from that result; no run is resumed automatically.
 pub fn recover_archive(archive: &RunArchive, reports: &Reports) -> Result<(), ArchiveError> {
     let rebuilt = archive.rebuild_index()?;
     for orphan in &rebuilt.orphans {
@@ -748,21 +788,33 @@ pub fn recover_archive(archive: &RunArchive, reports: &Reports) -> Result<(), Ar
         let Ok(mut run) = archive.read_run(&entry.run_id) else {
             continue;
         };
-        match run.state {
+        let changed = match run.state {
+            RunState::Running if archive.read_result(&entry.run_id).is_ok() => {
+                run.state = RunState::Completed;
+                run.result_file = Some(crate::run_archive::RESULT_FILE.to_string());
+                run.ended_at = Some(now());
+                if run.report_to.is_some() {
+                    run.report = script_report::pending_report(&run.run_id);
+                }
+                run.updated_at = now();
+                true
+            }
             RunState::Running => {
                 run.state = RunState::Paused;
                 run.updated_at = now();
-                archive.write_run(&run)?;
-                archive.update_index(&run)?;
+                true
             }
             RunState::Stopping => {
                 run.state = RunState::Stopped;
                 run.ended_at = Some(now());
                 run.updated_at = now();
-                archive.write_run(&run)?;
-                archive.update_index(&run)?;
+                true
             }
-            _ => {}
+            _ => false,
+        };
+        if changed {
+            archive.write_run(&run)?;
+            archive.update_index(&run)?;
         }
         if run.state.reports() && run.report.state == crate::run_archive::ReportState::Pending {
             reports.schedule(&run.run_id);
@@ -1008,6 +1060,36 @@ mod tests {
                 cwd: "/workspace".into(),
             },
         }
+    }
+
+    #[test]
+    fn a_listing_reply_mentions_the_legacy_data_it_reports() {
+        let value = json!({
+            "scripts": [],
+            "invalid": 0,
+            "ignored": [
+                {"kind": "runs_file", "path": "/home/u/workflow/runs.json", "description": "/home/u/workflow/runs.json (old runs store)"},
+                {"kind": "settings_file", "path": "/home/u/workflow.json", "description": "/home/u/workflow.json (old workflow settings)"},
+                {"kind": "project_scripts", "path": "/ws/.dimcode/workflows", "description": "/ws/.dimcode/workflows (2 old .yaml project scripts)", "count": 2}
+            ]
+        });
+        let reply = list_reply(&value);
+        assert!(reply.content.starts_with("workflow: no saved scripts"));
+        assert!(
+            reply
+                .content
+                .contains("legacy workflow data is kept and ignored")
+        );
+        assert!(
+            reply
+                .content
+                .contains("/home/u/workflow/runs.json (old runs store)")
+        );
+        assert!(
+            reply
+                .content
+                .contains("/ws/.dimcode/workflows (2 old .yaml project scripts)")
+        );
     }
 
     #[test]

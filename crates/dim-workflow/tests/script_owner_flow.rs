@@ -4,7 +4,8 @@ mod support;
 
 use dim_client::Message;
 use dim_workflow::run_archive::{
-    CallerRef, RunArchive, RunRecord, RunSource, ScriptSnapshot, StartedBy,
+    CallerRef, INDEX_FORMAT, ReportState, ResultRecord, RunArchive, RunIndex, RunIndexEntry,
+    RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy,
 };
 use dim_workflow::script_definition::source_hash;
 use serde_json::{Value, json};
@@ -777,6 +778,169 @@ async fn stage_presets(client: &mut dim_client::Client, status: &Value) -> Vec<S
         presets.push(permission["policy"]["preset"].as_str().unwrap().to_owned());
     }
     presets
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_exposes_a_result_committed_before_the_terminal_record() {
+    let home = home();
+    let archive = RunArchive::new(home.path());
+    let source = script_with("review-changes", "throw new Error(\"must not run\");");
+    let run = RunRecord::new(
+        "run-result",
+        "review-changes",
+        RunSource::Submit,
+        StartedBy::Management,
+        home.path().to_str().unwrap(),
+        CallerRef {
+            session_id: "management".into(),
+            branch_id: "management".into(),
+            call_id: "management".into(),
+        },
+        ScriptSnapshot::new(source_hash(source.as_bytes())),
+    );
+    archive.create_run(&run, &source, "{}").unwrap();
+    archive
+        .write_result(&ResultRecord::new("run-result", json!({"ok": true})).unwrap())
+        .unwrap();
+
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let status: Value = client
+        .typed("workflow.status", json!({"run_id": "run-result"}))
+        .await
+        .unwrap();
+    assert_eq!(status["run"]["state"], json!("completed"));
+    assert_eq!(status["run"]["result"]["preview"], json!("{\"ok\":true}"));
+    assert_eq!(
+        status["activities"]["items"],
+        json!([]),
+        "startup recovery exposes the result without running the script"
+    );
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_delivered_before_its_state_was_written_is_delivered_once() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, home.path()).await;
+    let submitted: Value = client
+        .typed(
+            "workflow.submit",
+            json!({
+                "script": script_with("review-changes", "return 1;"),
+                "cwd": home.path(),
+                "report_to": {"session_id": session, "branch_id": "main"},
+            }),
+        )
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap().to_string();
+    let reported = wait_for(&mut client, &run_id, |status| {
+        status["run"]["report"]["state"] == json!("delivered")
+    })
+    .await;
+    assert_eq!(reported["run"]["report"]["state"], json!("delivered"));
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    // The delivery committed, then the process died before writing the state.
+    let archive = RunArchive::new(home.path());
+    let mut crashed = archive.read_run(&run_id).unwrap();
+    crashed.report.state = ReportState::Pending;
+    archive.write_run(&crashed).unwrap();
+
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    wait_for(&mut client, &run_id, |status| {
+        status["run"]["report"]["state"] == json!("delivered")
+    })
+    .await;
+    let marker = format!("<dim-workflow kind=\"report\" run=\"{run_id}\"");
+    let reports: Vec<String> = input_blocks(&mut client, &session)
+        .await
+        .into_iter()
+        .filter(|text| text.starts_with(&marker))
+        .collect();
+    assert_eq!(
+        reports.len(),
+        1,
+        "the submission id deduplicates the delivered report: {reports:?}"
+    );
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_listing_reports_legacy_artifacts_without_reading_them() {
+    let home = home();
+    std::fs::create_dir_all(home.path().join("workflow")).unwrap();
+    std::fs::write(home.path().join("workflow/runs.json"), "{}").unwrap();
+    std::fs::write(home.path().join("workflow.json"), "{}").unwrap();
+    let legacy = home.path().join(".dimcode/workflows");
+    std::fs::create_dir_all(&legacy).unwrap();
+    std::fs::write(legacy.join("review.yaml"), "name: review").unwrap();
+    std::fs::write(legacy.join("kept.js"), "export const meta = {};").unwrap();
+
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let listing: Value = client
+        .typed("workflow.list", json!({"cwd": home.path()}))
+        .await
+        .unwrap();
+    let ignored = listing["ignored"].as_array().unwrap();
+    assert_eq!(ignored.len(), 3, "{listing}");
+    assert_eq!(ignored[0]["kind"], json!("runs_file"));
+    assert_eq!(
+        ignored[0]["path"],
+        json!(home.path().join("workflow/runs.json"))
+    );
+    assert_eq!(ignored[1]["kind"], json!("settings_file"));
+    assert_eq!(ignored[2]["kind"], json!("project_scripts"));
+    assert_eq!(ignored[2]["count"], json!(1));
+
+    // The legacy files stay in place and are never read as definitions.
+    assert!(home.path().join("workflow/runs.json").is_file());
+    assert!(legacy.join("review.yaml").is_file());
+    let scripts = listing["scripts"].as_array().unwrap();
+    assert_eq!(
+        scripts.len(),
+        1,
+        "only kept.js is a saved script: {listing}"
+    );
+    assert_eq!(scripts[0]["name"], json!("kept"));
+    server.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recent_runs_are_read_from_the_index_without_opening_run_records() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let archive = RunArchive::new(home.path());
+    archive
+        .write_index(&RunIndex {
+            format: INDEX_FORMAT.into(),
+            runs: vec![RunIndexEntry {
+                run_id: "run-index-only".into(),
+                name: "review-changes".into(),
+                state: RunState::Completed,
+                created_at: "2026-12-02T00:00:00.000Z".into(),
+                ended_at: Some("2026-12-02T00:00:01.000Z".into()),
+            }],
+        })
+        .unwrap();
+
+    let recent: Value = client.typed("workflow.status", json!({})).await.unwrap();
+    assert_eq!(recent["total"], json!(1));
+    assert_eq!(recent["runs"][0]["run_id"], json!("run-index-only"));
+    assert_eq!(recent["runs"][0]["state"], json!("completed"));
+    assert!(
+        !home.path().join("workflow/runs/run-index-only").exists(),
+        "the read answered from the index alone"
+    );
+    server.shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread")]

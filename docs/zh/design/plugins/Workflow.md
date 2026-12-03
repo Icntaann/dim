@@ -141,6 +141,10 @@ workflow.control
 
 `submit` 是普通高风险工具动作。需要询问的权限预设会询问；完全访问模式直接允许。
 
+`list` 列出已保存脚本，并在不打开文件的前提下报告本版本保留的旧数据：旧
+`workflow/runs.json`、旧 `workflow.json` 设置文档和旧 `.yaml` 项目脚本。检测只检查固定路径
+和列举一层目录，不递归。每项只记录一次日志，并出现在 `list` 结果里。
+
 状态返回运行摘要、分页阶段和当前事件序号。运行档案是权威状态。会话事件
 （`run.changed`、`activity.changed`、`progress.log`、`progress.phase`、`report.changed`）
 只供界面显示，不进入模型上下文。界面重连时先读状态快照，再接收高于快照序号的事件。
