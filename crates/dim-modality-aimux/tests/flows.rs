@@ -3062,3 +3062,161 @@ async fn capabilities_list_the_h3_models_available_and_the_legacy_ids_unavailabl
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+fn operation_entry<'a>(snapshot: &'a Value, category: &str, operation: &str) -> &'a Value {
+    let categories = snapshot["result"]["categories"].as_array().unwrap();
+    let entry = categories
+        .iter()
+        .find(|entry| entry["category"] == category)
+        .unwrap_or_else(|| panic!("no {category} category: {snapshot}"));
+    entry["operations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["operation"] == operation)
+        .unwrap_or_else(|| panic!("no {category}.{operation}: {snapshot}"))
+}
+
+/// A product build that implements a category reports a missing model as a
+/// configuration fact, not as a build fact (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_product_build_without_a_provider_reports_configuration() {
+    let home = home("availability-fresh");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    for (category, operation) in [
+        ("image", "generate"),
+        ("video", "generate"),
+        ("speech", "synthesize"),
+        ("speech", "transcribe"),
+        ("realtime", "voice"),
+    ] {
+        let entry = operation_entry(&capabilities, category, operation);
+        assert_eq!(entry["available"], false, "{category}.{operation}");
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "configuration",
+                "detail": format!("No configured model serves {category}.{operation}")}]),
+            "{category}.{operation}"
+        );
+        assert_eq!(entry["options"], json!([]), "{category}.{operation}");
+    }
+    let music = operation_entry(&capabilities, "music", "generate");
+    assert_eq!(
+        music["reasons"],
+        json!([{"dimension": "build", "detail": "Not in this build"}]),
+        "a category no adapter implements keeps the build fact"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The relay's declared media models are candidates, and a category it does
+/// not configure is a configuration fact (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_relay_reports_an_implemented_category_without_a_candidate() {
+    let stub = media_stub(0).await;
+    let home = home("availability-relay");
+    let server = start_in_relay(home.clone(), &stub.root).await;
+    let mut client = Client::new(&server).await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.refresh",
+                json!({"providerId": "dimcode-api-oauth"}),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    let video = operation_entry(&capabilities, "video", "generate");
+    assert_eq!(video["available"], true, "{video}");
+    let options = video["options"].as_array().unwrap();
+    for model_id in ["seedance-2.0", "minimax-h3"] {
+        assert!(
+            options.iter().any(|option| {
+                option["providerId"] == "dimcode-api-oauth"
+                    && option["modelId"] == model_id
+                    && option["available"] == true
+            }),
+            "the relay's {model_id} serves video.generate: {video}"
+        );
+    }
+    for operation in ["synthesize", "transcribe"] {
+        let entry = operation_entry(&capabilities, "speech", operation);
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "configuration",
+                "detail": format!("No configured model serves speech.{operation}")}]),
+            "no relay entry declares this operation: {entry}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A created provider's media model routes outside the OpenAI-compatible
+/// family: the declared candidate exists, but the binding does not serve it,
+/// which is an adapter fact (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_the_family_does_not_serve_reports_the_adapter_reason() {
+    let home = home("availability-unserved");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    let created = "018ec73f-0000-7000-8000-0000000000c7";
+    let descriptor = |model_id: &str, operations: Value| {
+        json!({
+            "modelId": model_id,
+            "displayName": model_id,
+            "status": "active",
+            "capabilities": {"modalities":["image"],"toolCalling":false,"streaming":true,
+                "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+            "metadata": {"raw": {"modalityCapabilities": operations}}
+        })
+    };
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": created,
+                    "displayName": "Created",
+                    "connection": {"driverKind": "gemini", "baseUrl": "http://127.0.0.1:1/v1beta", "auth": {"type": "anonymous"}},
+                    "models": [
+                        descriptor("custom-video", json!(["video.generate"])),
+                        descriptor("custom-speech", json!(["speech.synthesize"]))
+                    ],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    let capabilities = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&capabilities);
+    for (category, operation, model_id) in [
+        ("video", "generate", "custom-video"),
+        ("speech", "synthesize", "custom-speech"),
+    ] {
+        let entry = operation_entry(&capabilities, category, operation);
+        assert_eq!(entry["available"], false, "{entry}");
+        assert_eq!(
+            entry["reasons"],
+            json!([{"dimension": "adapter",
+                "detail": format!("No available adapter serves {category}.{operation}")}]),
+            "the candidate exists but its binding does not serve the operation: {entry}"
+        );
+        assert_eq!(
+            entry["options"],
+            json!([{"providerId": created, "modelId": model_id, "available": false,
+                "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+            "{entry}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

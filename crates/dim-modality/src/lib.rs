@@ -65,7 +65,7 @@ pub use realtime::{DEFAULT_FRAME_BYTES, DEFAULT_IDLE, DEFAULT_SESSIONS, Realtime
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -282,12 +282,13 @@ pub(crate) fn is_understand(category: &str, operation: &str) -> bool {
 }
 
 /// Providers whose grants admit interactive client sessions only
-/// (docs/design/appserver/chatgpt-plan.md), never a Session-less auxiliary call.
-const SESSION_ONLY_UNDERSTAND_PROVIDERS: [&str; 1] = ["openai-chatgpt"];
+/// (docs/design/appserver/chatgpt-plan.md), never a Session-less auxiliary
+/// call; the ChatGPT plan preview also serves no image generation (#1929).
+const SESSION_ONLY_PROVIDERS: [&str; 1] = ["openai-chatgpt"];
 
 fn understand_candidate(model: &ModelCapabilitySnapshot) -> bool {
     model.capabilities.vision
-        && !SESSION_ONLY_UNDERSTAND_PROVIDERS.contains(&model.target.provider_id.as_str())
+        && !SESSION_ONLY_PROVIDERS.contains(&model.target.provider_id.as_str())
 }
 
 /// Every `realtime.<operation>` is opened as a session, never submitted as a
@@ -463,7 +464,9 @@ pub(crate) struct Evaluation {
     global: Option<ModelId>,
     /// The process context adapter copies are read from per call (A.2).
     ctx: Ctx,
-    has_resolved_adapter: OnceLock<bool>,
+    /// The categories this build implements, as the family copy and the
+    /// candidate models' copies declare them (A.2 `categories`).
+    implemented: OnceLock<BTreeSet<String>>,
     /// Whether this daemon holds a HostPlatform, which a host task runs on
     /// (A14).
     host_platform: bool,
@@ -648,12 +651,40 @@ impl Evaluation {
                 .is_some_and(|adapter| adapter.0.available())
         })
     }
+    /// Whether the build implements `category` at all: the family copy or an
+    /// adapter resolved for a candidate model declares it (A.2 `categories`).
+    /// This is the fact that separates `build` from `configuration` and
+    /// `adapter`, independent of any model.
+    fn implements(&self, category: &str) -> bool {
+        self.implemented
+            .get_or_init(|| {
+                let mut categories = BTreeSet::new();
+                if let Some(family) = self.ctx.get_at(&Key::<ModalityAdapterService>::of()) {
+                    categories.extend(family.0.categories());
+                }
+                for model in self.candidates() {
+                    if let Some(adapter) = self.adapter(&model.provider_id) {
+                        categories.extend(adapter.0.categories());
+                    }
+                }
+                categories
+            })
+            .contains(category)
+    }
+    /// Whether every model Provider would select comes from a provider whose
+    /// grant admits interactive client sessions only: the ChatGPT plan is the
+    /// one configured provider, so the missing image operation is that plan's
+    /// own limit (#1929). An empty read is no provider at all, never this
+    /// state.
+    fn chatgpt_plan_only(&self) -> bool {
+        !self.selectable.is_empty()
+            && self
+                .selectable
+                .iter()
+                .all(|model| SESSION_ONLY_PROVIDERS.contains(&model.target.provider_id.as_str()))
+    }
     fn image_adapter_reason(&self, unserved: &str) -> Reason {
-        let has_adapter = *self.has_resolved_adapter.get_or_init(|| {
-            self.candidates()
-                .any(|model| self.adapter(&model.provider_id).is_some())
-        });
-        let detail = if has_adapter {
+        let detail = if self.implements("image") {
             unserved
         } else {
             "No image adapter in this build"
@@ -721,10 +752,10 @@ impl Evaluation {
         }
         if category == "image" {
             Err(self.image_adapter_reason("No available adapter serves the model"))
-        } else if !self.adapter_serves(category) {
-            Err(reason("build", "Not in this build"))
-        } else {
+        } else if self.implements(category) {
             Err(reason("adapter", "No available adapter serves the model"))
+        } else {
+            Err(reason("build", "Not in this build"))
         }
     }
     fn option(model: &ModelId) -> OptionSnapshot {
@@ -737,8 +768,12 @@ impl Evaluation {
     }
     /// Options for one operation, followed by the persisted default when it is
     /// no longer one of them.
-    fn options(&self, category: &str, row: &OperationRow) -> Vec<OptionSnapshot> {
-        let mut options = self.candidates_for(category, row);
+    fn options(
+        &self,
+        category: &str,
+        row: &OperationRow,
+        mut options: Vec<OptionSnapshot>,
+    ) -> Vec<OptionSnapshot> {
         if let Some(key) = row.key
             && let Some(default) = self.defaults.get(key)
             && !options.iter().any(|option| {
@@ -799,6 +834,30 @@ impl Evaluation {
                 .collect()
         }
     }
+    /// Whether Provider declares any model for any operation of `category`.
+    fn category_candidates(&self, category: &str) -> bool {
+        self.declared.iter().any(|model| {
+            model.operations.iter().any(|id| {
+                id.split_once('.')
+                    .is_some_and(|(declared_category, _)| declared_category == category)
+            })
+        })
+    }
+    /// The `configuration` reason for a category this build implements but no
+    /// Provider model declares the operation for. The ChatGPT plan preview's
+    /// missing image generation names its own limit instead (#1929).
+    fn no_configured_model(&self, category: &str, row: &OperationRow) -> Reason {
+        if category == "image" && row.operation == "generate" && self.chatgpt_plan_only() {
+            return reason(
+                "configuration",
+                "The ChatGPT plan preview serves no image generation; sign in to the Dim account or configure an API-key provider that serves image generation to generate images in this session without changing the chat model",
+            );
+        }
+        reason(
+            "configuration",
+            format!("No configured model serves {}", row.id(category)),
+        )
+    }
     /// Whether `configure` may persist `model` for one operation: an option
     /// the operation offers, served or not, so a default can be saved before
     /// a runtime lands. A host target must also run here (A.2.1).
@@ -830,8 +889,7 @@ impl Evaluation {
                 // sessions only cannot serve this Session-less call (#2189);
                 // the restriction is the route's, not a missing adapter.
                 Some(model)
-                    if SESSION_ONLY_UNDERSTAND_PROVIDERS
-                        .contains(&model.target.provider_id.as_str()) =>
+                    if SESSION_ONLY_PROVIDERS.contains(&model.target.provider_id.as_str()) =>
                 {
                     reason(
                         "configuration",
@@ -868,66 +926,106 @@ impl Evaluation {
         )
     }
     pub(crate) fn operation(&self, category: &str, row: &OperationRow) -> OperationSnapshot {
-        let options = self.options(category, row);
+        let candidates = self.candidates_for(category, row);
+        let has_candidates = !candidates.is_empty();
+        let options = self.options(category, row, candidates);
         let served = options.iter().any(|option| option.available);
-        let (available, reasons) = if is_understand(category, row.operation) {
-            if served {
+        let (available, reasons) =
+            if is_understand(category, row.operation) {
+                if served {
+                    (true, vec![])
+                } else {
+                    (
+                        false,
+                        vec![reason("configuration", "No selectable vision model")],
+                    )
+                }
+            } else if is_realtime(category) {
+                if !self.implements(category) {
+                    (false, vec![reason("build", "Not in this build")])
+                } else if self.adapter_serves(category) {
+                    match self.adapter_available() {
+                        false => (false, vec![reason("runtime", "The adapter is unavailable")]),
+                        true if !served => (
+                            false,
+                            vec![reason(
+                                "adapter",
+                                format!("No available adapter serves {}", row.id(category)),
+                            )],
+                        ),
+                        true => (true, vec![]),
+                    }
+                } else if self.category_candidates(category) {
+                    (
+                        false,
+                        vec![reason(
+                            "adapter",
+                            format!("No available adapter serves {}", row.id(category)),
+                        )],
+                    )
+                } else {
+                    (false, vec![self.no_configured_model(category, row)])
+                }
+            } else if host_target(category, row.operation).is_some() {
+                if served {
+                    (true, vec![])
+                } else {
+                    let mut reasons = Vec::new();
+                    if let Some(reason) = self.host_reason() {
+                        reasons.push(reason);
+                    }
+                    if let Some(reason) = self.plugin_reason() {
+                        reasons.push(reason);
+                    }
+                    (false, reasons)
+                }
+            } else if served {
                 (true, vec![])
-            } else {
+            } else if let Some(runtime) = options
+                .iter()
+                .filter_map(|option| option.reason.as_ref())
+                .find(|reason| reason.dimension == "runtime")
+            {
+                (false, vec![runtime.clone()])
+            } else if category == "image" {
+                if !self.implements(category) {
+                    (
+                        false,
+                        vec![self.image_adapter_reason(
+                            "The adapter serves no image model Provider lists",
+                        )],
+                    )
+                } else if self.adapter_serves(category) {
+                    (
+                        false,
+                        vec![reason(
+                            "adapter",
+                            format!("No available adapter serves {}", row.id(category)),
+                        )],
+                    )
+                } else if has_candidates {
+                    (
+                        false,
+                        vec![self.image_adapter_reason(
+                            "The adapter serves no image model Provider lists",
+                        )],
+                    )
+                } else {
+                    (false, vec![self.no_configured_model(category, row)])
+                }
+            } else if !self.implements(category) {
+                (false, vec![reason("build", "Not in this build")])
+            } else if has_candidates {
                 (
-                    false,
-                    vec![reason("configuration", "No selectable vision model")],
-                )
-            }
-        } else if is_realtime(category) && self.adapter_serves(category) {
-            match self.adapter_available() {
-                false => (false, vec![reason("runtime", "The adapter is unavailable")]),
-                true if !served => (
                     false,
                     vec![reason(
                         "adapter",
                         format!("No available adapter serves {}", row.id(category)),
                     )],
-                ),
-                true => (true, vec![]),
-            }
-        } else if host_target(category, row.operation).is_some() {
-            if served {
-                (true, vec![])
+                )
             } else {
-                let mut reasons = Vec::new();
-                if let Some(reason) = self.host_reason() {
-                    reasons.push(reason);
-                }
-                if let Some(reason) = self.plugin_reason() {
-                    reasons.push(reason);
-                }
-                (false, reasons)
-            }
-        } else if served && !is_realtime(category) {
-            (true, vec![])
-        } else if let Some(runtime) = options
-            .iter()
-            .filter_map(|option| option.reason.as_ref())
-            .find(|reason| reason.dimension == "runtime")
-        {
-            (false, vec![runtime.clone()])
-        } else if self.adapter_serves(category) {
-            (
-                false,
-                vec![reason(
-                    "adapter",
-                    format!("No available adapter serves {}", row.id(category)),
-                )],
-            )
-        } else if category == "image" {
-            (
-                false,
-                vec![self.image_adapter_reason("The adapter serves no image model Provider lists")],
-            )
-        } else {
-            (false, vec![reason("build", "Not in this build")])
-        };
+                (false, vec![self.no_configured_model(category, row)])
+            };
         let default = row.key.and_then(|key| self.defaults.get(key)).map(|model| {
             let (provider_id, model_id) = (model.provider_id.as_str(), model.model_id.as_str());
             options
@@ -1117,7 +1215,7 @@ pub(crate) async fn evaluate(
             declared,
             global,
             ctx: ctx.clone(),
-            has_resolved_adapter: OnceLock::new(),
+            implemented: OnceLock::new(),
             host_platform: ctx
                 .get::<dim_agent_capabilities::host_platform::HostPlatform>()
                 .is_some(),
@@ -1594,11 +1692,134 @@ mod understand_tests {
             declared: Vec::new(),
             global: None,
             ctx: Ctx::root().unwrap(),
-            has_resolved_adapter: OnceLock::new(),
+            implemented: OnceLock::new(),
             host_platform: false,
             ocr_helper: None,
             pp_ocr: PluginTargetState::Absent,
         }
+    }
+
+    /// An adapter that declares the categories a build implements and serves
+    /// no model: the classification only needs the declaration.
+    struct DeclaredCategories(&'static [&'static str]);
+    impl ModalityAdapter for DeclaredCategories {
+        fn available(&self) -> bool {
+            true
+        }
+        fn categories(&self) -> Vec<String> {
+            self.0
+                .iter()
+                .map(|category| (*category).to_owned())
+                .collect()
+        }
+        fn operations(&self, _: &ModelId, _: Option<ModelProtocol>) -> Vec<AdapterOperation> {
+            Vec::new()
+        }
+        fn submit(
+            &self,
+            _: Job,
+            _: dim_agent_capabilities::host::ModalityConnection,
+            _: CancellationToken,
+        ) -> AdapterFuture<'_, Submitted> {
+            Box::pin(async { Err(AdapterError::unavailable("not called")) })
+        }
+        fn wait(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: dim_agent_capabilities::host::ModalityConnection,
+            _: ProgressSink,
+            _: CancellationToken,
+        ) -> AdapterFuture<'_, AdapterOutput> {
+            Box::pin(async { Err(AdapterError::unavailable("not called")) })
+        }
+        fn cancel_remote(
+            &self,
+            _: &str,
+            _: dim_agent_capabilities::host::ModalityConnection,
+        ) -> AdapterFuture<'_, RemoteCancel> {
+            Box::pin(async { Err(AdapterError::unavailable("not called")) })
+        }
+        fn realtime_open(
+            &self,
+            _: dim_agent_capabilities::host::ModalityConnection,
+            _: serde_json::Value,
+            _: tokio::sync::mpsc::Sender<RealtimeEvent>,
+            _: CancellationToken,
+        ) -> AdapterFuture<'_, RealtimeOpened> {
+            Box::pin(async { Err(AdapterError::unavailable("not called")) })
+        }
+        fn realtime_send(
+            &self,
+            _: &str,
+            _: RealtimeFrame,
+            _: CancellationToken,
+        ) -> AdapterFuture<'_, ()> {
+            Box::pin(async { Err(AdapterError::unavailable("not called")) })
+        }
+        fn realtime_close(&self, _: &str) -> AdapterFuture<'_, ()> {
+            Box::pin(async { Err(AdapterError::unavailable("not called")) })
+        }
+    }
+
+    fn evaluation_with_adapter(
+        selectable: Vec<ModelCapabilitySnapshot>,
+        categories: &'static [&'static str],
+    ) -> (Evaluation, rutis::Disposer) {
+        let evaluation = evaluation(selectable, Default::default());
+        let disposer = evaluation
+            .ctx
+            .provide(ModalityAdapterService(Arc::new(DeclaredCategories(
+                categories,
+            ))))
+            .expect("a root context accepts one adapter copy");
+        (evaluation, disposer)
+    }
+
+    /// A home whose only Provider is the ChatGPT plan reports image.generate
+    /// as a configuration fact, with the providers that can serve it, instead
+    /// of claiming no image adapter is in the build (#1929).
+    #[tokio::test]
+    async fn a_chatgpt_plan_only_home_names_the_plans_missing_image_generation() {
+        let category = catalog_category("image").unwrap();
+        let row = category
+            .rows
+            .iter()
+            .find(|row| row.operation == "generate")
+            .unwrap();
+        let (plan_only, _adapter) =
+            evaluation_with_adapter(vec![vision_model("openai-chatgpt", false)], &["image"]);
+        let snapshot = plan_only.operation("image", row);
+        assert!(!snapshot.available, "{snapshot:?}");
+        let reason = snapshot.reasons.first().expect("the operation says why");
+        assert_eq!(reason.dimension, "configuration", "{reason:?}");
+        assert!(
+            reason
+                .detail
+                .contains("ChatGPT plan preview serves no image generation"),
+            "{reason:?}"
+        );
+        assert!(reason.detail.contains("Dim account"), "{reason:?}");
+        assert!(reason.detail.contains("API-key provider"), "{reason:?}");
+
+        // One model from another provider means the plan is not the only
+        // configuration, and the generic fact answers instead.
+        let (mixed, _adapter) = evaluation_with_adapter(
+            vec![
+                vision_model("openai-chatgpt", false),
+                vision_model("openai", true),
+            ],
+            &["image"],
+        );
+        let snapshot = mixed.operation("image", row);
+        assert_eq!(
+            snapshot
+                .reasons
+                .first()
+                .map(|reason| reason.detail.as_str()),
+            Some("No configured model serves image.generate"),
+            "{snapshot:?}"
+        );
     }
 
     /// An explicit or saved `image.understand` target on a vision model whose

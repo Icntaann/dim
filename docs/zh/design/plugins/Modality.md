@@ -168,7 +168,9 @@ sequenceDiagram
 
 当 Modality 无法为任何 Provider 候选模型解析到适配器时，图像任务操作、其已声明的选项以及这些选项中的默认值都报告 `adapter`，详情为 “No image adapter in this build”。
 
-Realtime 选项跟随 Provider 的传输声明，不经解析到的适配器的 `operations` 收窄。因此，不服务 realtime 的提供方专属副本可能让声明过的模型仍出现在选项中，但 `realtime.open` 以 `unavailable` 拒绝；已存在的提供方副本缺少某个操作时，不会重试家族名副本。
+可用性要说清缺失的事实，而不是最接近的表象。适配器通过 `categories`（A.2）声明本构建实现了哪些类别，与具体模型无关。没有任何已解析适配器声明的类别报 `build`；音乐、音频、3D 资产与动作这四个类别本来就没有实现。适配器声明了该类别、但没有任何 Provider 模型服务时，报 `configuration`，详情为 “No configured model serves `<category>.<operation>`”；ChatGPT 计划预览是唯一已配置 Provider 时，图像生成会点名该计划自身缺失的能力（#1929）。候选模型存在、但其提供方绑定不服务该操作时，报 `adapter`，详情为 “No available adapter serves `<category>.<operation>`”。图像操作沿用上文的措辞与上一段的规则：构建中没有图像适配器时图像操作报 `adapter` 与 “No image adapter in this build”；而构建实现了图像类别、但没有任何 Provider 候选时，报 `configuration`。
+
+Realtime 选项跟随 Provider 的传输声明，不经解析到的适配器的 `operations` 收窄。因此，不服务 realtime 的提供方专属副本可能让声明过的模型仍出现在选项中，但 `realtime.open` 以 `unavailable` 拒绝；已存在的提供方副本缺少某个操作时，不会重试家族名副本。完全没有候选模型时，已实现 realtime 类别报 `configuration`；一旦有候选模型，适配器不服务的操作仍保持 `adapter` 维度并点名该操作。
 
 `dimcode modality set-default image.generate <provider>/<model>` 和 Web 页调用 `modality.configure`，由它按操作的选项校验模型（A.3）。该操作提供的 Provider 模型即使标为 `available: false` 也可以保存。OCR 宿主目标必须能在本机运行（A.2.1）。随后经所有者写入（Settings CAS）把默认值写入 Modality 自己的 `modality` 设置文档。`model: null` 清除该默认值。回复与 `modality.capabilities` 返回的是同一个快照，含新的 `revision`，客户端无需再读一次。
 
@@ -336,11 +338,12 @@ Settings 业务来源与 `pluginFiles` 补充是对其他插件的改动，列�
 
 服务 `modalityAdapter` 的作用域为进程，分两级副本：以提供方 id 为 key 的专属副本，以及专属副本不可读时使用的家族名兜底副本。Modality 先读被调模型的提供方专属副本、再读家族名副本，不声明适配器依赖。提供方副本缺失、Pending、Failed 或正在重载时可以兜底；两级读取都未取得副本时，受影响的操作不可用，Modality 保持 Active。每个 key 只有一个绑定。重复的提供方 key 使尝试绑定它的适配器行失败；必需行失败使装配失败，可选行失败只影响该行。内置适配器只提供家族名副本，把提供方 key 留给专用适配器。
 
-携带连接的调用传入的是一次调用的凭据材料，而非可序列化数据，因此媒体适配器是进程内 Rust 绑定。在 Provider 暴露执行操作之前，外部语言适配器不提供任何媒体操作（[Provider 管理 §3.8](../appserver/provider-management.md#38-适配器的媒体执行)，[#1613](https://github.com/arcships/dim/issues/1613)）。所选副本的 `operations` 回答它是否服务某个操作；已存在的提供方副本缺少该操作时，不触发家族名兜底。取消通过丢弃调用（或发送绑定的取消请求）停止适配器的本地工作。错误是数据 `{ code, message }`，`code` 为 `invalid_input`、`unavailable`、`provider_error` 之一。
+携带连接的调用传入的是一次调用的凭据材料，而非可序列化数据，因此媒体适配器是进程内 Rust 绑定。在 Provider 暴露执行操作之前，外部语言适配器不提供任何媒体操作（[Provider 管理 §3.8](../appserver/provider-management.md#38-适配器的媒体执行)，[#1613](https://github.com/arcships/dim/issues/1613)）。所选副本的 `operations` 回答它是否服务某个操作；已存在的提供方副本缺少该操作时，不触发家族名兜底。`categories` 是可用性读取的、与模型无关的声明：它区分本构建实现了某个类别与没有实现，而 `operations` 仍是按模型的回答。取消通过丢弃调用（或发送绑定的取消请求）停止适配器的本地工作。错误是数据 `{ code, message }`，`code` 为 `invalid_input`、`unavailable`、`provider_error` 之一。
 
 | 方法 | 类型 | 请求 | 回复 |
 | --- | --- | --- | --- |
 | `available` | 同步 | `{}` | `{ available: bool, reason? }`；每次使用时读取，变化时不重载 |
+| `categories` | 同步 | `{}` | `[category]`：本适配器实现了哪些 A.1 类别，与具体模型无关；可用性分类读取它（§3.4） |
 | `operations` | 同步 | `{ model: {providerId, modelId}, protocol }`；`protocol` 是调用方知道路由时连接解析出的 `ModelProtocol`，启动恢复时缺省 | `[{ category, operation, params_schema }]` |
 | `submit` | 异步 | `{ job: Job, connection: ModalityConnection }` | `{ remote_handle? }` |
 | `wait` | 异步 | `{ task_id, remote_handle?, connection }`；进度以该调用上的 `{ fraction?, message? }` 通知送达 | `{ files: [{ name, media_type, path }], data? }`；`path` 位于作业的工作目录内 |
@@ -654,6 +657,7 @@ pub enum RealtimeEnd { Provider, Error(String) }
 
 pub trait ModalityAdapter: Send + Sync + 'static {
     fn available(&self) -> bool;
+    fn categories(&self) -> Vec<String>;
     fn operations(&self, model: &ModelId) -> Vec<AdapterOperation>;
     fn submit(&self, job: Job, connection: ModalityConnection, cancel: CancellationToken)
         -> AdapterFuture<'_, Submitted>;

@@ -128,6 +128,13 @@ impl ModalityAdapter for MediaAdapter {
         true
     }
 
+    fn categories(&self) -> Vec<String> {
+        ["image", "video", "speech", "realtime"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn operations(
         &self,
         model: &ModelId,

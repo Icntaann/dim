@@ -473,6 +473,22 @@ impl ModalityAdapter for FixtureAdapter {
     fn available(&self) -> bool {
         self.available.load(Ordering::SeqCst)
     }
+    fn categories(&self) -> Vec<String> {
+        let served = self.served.lock().unwrap();
+        let mut categories = BTreeSet::new();
+        match served.as_ref() {
+            Some(served) => {
+                for id in served.values().flatten() {
+                    let category = id.split_once('.').map_or("image", |(category, _)| category);
+                    categories.insert(category.to_owned());
+                }
+            }
+            None => {
+                categories.insert("image".to_owned());
+            }
+        }
+        categories.into_iter().collect()
+    }
     fn operations(
         &self,
         model: &ModelId,
@@ -4064,6 +4080,38 @@ async fn realtime_capabilities_name_the_unserved_operations() {
         );
         assert!(unserved["options"].as_array().unwrap().is_empty());
     }
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// A specialized provider copy that serves no realtime operation leaves the
+/// declared model in the options, as the transport declarations say, while
+/// the operation reports that the adapter does not serve it (#2241).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_specialized_copy_that_serves_no_realtime_reports_the_adapter_reason() {
+    let family = Arc::new(FixtureAdapter::default());
+    family.serve(&[("family-voice", &["realtime.voice"])]);
+    let provider = Arc::new(FixtureAdapter::default());
+    provider.serve(&[]);
+    let home = home("dm-realtime-specialized");
+    let server = start_with_copies(home.clone(), family, provider).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_realtime_provider(&mut client, vec![realtime_model("voice", "voice", true)]).await;
+    let snapshot = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&snapshot);
+    let voice = operation_in(&snapshot, "realtime", "voice");
+    assert_eq!(
+        voice["options"],
+        json!([{"providerId": PROVIDER, "modelId": "voice", "available": true}]),
+        "options follow the entry's transport declaration: {voice}"
+    );
+    assert_eq!(voice["available"], false, "{voice}");
+    assert_eq!(voice["reasons"][0]["dimension"], "adapter");
+    assert_eq!(
+        voice["reasons"][0]["detail"],
+        "No available adapter serves realtime.voice"
+    );
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
