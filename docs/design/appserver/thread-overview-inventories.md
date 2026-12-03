@@ -26,7 +26,7 @@ attach/history, `session.exec.*` and live notices keep their current contracts. 
 external web/MCP usage, PR watches and source-control state are outside the first cut.
 `session.branch.get` remains the on-demand read for a branch's `purpose`.
 
-Rpc dispatches through the existing Session method table. The two owners build their own projections
+The proposed reads use the existing Session method table. The two owners build their own projections
 from existing facts. The design adds no Capability, overview store, UI-only Timeline fact, client
 persistence or model-context path.
 
@@ -45,15 +45,15 @@ head. Cutoffs apply to their declared scope. A branch position does not establis
 ordering across branches.
 
 The first page fixes and returns `through`. When paging can continue, the response also returns an
-opaque cursor. A continuation must supply both unchanged. The server rejects a cursor for another
-inventory, Session, branch/scope, cutoff or connection authorization context. A cursor from before
-reconnect is stale and is rejected if presented on the new connection. The client gets these values
-from the machine-readable reply.
+opaque cursor. A continuation supplies that cursor and the original `through` from the reply. The
+server admits each call using the current connection's access. On any authorized connection, the
+same inventory, Session, branch/scope, query and cutoff identify the same window. A mismatched
+continuation fails.
 
 Eligibility and sort position, including the stable tie-breaker, are determined as of that cutoff.
 Only committed facts published through the cutoff can establish eligibility or satisfy required
 correlations. A row that becomes eligible after the cutoff can appear only in a fresh bounded window,
-even if it would sort ahead of the current cursor. Later pages and same-attachment retries traverse
+even if it would sort ahead of the current cursor. Later pages and retries traverse
 the same deterministic newest-first order. Each owner bounds both scanned candidates and returned
 rows. A sparse or empty page can still have a continuation. The owner's terminal indication is
 authoritative.
@@ -66,11 +66,12 @@ limits and error replies using the existing Session method contract.
 
 ### Sources and outputs (Attachments)
 
-[Attachments](../plugins/Attachments.md) owns the proposed Session-scoped inventory operation on
-its existing `sessionMethods` face. It is a Session method provider with no durable state. It projects
-committed source records through the Session's [Timeline read](../contracts/session-access.md#92-fixed-prefix-read)
-and uses SessionStore's process [`sessionFiles` data face](session-files.md#9-interface) for
-Session-owned file data. SessionStore continues to own file IDs, immutable bytes, ownership, fork
+[Attachments](../plugins/Attachments.md) currently contributes `attachment.put`, `attachment.import`
+and `attachment.read` to `sessionMethods`. In the proposed design it also owns the Session source
+inventory. To implement that operation, the Session part adds a declared dependency on the
+[`timelineTree` data face](../../architecture/rust-agent/plugins/TimelineTree.md#events-and-lifetime)
+and calls `read` on the selected branch at the page's cutoff. It already uses SessionStore's process
+[`sessionFiles` data face](session-files.md#9-interface) for Session-owned file data. SessionStore continues to own file IDs, immutable bytes, ownership, fork
 sharing and deletion. The inventory returns a consistent page of values in one call. Attachments
 validates the query and owns interruption and settlement under the Session method lifecycle.
 
@@ -91,7 +92,7 @@ concrete key fields and how they are derived from the recorded facts.
 ### Finished delegation history (CollaborationSession)
 
 [CollaborationSession](../collaboration-timeline.md#unfinished-delegation-read) owns the proposed
-paged history operation on its existing `sessionMethods` face. It uses the same [Timeline read](../contracts/session-access.md#92-fixed-prefix-read)
+paged history operation on its existing `sessionMethods` face. It already calls `timelineTree.read`
 for the selected branch. Its existing durable inputs are the request, delivery and result facts.
 Collaboration retains task execution and settlement. The read returns a consistent page without
 changing the lifetime of a request or child Session. CollaborationSession owns interruption and
@@ -112,11 +113,11 @@ admission. The returned ID grants no additional access and implies no parent-chi
 
 ### Lifecycle, recovery and authorization
 
-An attach, reconnect or Session switch starts a fresh local projection. The client discards in-flight
-replies for a detached or replaced projection. Within the same valid attachment, retries reuse the
-last accepted cutoff and cursor and fold by row identity. A reconnect starts from a first page.
-If a continuation is rejected or expires under the owner's rules, the client surfaces the error and
-starts a new bounded window only on a fresh request.
+An attach, reconnect or Session switch replaces the client's local projection. The client discards
+in-flight replies addressed to the previous projection. After reconnect it may resume the last
+accepted cutoff and cursor for the same scope, folding rows by identity. To include later facts it
+requests a new first page at the current head. If a continuation fails, the client surfaces the
+error and starts a new bounded window only on a fresh request.
 
 Each provider settles an admitted read under the existing interruption and unload rules. An
 interruption or applicable timeout stops the page read. Detach and disconnect drop the client
@@ -130,25 +131,28 @@ or execution. They stop at the owner's terminal indication and fold accepted pag
 history and live notices by row identity. A terminal summary settles the matching pending request in
 the client projection.
 
-Discover proposed read support through [`session.methods`](../contracts/session-boundary.md#a1-method-contributions)
-where available. Without the source read, show only supported references in the already loaded
-[history window](session-history-window.md). Without the paged delegation read, use
-`session.collaboration.finished` when supported for the most recent 50 terminal rows. Otherwise use
-terminal facts in the loaded window. Keep `session.collaboration.pending` as the unfinished baseline
-where supported. Present those fallbacks as bounded. They require no full-history scan or persistent
-client index.
+Discover a contributed read through [`session.methods`](../contracts/session-boundary.md#a1-method-contributions).
+Without the source read, show supported references in the already loaded [history window](session-history-window.md).
+For finished delegations, [#2524](https://github.com/arcships/dim/pull/2524) introduces
+`session.collaboration.history` as a discoverable summary read. If it is absent, clients can call
+`session.collaboration.finished` for its most recent 50 detailed rows. The method name alone does
+not indicate paging support. Continue only when the reply supplies `next`, using its `through`.
+If neither method is present, use terminal facts in the loaded window. Keep
+`session.collaboration.pending` as the unfinished baseline where supported and show the bounds of
+each fallback.
 
 ## Verification
 
 The implementation issues own flow tests for observable behavior:
 
 1. A first page accepts an older published cutoff or defaults to the published head. Invalid
-   cutoffs, including one above the head, are rejected. Same-attachment retries and continuations
-   preserve eligibility and sort position and neither duplicate nor skip rows across sparse pages.
+   cutoffs, including one above the head, are rejected. Retries and continuations preserve eligibility
+   and sort position and neither duplicate nor skip rows across sparse pages.
    Make a previously uncorrelatable row settle after the cutoff with a sort position ahead of the
    old cursor. It stays absent when the first page is replayed and when paging continues. A fresh
-   window includes it once. Reconnect rejects a submitted old cursor and the client discards stale
-   replies.
+   window includes it once. Disconnect after page one, authorize a fresh connection to the same
+   scope and resume the stored cursor and cutoff. Paging to the end returns each remaining row in
+   the original window once. Discard delayed replies to the old projection.
 2. Every page goes through existing Session admission and branch resolution. Foreign file IDs fail
    the ownership check in `attachment.read`. The inventories return neither bytes nor transcripts.
    Child content continues through existing Session attach/history admission.
