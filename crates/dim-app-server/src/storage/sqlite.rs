@@ -2163,9 +2163,14 @@ impl SqliteStorage {
         tokio::task::spawn_blocking(move || {
             let started = queued.map(|_| Instant::now());
             let mut acquired = None;
+            let mut held_us = None;
             let run = |connection: &mut Connection| {
                 acquired = started.map(|_| Instant::now());
-                guarded(connection, operation)
+                let result = guarded(connection, operation);
+                if let Some(acquired) = acquired {
+                    held_us = Some(acquired.elapsed().as_micros());
+                }
+                result
             };
             let (access, result) = if read_only && admitted.0.readers.demand {
                 ("read", admitted.0.readers.run(&admitted.0.path, run))
@@ -2187,7 +2192,7 @@ impl SqliteStorage {
                 tracing::trace!(target: "dim_app_server::startup_timing", parent: None,
                     access, queue_us = (started - queued).as_micros(),
                     acquire_us = (acquired - started).as_micros(),
-                    hold_us = acquired.elapsed().as_micros(),
+                    hold_us = held_us.unwrap_or_else(|| acquired.elapsed().as_micros()),
                     "sqlite.connection"
                 );
             }
