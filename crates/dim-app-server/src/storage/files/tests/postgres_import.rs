@@ -105,6 +105,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             },
             branch: "child".into(),
             prompt: "fork here".into(),
+            title: None,
         })],
     )
     .await;
