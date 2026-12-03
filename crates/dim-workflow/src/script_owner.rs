@@ -659,7 +659,7 @@ impl DynPlugin for WorkflowPlugin {
                     Ok(())
                 }
             })?;
-            recover_archive(&shared.engine, &shared.reports)
+            recover_archive(&shared.engine, &shared.reports, shared.sessions.as_ref())
                 .await
                 .map_err(|error| {
                     Error::from(rutis::host::ErrorKind::PluginFailed(
@@ -801,11 +801,15 @@ fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 
 /// Reads the archive at startup: rebuilds the index from the run directories so
 /// a crash between a run write and its index update hides nothing, turns
-/// unfinished runs into a resumable state and arms the reports a previous
-/// process left pending. A run whose result committed before its terminal write
-/// is completed from that result, unless its starting branch is gone; no run is
-/// resumed automatically.
-pub async fn recover_archive(engine: &RunEngine, reports: &Reports) -> Result<(), ArchiveError> {
+/// unfinished runs into a resumable state, removes the stage Sessions of
+/// terminal runs and arms the reports a previous process left pending. A run
+/// whose result committed before its terminal write is completed from that
+/// result, unless its starting branch is gone; no run is resumed automatically.
+pub async fn recover_archive(
+    engine: &RunEngine,
+    reports: &Reports,
+    sessions: &dyn HostDispatch,
+) -> Result<(), ArchiveError> {
     let archive = engine.archive();
     let rebuilt = archive.rebuild_index()?;
     for orphan in &rebuilt.orphans {
@@ -815,7 +819,7 @@ pub async fn recover_archive(engine: &RunEngine, reports: &Reports) -> Result<()
         );
     }
     archive.write_index(&rebuilt.index)?;
-    for entry in &rebuilt.index.runs {
+    for entry in &rebuilt.runs {
         let Ok(mut run) = archive.read_run(&entry.run_id) else {
             continue;
         };
@@ -853,6 +857,9 @@ pub async fn recover_archive(engine: &RunEngine, reports: &Reports) -> Result<()
         if changed {
             archive.write_run(&run)?;
             archive.update_index(&run)?;
+        }
+        if run.state.is_terminal() {
+            crate::script_stage::delete_stage_sessions(archive, sessions, &run.run_id).await;
         }
         if run.state.reports() && run.report.state == crate::run_archive::ReportState::Pending {
             reports.schedule(&run.run_id);

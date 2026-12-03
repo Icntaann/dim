@@ -110,6 +110,66 @@ async fn a_submitted_script_runs_stages_and_reports_its_result() {
     server.shutdown();
 }
 
+/// A terminal run removes the Sessions its stages ran in. The activity keeps
+/// the id as history; the Session it named is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_run_deletes_its_stage_sessions() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+    let _session = create_session(&mut client, home.path()).await;
+    let body = "const first = await workflow.stage({ prompt: \"review a\" });\nreturn { first };";
+    let submitted: Value = client
+        .typed(
+            "workflow.submit",
+            json!({"script": script_with("review-changes", body), "cwd": home.path()}),
+        )
+        .await
+        .unwrap();
+    let run_id = submitted["run_id"].as_str().unwrap().to_string();
+
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["run"]["state"] == json!("completed")
+    })
+    .await;
+    let stage_session = status["activities"]["items"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let read = client
+                .rpc(
+                    "session.history",
+                    json!({"sessionId": stage_session, "branchId": "main", "after": 0, "limit": 16}),
+                )
+                .await;
+            if read.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the stage Session is deleted after the run ends");
+
+    let stored = std::fs::read(
+        home.path()
+            .join("workflow/runs")
+            .join(&run_id)
+            .join("activities/000000-00.json"),
+    )
+    .unwrap();
+    let stored: Value = serde_json::from_slice(&stored).unwrap();
+    assert_eq!(
+        stored["session_id"],
+        json!(stage_session),
+        "the activity keeps the id as history"
+    );
+    server.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn control_pauses_a_run_and_resume_replays_the_finished_stage() {
     let home = home();
@@ -356,6 +416,7 @@ async fn two_concurrent_resumes_admit_one_attempt() {
 async fn a_stage_carries_its_marker_and_the_options_it_asks_for() {
     let home = home();
     let model = script();
+    model.hold("review a");
     let server = start_with(home.path(), model.clone()).await;
     let mut client = connect(&server).await;
     let _session = create_session(&mut client, home.path()).await;
@@ -369,6 +430,36 @@ async fn a_stage_carries_its_marker_and_the_options_it_asks_for() {
     )
     .await;
 
+    // The stage Session is deleted once its run ends, so its input is read
+    // while the stage runs.
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["activities"]["items"][0]["state"] == json!("running")
+    })
+    .await;
+    let stage_session = status["activities"]["items"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let marker = format!(
+        "<dim-workflow kind=\"stage\" run=\"{run_id}\" call=\"0\" phase=\"Review\" label=\"review:a\"></dim-workflow>"
+    );
+    let blocks = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let blocks = input_blocks(&mut client, &stage_session).await;
+            if blocks.iter().any(|text| text == &marker) {
+                return blocks;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the stage input is published");
+    assert!(
+        blocks.iter().any(|text| text == &marker),
+        "the stage input opens with its marker: {blocks:?}"
+    );
+
+    model.release();
     let status = wait_for(&mut client, &run_id, |status| {
         status["run"]["state"] == json!("completed") || status["run"]["state"] == json!("failed")
     })
@@ -389,16 +480,6 @@ async fn a_stage_carries_its_marker_and_the_options_it_asks_for() {
     .unwrap();
     assert_eq!(recorded["tools"], json!(["echo"]));
     assert_eq!(recorded["skills"], json!(["workflow-authoring"]));
-
-    let stage_session = activity["session_id"].as_str().unwrap();
-    let marker = format!(
-        "<dim-workflow kind=\"stage\" run=\"{run_id}\" call=\"0\" phase=\"Review\" label=\"review:a\"></dim-workflow>"
-    );
-    let blocks = input_blocks(&mut client, stage_session).await;
-    assert!(
-        blocks.iter().any(|text| text == &marker),
-        "the stage input opens with its marker: {blocks:?}"
-    );
     server.shutdown();
 }
 
@@ -824,6 +905,7 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
     // stage, although the host Session default is read-only.
     let tool_home = home();
     let model = script();
+    model.hold("review a");
     let server = start_with(tool_home.path(), model.clone()).await;
     let mut client = connect(&server).await;
     let session = create_session(&mut client, tool_home.path()).await;
@@ -844,15 +926,24 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
         .unwrap();
     let run_id = wait_for_run(tool_home.path(), "tool").await;
     let status = wait_for(&mut client, &run_id, |status| {
+        status["activities"]["items"][0]["state"] == json!("running")
+    })
+    .await;
+    let stage_session = status["activities"]["items"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        stage_preset(&mut client, &stage_session).await,
+        "full-access",
+        "the stage keeps the policy the first launch captured"
+    );
+    model.release();
+    let status = wait_for(&mut client, &run_id, |status| {
         status["run"]["state"] == json!("completed") || status["run"]["state"] == json!("failed")
     })
     .await;
     assert_eq!(status["run"]["state"], json!("completed"), "{status}");
-    assert_eq!(
-        stage_presets(&mut client, &status).await,
-        vec!["full-access", "full-access"],
-        "every stage keeps the policy the first launch captured"
-    );
     server.shutdown();
 
     // A management-started run reads the host Session default when it is
@@ -876,10 +967,19 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
         .await
         .unwrap();
     let run_id = submitted["run_id"].as_str().unwrap().to_string();
-    wait_for(&mut client, &run_id, |status| {
+    let status = wait_for(&mut client, &run_id, |status| {
         status["activities"]["items"][0]["state"] == json!("running")
     })
     .await;
+    let stage_session = status["activities"]["items"][0]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        stage_preset(&mut client, &stage_session).await,
+        "workspace-write",
+        "a management-started run runs under the host Session default it recorded"
+    );
     client
         .rpc("session.close", json!({"sessionId": session}))
         .await
@@ -890,11 +990,6 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
     })
     .await;
     assert_eq!(status["run"]["state"], json!("completed"), "{status}");
-    assert_eq!(
-        stage_presets(&mut client, &status).await,
-        vec!["workspace-write", "workspace-write"],
-        "a management-started run runs under the host Session default it recorded"
-    );
     server.shutdown();
 }
 
@@ -983,21 +1078,16 @@ async fn wait_for_run(home: &std::path::Path, started_by: &str) -> String {
     .expect("the run archive holds the started run")
 }
 
-/// The permission preset each stage Session of a finished run holds.
-async fn stage_presets(client: &mut dim_client::Client, status: &Value) -> Vec<String> {
-    let mut presets = Vec::new();
-    for activity in status["activities"]["items"].as_array().unwrap() {
-        let session = activity["session_id"].as_str().unwrap();
-        let permission: Value = client
-            .typed(
-                "session.permission.get",
-                json!({"sessionId": session, "branchId": "main"}),
-            )
-            .await
-            .unwrap();
-        presets.push(permission["policy"]["preset"].as_str().unwrap().to_owned());
-    }
-    presets
+/// The permission preset one stage Session holds.
+async fn stage_preset(client: &mut dim_client::Client, session: &str) -> String {
+    let permission: Value = client
+        .typed(
+            "session.permission.get",
+            json!({"sessionId": session, "branchId": "main"}),
+        )
+        .await
+        .unwrap();
+    permission["policy"]["preset"].as_str().unwrap().to_owned()
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -25,6 +25,7 @@ use dim_app_server::{SessionPermissions, SessionRef};
 use rutis_bridge::session::{HostDispatch, settle};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -290,6 +291,53 @@ pub(crate) async fn stop_line(
     match reply {
         Ok(_) => Ok(()),
         Err(error) => Err(refusal(error)),
+    }
+}
+
+/// Deletes the stage Sessions a terminal run recorded.
+///
+/// The activity keeps the Session id as history. A Session a previous pass
+/// already removed is success, so a repeated call is safe; a refused delete is
+/// logged and leaves the id in the activity. A run that is not terminal deletes
+/// nothing: its stages may still be running.
+pub(crate) async fn delete_stage_sessions(
+    archive: &RunArchive,
+    service: &dyn HostDispatch,
+    run_id: &str,
+) {
+    let Ok(run) = archive.read_run(run_id) else {
+        return;
+    };
+    if !run.state.is_terminal() {
+        return;
+    }
+    let activities = match archive.list_activities(run_id) {
+        Ok(activities) => activities,
+        Err(_) => {
+            tracing::warn!(run = %run_id, "a terminal run's activities could not be read");
+            return;
+        }
+    };
+    let mut seen = BTreeSet::new();
+    for activity in activities {
+        let Some(session_id) = activity.session_id else {
+            continue;
+        };
+        if !seen.insert(session_id.clone()) {
+            continue;
+        }
+        let deleted = sessions(service, "delete", json!({"sessionId": &session_id})).await;
+        let failure = match deleted {
+            Ok(Ok(_)) => continue,
+            Ok(Err(error)) => error.detail(),
+            Err(message) => message,
+        };
+        tracing::warn!(
+            run = %run_id,
+            session = %session_id,
+            error = %failure,
+            "a terminal run's stage Session was not deleted"
+        );
     }
 }
 

@@ -19,7 +19,7 @@ The panel does not create or edit scripts, install packages or submit new script
 | `hello.features` | Discover `workflow.status` and `workflow.control` |
 | `session.notice` (`source` `workflow`) | Live `run.changed`, `activity.changed`, `progress.log`, `progress.phase`, `report.changed` |
 | `workflow.status { run_id }` | Authoritative snapshot and activity page |
-| `workflow.status {}` | Recent run summaries from `runs/index.json` |
+| `workflow.status {}` | Recent run summaries from the bounded recent-run cache (`runs/index.json`); a run outside it is read by id |
 | `workflow.control` | Pause, resume or stop one run |
 
 The run archive is authoritative. `session.notice` notifications are not authoritative; a missed event is recovered
@@ -123,7 +123,8 @@ confirm the stored result. A missing status method leaves command/member rows un
 
 - `p`, `r` and `x` operate on the selected run.
 - Completed rows remain readable.
-- Stage Session ids are labels, not navigation targets.
+- Stage Session ids are historical labels, not navigation targets: a terminal run deletes the Sessions
+  its stages ran in.
 - Terminal sanitization, wrapping, theme and localization follow the existing panel.
 
 ## 5. Controls

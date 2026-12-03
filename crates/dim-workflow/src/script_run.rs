@@ -15,6 +15,7 @@ use crate::script_engine::{EngineError, RunControl, RunOutcome};
 use crate::script_events::Events;
 use crate::script_owner::{Caller, RunControls, Shared, WorkflowError};
 use crate::script_report::truncate;
+use crate::script_stage::delete_stage_sessions;
 use dim_agent_types::PermissionPolicy;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -204,6 +205,9 @@ fn spawn(shared: &Arc<Shared>, run_id: &str, control: Arc<RunControl>) -> bool {
                 tracing::warn!(run = %id, %error, "the workflow run did not execute");
             }
         }
+        if !owner.closing.is_cancelled() {
+            delete_stage_sessions(&owner.archive, owner.sessions.as_ref(), &id).await;
+        }
     });
     if !spawned {
         shared.runs.lock().expect("workflow runs").remove(run_id);
@@ -261,7 +265,7 @@ pub(crate) async fn control(
     if action == Control::Resume && shared.closing.is_cancelled() {
         return Err(WorkflowError::service_reloading());
     }
-    shared.archive.with_run_lock(run_id, || {
+    let run = shared.archive.with_run_lock(run_id, || {
         let run = apply(
             &shared.archive,
             &shared.events,
@@ -274,7 +278,13 @@ pub(crate) async fn control(
             return Err(WorkflowError::service_reloading());
         }
         Ok(run)
-    })
+    })?;
+    // A stop of a run this process does not execute writes its terminal record
+    // here, so its stage Sessions are removed without a run task.
+    if run.state.is_terminal() && !shared.closing.is_cancelled() {
+        delete_stage_sessions(&shared.archive, shared.sessions.as_ref(), run_id).await;
+    }
+    Ok(run)
 }
 
 /// Applies one control action to the current record, holding its lock.

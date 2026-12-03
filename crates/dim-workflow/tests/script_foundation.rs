@@ -1,10 +1,10 @@
 #![cfg(unix)]
 
 use dim_workflow::run_archive::{
-    ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, RESULT_FILE,
-    ReportRecord, ReportState, ReportTarget, ResultRecord, RunArchive, RunIndex, RunIndexEntry,
-    RunLimits, RunRecord, RunSource, RunState, SCRIPT_FILE, ScriptSnapshot, StartedBy,
-    activity_file_name, now, parse_activity_file_name, valid_run_id,
+    ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, INDEX_FORMAT,
+    MAX_INDEX_RUNS, RESULT_FILE, ReportRecord, ReportState, ReportTarget, ResultRecord, RunArchive,
+    RunIndex, RunIndexEntry, RunLimits, RunRecord, RunSource, RunState, SCRIPT_FILE,
+    ScriptSnapshot, StartedBy, activity_file_name, now, parse_activity_file_name, valid_run_id,
 };
 use dim_workflow::script_definition::{
     self, EnabledConfig, EnabledStore, LegacyArtifact, MAX_ARGS_BYTES, MAX_BODY_BYTES,
@@ -17,9 +17,10 @@ use dim_workflow::script_engine::{
 };
 use dim_workflow::script_owner::recover_archive;
 use dim_workflow::script_report::Reports;
+use rutis_bridge::session::{HostDispatch, Reply as DispatchReply, Value as RpcValue};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -766,6 +767,247 @@ fn simultaneous_index_updates_keep_every_run() {
     );
 }
 
+fn index_entry(run_id: &str, created_at: &str) -> RunIndexEntry {
+    RunIndexEntry {
+        run_id: run_id.into(),
+        name: "review-changes".into(),
+        state: RunState::Completed,
+        created_at: created_at.into(),
+        ended_at: Some(created_at.into()),
+    }
+}
+
+#[test]
+fn the_recent_index_keeps_the_newest_runs_up_to_its_bound() {
+    let home = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(home.path());
+
+    let mut runs: Vec<RunIndexEntry> = (0..MAX_INDEX_RUNS - 4)
+        .map(|index| index_entry(&format!("run-old-{index:05}"), CREATED))
+        .collect();
+    runs.extend((0..5).map(|index| index_entry(&format!("run-new-{index}"), LATER)));
+    archive
+        .write_index(&RunIndex {
+            format: INDEX_FORMAT.into(),
+            runs,
+        })
+        .unwrap();
+
+    let index = archive.read_index().unwrap();
+    assert_eq!(index.runs.len(), MAX_INDEX_RUNS, "the index is bounded");
+    assert_eq!(index.runs[0].run_id, "run-new-4", "newest first");
+    assert!(
+        index
+            .runs
+            .iter()
+            .any(|entry| entry.run_id == "run-old-00001"),
+        "the newest entries survive"
+    );
+    assert!(
+        index
+            .runs
+            .iter()
+            .all(|entry| entry.run_id != "run-old-00000"),
+        "the oldest entry is dropped from the index"
+    );
+
+    let mut newest = record("run-newest", SCRIPT);
+    newest.created_at = "2026-12-03T00:00:00.000Z".into();
+    newest.updated_at = newest.created_at.clone();
+    let index = archive.update_index(&newest).unwrap();
+    assert_eq!(index.runs.len(), MAX_INDEX_RUNS);
+    assert_eq!(index.runs[0].run_id, "run-newest");
+    assert!(
+        index
+            .runs
+            .iter()
+            .all(|entry| entry.run_id != "run-old-00001"),
+        "an insert drops the oldest entry instead of growing the index"
+    );
+    assert_eq!(archive.read_index().unwrap(), index);
+}
+
+#[tokio::test]
+async fn a_run_outside_the_recent_index_is_still_readable_and_recovered() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
+    let archive = engine.archive();
+
+    let mut old = record("run-old", SCRIPT);
+    old.state = RunState::Completed;
+    old.ended_at = Some(LATER.into());
+    old.updated_at = LATER.into();
+    old.result_file = Some(RESULT_FILE.into());
+    archive.create_run(&old, SCRIPT, "{}").unwrap();
+    archive
+        .write_index(&RunIndex {
+            format: INDEX_FORMAT.into(),
+            runs: vec![index_entry("run-recent", LATER)],
+        })
+        .unwrap();
+
+    assert!(
+        archive
+            .read_index()
+            .unwrap()
+            .runs
+            .iter()
+            .all(|entry| entry.run_id != "run-old"),
+        "the index does not list the run"
+    );
+    assert_eq!(
+        archive.read_run("run-old").unwrap().state,
+        RunState::Completed,
+        "a status read by id opens the run directory"
+    );
+    assert_eq!(archive.read_script("run-old").unwrap(), SCRIPT);
+
+    recover_archive(&engine, &Reports::default(), &NoDeletes)
+        .await
+        .unwrap();
+    assert!(
+        archive
+            .read_index()
+            .unwrap()
+            .runs
+            .iter()
+            .any(|entry| entry.run_id == "run-old"),
+        "recovery sees a run the index left out"
+    );
+}
+
+/// The process `sessions` service of a recovery that records what it deletes.
+#[derive(Default)]
+struct Deletes {
+    calls: Mutex<Vec<String>>,
+    refuse: bool,
+}
+
+impl Deletes {
+    fn refusing() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            refuse: true,
+        }
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl HostDispatch for Deletes {
+    fn invoke(&self, method: &str, args: RpcValue) -> DispatchReply {
+        assert_eq!(method, "delete");
+        let call = args.json().unwrap_or_default();
+        let session_id = call[0]["sessionId"].as_str().unwrap().to_string();
+        self.calls.lock().unwrap().push(session_id);
+        if self.refuse {
+            return Ok(json!({
+                "ok": false,
+                "error": {"code": "rejected", "message": "refused", "retryable": false}
+            })
+            .into());
+        }
+        Ok(json!({"ok": true, "value": {}}).into())
+    }
+}
+
+/// The process `sessions` service of a recovery that removes nothing.
+struct NoDeletes;
+
+impl HostDispatch for NoDeletes {
+    fn invoke(&self, method: &str, _args: RpcValue) -> DispatchReply {
+        panic!("recovery called sessions.{method}")
+    }
+}
+
+fn stage_session(run_id: &str, call_index: u32, session_id: &str) -> ActivityRecord {
+    let mut activity = activity(run_id, call_index, 0);
+    activity.state = ActivityState::Completed;
+    activity.session_id = Some(session_id.into());
+    activity
+}
+
+/// A terminal run's stage Sessions go at startup. A running or paused run keeps
+/// its stages because they may still be running.
+#[tokio::test]
+async fn startup_recovery_deletes_the_stage_sessions_of_terminal_runs_once() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
+    let archive = engine.archive();
+
+    let mut completed = record("run-completed", SCRIPT);
+    completed.created_at = LATER.into();
+    completed.updated_at = LATER.into();
+    completed.state = RunState::Completed;
+    completed.ended_at = Some(LATER.into());
+    completed.result_file = Some(RESULT_FILE.into());
+    archive.create_run(&completed, SCRIPT, "{}").unwrap();
+    for (call_index, session_id) in [(0, "stage-a"), (1, "stage-a"), (2, "stage-b")] {
+        archive
+            .write_activity(&stage_session("run-completed", call_index, session_id))
+            .unwrap();
+    }
+
+    let running = record("run-running", SCRIPT);
+    archive.create_run(&running, SCRIPT, "{}").unwrap();
+    archive
+        .write_activity(&stage_session("run-running", 0, "stage-live"))
+        .unwrap();
+
+    let mut paused = record("run-paused", SCRIPT);
+    paused.state = RunState::Paused;
+    paused.updated_at = LATER.into();
+    archive.create_run(&paused, SCRIPT, "{}").unwrap();
+    archive
+        .write_activity(&stage_session("run-paused", 0, "stage-held"))
+        .unwrap();
+
+    let sessions = Deletes::default();
+    recover_archive(&engine, &Reports::default(), &sessions)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sessions.calls(),
+        vec!["stage-a".to_string(), "stage-b".to_string()],
+        "each stage Session of the terminal run once, and none of the others"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_stage_session_delete_leaves_the_terminal_run_intact() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
+    let archive = engine.archive();
+
+    let mut completed = record("run-completed", SCRIPT);
+    completed.state = RunState::Completed;
+    completed.ended_at = Some(LATER.into());
+    completed.updated_at = LATER.into();
+    completed.result_file = Some(RESULT_FILE.into());
+    archive.create_run(&completed, SCRIPT, "{}").unwrap();
+    archive
+        .write_activity(&stage_session("run-completed", 0, "stage-a"))
+        .unwrap();
+
+    recover_archive(&engine, &Reports::default(), &Deletes::refusing())
+        .await
+        .expect("a refused delete does not fail recovery");
+
+    let stored = archive.read_run("run-completed").unwrap();
+    assert_eq!(stored.state, RunState::Completed);
+    assert_eq!(
+        archive
+            .read_activity("run-completed", 0, 0)
+            .unwrap()
+            .session_id,
+        Some("stage-a".to_string()),
+        "the activity keeps the id as history"
+    );
+}
+
 #[tokio::test]
 async fn startup_recovery_reconciles_a_stale_index() {
     let home = tempfile::tempdir().unwrap();
@@ -798,7 +1040,9 @@ async fn startup_recovery_reconciles_a_stale_index() {
     archive.write_index(&RunIndex::empty()).unwrap();
 
     let reports = Reports::default();
-    recover_archive(&engine, &reports).await.unwrap();
+    recover_archive(&engine, &reports, &NoDeletes)
+        .await
+        .unwrap();
 
     assert_eq!(
         archive
@@ -843,7 +1087,9 @@ async fn startup_completes_a_run_whose_result_committed_before_its_terminal_reco
         .unwrap();
 
     let reports = Reports::default();
-    recover_archive(&engine, &reports).await.unwrap();
+    recover_archive(&engine, &reports, &NoDeletes)
+        .await
+        .unwrap();
 
     let recovered = archive.read_run("run-result").unwrap();
     assert_eq!(recovered.state, RunState::Completed);

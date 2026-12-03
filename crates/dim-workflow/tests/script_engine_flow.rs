@@ -2140,7 +2140,9 @@ async fn startup_recovery_stops_a_tool_run_whose_starter_is_gone() {
     let engine = RunEngine::with_archive(archive.clone(), Arc::new(fake));
     let reports = Reports::default();
 
-    recover_archive(&engine, &reports).await.unwrap();
+    recover_archive(&engine, &reports, &NoDeletes)
+        .await
+        .unwrap();
 
     let stored = archive.read_run("run-1").unwrap();
     assert_eq!(stored.state, RunState::Stopped);
@@ -2577,6 +2579,16 @@ impl HostDispatch for Children {
             other => panic!("the existence check does not call {other}"),
         };
         Ok(reply.into())
+    }
+}
+
+/// The process `sessions` service of a recovery whose runs recorded no stage
+/// Session.
+struct NoDeletes;
+
+impl HostDispatch for NoDeletes {
+    fn invoke(&self, method: &str, _args: RpcValue) -> DispatchReply {
+        panic!("recovery called sessions.{method}")
     }
 }
 

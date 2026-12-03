@@ -129,6 +129,18 @@ hash return their recorded result. Stop cancels in-flight stages and settles the
 
 The first version has no node-level retry or skip. A completed result cannot be rewound.
 
+**Retention.** Run records and their activities are permanent. A stage Session is not: once the run
+is terminal (`stopped`, `failed` or `completed`), the owner deletes every Session its activities
+recorded through `sessions.delete`, independently of report delivery. A Session that is already gone
+is success, so a repeated delete is harmless; a refused delete is logged and leaves the id. The run's
+task does this after the terminal write, and startup recovery does it for the terminal runs it finds;
+a run that is not terminal keeps its stages. The activity keeps `session_id` as history, and that id
+is not guaranteed to resolve.
+
+`runs/index.json` is a bounded cache of the newest runs, not the run list. The run directories are
+the authority: a status read with a run id opens the run directory, so a run that has fallen out of
+the cache is still readable, and startup recovery scans every run directory.
+
 ## 6. Flows
 
 ### Submit or start
@@ -160,7 +172,8 @@ failure.
 
 The terminal write stores the result, terminal run state and `report.state=pending` together.
 The run owner retries delivery on a timer and on startup. Status queries never trigger delivery.
-Only `completed` and `failed` runs report.
+Only `completed` and `failed` runs report. Delivery does not depend on a stage Session: the report
+names the run, and its stages are read from the archive.
 
 ## 7. Interfaces
 
@@ -191,7 +204,7 @@ Each artifact is logged once and appears in the `list` result.
 Status returns a run summary, a bounded activity page and the current event sequence. A status
 read without a run id lists recent runs: a request that names a Session gets the runs visible to
 it, so a management-started run that reports to that Session is found after reattach, while a
-read without a Session answers from the run index. The run archive is authoritative. Session
+read without a Session answers from the recent-run cache. The run archive is authoritative. Session
 events (`run.changed`, `activity.changed`, `progress.log`, `progress.phase`, `report.changed`)
 are notifications for the GUI and never enter model context. A reconnecting client reads status
 first and ignores events at or below the snapshot sequence.
@@ -239,7 +252,8 @@ pause/resume, replay and anti-patterns.
 - **Permission:** treat `submit` as a normal high-risk tool action; no separate approval path.
 - **Plugin files:** keep atomic whole-file replacement and directory creation for run snapshots,
   activities, result and index.
-- **Sessions:** keep stage Sessions non-interactive and expose cancellation/settlement facts.
+- **Sessions:** keep stage Sessions non-interactive, expose cancellation/settlement facts, and keep
+  `delete` idempotent so a terminal run can remove the Sessions it created.
 - **Service faces:** update `workflowRuns` and the generated TypeScript declarations.
 
 ## 12. Acceptance

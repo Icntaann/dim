@@ -2,9 +2,10 @@
 //!
 //! One run owns one directory: `run.json`, the immutable `script.js` and
 //! `args.json` snapshots, `result.json` and one file per activity under
-//! `activities/<call_index>-<attempt>.json`. `runs/index.json` is a summary
-//! only; `run.json` stays authoritative. Every file is replaced atomically and
-//! read with the bound its format declares.
+//! `activities/<call_index>-<attempt>.json`. Run records are permanent;
+//! `runs/index.json` is a bounded cache of the most recent ones, and `run.json`
+//! stays authoritative, so a run outside the cache is still read by id. Every
+//! file is replaced atomically and read with the bound its format declares.
 //!
 //! Run records here are `dim.workflow.run/v1` and carry no step fields. The old
 //! `workflow/runs.json` store is a different format with a different owner and
@@ -43,6 +44,11 @@ pub const MAX_ACTIVITY_BYTES: usize = 6 * MAX_STAGE_OUTPUT_BYTES + 16 * 1024;
 pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 pub const MAX_RESULT_FILE_BYTES: usize = MAX_RESULT_BYTES + 4 * 1024;
 pub const MAX_STAGE_OUTPUT_BYTES: usize = 32 * 1024;
+/// How many run summaries `runs/index.json` keeps, newest first. The run
+/// directories are the run list; this only bounds the recent-run cache.
+pub const MAX_INDEX_RUNS: usize = 10_000;
+/// The read and write bound of one index file. The entry cap keeps what this
+/// process writes well below it, so only a damaged file reaches this bound.
 pub const MAX_INDEX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ACTIVITIES: u32 = 256;
 pub const MAX_CONCURRENT_STAGES: u32 = 8;
@@ -704,6 +710,12 @@ impl RunIndex {
         }
     }
 
+    /// Sorts the entries newest first and keeps the newest [`MAX_INDEX_RUNS`].
+    fn bound(&mut self) {
+        sort_runs(&mut self.runs);
+        self.runs.truncate(MAX_INDEX_RUNS);
+    }
+
     fn validate(&self, path: &Path) -> Result<(), ArchiveError> {
         if self.format != INDEX_FORMAT {
             return Err(invalid(
@@ -727,7 +739,11 @@ impl RunIndex {
 
 #[derive(Debug)]
 pub struct RebuiltIndex {
+    /// The recent cache to write, newest first.
     pub index: RunIndex,
+    /// Every readable run, newest first, so recovery sees the runs the cache
+    /// leaves out.
+    pub runs: Vec<RunIndexEntry>,
     pub orphans: Vec<String>,
 }
 
@@ -995,21 +1011,26 @@ impl RunArchive {
         Ok(index)
     }
 
+    /// Writes the recent cache: newest first, at most [`MAX_INDEX_RUNS`].
     pub fn write_index(&self, index: &RunIndex) -> Result<(), ArchiveError> {
         let _index = self.index.lock().expect("workflow index");
-        self.store_index(index)
+        self.store_index(index.clone()).map(|_| ())
     }
 
-    fn store_index(&self, index: &RunIndex) -> Result<(), ArchiveError> {
+    fn store_index(&self, mut index: RunIndex) -> Result<RunIndex, ArchiveError> {
         let path = self.index_path();
+        index.bound();
         index.validate(&path)?;
-        self.write_json(&path, index, MAX_INDEX_BYTES, "run index")
+        self.write_json(&path, &index, MAX_INDEX_BYTES, "run index")?;
+        Ok(index)
     }
 
     /// Upserts one run's summary, rebuilding a missing or corrupt index first.
     ///
     /// The read and the write hold one lock, so simultaneous updates of
-    /// different runs do not lose each other's entry.
+    /// different runs do not lose each other's entry. The cache keeps the
+    /// newest runs and drops the oldest entry once it is full; the dropped
+    /// run's own directory stays.
     pub fn update_index(&self, run: &RunRecord) -> Result<RunIndex, ArchiveError> {
         let _index = self.index.lock().expect("workflow index");
         let mut index = match self.read_index() {
@@ -1026,9 +1047,7 @@ impl RunArchive {
             Some(item) => *item = entry,
             None => index.runs.push(entry),
         }
-        sort_runs(&mut index.runs);
-        self.store_index(&index)?;
-        Ok(index)
+        self.store_index(index)
     }
 
     /// Rebuilds the index from the `run.json` files under `runs/`.
@@ -1043,6 +1062,7 @@ impl RunArchive {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(RebuiltIndex {
                     index: RunIndex::empty(),
+                    runs: Vec::new(),
                     orphans: Vec::new(),
                 });
             }
@@ -1088,11 +1108,14 @@ impl RunArchive {
         }
         sort_runs(&mut runs);
         orphans.sort();
+        let mut index = RunIndex {
+            format: INDEX_FORMAT.to_string(),
+            runs: runs.clone(),
+        };
+        index.bound();
         Ok(RebuiltIndex {
-            index: RunIndex {
-                format: INDEX_FORMAT.to_string(),
-                runs,
-            },
+            index,
+            runs,
             orphans,
         })
     }
