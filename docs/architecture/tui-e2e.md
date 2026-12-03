@@ -100,6 +100,7 @@ daemon. `--keep` leaves the home and raw streams in place for inspection.
 
 | Area | Scenario | Verifies |
 | --- | --- | --- |
+| terminal-modes | `copy_last_assistant_markdown` | Both layouts copy the shown line’s exact Markdown across history pages, a tool call and a streaming answer. Checks empty and switched lines, a file-backed macOS clipboard including failure, and the bytes and notice for tmux OSC 52. |
 | terminal-modes | `earlier_reveals_resumed_history_in_both_modes` | Scrollback shows the warning above the oldest message. A pre-Dim shell marker is present before paging and absent after redraw; messages stay in order and the draft survives without a screen switch. Fullscreen shows no clearing warning and reveals the page at the join. PageUp and upward wheel scrolling stop silently at the actual start, PageDown still moves, and explicit `/earlier` reports the beginning in both modes |
 | terminal-modes | `scrollback_streams_and_exits_cleanly` | The default scrollback mode, streamed answer, committed history, `/exit`, `Bye!`, exit 0, no alternate screen, cursor restored, OSC 7501 working/clear |
 | terminal-modes | `fullscreen_switches_screens_and_restores_the_terminal` | Fullscreen takes the alternate screen; `/tui` leaves and re-enters it; the multiplexer's `ModifyOtherKeys` enable/reset pair appears and balances; the last screen switch is a leave, so the final exit cannot lean on the first `/tui` |

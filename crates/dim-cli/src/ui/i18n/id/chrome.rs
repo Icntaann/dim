@@ -115,6 +115,19 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} lagi · {hint}",
         "steer or delete queued messages" => "steer atau hapus pesan dalam antrean",
         "export this conversation" => "ekspor percakapan ini",
+        "copy the last assistant message as Markdown" => {
+            "salin pesan terakhir asisten sebagai Markdown"
+        }
+        "No assistant message to copy." => "Tidak ada pesan asisten untuk disalin.",
+        "Copied the last assistant message as Markdown." => {
+            "Pesan terakhir asisten telah disalin sebagai Markdown."
+        }
+        "Copy request sent to terminal." => "Permintaan salin telah dikirim ke terminal.",
+        "Could not copy: clipboard unavailable." => "Gagal menyalin: papan klip tidak tersedia.",
+        "Usage: /copy" => "Penggunaan: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "Tampilan berubah sebelum /copy dijalankan. Tidak ada yang disalin."
+        }
         "That message has already left the queue." => "Pesan itu sudah keluar dari antrean.",
         "Exported {format}: {path}" => "{format} diekspor: {path}",
         // tui.rs

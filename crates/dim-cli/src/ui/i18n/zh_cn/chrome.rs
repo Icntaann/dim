@@ -103,6 +103,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "steer or delete queued messages" => "对队列消息执行 steer 或删除",
         "export this conversation" => "导出此对话",
+        "copy the last assistant message as Markdown" => "复制最后一条助手消息的 Markdown 源文",
+        "No assistant message to copy." => "没有可复制的助手消息。",
+        "Copied the last assistant message as Markdown." => {
+            "已复制最后一条助手消息的 Markdown 源文。"
+        }
+        "Copy request sent to terminal." => "已向终端发送复制请求。",
+        "Could not copy: clipboard unavailable." => "复制失败：剪贴板不可用。",
+        "Usage: /copy" => "用法：/copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "执行 /copy 前已切换对话，未复制内容"
+        }
         "That message has already left the queue." => "该消息已离开队列。",
         "Exported {format}: {path}" => "已导出 {format}：{path}",
         "Enter output / interrupt member · x stop command · Esc close" => {

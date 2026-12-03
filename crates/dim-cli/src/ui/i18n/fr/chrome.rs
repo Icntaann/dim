@@ -121,6 +121,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} de plus · {hint}",
         "steer or delete queued messages" => "orienter avec les messages en file ou les supprimer",
         "export this conversation" => "exporter cette conversation",
+        "copy the last assistant message as Markdown" => {
+            "copier le dernier message de l’assistant en Markdown"
+        }
+        "No assistant message to copy." => "Aucun message de l’assistant à copier.",
+        "Copied the last assistant message as Markdown." => {
+            "Le dernier message de l’assistant a été copié en Markdown."
+        }
+        "Copy request sent to terminal." => "Demande de copie envoyée au terminal.",
+        "Could not copy: clipboard unavailable." => {
+            "Échec de la copie : le presse-papiers est indisponible."
+        }
+        "Usage: /copy" => "Utilisation : /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "La vue a changé avant l’exécution de /copy. Rien n’a été copié."
+        }
         "That message has already left the queue." => "Ce message a déjà quitté la file d’attente.",
         "Exported {format}: {path}" => "Exporté en {format} : {path}",
         // tui.rs

@@ -117,6 +117,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} 件 · {hint}",
         "steer or delete queued messages" => "キューのメッセージを steer または削除",
         "export this conversation" => "この会話をエクスポート",
+        "copy the last assistant message as Markdown" => {
+            "直近のアシスタントメッセージを Markdown としてコピー"
+        }
+        "No assistant message to copy." => "コピーできるアシスタントメッセージがありません。",
+        "Copied the last assistant message as Markdown." => {
+            "直近のアシスタントメッセージを Markdown としてコピーしました。"
+        }
+        "Copy request sent to terminal." => "コピー要求を端末に送信しました。",
+        "Could not copy: clipboard unavailable." => {
+            "クリップボードを利用できないためコピーできませんでした。"
+        }
+        "Usage: /copy" => "使い方: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "/copy の実行前に表示先が変わったため、コピーしませんでした。"
+        }
         "That message has already left the queue." => {
             "そのメッセージはすでにキューから外れています。"
         }
