@@ -189,8 +189,8 @@ uses WorkspaceTools' optional C1 method `session.exec.output`. This UI consumes
 that read when provided; a profile without it displays an unavailable state. It never opens a
 daemon path or falls back to a tool call.
 
-Both interfaces draw one row of activity chips above the composer. Titles,
-Agent identity, counts and clicks follow the
+Both interfaces draw one row of activity chips above the composer. Counts and
+clicks follow the
 [task presentation contract](../background-task-list.md#task-titles-and-composer-rows):
 
 ```text

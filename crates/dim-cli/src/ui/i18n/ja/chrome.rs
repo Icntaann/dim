@@ -1044,6 +1044,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count} subagents" => "サブエージェント {count} 件",
         "1 loop" => "ループ 1 件",
         "{count} loops" => "ループ {count} 件",
+        "Loops unavailable" => "ループの状態を取得できません",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 入力したテキストは {path} に保持されています"
         }

@@ -461,6 +461,14 @@ pub enum TurnEnd {
     Cancelled,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LoopCount {
+    #[default]
+    Hidden,
+    Known(usize),
+    Unavailable,
+}
+
 /// The session as the screen draws it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ViewSnapshot {
@@ -501,7 +509,7 @@ pub struct ViewSnapshot {
     /// Unfinished tasks followed by the latest 50 terminal facts.
     pub tasks: Vec<TaskView>,
     /// Running or waiting Scheduler loops on the shown branch.
-    pub active_loops: usize,
+    pub active_loops: LoopCount,
     /// Native Agent identities whose shared name lookup has not settled.
     pub pending_agent_names: Vec<String>,
     pub task_history_loading: usize,

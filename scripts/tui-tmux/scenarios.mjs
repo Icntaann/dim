@@ -2742,7 +2742,7 @@ const scenarios = [
   {
     name: 'member_conversation_and_stop_all',
     area: 'members',
-    title: 'A delegated member draws a task row, opens its conversation and stop-all settles it',
+    title: 'The Subagents chip preselects the member without hiding commands; x and stop-all honor their scopes',
     async run(tui) {
       const assignment = 'MEMBER-TASK: inspect the fixture workspace';
       const hasInput = (request, tag, text) => request.messages?.some((message) =>
@@ -2756,7 +2756,12 @@ const scenarios = [
           if (hasInput(request, 'dim-agent-message', assignment)) {
             return {text: 'member working line. '.repeat(60), chunkSize: 6, chunkDelayMs: 250};
           }
-          if (lastMessage(request).role === 'tool') return {text: 'The member was started.'};
+          if (lastMessage(request).role === 'tool') return {text: 'The work was started.'};
+          if (request.tools?.length && userText(request) === 'start background command') {
+            return {toolCalls: [{name: 'exec', arguments: {
+              command: 'sleep 180', runInBackground: true, title: 'Keep command running',
+            }}]};
+          }
           if (!request.tools?.length || userText(request) !== 'delegate-member-task') return {text: ANSWER};
           return {
             toolCalls: [
@@ -2778,39 +2783,47 @@ const scenarios = [
           };
         },
       });
-      const terminal = await tui.launch([], {waitForComposer: true});
+      const terminal = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 140, rows: 40});
+
+      terminal.send('start background command');
+      terminal.key('Enter');
+      await terminal.waitFor('Permission required');
+      await terminal.waitFor('sleep 180');
+      terminal.key('y');
+      await terminal.waitFor('◐ 1 task');
 
       terminal.send('delegate-member-task');
       terminal.key('Enter');
       await terminal.waitFor('Permission required');
       await terminal.waitFor('Tool `agent` requires approval');
       terminal.key('y');
-      await terminal.waitFor('The member was started.');
-      await terminal.waitFor('Fixture member task');
       await terminal.waitFor('◉ 1 subagent');
 
-      terminal.send('/tasks');
-      terminal.key('Enter');
+      const lines = terminal.capture({join: false}).split('\n');
+      const chip = lines.findIndex((line) => line.includes('◉ 1 subagent'));
+      assert(chip >= 0, lines.join('\n'));
+      const mouse = `\x1b[<0;${lines[chip].indexOf('◉ 1 subagent') + 1};${chip + 1}`;
+      terminal.bytes(Buffer.from(`${mouse}M${mouse}m`));
       await terminal.waitFor('╭─ Background tasks');
+      await terminal.waitFor(/Keep command running\s+command · Running/);
       await terminal.waitFor('agent · fixture-member · Running');
       terminal.key('Enter');
-      await terminal.waitFor('Member conversation');
-      await terminal.waitFor('x interrupt member · Esc back');
-      await terminal.waitFor('Member Session:');
+      await terminal.waitFor('Read-only: you can watch this agent or stop it.');
       await waitForRequest(tui.model, (request) => hasInput(request, 'dim-agent-message', assignment), {
         describe: 'the assignment in the member model request',
       });
-      await terminal.waitFor('│ ◦ member working line.');
+      await terminal.waitFor('member working line.');
       terminal.key('Escape');
       await terminal.waitFor('╭─ Background tasks');
+      terminal.key('x');
+      await terminal.waitFor(/Fixture member task\s+agent · fixture-member · Cancelled/);
+      await terminal.waitFor(/Keep command running\s+command · Running/);
+      await terminal.waitForAbsent('◉ 1 subagent');
       terminal.key('C-x');
       await terminal.waitFor('attempted 1, errors 0, unavailable');
-      await terminal.waitFor('agent cancelled: stopped by the user');
+      await terminal.waitForAbsent('◐ 1 task');
       terminal.key('Escape');
       await terminal.waitForAbsent('╭─ Background tasks');
-      if (terminal.capture().includes('│ › /tasks')) {
-        for (const _ of '/tasks') terminal.key('BSpace');
-      }
       await terminal.untilComposer();
       await terminal.waitFor('Noted the cancellation.', {timeout: 30_000});
       await terminal.waitForAbsent('◉ 1 subagent');

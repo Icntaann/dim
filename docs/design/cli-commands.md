@@ -3434,12 +3434,14 @@ the preset, colors, localized shortcut hint and key behavior are defined in
 [`/permissions`](#permissions). It is not committed to transcript history.
 Both modes place the model label (with its effort when both fit) on the right side of the
 composer's top border, and keep the run status, the status slot (a notice, a required answer
-or permission, `esc interrupt`, or disconnect), background task count, goal and context
+or permission, `esc interrupt`, or disconnect), goal and context
 information on the left side of the composer's bottom border, leaving only the permission
-preset and its shortcut hint on the footer line. When the corner is too narrow, the first
+preset and its shortcut hint on the footer line. Activity chips sit above the composer as
+described in the [task list design](background-task-list.md#task-titles-and-composer-rows).
+When the corner is too narrow, the first
 candidate that fits wins, in this order: (1) the full run status, with its retry reason, and
 every optional part; (2) the phase with the slot and the optional parts, dropping context,
-then goal, then background tasks; (3) the optional parts with the slot and without the phase,
+then goal; (3) the optional parts with the slot and without the phase,
 dropped the same way; (4) the slot alone. The retry reason goes before the phase, and the
 slot outranks every optional part, so it is kept whole when it fits the border. The slot
 alone is clipped from its end only when it is wider than the border. While a prompt replaces the composer

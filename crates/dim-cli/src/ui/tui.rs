@@ -24,8 +24,8 @@ use crate::model::session::{
 use crate::model::shell::Outcome as ShellOutcome;
 use crate::model::shell::ShellRun;
 use crate::model::view::{
-    CompactionState, Earlier, LineState, LineView, RowKind, SideLine, TaskKind, TaskOutcome,
-    TaskTarget, ViewRow, ViewSnapshot,
+    CompactionState, Earlier, LineState, LineView, LoopCount, RowKind, SideLine, TaskKind,
+    TaskOutcome, TaskTarget, ViewRow, ViewSnapshot,
 };
 use crate::ui::Env;
 use crate::ui::Initial;
@@ -10432,10 +10432,16 @@ impl App {
         let mut row = String::new();
         let mut column = MARGIN + 1;
         for (kind, count, mark, single, plural) in [
-            (ActivityChip::Tasks, tasks, "◐", "1 task", "{count} tasks"),
+            (
+                ActivityChip::Tasks,
+                LoopCount::Known(tasks),
+                "◐",
+                "1 task",
+                "{count} tasks",
+            ),
             (
                 ActivityChip::Subagents,
-                members,
+                LoopCount::Known(members),
                 "◉",
                 "1 subagent",
                 "{count} subagents",
@@ -10448,13 +10454,11 @@ impl App {
                 "{count} loops",
             ),
         ] {
-            if count == 0 {
-                continue;
-            }
-            let label = if count == 1 {
-                t(single).to_owned()
-            } else {
-                tf(plural, &[("count", &count.to_string())])
+            let label = match count {
+                LoopCount::Hidden | LoopCount::Known(0) => continue,
+                LoopCount::Known(1) => t(single).to_owned(),
+                LoopCount::Known(count) => tf(plural, &[("count", &count.to_string())]),
+                LoopCount::Unavailable => t("Loops unavailable").to_owned(),
             };
             let separator = if column == MARGIN + 1 { "" } else { " · " };
             let start = column + display_width(separator);
@@ -14505,7 +14509,7 @@ mod tests {
                 ),
                 background_task("lint", "Check formatting"),
             ],
-            active_loops: 1,
+            active_loops: LoopCount::Known(1),
             ..ViewSnapshot::default()
         })));
         app.composer.set_draft("keep this draft");
@@ -14563,6 +14567,9 @@ mod tests {
                 screen.mouse(release(label), &app),
                 MouseOutcome::Activity(ActivityChip::Subagents)
             );
+            screen.mouse(press(label), &app);
+            assert!(screen.resize((size.0 - 1, size.1)));
+            assert_eq!(screen.mouse(release(label), &app), MouseOutcome::Ignored);
 
             app.open_tasks(Some(ActivityChip::Subagents));
             let panel = app.frame(size).overlay.unwrap().rows.join("\n");
@@ -14592,6 +14599,59 @@ mod tests {
                 matches!(command, Command::StopTask { target, .. } if target.task_id == "build")
             }));
         }
+    }
+
+    #[test]
+    fn empty_composer_enter_opens_tasks_only_for_unfinished_work() {
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        app.host = Box::new(Recorder(sent.clone()));
+        let mut member = background_task("member", "Review workspace");
+        member.kind = TaskKind::Member(crate::model::view::MemberTarget::Starting);
+        let size = (90, 32);
+        for fullscreen in [false, true] {
+            app.fullscreen = fullscreen;
+            for (tasks, loops, opens) in [
+                (
+                    vec![background_task("build", "Build workspace")],
+                    LoopCount::Hidden,
+                    true,
+                ),
+                (vec![member.clone()], LoopCount::Hidden, true),
+                (vec![], LoopCount::Known(1), false),
+                (
+                    vec![finished(
+                        background_task("old", "Old command"),
+                        TaskOutcome::Completed,
+                    )],
+                    LoopCount::Hidden,
+                    false,
+                ),
+            ] {
+                app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                    session_id: "s1".into(),
+                    tasks,
+                    active_loops: loops,
+                    ..ViewSnapshot::default()
+                })));
+                press(&mut app, KeyCode::Enter);
+                let frame = app.frame(size);
+                let rows = frame
+                    .overlay
+                    .as_ref()
+                    .map_or(&frame.live, |overlay| &overlay.rows);
+                assert_eq!(rows.join("\n").contains("Background tasks"), opens);
+                if opens {
+                    press(&mut app, KeyCode::Esc);
+                }
+            }
+        }
+        assert!(
+            !sent
+                .borrow()
+                .iter()
+                .any(|command| matches!(command, Command::Submit { .. }))
+        );
     }
 
     #[test]

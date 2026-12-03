@@ -224,8 +224,8 @@ steer                  steer    queue
 
 ```text
 按键                 空闲                         运行中
-Enter               提交；草稿为空且任务行显示时    用默认模式提交；草稿为空：steer 最早的排队消息；
-                    打开 /tasks                  没有排队消息时，任务行显示则打开 /tasks
+Enter               提交；草稿为空且有未完成任务时  用默认模式提交；草稿为空：steer 最早的排队消息；
+                    打开 /tasks                  没有排队消息且有未完成任务时，打开 /tasks
 Tab                 选择较早消息                 选择较早消息
                     （fullscreen）               （fullscreen）
 Shift+Left          —                            草稿为空：把最新一条排队消息取回草稿
@@ -269,12 +269,11 @@ Home / End          滚动（fullscreen，草稿为空） 滚动（fullscreen，
 中断并立即发送的步骤也相同（[Web 工作区 §4.5](../../design/web-workspace.md#45-sending-during-a-run)）。
 
 草稿为空时按 Enter 只有在更早的分支都不适用时才打开 `/tasks`：先是两种模式下的
-shell 运行拦截，再是 steer 最早的排队消息，只有在没有排队消息时才轮到它。任务行必须
-正在显示，即有任务在运行、或有刚结束的任务仍在淡出；后台没有任何任务时，这个按键既不
-提交也不打开。
+shell 运行拦截，再是 steer 最早的排队消息。只有存在未完成的后台任务或子代理时才打开；
+只有 Loop 或已结束的任务时，既不提交也不打开。
 
-输入框上方的任务展示遵循[后台任务标题与行布局](../../design/background-task-list.md#task-titles-and-composer-rows)：
-两种终端模式下都一项任务一行，不再横向拼接多个任务的说明。
+两种终端模式都在输入框上方用 [chip 显示计数](../../design/background-task-list.md#task-titles-and-composer-rows)，
+详情留在 `/tasks` 和 `/loop`。
 
 - 排队消息在当前运行结束后运行，每次运行一条。被 steer 的消息在当前运行的下一个轮次边界并入该运行。
 - 取回消息和中断都通过 `session.input.withdraw` 撤回消息。文字只在撤回被删除后才进入草稿。
@@ -292,7 +291,7 @@ shell 运行拦截，再是 steer 最早的排队消息，只有在没有排队�
 已采用的消息只保留在正文中，不再重复显示 `Incorporating`，也不计入队列数量。运行中，
 草稿为空时，`Shift+Left` 把最新排队的消息取回输入框编辑。队列条根据默认发送模式，
 提示草稿为空时 steer 最早排队消息的快捷键。`/queue` 打开队列面板。没有排队消息时，
-草稿为空的 Enter 在任务行显示期间打开 `/tasks`，见[运行按键](#运行按键与排队)。
+草稿为空且有未完成任务时，Enter 打开 `/tasks`，见[运行按键](#运行按键与排队)。
 
 ```text
   › fix the failing test

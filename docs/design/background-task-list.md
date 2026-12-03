@@ -199,7 +199,7 @@ Proposed first-release presentation:
   cancellation or storage cleanup.
 - Show kind, label, observed state, elapsed time and command exit code when its
   existing result supplies `structuredContent.exitCode`. Missing exit status is
-  not zero. The status-row count includes unfinished work only.
+  not zero.
 - Only `exec/ended`, a delivery error or `collaboration/result` supplies the
   corresponding terminal outcome. A stop reply, read error, idle member or
   vanished live capture cannot fabricate it.
@@ -245,12 +245,15 @@ palettes, including the inline Scrollback task list.
 - `tasks`: unfinished commands and observed unfinished Workflow runs of the
   current Session, excluding delegations. No extra Workflow discovery.
 - `subagents`: unfinished delegations of the same Session, including Starting.
-- `loops`: live records of the **shown branch**, from Scheduler's
+- `loops`: records in `running` or `waiting` on the **shown branch**, from Scheduler's
   [`session.loop.list`](plugins/Scheduler.md#126-interfaces).
   Read on attachment and line change, then refresh on a Scheduler Loop
   [Session notice](appserver/session-notices.md) for that line. Never display
-  a previous line's count. Stopped and expired records remain in the `/loop`
-  report but do not count. Host-level `/scheduled` jobs are out of scope.
+  a previous line's count, including when branch creation fails and the view
+  returns to its parent. A failed read shows `Loops unavailable`; a successful
+  read with no live records hides the chip. Stopped and expired records remain
+  in the `/loop` report but do not count. Host-level `/scheduled` jobs are out
+  of scope.
 
 Scrollback chips are status only: `/tasks` opens the existing panel above the
 composer and `/loop` prints its existing report. Fullscreen `/tasks` and

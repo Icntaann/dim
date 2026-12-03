@@ -38,7 +38,8 @@ use crate::model::session::{
     SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage, stored_title,
 };
 use crate::model::view::{
-    Earlier, LineState, LineView, SideLine, TaskOutputState, TaskTarget, WorkflowInventory,
+    Earlier, LineState, LineView, LoopCount, SideLine, TaskOutputState, TaskTarget,
+    WorkflowInventory,
 };
 use crate::projection::Projection;
 use crate::wire::{
@@ -358,7 +359,7 @@ struct Worker {
     model_through: u64,
     task_stops: Option<StopBatch>,
     workflow: WorkflowReads,
-    active_loops: usize,
+    active_loops: LoopCount,
     loop_stale: bool,
     loop_request: Option<u64>,
     members: Members,
@@ -981,7 +982,7 @@ impl Worker {
             model_through: 0,
             task_stops: None,
             workflow: WorkflowReads::default(),
-            active_loops: 0,
+            active_loops: LoopCount::Hidden,
             loop_stale: false,
             loop_request: None,
             members: Members::default(),
@@ -3389,7 +3390,7 @@ impl Worker {
 
     fn reset_loops(&mut self) {
         self.loop_request = None;
-        self.active_loops = 0;
+        self.active_loops = LoopCount::Hidden;
         self.loop_stale = !self.session_id.is_empty() && self.methods.contains("session.loop.list");
     }
 
@@ -3404,6 +3405,10 @@ impl Worker {
                 )
                 .await
                 .ok();
+            if self.loop_request.is_none() && self.active_loops != LoopCount::Unavailable {
+                self.active_loops = LoopCount::Unavailable;
+                self.changed();
+            }
         }
     }
 
@@ -5441,10 +5446,12 @@ impl Worker {
         if self.loop_request == Some(id) {
             self.loop_request = None;
             if !self.loop_stale {
-                let active = result.as_ref().map_or(0, |reply| {
-                    crate::loop_command::read_loops(reply)
-                        .filter(crate::loop_view::Loop::is_live)
-                        .count()
+                let active = result.as_ref().map_or(LoopCount::Unavailable, |reply| {
+                    LoopCount::Known(
+                        crate::loop_command::read_loops(reply)
+                            .filter(crate::loop_view::Loop::is_live)
+                            .count(),
+                    )
                 });
                 if active != self.active_loops {
                     self.active_loops = active;

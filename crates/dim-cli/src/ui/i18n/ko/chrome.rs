@@ -1018,6 +1018,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count} subagents" => "하위 에이전트 {count}개",
         "1 loop" => "루프 1개",
         "{count} loops" => "루프 {count}개",
+        "Loops unavailable" => "루프 상태를 확인할 수 없음",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} 입력한 텍스트는 {path}에 보관됩니다"
         }

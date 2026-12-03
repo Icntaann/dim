@@ -974,6 +974,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count} subagents" => "{count} 個子代理",
         "1 loop" => "1 個循環",
         "{count} loops" => "{count} 個循環",
+        "Loops unavailable" => "無法讀取循環狀態",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 你的文字已保留在 {path}"
         }

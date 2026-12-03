@@ -1070,6 +1070,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count} subagents" => "{count} subagen",
         "1 loop" => "1 perulangan",
         "{count} loops" => "{count} perulangan",
+        "Loops unavailable" => "Perulangan tidak tersedia",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Teks Anda disimpan di {path}"
         }

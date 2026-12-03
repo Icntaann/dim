@@ -226,6 +226,7 @@ impl Worker {
                         self.line_projection(&parent);
                     }
                     self.focus = parent;
+                    self.reset_loops();
                     self.changed();
                 } else if first_terminal {
                     // `/lines` draws the directory from published snapshots.

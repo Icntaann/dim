@@ -1088,6 +1088,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{count} subagents" => "{count} subagentes",
         "1 loop" => "1 repetição",
         "{count} loops" => "{count} repetições",
+        "Loops unavailable" => "Repetições indisponíveis",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Seu texto é mantido em {path}"
         }
