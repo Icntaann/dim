@@ -970,7 +970,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 允許 · a 永遠允許 · n 拒絕 · ←→/Tab 切換 · Enter 確認"
         }
-        "{count} in background · /tasks" => "背景 {count} 項 · /tasks",
+        "1 subagent" => "1 個子代理",
+        "{count} subagents" => "{count} 個子代理",
+        "1 loop" => "1 個循環",
+        "{count} loops" => "{count} 個循環",
+        "Loops unavailable" => "無法讀取循環狀態",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 你的文字已保留在 {path}"
         }
