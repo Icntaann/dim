@@ -103,10 +103,14 @@ run names the starting branch as its starter, so the Session service caps it by 
 current policy; the first launch records the effective policy in `run.json`, and every later stage
 carries the same starter and the recorded policy. A later change of the starting branch can
 therefore only narrow a stage, never widen it. The first launch of an attempt is admitted alone
-until that policy is recorded: parallel siblings wait for its acknowledgement and then launch
-under the recorded policy. A management-started run names no starter: it reads the host's Session
-default through `sessionPermissions.permissionDefaults` when the run is created, records it as the
-run's policy cap before any stage starts, and every stage carries the recorded policy.
+until that policy and the child's identity are recorded: parallel siblings wait for its
+acknowledgement, and its input is written only after the cap and the `running` record exist. A
+launch that created a child before the run recorded its cap leaves `launch_reserved` on the
+activity, so a replay repeats that original no-policy request and the Session service answers the
+same child; a queued stage without that mark is admitted for the first time and carries the
+recorded cap. A management-started run names no starter: it reads the host's Session default
+through `sessionPermissions.permissionDefaults` when the run is created, records it as the run's
+policy cap before any stage starts, and every stage carries the recorded policy.
 
 **Lifetime.** A tool-started run belongs to the branch that started it. Before a stage is admitted
 and before the terminal run record is written, the run checks that branch through
@@ -137,10 +141,18 @@ The first version has no node-level retry or skip. A completed result cannot be 
 
 1. Assign `call_index`.
 2. Write the activity as `queued` with a stable submission id.
-3. Create the stage Session.
-4. Write `running` with the Session id and input event id.
-5. Write the terminal activity state.
-6. Return the result or error to the script.
+3. Create or attach the stage Session.
+4. Record the launch reservation (a child launched before the run had a cap) and the effective
+   policy in `run.json`.
+5. Write `running` with the Session id.
+6. Write the input to the Session.
+7. Write the terminal activity state.
+8. Return the result or error to the script.
+
+A cap or identity write that fails releases the child and settles the run as `storage_error`
+without writing its input. A delivery whose publication cannot be confirmed settles the activity as
+`lost` with its Session id, and a replay reconciles it by submission id instead of replaying a
+failure.
 
 ### Report
 

@@ -107,10 +107,37 @@ async fn line(
     .await
 }
 
-pub(crate) fn uncertain_delivery(code: &str) -> bool {
+/// A refusal that leaves the input's state unknown and may be retried.
+pub(crate) fn retryable_refusal(code: &str) -> bool {
     matches!(
         code,
-        "publication_unknown" | "reloading" | "session_reloading" | "service_unavailable"
+        "publication_unknown"
+            | "reloading"
+            | "session_reloading"
+            | "session_closing"
+            | "service_unavailable"
+            | "ambiguous"
+    )
+}
+
+/// A refusal after which the child's outcome cannot be confirmed: the stage is
+/// uncertain, not failed, and a replay reconciles it through its identity.
+pub(crate) fn uncertain_delivery(code: &str) -> bool {
+    retryable_refusal(code) || code == "session_unavailable"
+}
+
+/// The child line can no longer take or report the input.
+fn child_gone(code: &str) -> bool {
+    matches!(
+        code,
+        "no_session"
+            | "no_line"
+            | "session_closed"
+            | "branch_missing"
+            | "branch_ended"
+            | "Closed"
+            | "UnknownBranch"
+            | "BranchEnded"
     )
 }
 
@@ -135,13 +162,11 @@ pub(crate) async fn deliver(
     let written = written.map_err(|message| WorkflowError::new("service_unavailable", message))?;
     let event = match written {
         Ok(Some(value)) => value["event"].clone(),
-        Ok(None) => {
-            return Err(WorkflowError::new("invalid_data", "input answered nothing"));
-        }
+        Ok(None) => return Err(unknown_publication()),
         Err(error) => return Err(refusal(error)),
     };
     let Some(sequence) = event["sequence"].as_u64() else {
-        return Err(WorkflowError::new("invalid_data", "input has no sequence"));
+        return Err(unknown_publication());
     };
     loop {
         let published = tokio::select! {
@@ -160,10 +185,7 @@ pub(crate) async fn deliver(
             Ok(_) => return Ok(()),
             Err(error) => {
                 let code = error.recorded();
-                if matches!(
-                    code.as_str(),
-                    "no_session" | "no_line" | "Closed" | "UnknownBranch" | "BranchEnded"
-                ) {
+                if child_gone(&code) {
                     return Err(refusal(error));
                 }
                 if error.retryable {
@@ -185,6 +207,12 @@ pub(crate) async fn deliver(
 /// A delivery that stopped because the run did.
 fn cancelled() -> WorkflowError {
     WorkflowError::new("cancelled", "the input delivery was cancelled")
+}
+
+/// A write whose commit may have happened but whose publication was not
+/// confirmed.
+fn unknown_publication() -> WorkflowError {
+    WorkflowError::new("publication_unknown", "publication is unknown")
 }
 
 pub(crate) async fn lookup(
@@ -269,12 +297,15 @@ fn refusal(error: ReplyError) -> WorkflowError {
     WorkflowError::new(&error.recorded(), "the line refused the operation")
 }
 
-pub(crate) fn reloading(code: &str) -> bool {
-    matches!(code, "reloading" | "session_reloading" | "Reloading")
-}
-
-pub(crate) fn publication_unknown(code: &str) -> bool {
-    matches!(code, "publication_unknown" | "PublicationUnknown")
+/// What the Sessions face says about a recorded child.
+enum Child {
+    Present,
+    /// The Session is confirmed gone, so its stage is lost rather than
+    /// dispatched again.
+    Absent,
+    /// The check could not be read: the child's identity is kept for a
+    /// reconciling replay.
+    Unknown,
 }
 
 /// Runs stages as Sessions of the process `sessions` service.
@@ -390,7 +421,8 @@ impl SessionStages {
         }
     }
 
-    async fn session_exists(&self, session_id: &str) -> Option<bool> {
+    /// What the Sessions face says about a recorded child.
+    async fn session_exists(&self, session_id: &str) -> Child {
         match sessions(
             self.sessions.as_ref(),
             "exists",
@@ -398,15 +430,19 @@ impl SessionStages {
         )
         .await
         {
-            Ok(Ok(Some(value))) => value["exists"].as_bool(),
-            _ => None,
+            Ok(Ok(Some(value))) => match value["exists"].as_bool() {
+                Some(true) => Child::Present,
+                Some(false) => Child::Absent,
+                None => Child::Unknown,
+            },
+            _ => Child::Unknown,
         }
     }
 
     /// Delivers the stage input unless the Session already holds it.
     async fn ensure_input(
         &self,
-        session_id: &str,
+        session: &StageSession,
         request: &StageRequest,
         cancel: &CancellationToken,
     ) -> Result<(), StageError> {
@@ -415,9 +451,9 @@ impl SessionStages {
         }
         match lookup_while(
             self.sessions.as_ref(),
-            session_id,
+            &session.session_id,
             DEFAULT_BRANCH_ID,
-            &request.submission_id,
+            &session.submission_id,
             cancel,
         )
         .await
@@ -425,14 +461,12 @@ impl SessionStages {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => {}
             Err(error) if error.code == "cancelled" => return Err(StageError::Cancelled),
-            Err(error) if reloading(&error.code) => {}
-            Err(error) if error.code == "no_session" || error.code == "no_line" => {
-                return Err(StageError::Lost);
-            }
+            Err(error) if uncertain_delivery(&error.code) => {}
+            Err(error) if child_gone(&error.code) => return Err(StageError::Lost),
             Err(error) => return Err(StageError::failed(error.message)),
         }
         let input = InputMessageData {
-            submission_id: Some(request.submission_id.clone()),
+            submission_id: Some(session.submission_id.clone()),
             mode: Some(InputMode::Queue),
             blocks: vec![InputBlock::Raw {
                 text: stage_marker(request),
@@ -448,7 +482,7 @@ impl SessionStages {
         };
         match deliver(
             self.sessions.as_ref(),
-            session_id,
+            &session.session_id,
             DEFAULT_BRANCH_ID,
             input,
             cancel,
@@ -457,6 +491,9 @@ impl SessionStages {
         {
             Ok(_) => Ok(()),
             Err(error) if error.code == "cancelled" => Err(StageError::Cancelled),
+            Err(error) if uncertain_delivery(&error.code) || child_gone(&error.code) => {
+                Err(StageError::Lost)
+            }
             Err(error) => Err(StageError::failed(error.message)),
         }
     }
@@ -493,8 +530,8 @@ impl SessionStages {
                 .await
             {
                 Ok(()) => {}
-                Err(error) if reloading(&error.code) || publication_unknown(&error.code) => {}
-                Err(error) if error.code == "session_closed" || error.code == "no_session" => {
+                Err(error) if retryable_refusal(&error.code) => {}
+                Err(error) if child_gone(&error.code) || error.code == "session_unavailable" => {
                     return Err(StageError::Lost);
                 }
                 Err(error) => {
@@ -540,8 +577,8 @@ impl SessionStages {
                 Ok(Some(input_id)) => return Ok(input_id),
                 Ok(None) => return Err(StageError::Lost),
                 Err(error) if error.code == "cancelled" => return Err(StageError::Cancelled),
-                Err(error) if reloading(&error.code) || uncertain_delivery(&error.code) => {}
-                Err(error) if error.code == "session_closed" || error.code == "no_session" => {
+                Err(error) if retryable_refusal(&error.code) => {}
+                Err(error) if child_gone(&error.code) || error.code == "session_unavailable" => {
                     return Err(StageError::Lost);
                 }
                 Err(error) => {
@@ -562,7 +599,7 @@ impl SessionStages {
     /// whether the owner confirmed it: the input is withdrawn or absent, and
     /// the line stopped. An owner that cannot answer leaves the outcome to
     /// reconciliation.
-    async fn release(&self, session: &StageSession) -> bool {
+    async fn release_child(&self, session: &StageSession) -> bool {
         let withdrawn = match lookup(
             self.sessions.as_ref(),
             &session.session_id,
@@ -599,7 +636,7 @@ impl SessionStages {
         if !matches!(error, StageError::Cancelled) {
             return error;
         }
-        if self.release(session).await {
+        if self.release_child(session).await {
             StageError::Cancelled
         } else {
             StageError::Lost
@@ -627,46 +664,46 @@ impl StageRunner for SessionStages {
                     };
                 }
             };
-            let (session, policy) = match &prior {
-                Some(prior) => match &prior.session_id {
-                    Some(session_id) => match self.session_exists(session_id).await {
-                        Some(true) => (
-                            StageSession {
-                                submission_id: request.submission_id.clone(),
-                                session_id: session_id.clone(),
-                            },
-                            None,
-                        ),
-                        Some(false) => return StageLaunch::Absent,
-                        None => {
-                            return StageLaunch::Failed {
-                                error: StageError::failed("the stage Session cannot be checked"),
-                                session: None,
-                            };
-                        }
+            let carries = carries_policy(&run, prior.as_ref());
+            match prior.as_ref().and_then(|prior| prior.session_id.as_deref()) {
+                Some(session_id) => match self.session_exists(session_id).await {
+                    Child::Present => StageLaunch::Session {
+                        session: StageSession {
+                            submission_id: request.submission_id.clone(),
+                            session_id: session_id.to_string(),
+                        },
+                        policy: None,
                     },
-                    None => match self.launch_session(&run, &request, &cancel, false).await {
-                        StageLaunch::Session { session, policy } => (session, policy),
-                        other => return other,
+                    Child::Absent => StageLaunch::Absent,
+                    Child::Unknown => StageLaunch::Failed {
+                        error: StageError::Lost,
+                        session: Some(StageSession {
+                            submission_id: request.submission_id.clone(),
+                            session_id: session_id.to_string(),
+                        }),
                     },
                 },
-                None => match self.launch_session(&run, &request, &cancel, true).await {
-                    StageLaunch::Session { session, policy } => (session, policy),
-                    other => return other,
-                },
-            };
-            if let Err(error) = self
-                .ensure_input(&session.session_id, &request, &cancel)
-                .await
-            {
-                let error = self.released(&session, error).await;
-                return StageLaunch::Failed {
-                    error,
-                    session: Some(session),
-                };
+                None => self.launch_session(&run, &request, &cancel, carries).await,
             }
-            StageLaunch::Session { session, policy }
         })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        request: StageRequest,
+        session: StageSession,
+        cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<(), StageError>> {
+        Box::pin(async move {
+            match self.ensure_input(&session, &request, &cancel).await {
+                Ok(()) => Ok(()),
+                Err(error) => Err(self.released(&session, error).await),
+            }
+        })
+    }
+
+    fn release<'a>(&'a self, session: StageSession) -> StageFuture<'a, bool> {
+        Box::pin(async move { self.release_child(&session).await })
     }
 
     fn settle<'a>(
@@ -679,6 +716,17 @@ impl StageRunner for SessionStages {
 
     fn starter<'a>(&'a self, starter: &'a SessionRef) -> StageFuture<'a, StarterStatus> {
         Box::pin(async move { self.starter_status(starter).await })
+    }
+}
+
+/// Whether a launch request carries the run's recorded policy cap. An attach
+/// needs none, and a reserved relaunch repeats the original no-policy shape so
+/// the Sessions face answers the child it already created.
+fn carries_policy(run: &RunRecord, prior: Option<&StageReference>) -> bool {
+    match prior {
+        Some(prior) if prior.session_id.is_some() => false,
+        Some(prior) if prior.reserved => false,
+        _ => run.policy_cap.is_some(),
     }
 }
 
@@ -966,6 +1014,39 @@ mod tests {
         assert!(launch.policy.is_none());
         assert_eq!(launch.launch_id, "run-1:0:0");
         assert!(launch.starter.is_some());
+    }
+
+    #[test]
+    fn only_a_reserved_relaunch_omits_the_recorded_cap() {
+        let cap = PermissionPolicy {
+            preset: PermissionPreset::FullAccess,
+            ..PermissionPolicy::default()
+        };
+        let capped = run(StartedBy::Management, Some(cap));
+        assert!(carries_policy(&capped, None), "a new stage carries the cap");
+
+        let mut prior = StageReference {
+            submission_id: "run-1:0:0".into(),
+            session_id: None,
+            reserved: false,
+        };
+        assert!(
+            carries_policy(&capped, Some(&prior)),
+            "a queued stage admitted for the first time carries the recorded cap"
+        );
+        prior.reserved = true;
+        assert!(
+            !carries_policy(&capped, Some(&prior)),
+            "a reserved launch repeats its original no-policy shape"
+        );
+
+        let attached = StageReference {
+            submission_id: "run-1:0:0".into(),
+            session_id: Some("stage-1".into()),
+            reserved: false,
+        };
+        assert!(!carries_policy(&capped, Some(&attached)));
+        assert!(!carries_policy(&run(StartedBy::Tool, None), None));
     }
 
     #[test]

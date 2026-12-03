@@ -229,18 +229,24 @@ pub struct StageSession {
 pub struct StageReference {
     pub submission_id: String,
     pub session_id: Option<String>,
+    /// The earlier launch created its child without a policy, before the run
+    /// recorded one: a relaunch repeats that request shape so the Sessions
+    /// face answers the child it already created under this submission id.
+    pub reserved: bool,
 }
 
 /// What a [`StageRunner`] answers when one stage is launched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageLaunch {
-    /// The stage Session exists, either created now or attached to. `policy`
-    /// is the effective policy of a Session this call created.
+    /// The stage Session exists, either created now or attached to, and its
+    /// input has not been delivered. `policy` is the effective policy of a
+    /// Session this call created.
     Session {
         session: StageSession,
         policy: Option<PermissionPolicy>,
     },
-    /// No Session exists for the reference; the engine may dispatch again.
+    /// The recorded Session of the reference no longer exists; no second
+    /// Session may be created for it.
     Absent,
     /// The stage settled without a usable Session. `session` is the child
     /// this launch created or attached to, when one exists.
@@ -327,23 +333,53 @@ pub enum StarterStatus {
 /// Executes one stage of a run.
 ///
 /// The engine owns dispatch, records, replay and cancellation. A runner creates
-/// or attaches to one stage Session, waits for it, and reports how it settled.
+/// or attaches to one stage Session, delivers its input, waits for it, and
+/// reports how it settled. The engine writes the launch identity and the run's
+/// effective policy between [`StageRunner::launch`] and
+/// [`StageRunner::deliver`], so neither call may deliver the input itself.
 /// `cancel` is cancelled when the run stops, when the stage deadline passes, or
 /// when the run's attempt is abandoned; a runner that observes it should cancel
 /// its Session and answer [`StageError::Cancelled`], or [`StageError::Lost`]
 /// when the owner cannot confirm the release.
 pub trait StageRunner: Send + Sync {
-    /// Starts one stage.
+    /// Creates or attaches to the stage Session, before its input is written.
     ///
-    /// With a `prior` reference the runner attaches to the earlier dispatch and
-    /// answers [`StageLaunch::Absent`] when nothing exists for it; it must not
-    /// create a second Session in that case. Without one it creates the Session.
+    /// With a `prior` reference that recorded a Session the runner attaches to
+    /// it and answers [`StageLaunch::Absent`] when it no longer exists; it must
+    /// not create a second Session in that case. A prior without a Session is
+    /// launched again under the same submission id, so the Sessions face
+    /// answers the child it already created, if any.
     fn launch<'a>(
         &'a self,
         request: StageRequest,
         prior: Option<StageReference>,
         cancel: CancellationToken,
     ) -> StageFuture<'a, StageLaunch>;
+
+    /// Writes the stage input to a launched or attached child and waits for the
+    /// line to publish it.
+    ///
+    /// The engine calls this only after it recorded the child's identity and
+    /// the run's effective policy, so a delivery that cannot be confirmed keeps
+    /// the child for reconciliation instead of discarding it.
+    fn deliver<'a>(
+        &'a self,
+        request: StageRequest,
+        session: StageSession,
+        cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<(), StageError>>;
+
+    /// Releases a child this stage created or attached to, withdrawing its
+    /// input and stopping its line; answers whether the owner confirmed both.
+    ///
+    /// The engine calls this when it cannot hand the input to the child. The
+    /// default reports a runner that owns no child to release.
+    fn release<'a>(&'a self, session: StageSession) -> StageFuture<'a, bool> {
+        Box::pin(async move {
+            let _ = session;
+            true
+        })
+    }
 
     /// Waits for a launched or attached stage to settle.
     fn settle<'a>(
@@ -480,9 +516,6 @@ impl RunEngine {
         let records = self.archive.list_activities(run_id)?;
         let attempt = Arc::new(Attempt::new(self, &run, &definition, records, control));
         let outcome = attempt.run(&definition, &args, control).await;
-        if run.policy_cap.is_none() {
-            run.policy_cap = attempt.policy_cap();
-        }
         let outcome = attempt.terminal_starter(outcome).await;
         self.settle(run, outcome, control)
     }
@@ -500,12 +533,8 @@ impl RunEngine {
         control: &RunControl,
     ) -> Result<RunOutcome, EngineError> {
         let run_id = run.run_id.clone();
-        let policy = run.policy_cap.clone();
         self.archive.with_run_lock(&run_id, || {
-            let mut current = self.archive.read_run(&run_id)?;
-            if current.policy_cap.is_none() {
-                current.policy_cap = policy;
-            }
+            let current = self.archive.read_run(&run_id)?;
             let settled = decide(outcome, &current, control);
             self.settle_locked(current, settled)
         })
@@ -697,15 +726,10 @@ struct Attempt {
     /// Serializes activity writes with the notification of each write, so an
     /// announced order is the stored order.
     writes: Mutex<()>,
-    /// The effective policy of the first stage launch, which caps every later
-    /// stage and settles into the run record.
-    policy_cap: Mutex<Option<PermissionPolicy>>,
-    /// Serializes the attempt's first stage launch while its effective policy
-    /// is not yet in the run record; siblings wait on it and then launch under
-    /// the recorded policy.
+    /// Serializes the attempt's first stage launch until its effective policy
+    /// is in the run record; siblings wait on it and then launch under the
+    /// recorded policy.
     first_launch: tokio::sync::Mutex<()>,
-    /// Set once the first launch has been acknowledged and its policy adopted.
-    admitted: tokio::sync::OnceCell<()>,
     /// The starting branch of a tool-started run; a management-started run has
     /// none and outlives any branch.
     starter: Option<SessionRef>,
@@ -765,9 +789,7 @@ impl Attempt {
             }),
             stages: Mutex::new(Vec::new()),
             writes: Mutex::new(()),
-            policy_cap: Mutex::new(None),
             first_launch: tokio::sync::Mutex::new(()),
-            admitted: tokio::sync::OnceCell::new(),
             starter: match run.started_by {
                 StartedBy::Tool => Some(SessionRef {
                     session_id: run.caller.session_id.clone(),
@@ -870,7 +892,7 @@ impl Attempt {
         if self.faulted() {
             return AttemptOutcome::failed(
                 "storage_error",
-                "an activity record could not be written",
+                "a workflow record could not be written",
             );
         }
         let envelope = match evaluation {
@@ -924,11 +946,23 @@ impl Attempt {
     }
 
     fn write(&self, activity: &ActivityRecord) -> bool {
+        self.store(activity, true)
+    }
+
+    /// Stores an activity update that changes no observable state, such as the
+    /// reservation of a child before its running record.
+    fn write_silent(&self, activity: &ActivityRecord) -> bool {
+        self.store(activity, false)
+    }
+
+    fn store(&self, activity: &ActivityRecord, announce: bool) -> bool {
         let _order = self.writes.lock().expect("activity writes");
         match self.archive.write_activity(activity) {
             Ok(()) => {
-                for observer in &self.observers {
-                    observer.activity(activity);
+                if announce {
+                    for observer in &self.observers {
+                        observer.activity(activity);
+                    }
                 }
                 true
             }
@@ -942,47 +976,40 @@ impl Attempt {
     /// Records the effective policy of the first stage launch this run made.
     ///
     /// Every later stage is capped by it, so a change of the starting branch's
-    /// policy cannot raise a stage. A run whose record already carries a cap,
-    /// or one that is no longer running, keeps its record.
-    fn adopt_policy(&self, policy: Option<PermissionPolicy>) {
-        let Some(policy) = policy else {
-            return;
-        };
-        {
-            let mut adopted = self.policy_cap.lock().expect("stage policy");
-            if adopted.is_some() {
-                return;
-            }
-            *adopted = Some(policy.clone());
+    /// policy cannot raise a stage. Answers whether the cap is durable: a run
+    /// whose record already carries one, and a launch that reported no policy,
+    /// both count as recorded; a failed archive write does not.
+    fn adopt_policy(&self, policy: Option<PermissionPolicy>) -> bool {
+        if self.policy_recorded() {
+            return true;
         }
+        let Some(policy) = policy else {
+            return true;
+        };
         self.archive.with_run_lock(&self.run_id, || {
             let Ok(mut run) = self.archive.read_run(&self.run_id) else {
-                return;
+                return false;
             };
-            if run.policy_cap.is_some() || run.state != RunState::Running {
-                return;
+            if run.policy_cap.is_some() {
+                return true;
+            }
+            if run.state != RunState::Running {
+                return true;
             }
             run.policy_cap = Some(policy);
             run.updated_at = now();
-            let _ = self.archive.write_run(&run);
-        });
-    }
-
-    /// The policy this attempt adopted, for the terminal run write.
-    fn policy_cap(&self) -> Option<PermissionPolicy> {
-        self.policy_cap.lock().expect("stage policy").clone()
+            self.archive.write_run(&run).is_ok()
+        })
     }
 
     /// Whether the run record already carries the cap, including one written
     /// by an earlier attempt of this run.
     fn policy_recorded(&self) -> bool {
-        self.policy_cap().is_some()
-            || self
-                .archive
-                .read_run(&self.run_id)
-                .ok()
-                .and_then(|run| run.policy_cap)
-                .is_some()
+        self.archive
+            .read_run(&self.run_id)
+            .ok()
+            .and_then(|run| run.policy_cap)
+            .is_some()
     }
 
     async fn stage(self: &Arc<Self>, request_json: &str) -> String {
@@ -1120,17 +1147,17 @@ impl Attempt {
             input,
         };
         let Some(record) = replay.records.remove(&call_index) else {
-            return self.queue(request, hash, None);
+            return self.queue(request, hash);
         };
         if call_index >= replay.live_from {
-            return self.queue(request, hash, None);
+            return self.queue(request, hash);
         }
         let same = record.input_hash == hash;
         match record.state {
             ActivityState::Completed if same => Call::Reply(record.output.unwrap_or_default()),
             ActivityState::Completed => {
                 replay.live_from = call_index;
-                self.queue(request, hash, None)
+                self.queue(request, hash)
             }
             ActivityState::Failed | ActivityState::Cancelled if same => {
                 let state = record.state;
@@ -1147,19 +1174,20 @@ impl Attempt {
             }
             ActivityState::Failed | ActivityState::Cancelled => {
                 replay.live_from = call_index;
-                self.queue(request, hash, None)
+                self.queue(request, hash)
             }
             ActivityState::Queued | ActivityState::Running | ActivityState::Lost => {
                 let reference = StageReference {
                     submission_id: record.submission_id,
                     session_id: record.session_id,
+                    reserved: record.launch_reserved,
                 };
                 self.reconcile(request, hash, reference)
             }
         }
     }
 
-    fn queue(&self, request: StageRequest, hash: String, prior: Option<StageReference>) -> Call {
+    fn queue(&self, request: StageRequest, hash: String) -> Call {
         let base = self.record(&request, &hash);
         if !self.write(&base) {
             return Call::Throw(ScriptError::new(
@@ -1170,8 +1198,7 @@ impl Attempt {
         Call::Dispatch(Box::new(StageDispatch {
             request,
             base,
-            prior,
-            queued_written: true,
+            prior: None,
             cancel: self.cancel.child_token(),
         }))
     }
@@ -1182,7 +1209,6 @@ impl Attempt {
             request,
             base,
             prior: Some(prior),
-            queued_written: false,
             cancel: self.cancel.child_token(),
         }))
     }
@@ -1207,21 +1233,26 @@ impl Attempt {
             input_event_id: None,
             output: None,
             error: None,
+            launch_reserved: false,
             created_at: now(),
             updated_at: now(),
         }
     }
 
-    async fn dispatch(self: Arc<Self>, dispatch: StageDispatch) -> String {
+    async fn dispatch(self: Arc<Self>, mut dispatch: StageDispatch) -> String {
         let permit = tokio::select! {
             _ = dispatch.cancel.cancelled() => {
-                return self.finish(dispatch, StageError::Cancelled);
+                let prior = dispatch.prior.take();
+                return self.cancel_prior(dispatch, prior).await;
             }
             permit = self.slots.clone().acquire_owned() => permit,
         };
         let _permit = match permit {
             Ok(permit) => permit,
-            Err(_) => return self.finish(dispatch, StageError::Cancelled),
+            Err(_) => {
+                let prior = dispatch.prior.take();
+                return self.cancel_prior(dispatch, prior).await;
+            }
         };
         let timed_out = Arc::new(AtomicBool::new(false));
         let timer = {
@@ -1245,119 +1276,123 @@ impl Attempt {
         timed_out: &AtomicBool,
     ) -> String {
         let cancel = dispatch.cancel.clone();
-        if let Some(prior) = dispatch.prior.take() {
-            let launch = self
-                .launch_stage(
-                    dispatch.request.clone(),
-                    Some(prior.clone()),
-                    cancel.clone(),
-                )
-                .await;
-            match launch {
-                StageLaunch::Session { session, .. } => {
-                    return self.settle_stage(dispatch, session, timed_out).await;
+        let prior = dispatch.prior.take();
+        let admission = if self.policy_recorded() {
+            None
+        } else {
+            Some(tokio::select! {
+                _ = cancel.cancelled() => {
+                    return self.cancel_prior(dispatch, prior).await;
                 }
-                StageLaunch::Failed { error, session } => {
-                    if let Some(session) = session {
-                        dispatch.base.session_id = Some(session.session_id);
-                    }
-                    return self.finish(dispatch, error);
-                }
-                StageLaunch::Absent => {
-                    // A recorded Session that no longer exists is lost for good:
-                    // dispatching again would run the stage twice.
-                    if let Some(session_id) = prior.session_id {
-                        let mut lost = dispatch.base.clone();
-                        lost.state = ActivityState::Lost;
-                        lost.session_id = Some(session_id);
-                        lost.error = Some(Failure {
-                            code: StageError::Lost.code().to_string(),
-                            message: "the recorded stage Session does not exist".to_string(),
-                        });
-                        lost.updated_at = now();
-                        self.write(&lost);
-                        return error_reply(&ScriptError::new(
-                            StageError::Lost.code(),
-                            StageError::Lost.message(),
-                        ));
-                    }
-                }
-            }
+                admission = self.first_launch.lock() => admission,
+            })
+        };
+        if !self.admit_starter().await {
+            return self.finish(dispatch, StageError::StarterClosed);
         }
-        if cancel.is_cancelled() {
-            return self.finish(dispatch, StageError::Cancelled);
-        }
-        dispatch.base.state = ActivityState::Queued;
-        dispatch.base.session_id = None;
-        dispatch.base.error = None;
-        dispatch.base.updated_at = now();
-        if !dispatch.queued_written {
-            if !self.write(&dispatch.base) {
-                return error_reply(&ScriptError::new(
-                    "storage_error",
-                    "the activity record could not be written",
-                ));
-            }
-            dispatch.queued_written = true;
-        }
-        match self
-            .launch_stage(dispatch.request.clone(), None, cancel)
-            .await
-        {
-            StageLaunch::Session { session, .. } => {
-                self.settle_stage(dispatch, session, timed_out).await
-            }
+        let child_known = prior
+            .as_ref()
+            .is_some_and(|prior| prior.session_id.is_some());
+        let reserved = prior.as_ref().is_some_and(|prior| prior.reserved)
+            || (!child_known && !self.policy_recorded());
+        let launch = self
+            .runner
+            .launch(dispatch.request.clone(), prior.clone(), cancel.clone())
+            .await;
+        let (session, policy) = match launch {
+            StageLaunch::Session { session, policy } => (session, policy),
             StageLaunch::Failed { error, session } => {
                 if let Some(session) = session {
                     dispatch.base.session_id = Some(session.session_id);
                 }
-                self.finish(dispatch, error)
+                return self.finish(dispatch, error);
             }
-            StageLaunch::Absent => self.finish(dispatch, StageError::Lost),
+            StageLaunch::Absent => return self.lost(dispatch, prior.as_ref()),
+        };
+        if reserved && !child_known {
+            dispatch.base.state = ActivityState::Queued;
+            dispatch.base.session_id = None;
+            dispatch.base.launch_reserved = true;
+            dispatch.base.error = None;
+            dispatch.base.updated_at = now();
+            if !self.write_silent(&dispatch.base) {
+                let error = self.abandon(&session).await;
+                dispatch.base.session_id = Some(session.session_id);
+                return self.finish(dispatch, error);
+            }
+        }
+        if !self.adopt_policy(policy) {
+            self.fault.store(true, Ordering::Release);
+            let error = self.abandon(&session).await;
+            dispatch.base.session_id = Some(session.session_id);
+            return self.finish(dispatch, error);
+        }
+        dispatch.base.state = ActivityState::Running;
+        dispatch.base.session_id = Some(session.session_id.clone());
+        dispatch.base.launch_reserved = reserved;
+        dispatch.base.error = None;
+        dispatch.base.updated_at = now();
+        let recorded = self.write(&dispatch.base);
+        drop(admission);
+        if !recorded {
+            let error = self.abandon(&session).await;
+            dispatch.base.session_id = Some(session.session_id);
+            return self.finish(dispatch, error);
+        }
+        match self
+            .runner
+            .deliver(dispatch.request.clone(), session.clone(), cancel)
+            .await
+        {
+            Ok(()) => self.settle_stage(dispatch, session, timed_out).await,
+            Err(error) => self.finish(dispatch, error),
         }
     }
 
-    /// Launches one stage, admitting the attempt's first launch before any
-    /// sibling so they all carry the recorded policy.
-    ///
-    /// A tool-started run first checks its starting branch: a branch that is
-    /// gone refuses the stage and stops the run. The gate covers the first
-    /// launch only: once its effective policy is in the run record, later
-    /// stages launch in parallel and read that policy themselves.
-    async fn launch_stage(
-        self: &Arc<Self>,
-        request: StageRequest,
+    /// Releases a child the engine cannot hand its input to: a confirmed
+    /// release is a cancellation, an unconfirmed one stays uncertain.
+    async fn abandon(&self, session: &StageSession) -> StageError {
+        if self.runner.release(session.clone()).await {
+            StageError::Cancelled
+        } else {
+            StageError::Lost
+        }
+    }
+
+    /// Finishes a stage that was cancelled before it launched or attached,
+    /// keeping the child a previous attempt recorded.
+    async fn cancel_prior(
+        &self,
+        mut dispatch: StageDispatch,
         prior: Option<StageReference>,
-        cancel: CancellationToken,
-    ) -> StageLaunch {
-        if !self.admit_starter().await {
-            return StageLaunch::Failed {
-                error: StageError::StarterClosed,
-                session: None,
-            };
-        }
-        if self.policy_recorded() {
-            let launch = self.runner.launch(request, prior, cancel).await;
-            if let StageLaunch::Session { policy, .. } = &launch {
-                self.adopt_policy(policy.clone());
-            }
-            return launch;
-        }
-        let _admission = tokio::select! {
-            _ = cancel.cancelled() => return StageLaunch::Failed {
-                error: StageError::Cancelled,
-                session: None,
-            },
-            admission = self.first_launch.lock() => admission,
+    ) -> String {
+        let Some(session_id) = prior.and_then(|prior| prior.session_id) else {
+            return self.finish(dispatch, StageError::Cancelled);
         };
-        let launch = self.runner.launch(request, prior, cancel).await;
-        if let StageLaunch::Session { policy, .. } = &launch {
-            self.adopt_policy(policy.clone());
-        }
-        if self.policy_recorded() {
-            let _ = self.admitted.set(());
-        }
-        launch
+        dispatch.base.session_id = Some(session_id.clone());
+        let session = StageSession {
+            submission_id: dispatch.base.submission_id.clone(),
+            session_id,
+        };
+        let error = self.abandon(&session).await;
+        self.finish(dispatch, error)
+    }
+
+    /// Records a recorded child the Sessions face confirmed absent: the stage
+    /// is lost and is never dispatched again.
+    fn lost(&self, mut dispatch: StageDispatch, prior: Option<&StageReference>) -> String {
+        dispatch.base.state = ActivityState::Lost;
+        dispatch.base.session_id = prior.and_then(|prior| prior.session_id.clone());
+        dispatch.base.error = Some(Failure {
+            code: StageError::Lost.code().to_string(),
+            message: "the recorded stage Session does not exist".to_string(),
+        });
+        dispatch.base.updated_at = now();
+        self.write(&dispatch.base);
+        error_reply(&ScriptError::new(
+            StageError::Lost.code(),
+            StageError::Lost.message(),
+        ))
     }
 
     /// Whether the attempt may admit a stage: a tool-started run needs its
@@ -1403,18 +1438,10 @@ impl Attempt {
 
     async fn settle_stage(
         self: &Arc<Self>,
-        mut dispatch: StageDispatch,
+        dispatch: StageDispatch,
         session: StageSession,
         timed_out: &AtomicBool,
     ) -> String {
-        dispatch.base.state = ActivityState::Running;
-        dispatch.base.session_id = Some(session.session_id.clone());
-        dispatch.base.updated_at = now();
-        if !self.write(&dispatch.base) {
-            // The child exists, so release it instead of returning with it
-            // unreferenced; the terminal write below keeps its identity.
-            dispatch.cancel.cancel();
-        }
         match self.runner.settle(session, dispatch.cancel.clone()).await {
             Ok(text) if text.len() > self.max_stage_output_bytes => {
                 let error = StageError::limit_exceeded(format!(
@@ -1509,7 +1536,6 @@ struct StageDispatch {
     request: StageRequest,
     base: ActivityRecord,
     prior: Option<StageReference>,
-    queued_written: bool,
     cancel: CancellationToken,
 }
 

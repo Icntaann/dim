@@ -101,11 +101,26 @@ struct FakeState {
     archive: Mutex<Option<Arc<RunArchive>>>,
     notify: Notify,
     settled: Mutex<Vec<String>>,
-    block_running: Mutex<bool>,
+    deliveries: Mutex<Vec<Delivery>>,
+    released: Mutex<Vec<String>>,
+    priors: Mutex<Vec<bool>>,
+    block_activity: Mutex<bool>,
     blocked: Mutex<Option<PathBuf>>,
+    block_run: Mutex<bool>,
+    blocked_run: Mutex<Option<(PathBuf, Vec<u8>)>>,
     fail_next: Mutex<usize>,
     starter: Mutex<std::collections::VecDeque<StarterStatus>>,
     starter_checks: Mutex<usize>,
+}
+
+/// What the fake runner saw when it was asked to deliver one stage input.
+#[derive(Clone, Debug, PartialEq)]
+struct Delivery {
+    session_id: String,
+    cap: Option<PermissionPolicy>,
+    state: Option<ActivityState>,
+    recorded_session: Option<String>,
+    reserved: bool,
 }
 
 #[derive(Clone, Default)]
@@ -209,10 +224,30 @@ impl Fake {
     }
 
     /// Makes the Running activity write fail by replacing its path with a
-    /// directory, which `settle` removes before it answers.
-    fn block_running_write(&self, archive: &Arc<RunArchive>) {
+    /// directory, which the release next to the failure removes.
+    fn block_activity_write(&self, archive: &Arc<RunArchive>) {
         self.watching(archive.clone());
-        *self.state.block_running.lock().unwrap() = true;
+        *self.state.block_activity.lock().unwrap() = true;
+    }
+
+    /// Makes the effective-policy write fail by replacing `run.json` with a
+    /// directory until the runner releases the child.
+    fn block_run_write(&self, archive: &Arc<RunArchive>) {
+        self.watching(archive.clone());
+        *self.state.block_run.lock().unwrap() = true;
+    }
+
+    fn deliveries(&self) -> Vec<Delivery> {
+        self.state.deliveries.lock().unwrap().clone()
+    }
+
+    fn released(&self) -> Vec<String> {
+        self.state.released.lock().unwrap().clone()
+    }
+
+    /// Whether each launch carried a reserved prior, in launch order.
+    fn priors(&self) -> Vec<bool> {
+        self.state.priors.lock().unwrap().clone()
     }
 
     fn settled(&self) -> Vec<String> {
@@ -276,13 +311,13 @@ impl StageRunner for Fake {
                 };
             }
             let mut sessions = self.state.sessions.lock().unwrap();
-            if let Some(prior) = prior {
-                let found = prior
-                    .session_id
-                    .as_ref()
-                    .filter(|id| sessions.values().any(|known| known == *id))
-                    .cloned()
-                    .or_else(|| sessions.get(&prior.submission_id).cloned());
+            if let Some(prior) = &prior
+                && let Some(session_id) = &prior.session_id
+            {
+                let found = sessions
+                    .values()
+                    .any(|known| known == session_id)
+                    .then(|| session_id.clone());
                 let Some(session_id) = found else {
                     return StageLaunch::Absent;
                 };
@@ -295,6 +330,11 @@ impl StageRunner for Fake {
                     policy: None,
                 };
             }
+            self.state
+                .priors
+                .lock()
+                .unwrap()
+                .push(prior.as_ref().is_some_and(|prior| prior.reserved));
             let session_id = format!("session-{}", sessions.len());
             sessions.insert(request.submission_id.clone(), session_id.clone());
             drop(sessions);
@@ -312,7 +352,7 @@ impl StageRunner for Fake {
                 .and_then(|archive| archive.read_run(&request.run_id).ok())
                 .and_then(|run| run.policy_cap);
             self.state.observed.lock().unwrap().push(recorded);
-            if *self.state.block_running.lock().unwrap()
+            if *self.state.block_activity.lock().unwrap()
                 && let Some(archive) = self.state.archive.lock().unwrap().as_ref()
                 && let Ok(path) =
                     archive.activity_file(&request.run_id, request.call_index, request.attempt)
@@ -321,6 +361,15 @@ impl StageRunner for Fake {
                 std::fs::create_dir(&path).unwrap();
                 *self.state.blocked.lock().unwrap() = Some(path);
             }
+            if *self.state.block_run.lock().unwrap()
+                && let Some(archive) = self.state.archive.lock().unwrap().as_ref()
+            {
+                let path = archive.run_file(&request.run_id).unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                *self.state.blocked_run.lock().unwrap() = Some((path, bytes));
+            }
             StageLaunch::Session {
                 session: StageSession {
                     submission_id: request.submission_id,
@@ -328,6 +377,62 @@ impl StageRunner for Fake {
                 },
                 policy: self.state.policies.lock().unwrap().pop_front(),
             }
+        })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        request: StageRequest,
+        session: StageSession,
+        cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<(), StageError>> {
+        Box::pin(async move {
+            let (cap, activity) = self
+                .state
+                .archive
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|archive| {
+                    let cap = archive
+                        .read_run(&request.run_id)
+                        .ok()
+                        .and_then(|run| run.policy_cap);
+                    let activity = archive
+                        .read_activity(&request.run_id, request.call_index, request.attempt)
+                        .ok();
+                    (cap, activity)
+                })
+                .unwrap_or((None, None));
+            self.state.deliveries.lock().unwrap().push(Delivery {
+                session_id: session.session_id.clone(),
+                cap,
+                state: activity.as_ref().map(|activity| activity.state),
+                recorded_session: activity
+                    .as_ref()
+                    .and_then(|activity| activity.session_id.clone()),
+                reserved: activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.launch_reserved),
+            });
+            if cancel.is_cancelled() {
+                return Err(StageError::Cancelled);
+            }
+            Ok(())
+        })
+    }
+
+    fn release<'a>(&'a self, session: StageSession) -> StageFuture<'a, bool> {
+        Box::pin(async move {
+            self.state.released.lock().unwrap().push(session.session_id);
+            if let Some(path) = self.state.blocked.lock().unwrap().take() {
+                let _ = std::fs::remove_dir(&path);
+            }
+            if let Some((path, bytes)) = self.state.blocked_run.lock().unwrap().take() {
+                let _ = std::fs::remove_dir(&path);
+                let _ = std::fs::write(&path, bytes);
+            }
+            true
         })
     }
 
@@ -767,6 +872,355 @@ async fn a_failed_first_launch_does_not_release_siblings_without_a_policy() {
     );
 }
 
+/// A queued record of the first stage, as a crash between its launch and its
+/// running write leaves it.
+fn queued_activity(prompt: &str, reserved: bool) -> ActivityRecord {
+    ActivityRecord {
+        format: ACTIVITY_FORMAT.to_string(),
+        run_id: "run-1".into(),
+        call_index: 0,
+        attempt: 0,
+        kind: ActivityKind::Stage,
+        label: None,
+        phase: None,
+        agent: None,
+        model: None,
+        tools: None,
+        skills: None,
+        input_hash: stage_input_hash(&StageInput {
+            prompt: prompt.into(),
+            ..StageInput::default()
+        }),
+        state: ActivityState::Queued,
+        session_id: None,
+        submission_id: "run-1:0:0".into(),
+        launch_reserved: reserved,
+        input_event_id: None,
+        output: None,
+        error: None,
+        created_at: now(),
+        updated_at: now(),
+    }
+}
+
+#[tokio::test]
+async fn the_first_launch_records_its_cap_and_identity_before_the_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script(
+        "const [a, b] = await Promise.all([\n\
+           workflow.stage({ prompt: \"Review a\" }),\n\
+           workflow.stage({ prompt: \"Review b\" })\n\
+         ]);\n\
+         return { a, b };\n",
+    );
+    let _run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.watching(archive.clone());
+    let first = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let second = PermissionPolicy {
+        preset: PermissionPreset::ReadOnly,
+        ..PermissionPolicy::default()
+    };
+    fake.policies([first.clone(), second]);
+    fake.hold_launch();
+
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+    let executing = tokio::spawn(async move { engine.execute("run-1", &RunControl::new()).await });
+    fake.wait_launching(1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        fake.launching(),
+        1,
+        "the sibling waits for the first launch acknowledgement"
+    );
+    assert!(
+        fake.deliveries().is_empty(),
+        "no input is handed over before the cap and the identity are recorded"
+    );
+    fake.release_launch();
+    executing.await.unwrap().unwrap();
+
+    let deliveries = fake.deliveries();
+    assert_eq!(deliveries.len(), 2);
+    assert_eq!(
+        deliveries[0].cap,
+        Some(first.clone()),
+        "the first child's cap is in the run record when its input arrives"
+    );
+    assert_eq!(deliveries[0].state, Some(ActivityState::Running));
+    assert_eq!(deliveries[0].recorded_session.as_deref(), Some("session-0"));
+    assert!(deliveries[0].reserved, "the first launch was reserved");
+    assert_eq!(
+        deliveries[1].cap,
+        Some(first),
+        "the sibling runs under the recorded cap"
+    );
+    assert!(!deliveries[1].reserved);
+}
+
+#[tokio::test]
+async fn a_failed_cap_write_releases_its_child_without_delivering_its_input() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script(
+        "try {\n\
+           await workflow.stage({ prompt: \"first\" });\n\
+           return { code: null };\n\
+         } catch (error) {\n\
+           return { code: error.code };\n\
+         }\n",
+    );
+    let _run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    let cap = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    fake.policies([cap.clone(), cap]);
+    fake.block_run_write(&archive);
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine.execute("run-1", &RunControl::new()).await.unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Failed {
+            code: "storage_error".into(),
+            message: "a workflow record could not be written".into()
+        }
+    );
+    assert!(
+        fake.deliveries().is_empty(),
+        "a child whose cap cannot be recorded is not given its input"
+    );
+    assert_eq!(fake.released(), vec!["session-0".to_string()]);
+    assert_eq!(
+        archive.read_run("run-1").unwrap().policy_cap,
+        None,
+        "a cap whose write failed is not recorded"
+    );
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Cancelled);
+    assert_eq!(activity.session_id.as_deref(), Some("session-0"));
+}
+
+#[tokio::test]
+async fn a_reserved_queued_launch_repeats_its_original_shape() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return await workflow.stage({ prompt: \"first\" });\n");
+    let cap = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let mut run = create_run(&archive, "run-1", &source, "{}", None);
+    run.policy_cap = Some(cap.clone());
+    archive.write_run(&run).unwrap();
+    archive
+        .write_activity(&queued_activity("first", true))
+        .unwrap();
+    let fake = Fake::default();
+    fake.watching(archive.clone());
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!("stage-output")
+        }
+    );
+    assert_eq!(
+        fake.priors(),
+        vec![true],
+        "a reserved launch repeats its original request shape"
+    );
+    let deliveries = fake.deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert!(deliveries[0].reserved);
+    assert_eq!(deliveries[0].cap, Some(cap.clone()));
+    assert_eq!(
+        archive.read_run("run-1").unwrap().policy_cap,
+        Some(cap),
+        "the recorded cap is kept"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_stage_without_a_reservation_uses_the_recorded_cap() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return await workflow.stage({ prompt: \"first\" });\n");
+    let cap = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let mut run = create_run(&archive, "run-1", &source, "{}", None);
+    run.policy_cap = Some(cap.clone());
+    archive.write_run(&run).unwrap();
+    archive
+        .write_activity(&queued_activity("first", false))
+        .unwrap();
+    let fake = Fake::default();
+    fake.watching(archive.clone());
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!("stage-output")
+        }
+    );
+    assert_eq!(fake.priors(), vec![false]);
+    assert_eq!(
+        fake.observed(),
+        vec![Some(cap)],
+        "a queued stage admitted for the first time reads the recorded cap"
+    );
+    let deliveries = fake.deliveries();
+    assert_eq!(deliveries.len(), 1);
+    assert!(!deliveries[0].reserved);
+}
+
+#[tokio::test]
+async fn a_lost_delivery_is_reconciled_by_attaching_on_resume() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return { first: await workflow.stage({ prompt: \"first\" }) };\n");
+    let cap = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let mut run = create_run(&archive, "run-1", &source, "{}", None);
+    run.policy_cap = Some(cap.clone());
+    archive.write_run(&run).unwrap();
+    let mut lost = queued_activity("first", false);
+    lost.state = ActivityState::Lost;
+    lost.session_id = Some("session-known".into());
+    lost.error = Some(Failure {
+        code: "stage_lost".into(),
+        message: "the stage result is unknown".into(),
+    });
+    archive.write_activity(&lost).unwrap();
+    let fake = Fake::default();
+    fake.watching(archive.clone());
+    fake.register("run-1:0:0", "session-known");
+    fake.reply("run-1:0:0", Reply::Text("recorded".to_string()));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"first": "recorded"})
+        }
+    );
+    assert_eq!(fake.launches(), Vec::<String>::new());
+    assert_eq!(fake.attached(), vec!["session-known".to_string()]);
+    assert_eq!(fake.deliveries().len(), 1);
+    assert_eq!(
+        archive.read_run("run-1").unwrap().policy_cap,
+        Some(cap),
+        "the replay keeps the recorded cap instead of re-adjudicating it"
+    );
+    let settled = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(settled.state, ActivityState::Completed);
+    assert_eq!(settled.output.as_deref(), Some("recorded"));
+}
+
+#[tokio::test]
+async fn an_uncertain_delivery_is_recorded_as_lost_with_its_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "try {\n\
+           await workflow.stage({ prompt: \"first\" });\n\
+           return { code: null };\n\
+         } catch (error) {\n\
+           return { code: error.code };\n\
+         }\n",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let runner = Arc::new(UncertainDelivery {
+        session: StageSession {
+            submission_id: "run-1:0:0".into(),
+            session_id: "stage-1".into(),
+        },
+    });
+    let engine = RunEngine::new(temp.path(), runner);
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!({"code": "stage_lost"})
+        }
+    );
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Lost);
+    assert_eq!(activity.session_id.as_deref(), Some("stage-1"));
+    assert_eq!(activity.error.unwrap().code, "stage_lost");
+}
+
+/// A runner whose child is created and whose input cannot be confirmed.
+struct UncertainDelivery {
+    session: StageSession,
+}
+
+impl StageRunner for UncertainDelivery {
+    fn launch<'a>(
+        &'a self,
+        _request: StageRequest,
+        _prior: Option<StageReference>,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, StageLaunch> {
+        Box::pin(async move {
+            StageLaunch::Session {
+                session: self.session.clone(),
+                policy: None,
+            }
+        })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _request: StageRequest,
+        _session: StageSession,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<(), StageError>> {
+        Box::pin(async { Err(StageError::Lost) })
+    }
+
+    fn settle<'a>(
+        &'a self,
+        _session: StageSession,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<String, StageError>> {
+        Box::pin(async { panic!("an uncertain delivery is not settled") })
+    }
+}
+
 #[tokio::test]
 async fn a_failed_stage_reaches_the_script_as_a_coded_error() {
     let temp = tempfile::tempdir().unwrap();
@@ -1064,7 +1518,7 @@ async fn a_stop_accepted_while_a_paused_attempt_drains_settles_as_stopped() {
 }
 
 #[tokio::test]
-async fn a_failed_running_write_still_releases_its_child() {
+async fn a_failed_reservation_write_still_releases_its_child() {
     let temp = tempfile::tempdir().unwrap();
     let archive = Arc::new(RunArchive::new(temp.path()));
     let source = script(
@@ -1077,7 +1531,7 @@ async fn a_failed_running_write_still_releases_its_child() {
     );
     let run = create_run(&archive, "run-1", &source, "{}", None);
     let fake = Fake::default();
-    fake.block_running_write(&archive);
+    fake.block_activity_write(&archive);
     let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
 
     let outcome = engine
@@ -1089,10 +1543,15 @@ async fn a_failed_running_write_still_releases_its_child() {
         outcome,
         RunOutcome::Failed {
             code: "storage_error".into(),
-            message: "an activity record could not be written".into()
+            message: "a workflow record could not be written".into()
         }
     );
-    assert_eq!(fake.settled(), vec!["session-0".to_string()]);
+    assert_eq!(fake.released(), vec!["session-0".to_string()]);
+    assert!(
+        fake.deliveries().is_empty(),
+        "a child whose launch cannot be recorded is not given its input"
+    );
+    assert!(fake.settled().is_empty());
     let activity = archive.read_activity("run-1", 0, 0).unwrap();
     assert_eq!(activity.state, ActivityState::Cancelled);
     assert_eq!(activity.session_id.as_deref(), Some("session-0"));
@@ -1116,6 +1575,15 @@ impl StageRunner for LostLaunch {
                 session: Some(self.session.clone()),
             }
         })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _request: StageRequest,
+        _session: StageSession,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<(), StageError>> {
+        Box::pin(async { panic!("a failed launch delivers no input") })
     }
 
     fn settle<'a>(
@@ -1267,6 +1735,7 @@ async fn a_changed_input_stops_reuse_from_that_call() {
         state: ActivityState::Completed,
         session_id: Some("session-old".into()),
         submission_id: "run-1:0:0".into(),
+        launch_reserved: false,
         input_event_id: None,
         output: Some("stale".into()),
         error: None,
@@ -1351,6 +1820,7 @@ async fn a_recorded_failure_is_replayed_without_dispatch() {
         state: ActivityState::Failed,
         session_id: Some("session-old".into()),
         submission_id: "run-1:0:0".into(),
+        launch_reserved: false,
         input_event_id: None,
         output: None,
         error: Some(Failure {
@@ -1410,6 +1880,7 @@ async fn a_queued_call_without_a_session_is_dispatched_once() {
         state: ActivityState::Queued,
         session_id: None,
         submission_id: "run-1:0:0".into(),
+        launch_reserved: false,
         input_event_id: None,
         output: None,
         error: None,
@@ -1467,6 +1938,7 @@ async fn a_recorded_session_is_attached_instead_of_launched_again() {
         state: ActivityState::Running,
         session_id: Some("session-known".into()),
         submission_id: "run-1:0:0".into(),
+        launch_reserved: false,
         input_event_id: None,
         output: None,
         error: None,
@@ -1529,6 +2001,7 @@ async fn a_lost_stage_session_is_recorded_and_not_dispatched_again() {
         state: ActivityState::Running,
         session_id: Some("session-gone".into()),
         submission_id: "run-1:0:0".into(),
+        launch_reserved: false,
         input_event_id: None,
         output: None,
         error: None,
@@ -1754,23 +2227,16 @@ async fn a_cancelled_delivery_stops_retrying_publication() {
     let service = Arc::new(Reloading::default());
     let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
     let cancel = CancellationToken::new();
+    let request = stage_request(&run.run_id);
 
-    let request = StageRequest {
-        run_id: run.run_id.clone(),
-        call_index: 0,
-        attempt: 0,
-        submission_id: "run-1:0:0".into(),
-        label: None,
-        phase: None,
-        input: StageInput {
-            prompt: "first".into(),
-            ..StageInput::default()
-        },
+    let session = match runner.launch(request.clone(), None, cancel.clone()).await {
+        StageLaunch::Session { session, .. } => session,
+        other => panic!("the stage Session is launched: {other:?}"),
     };
-    let launching = {
+    let delivering = {
         let runner = runner.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move { runner.launch(request, None, cancel).await })
+        tokio::spawn(async move { runner.deliver(request, session, cancel).await })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         while *service.attempts.lock().unwrap() == 0 {
@@ -1782,20 +2248,11 @@ async fn a_cancelled_delivery_stops_retrying_publication() {
 
     let cancelled_at = Instant::now();
     cancel.cancel();
-    let launch = tokio::time::timeout(Duration::from_secs(5), launching)
+    let delivered = tokio::time::timeout(Duration::from_secs(5), delivering)
         .await
-        .expect("the cancelled launch settles")
+        .expect("the cancelled delivery settles")
         .unwrap();
-    assert_eq!(
-        launch,
-        StageLaunch::Failed {
-            error: StageError::Cancelled,
-            session: Some(StageSession {
-                submission_id: "run-1:0:0".into(),
-                session_id: "stage-1".into(),
-            }),
-        }
-    );
+    assert_eq!(delivered, Err(StageError::Cancelled));
     assert!(
         cancelled_at.elapsed() < Duration::from_secs(1),
         "cancelling breaks the retry wait instead of sleeping through it"
@@ -1876,7 +2333,7 @@ fn stage_request(run_id: &str) -> StageRequest {
 }
 
 #[tokio::test]
-async fn a_launch_cancelled_while_locating_its_input_stops_the_child() {
+async fn a_delivery_cancelled_while_locating_its_input_stops_the_child() {
     let temp = tempfile::tempdir().unwrap();
     let archive = Arc::new(RunArchive::new(temp.path()));
     let source = script("return 1;\n");
@@ -1884,14 +2341,15 @@ async fn a_launch_cancelled_while_locating_its_input_stops_the_child() {
     let service = Arc::new(LookupHangs::default());
     let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
     let cancel = CancellationToken::new();
-    let launching = {
+    let request = stage_request(&run.run_id);
+    let session = match runner.launch(request.clone(), None, cancel.clone()).await {
+        StageLaunch::Session { session, .. } => session,
+        other => panic!("the stage Session is launched: {other:?}"),
+    };
+    let delivering = {
         let runner = runner.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move {
-            runner
-                .launch(stage_request(&run.run_id), None, cancel)
-                .await
-        })
+        tokio::spawn(async move { runner.deliver(request, session, cancel).await })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         while *service.lookups.lock().unwrap() == 0 {
@@ -1899,23 +2357,14 @@ async fn a_launch_cancelled_while_locating_its_input_stops_the_child() {
         }
     })
     .await
-    .expect("the launch locates its input");
+    .expect("the delivery locates its input");
 
     cancel.cancel();
-    let launch = tokio::time::timeout(Duration::from_secs(5), launching)
+    let delivered = tokio::time::timeout(Duration::from_secs(5), delivering)
         .await
-        .expect("the cancelled launch settles")
+        .expect("the cancelled delivery settles")
         .unwrap();
-    assert_eq!(
-        launch,
-        StageLaunch::Failed {
-            error: StageError::Cancelled,
-            session: Some(StageSession {
-                submission_id: "run-1:0:0".into(),
-                session_id: "stage-1".into(),
-            }),
-        }
-    );
+    assert_eq!(delivered, Err(StageError::Cancelled));
     let methods = service.methods.lock().unwrap().clone();
     assert!(
         methods.iter().any(|method| method == "withdraw"),
@@ -1936,14 +2385,15 @@ async fn a_release_the_owner_cannot_confirm_is_recorded_as_lost() {
     });
     let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
     let cancel = CancellationToken::new();
-    let launching = {
+    let request = stage_request(&run.run_id);
+    let session = match runner.launch(request.clone(), None, cancel.clone()).await {
+        StageLaunch::Session { session, .. } => session,
+        other => panic!("the stage Session is launched: {other:?}"),
+    };
+    let delivering = {
         let runner = runner.clone();
         let cancel = cancel.clone();
-        tokio::spawn(async move {
-            runner
-                .launch(stage_request(&run.run_id), None, cancel)
-                .await
-        })
+        tokio::spawn(async move { runner.deliver(request, session, cancel).await })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         while *service.attempts.lock().unwrap() == 0 {
@@ -1954,19 +2404,262 @@ async fn a_release_the_owner_cannot_confirm_is_recorded_as_lost() {
     .expect("the stage input waits for publication");
 
     cancel.cancel();
-    let launch = tokio::time::timeout(Duration::from_secs(5), launching)
+    let delivered = tokio::time::timeout(Duration::from_secs(5), delivering)
         .await
-        .expect("the cancelled launch settles")
+        .expect("the cancelled delivery settles")
         .unwrap();
+    assert_eq!(delivered, Err(StageError::Lost));
+}
+
+/// The existence answer of the process `sessions` service about one recorded
+/// child.
+#[derive(Clone, Copy)]
+enum ChildAnswer {
+    Present,
+    Absent,
+    Reloading,
+    Missing,
+}
+
+struct Children {
+    answer: ChildAnswer,
+    launches: Mutex<usize>,
+}
+
+impl HostDispatch for Children {
+    fn invoke(&self, method: &str, args: RpcValue) -> DispatchReply {
+        let call = args.json().unwrap_or_default();
+        let call = call
+            .as_array()
+            .and_then(|args| args.first())
+            .cloned()
+            .unwrap_or_default();
+        let reply = match call["method"].as_str().unwrap_or(method) {
+            "exists" => match self.answer {
+                ChildAnswer::Present => json!({"ok": true, "value": {"exists": true}}),
+                ChildAnswer::Absent => json!({"ok": true, "value": {"exists": false}}),
+                ChildAnswer::Reloading => json!({
+                    "ok": false,
+                    "error": {
+                        "code": "reloading",
+                        "message": "the Session is reloading",
+                        "retryable": true
+                    }
+                }),
+                ChildAnswer::Missing => json!({"ok": true, "value": {}}),
+            },
+            "launch" => {
+                *self.launches.lock().unwrap() += 1;
+                json!({"ok": true, "value": {"sessionId": "stage-2"}})
+            }
+            other => panic!("the existence check does not call {other}"),
+        };
+        Ok(reply.into())
+    }
+}
+
+fn recorded(session_id: &str) -> StageReference {
+    StageReference {
+        submission_id: "run-1:0:0".into(),
+        session_id: Some(session_id.into()),
+        reserved: false,
+    }
+}
+
+#[tokio::test]
+async fn a_present_child_is_attached_without_a_launch() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let service = Arc::new(Children {
+        answer: ChildAnswer::Present,
+        launches: Mutex::new(0),
+    });
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
+    let launch = runner
+        .launch(
+            stage_request(&run.run_id),
+            Some(recorded("stage-1")),
+            CancellationToken::new(),
+        )
+        .await;
     assert_eq!(
         launch,
-        StageLaunch::Failed {
-            error: StageError::Lost,
-            session: Some(StageSession {
+        StageLaunch::Session {
+            session: StageSession {
                 submission_id: "run-1:0:0".into(),
                 session_id: "stage-1".into(),
-            }),
+            },
+            policy: None,
         }
+    );
+    assert_eq!(*service.launches.lock().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn an_inconclusive_existence_check_keeps_the_recorded_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    for answer in [ChildAnswer::Reloading, ChildAnswer::Missing] {
+        let service = Arc::new(Children {
+            answer,
+            launches: Mutex::new(0),
+        });
+        let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
+        let launch = runner
+            .launch(
+                stage_request(&run.run_id),
+                Some(recorded("stage-1")),
+                CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(
+            launch,
+            StageLaunch::Failed {
+                error: StageError::Lost,
+                session: Some(StageSession {
+                    submission_id: "run-1:0:0".into(),
+                    session_id: "stage-1".into(),
+                }),
+            },
+            "an unreadable existence answer keeps the recorded child"
+        );
+        assert_eq!(*service.launches.lock().unwrap(), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_absent_child_answers_absent() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let service = Arc::new(Children {
+        answer: ChildAnswer::Absent,
+        launches: Mutex::new(0),
+    });
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
+    let launch = runner
+        .launch(
+            stage_request(&run.run_id),
+            Some(recorded("stage-1")),
+            CancellationToken::new(),
+        )
+        .await;
+    assert_eq!(launch, StageLaunch::Absent);
+    assert_eq!(*service.launches.lock().unwrap(), 0);
+}
+
+/// The process `sessions` service that accepted one input and then cannot say
+/// whether the line published it.
+#[derive(Default)]
+struct UnknownPublication {
+    launches: Mutex<usize>,
+    reconciled: Mutex<bool>,
+    stopped: Mutex<usize>,
+    withdrawn: Mutex<usize>,
+}
+
+impl HostDispatch for UnknownPublication {
+    fn invoke(&self, method: &str, args: RpcValue) -> DispatchReply {
+        let call = args.json().unwrap_or_default();
+        let call = call
+            .as_array()
+            .and_then(|args| args.first())
+            .cloned()
+            .unwrap_or_default();
+        let reply = match call["method"].as_str().unwrap_or(method) {
+            "launch" => {
+                *self.launches.lock().unwrap() += 1;
+                json!({
+                    "ok": true,
+                    "value": {
+                        "sessionId": "stage-1",
+                        "policy": {
+                            "preset": "full-access",
+                            "allowedTools": [],
+                            "disallowedTools": []
+                        }
+                    }
+                })
+            }
+            "exists" => json!({"ok": true, "value": {"exists": true}}),
+            "lookup" => {
+                if *self.reconciled.lock().unwrap() {
+                    json!({"ok": true, "value": {"id": "input-1"}})
+                } else {
+                    json!({"ok": true, "value": null})
+                }
+            }
+            "input" => json!({"ok": true, "value": {"event": {"sequence": 1}}}),
+            "waitPublished" => json!({
+                "ok": false,
+                "error": {
+                    "code": "failed",
+                    "message": "the line failed before it published",
+                    "retryable": false
+                }
+            }),
+            "withdraw" => {
+                *self.withdrawn.lock().unwrap() += 1;
+                json!({"ok": true, "value": {"status": "deleted"}})
+            }
+            "stop" => {
+                *self.stopped.lock().unwrap() += 1;
+                json!({"ok": true, "value": 1})
+            }
+            other => panic!("a stage delivery does not call {other}"),
+        };
+        Ok(reply.into())
+    }
+}
+
+#[tokio::test]
+async fn an_accepted_input_with_unknown_publication_is_reconciled_not_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;\n");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let service = Arc::new(UnknownPublication::default());
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
+    let cancel = CancellationToken::new();
+    let request = stage_request(&run.run_id);
+
+    let session = match runner.launch(request.clone(), None, cancel.clone()).await {
+        StageLaunch::Session { session, .. } => session,
+        other => panic!("the stage Session is launched: {other:?}"),
+    };
+    assert_eq!(
+        runner
+            .deliver(request.clone(), session.clone(), cancel.clone())
+            .await,
+        Err(StageError::Lost),
+        "a publication that cannot be confirmed is uncertain, not failed"
+    );
+    assert_eq!(
+        *service.stopped.lock().unwrap(),
+        0,
+        "an uncertain delivery is not released"
+    );
+    assert_eq!(*service.withdrawn.lock().unwrap(), 0);
+
+    *service.reconciled.lock().unwrap() = true;
+    let attached = match runner
+        .launch(request.clone(), Some(recorded("stage-1")), cancel.clone())
+        .await
+    {
+        StageLaunch::Session { session, .. } => session,
+        other => panic!("the recorded child is attached: {other:?}"),
+    };
+    assert_eq!(attached, session);
+    assert_eq!(runner.deliver(request, attached, cancel).await, Ok(()));
+    assert_eq!(
+        *service.launches.lock().unwrap(),
+        1,
+        "the replay reconciles the accepted input instead of launching again"
     );
 }
 

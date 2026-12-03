@@ -80,6 +80,7 @@ fn activity(run_id: &str, call_index: u32, attempt: u32) -> ActivityRecord {
         state: ActivityState::Queued,
         session_id: None,
         submission_id: format!("{run_id}:{call_index}:{attempt}"),
+        launch_reserved: false,
         input_event_id: None,
         output: None,
         error: None,

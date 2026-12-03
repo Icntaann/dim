@@ -355,7 +355,7 @@ control
 
 ```json
 {
-  "format": "dim.workflow.activity/v1",
+  "format": "dim.workflow.activity/v2",
   "run_id": "run_...",
   "call_index": 0,
   "attempt": 0,
@@ -366,6 +366,7 @@ control
   "state": "running",
   "session_id": "...",
   "submission_id": "...",
+  "launch_reserved": false,
   "output": null,
   "error": null,
   "created_at": "2026-12-02T...",
@@ -416,10 +417,12 @@ control
 阶段调用：
 
 1. 写入 `activities/000000-00.json`，状态为等待中。
-2. 创建阶段会话。
-3. 更新同一个文件，状态为运行中，记录会话编号和提交编号。
-4. 阶段结束。
-5. 更新同一个文件，写入完成、失败、取消或不确定。
+2. 创建或接入阶段会话。
+3. 运行还没有策略上限时，先写启动保留标记。
+4. 把生效策略写入 `run.json`，再把同一个阶段文件更新为运行中，记录会话编号和提交编号。
+5. 把输入写入阶段会话。
+6. 阶段结束。
+7. 更新同一个文件，写入完成、失败、取消或不确定。
 
 运行结束：
 

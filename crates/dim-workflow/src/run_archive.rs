@@ -31,7 +31,7 @@ pub const ACTIVITIES_DIR: &str = "activities";
 pub const INDEX_FILE: &str = "index.json";
 
 pub const RUN_FORMAT: &str = "dim.workflow.run/v1";
-pub const ACTIVITY_FORMAT: &str = "dim.workflow.activity/v1";
+pub const ACTIVITY_FORMAT: &str = "dim.workflow.activity/v2";
 pub const RESULT_FORMAT: &str = "dim.workflow.result/v1";
 pub const INDEX_FORMAT: &str = "dim.workflow.index/v1";
 
@@ -468,6 +468,11 @@ pub struct ActivityRecord {
     pub state: ActivityState,
     pub session_id: Option<String>,
     pub submission_id: String,
+    /// Set when the attempt's first launch created a child without a policy,
+    /// before the run recorded its effective policy: a replay repeats that
+    /// request shape so the Sessions face answers the child it already made.
+    #[serde(default)]
+    pub launch_reserved: bool,
     pub input_event_id: Option<String>,
     pub output: Option<String>,
     pub error: Option<Failure>,

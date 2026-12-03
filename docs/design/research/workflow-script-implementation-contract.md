@@ -35,8 +35,9 @@ these decisions into the sections below.
     process is added only after a benchmark proves tokio-worker starvation or isolation need.
 11. **The TypeScript package owner is removed.** It cannot host rquickjs, and keeping it would
     preserve a second steps implementation.
-12. **Run records gain `cwd`, `started_by`, and `policy_cap`; activities gain `input_event_id`
-    and the stage options. `source` means definition source only.**
+12. **Run records gain `cwd`, `started_by`, and `policy_cap`; activities gain `input_event_id`,
+    the stage options, and `launch_reserved`, which moves the activity record to
+    `dim.workflow.activity/v2`. `source` means definition source only.**
 13. **Status replies need a stable cursor, `truncated`, a last event sequence, and activity
     preview caps.** The exact JSON shape is part of the next revision.
 14. **`submit` uses the ordinary tool permission path.** It is a high-risk action of the
@@ -378,7 +379,7 @@ cancelled
 lost
 ```
 
-- `queued`：已经写入记录，尚未创建阶段会话。
+- `queued`：已经写入记录；带 `launch_reserved` 时子会话已经创建，但运行还没有记录策略和会话身份，投递前会按原请求重新核对。
 - `running`：阶段会话已经创建。
 - `completed`：阶段结果已经写入。
 - `failed`：阶段返回错误。
@@ -453,7 +454,7 @@ undeliverable
 
 ```json
 {
-  "format": "dim.workflow.activity/v1",
+  "format": "dim.workflow.activity/v2",
   "run_id": "run_...",
   "call_index": 0,
   "attempt": 0,
@@ -468,6 +469,7 @@ undeliverable
   "state": "running",
   "session_id": "...",
   "submission_id": "...",
+  "launch_reserved": false,
   "input_event_id": null,
   "output": null,
   "error": null,
@@ -476,7 +478,7 @@ undeliverable
 }
 ```
 
-`input_hash` 只包含提示词和阶段选项，不包含标签和阶段标题。`input_event_id` 用于阶段输入撤回和恢复核对。
+`input_hash` 只包含提示词和阶段选项，不包含标签和阶段标题。`input_event_id` 用于阶段输入撤回和恢复核对。`launch_reserved` 表示这个阶段已经有子会话、且启动请求当时没有带策略：恢复时按原样重发该请求，会话服务用同一个启动键答回已经创建的会话，而不是改用运行记录里的策略。
 
 ### 6.5 结果文件
 
@@ -577,15 +579,19 @@ undeliverable
 1. 分配 `call_index`。
 2. 生成 `submission_id = <run_id>:<call_index>:<attempt>`。
 3. 写入 `activities/<call_index>-<attempt>.json`，状态为 `queued`，同时写入 `submission_id`。
-4. 创建阶段会话。
-5. 更新同一个文件，状态为 `running`，写入 `session_id`。
-6. 阶段结束。
-7. 更新同一个文件，写入终态、输出或错误。
-8. 把结果交回脚本。
+4. 创建阶段会话（启动请求带上运行已记录的策略；本次尝试的第一个阶段启动没有策略可带，先不带）。
+5. 第一阶段启动在写入 `policy_cap` 之前先写同一个文件的 `launch_reserved=true`，表示会话已创建且原请求没有策略。
+6. 把启动得到的有效策略写入 `run.json` 的 `policy_cap`，再更新同一个文件为 `running` 并写入 `session_id`；策略或身份写失败时不投递输入，释放子会话并按 `storage_error` 结算运行。
+7. 把阶段输入写入子会话并等待发布。
+8. 阶段结束。
+9. 更新同一个文件，写入终态、输出或错误。
+10. 把结果交回脚本。
 
 如果第 4 步失败，阶段记录保持 `queued`，运行失败；恢复时按提交编号重新核对或重新派发。
 
-如果第 7 步失败，阶段记录保持 `running`，恢复时按 `session_id` 和 `submission_id` 核对。
+如果第 6 步的策略或身份写入失败，阶段记录保留子会话编号，运行按 `storage_error` 结束。
+
+如果第 9 步失败，阶段记录保持 `running`，恢复时按 `session_id` 和 `submission_id` 核对。
 
 ### 8.3 运行结束
 
@@ -642,6 +648,8 @@ undeliverable
 2. `completed` 且输入摘要不同：从这里开始停止复用，本调用及其后全部重新执行。
 3. `failed` 或 `cancelled` 且输入摘要相同：返回记录的错误。
 4. `queued`、`launching`、`running`、`lost`：按提交编号和会话编号核对，不新建第二个会话。
+   `queued` 记录带 `launch_reserved` 时按原来的无策略请求重发，让会话服务答回已创建的会话；
+   不带 `launch_reserved` 的 `queued` 记录是第一次准入，启动请求带上运行已记录的策略。
 5. 没有记录：新建阶段。
 
 第一版没有节点级重试。同一个调用编号不会产生第二个尝试。
@@ -677,7 +685,8 @@ undeliverable
 | 脚本副本已写，参数副本未写 | 保留残留目录，启动时列为孤立目录，不删除 |
 | 参数副本已写，运行记录未写 | 保留残留目录，启动时列为孤立目录，不删除 |
 | 运行记录已写，阶段记录未写 | 运行恢复为 `paused`，从头重放 |
-| 阶段记录为 `queued`，没有会话编号 | 按 `submission_id` 查询阶段会话；不存在则重新派发，存在则改为 `running` |
+| 阶段记录为 `queued`，没有会话编号 | 按 `submission_id` 查询阶段会话；不存在则重新派发，存在则改为 `running`。有 `launch_reserved` 时按原无策略请求重发，否则带上已记录的策略 |
+| 阶段记录为 `queued`，已记录策略但会话身份未写 | 按 `launch_reserved` 重发原请求；会话服务用启动键答回同一个会话和它当时的有效策略 |
 | 阶段记录为 `running`，有会话编号 | 查询阶段会话；已完成则写终态，未完成则继续等待，不存在则标记 `lost` |
 | 阶段记录为终态，结果未交回脚本 | 恢复时按终态返回结果 |
 | 暂停时脚本运行时已终止，阶段仍在运行 | 等待阶段结束后写终态；继续时新建运行时重放 |
@@ -963,7 +972,7 @@ preview?
 9. 删除旧面板停止调用 `workflow.stop`，改用 `workflow.control`。
 10. 删除旧测试、fixture、示例和文档；不要修改已冻结的兼容 fixture，工作流相关 fixture 单独替换。
 11. 更新 `service-faces.md`、`workflowRuns` 形状、`npm/branch-services.d.ts` 和生成的 TypeScript 声明。
-12. 新运行档案使用 `dim.workflow.run/v1`、`dim.workflow.activity/v1`、`dim.workflow.result/v1`。
+12. 新运行档案使用 `dim.workflow.run/v1`、`dim.workflow.activity/v2`、`dim.workflow.result/v1`。
 13. 旧的 `runs.json`、v1/v2 定义、旧 `.yaml`、旧 `workflow` 设置和旧 steps 运行记录不读取、不迁移、不提供兼容解码器。
 14. 启动时发现旧 `runs.json`、旧设置或旧 `.yaml` 时保留原文件并记录“已忽略”的提示，不把它解释成新运行。检测只做固定路径检查和一层目录列举，不递归扫描用户目录；提示写入启动日志，并出现在 `workflow.list` 的结果里。
 15. 用全仓搜索确认没有代码路径读取旧格式、旧 package 或旧命令行动作。
