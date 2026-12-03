@@ -4828,7 +4828,7 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
         )
         .await
         .unwrap();
-    let (first, first_config) = wait_event(&session, |kind| match kind {
+    let (_first, first_config) = wait_event(&session, |kind| match kind {
         EventKind::ModelCall(data) => Some((
             data.request_id.clone(),
             data.configuration
@@ -4842,7 +4842,7 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     // The source drops `lookup` after the request bound its declarations and
     // before the call's result settles.
     source.offer(false);
-    let without = wait_event(&session, |kind| {
+    let _without = wait_event(&session, |kind| {
         let EventKind::ContextConfigured(data) = kind else {
             return None;
         };
@@ -4894,11 +4894,18 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
     session.idle("main").await.unwrap();
     // The same refresh around a failing call, whose result settles at
     // `PostToolUseFailure`.
-    let known: Vec<String> = events(&session)
-        .await
+    let seen: Vec<Arc<AgentEvent>> = events(&session).await;
+    let known: Vec<String> = seen
         .iter()
         .filter_map(|event| match &event.kind {
             EventKind::ContextConfigured(data) => Some(data.revision.clone()),
+            _ => None,
+        })
+        .collect();
+    let known_requests: Vec<String> = seen
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => Some(data.request_id.clone()),
             _ => None,
         })
         .collect();
@@ -4927,7 +4934,7 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
         .await
         .unwrap();
     wait_event(&session, |kind| match kind {
-        EventKind::ModelCall(data) if data.request_id != first => Some(()),
+        EventKind::ModelCall(data) if !known_requests.contains(&data.request_id) => Some(()),
         _ => None,
     })
     .await;
@@ -4936,7 +4943,7 @@ async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
         let EventKind::ContextConfigured(data) = kind else {
             return None;
         };
-        (data.revision != without
+        (!known.contains(&data.revision)
             && data
                 .settings
                 .tools
