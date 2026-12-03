@@ -2638,6 +2638,45 @@ async fn the_ark_video_word_family_carries_no_compatible_binding() {
 }
 
 #[tokio::test]
+async fn a_duration_beyond_the_ark_wire_type_is_refused_before_the_create_request() {
+    // Review 6170738534: the Ark body carries `durationSeconds` as an
+    // unsigned 32-bit value. The conversion itself refuses a larger value as
+    // invalid input rather than truncating it into a different duration; this
+    // reaches the adapter directly, past the schema the daemon applies first.
+    let (adapter, requests) = scripted(|_| ok_json(json!({"id": "cgt-1"})));
+    let dir = work_dir("ark-duration-wire");
+    let task = job(
+        "bytedance",
+        "ep-20261203120000-abc123",
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": u32::MAX as u64 + 1}),
+        Vec::new(),
+        &dir,
+    );
+    let error = adapter
+        .submit(
+            task,
+            connection(
+                "https://ark.example.test/api/v3",
+                "ep-20261203120000-abc123",
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.code,
+        AdapterErrorCode::InvalidInput,
+        "a duration beyond u32 is invalid input: {error}"
+    );
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the refused duration starts no create request"
+    );
+}
+
+#[tokio::test]
 async fn a_non_ark_compatible_video_model_still_runs_on_the_family() {
     // minimax-h3 is the compatible family's own shape, so the exclusion does
     // not reach it: video.generate stays listed and submit still starts the
@@ -3526,10 +3565,18 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
             .params_schema
     };
 
-    // The bytedance row and the relay's seedance ids share the Ark schema.
-    for (provider_id, model_id) in [
-        ("bytedance", "doubao-seedance-1-0-pro-250528"),
-        ("dimcode-api-oauth", "seedance-2.0"),
+    // The bytedance row and the relay's seedance ids share the Ark schema,
+    // but each model states its own duration range (Ark's video-generation
+    // documentation: 2-12 for 1.0 pro, 4-15 for the 2.0 series, 4-30 for the
+    // 2.5 series). The relay aliases name those families and carry no
+    // duration contract of their own.
+    for (provider_id, model_id, minimum, maximum) in [
+        ("bytedance", "doubao-seedance-1-0-pro-250528", 2, 12),
+        ("bytedance", "doubao-seedance-2-0-260128", 4, 15),
+        ("bytedance", "doubao-seedance-2-5-260628", 4, 30),
+        ("dimcode-api-oauth", "seedance-2.0", 4, 15),
+        ("dimcode-api-oauth", "seedance-2.0-fast", 4, 15),
+        ("dimcode-api-oauth", "seedance-2.5", 4, 30),
     ] {
         let schema = schema_of(provider_id, model_id);
         assert_eq!(
@@ -3542,10 +3589,23 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
             "{provider_id}/{model_id} admits the adaptive ratio"
         );
         assert_eq!(
-            schema["properties"]["durationSeconds"]["minimum"], 1,
+            schema["properties"]["durationSeconds"]["minimum"], minimum,
             "{provider_id}/{model_id} duration floor: {schema}"
         );
+        assert_eq!(
+            schema["properties"]["durationSeconds"]["maximum"], maximum,
+            "{provider_id}/{model_id} duration ceiling: {schema}"
+        );
     }
+
+    // An id outside the documented families names no model-specific range;
+    // its bounds are the wire type's alone.
+    let opaque = schema_of("bytedance", "ep-20261203120000-abc123");
+    assert_eq!(
+        opaque["properties"]["durationSeconds"],
+        json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}),
+        "an undocumented Ark endpoint id is bounded only by the wire type: {opaque}"
+    );
 
     // MiniMax-H3 alone reads the 2K tier; H3-Max's duration floor is five
     // seconds where the other three take four.
@@ -3594,5 +3654,121 @@ async fn the_video_schema_follows_the_route_the_model_resolves_to() {
     assert_eq!(
         generic["properties"]["aspectRatio"]["pattern"], "^[0-9]+:[0-9]+$",
         "the generic ratio admits no adaptive value: {generic}"
+    );
+}
+
+#[tokio::test]
+async fn the_image_schema_follows_the_route_the_model_resolves_to() {
+    // #1927/#1928: the Seedream and MiniMax H3 image routes state only what
+    // their packages accept and honor; the relay's OpenAI image binding and
+    // the other vendor routes keep the generic image shapes.
+    let adapter = MediaAdapter::new();
+    let schema_of = |provider_id: &str, model_id: &str, operation: &str| {
+        adapter
+            .operations(
+                &ModelId {
+                    provider_id: provider_id.into(),
+                    model_id: model_id.into(),
+                },
+                Some(ModelProtocol::OpenaiCompatible),
+            )
+            .into_iter()
+            .find(|candidate| candidate.category == "image" && candidate.operation == operation)
+            .unwrap_or_else(|| panic!("{provider_id}/{model_id} lists no image.{operation}"))
+            .params_schema
+    };
+    let keys = |schema: &Value| {
+        let mut keys: Vec<String> = schema["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    // Seedream: one image per call, a prompt for generation and reference
+    // editing alike, no mask, and no aspect ratio the package ignores.
+    for operation in ["generate", "edit"] {
+        let schema = schema_of("bytedance", "doubao-seedream-4-0-250828", operation);
+        assert_eq!(
+            keys(&schema),
+            [
+                "n",
+                "outputFormat",
+                "prompt",
+                "providerOptions",
+                "seed",
+                "size"
+            ],
+            "Seedream {operation} names only its parameters: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["n"],
+            json!({"type": "integer", "enum": [1]}),
+            "Seedream {operation} takes one image per call: {schema}"
+        );
+        assert_eq!(
+            schema["required"],
+            json!(["prompt"]),
+            "Seedream {operation} requires a prompt: {schema}"
+        );
+        assert!(
+            schema["properties"].get("mask").is_none()
+                && schema["properties"].get("aspectRatio").is_none(),
+            "Seedream {operation} names no mask or aspect ratio: {schema}"
+        );
+        assert_eq!(
+            schema["properties"]["outputFormat"]["enum"],
+            json!(["png", "jpeg", "webp"]),
+            "Seedream {operation} keeps the result-name fallback: {schema}"
+        );
+    }
+
+    // MiniMax H3: one image per call and no seed or mask the package drops;
+    // `auto` travels through provider options because the adapter's top-level
+    // ratio parser reads `X:Y` only.
+    let minimax = schema_of("minimax", "MiniMax-H3-Image", "generate");
+    assert_eq!(
+        keys(&minimax),
+        [
+            "aspectRatio",
+            "n",
+            "outputFormat",
+            "prompt",
+            "providerOptions",
+            "size"
+        ],
+        "MiniMax H3 image names only its parameters: {minimax}"
+    );
+    assert_eq!(
+        minimax["properties"]["aspectRatio"]["pattern"], "^[0-9]+:[0-9]+$",
+        "MiniMax H3's top-level ratio keeps the adapter's numeric spelling: {minimax}"
+    );
+    assert!(
+        minimax["properties"].get("seed").is_none() && minimax["properties"].get("mask").is_none(),
+        "MiniMax H3 names no seed or mask the package drops: {minimax}"
+    );
+
+    // The relay's OpenAI image binding keeps the generic shapes.
+    let relay_generate = schema_of("dimcode-api-oauth", "seedream-5.0", "generate");
+    assert_eq!(
+        relay_generate["properties"]["n"],
+        json!({"type": "integer", "minimum": 1, "maximum": 4}),
+        "the relay image schema keeps the generic n range: {relay_generate}"
+    );
+    assert!(
+        relay_generate["properties"].get("aspectRatio").is_some(),
+        "the relay image schema keeps the generic aspect ratio: {relay_generate}"
+    );
+    let relay_edit = schema_of("dimcode-api-oauth", "seedream-5.0", "edit");
+    assert!(
+        relay_edit["properties"].get("mask").is_some(),
+        "the relay edit schema keeps the mask: {relay_edit}"
+    );
+    assert_eq!(
+        relay_edit["properties"]["n"]["maximum"], 4,
+        "the relay edit schema keeps the generic n range: {relay_edit}"
     );
 }

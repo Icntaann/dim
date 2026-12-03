@@ -196,7 +196,16 @@ pub fn video_options(job: &Job, binding: &Binding) -> Result<VideoCallOptions, A
         options.prompt = None;
     }
     options.n = 1;
-    options.duration = integer(params, "durationSeconds")?.map(|value| value as u32);
+    options.duration = integer(params, "durationSeconds")?
+        .map(|seconds| {
+            u32::try_from(seconds).map_err(|_| {
+                AdapterError::invalid_input(format!(
+                    "`durationSeconds` must be at most {}",
+                    u32::MAX
+                ))
+            })
+        })
+        .transpose()?;
     options.fps = integer(params, "fps")?.map(|value| value as u32);
     options.seed = integer(params, "seed")?;
     options.generate_audio = boolean(params, "generateAudio")?;

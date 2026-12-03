@@ -2136,6 +2136,12 @@ async fn media_handle(State(state): State<StubState>, request: Request) -> Respo
             StatusCode::OK,
             json!({"created": 1, "data": [{"url": format!("{}/image.png", state.base)}]}),
         ),
+        // The MiniMax H3 image endpoint answers one URL per call (#1928).
+        ("POST", "/v1/images/generations") => json_reply(
+            StatusCode::OK,
+            json!({"data": [{"url": format!("{}/image.png", state.base)}],
+                "base_resp": {"status_code": 0, "status_msg": ""}}),
+        ),
         ("GET", "/image.png") => {
             (StatusCode::OK, [("content-type", "image/png")], PNG).into_response()
         }
@@ -2444,6 +2450,48 @@ async fn the_relay_serves_a_seedance_video_on_the_ark_route() {
         );
     }
 
+    // The relay alias names the Seedance 2.0 family, whose documented range is
+    // 4-15 seconds. The upper end reaches the create path; both values outside
+    // it fail locally before any create request.
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": 15}),
+        json!([]),
+        model("dimcode-api-oauth", "seedance-2.0"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    for seconds in [3, 16] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": {"prompt": "a paper boat on a pond", "durationSeconds": seconds},
+                    "files": [], "model": model("dimcode-api-oauth", "seedance-2.0")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "the relay alias refuses durationSeconds={seconds} outside the 2.0 family: {refused}"
+        );
+    }
+    assert_eq!(
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(
+                |request| request.method == "POST" && request.path == "/contents/generations/tasks"
+            )
+            .count(),
+        2,
+        "4 and 15 seconds reach the create path; 3 and 16 seconds send nothing"
+    );
+
     server.shutdown();
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
@@ -2502,6 +2550,175 @@ async fn the_bytedance_row_serves_a_seedance_video_on_the_ark_route() {
         assert_eq!(body["model"], "doubao-seedance-1-0-pro-250528");
         ark_shape_assertions(&body, &first, &last);
     }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bytedance_seedance_duration_is_gated_by_the_models_own_range() {
+    // Review 6168446740: the advertised range is the selected model's own.
+    // Seedance 1.0 pro documents 2-12 seconds, so both ends reach the create
+    // request and both values outside fail locally before anything is sent.
+    let stub = media_stub(0).await;
+    let home = home("bytedance-duration");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .count()
+    };
+    for seconds in [2, 12] {
+        let task_id = submit(
+            &mut client,
+            "video",
+            "generate",
+            json!({"prompt": "a paper boat on a pond", "durationSeconds": seconds}),
+            json!([]),
+            model("bytedance", "doubao-seedance-1-0-pro-250528"),
+        )
+        .await;
+        let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+        assert_no_credential(&task);
+    }
+    assert_eq!(creates(), 2, "2 and 12 seconds reach the create path");
+
+    for seconds in [1, 60] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "video", "operation": "generate",
+                    "params": {"prompt": "a paper boat on a pond", "durationSeconds": seconds},
+                    "files": [], "model": model("bytedance", "doubao-seedance-1-0-pro-250528")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "durationSeconds={seconds} is outside Seedance 1.0 pro's range: {refused}"
+        );
+    }
+    assert_eq!(
+        creates(),
+        2,
+        "1 and 60 seconds fail locally and send no create request"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_registered_ark_endpoint_keeps_its_duration_within_the_wire_range() {
+    // Review 6170738534: an Ark endpoint id outside the documented Seedance
+    // families has no model-specific duration limit, so its schema states
+    // only the wire type's range. An ordinary value reaches the create body
+    // unchanged; a value beyond the wire type is refused at submission with
+    // no create request.
+    let stub = media_stub(1).await;
+    let home = home("ark-endpoint-duration");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let endpoint = "ep-20261203120000-abc123";
+    let list = client.rpc("provider.list", json!({})).await;
+    assert_ok(&list);
+    let version = list["result"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["providerId"] == "bytedance")
+        .unwrap()["version"]
+        .as_u64()
+        .unwrap();
+    let added = client
+        .rpc(
+            "provider.models.create",
+            json!({"providerId": "bytedance", "expectedVersion": version,
+                "model": {"modelId": endpoint, "displayName": endpoint, "status": "active",
+                    "capabilities": {"modalities": ["image"], "toolCalling": false,
+                        "streaming": true, "structuredOutput": false, "vision": false,
+                        "audio": false, "reasoning": false},
+                    "metadata": {"raw": {"modalityCapabilities": ["video.generate"]}}}}),
+        )
+        .await;
+    assert_ok(&added);
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .count()
+    };
+    assert_eq!(creates(), 0, "the endpoint is registered before any create");
+
+    let beyond = u32::MAX as u64 + 1;
+    let refused = client
+        .rpc(
+            "modality.task.submit",
+            json!({"category": "video", "operation": "generate",
+                "params": {"prompt": "a paper boat on a pond", "durationSeconds": beyond},
+                "files": [], "model": model("bytedance", endpoint)}),
+        )
+        .await;
+    assert_eq!(
+        app_error(&refused),
+        "invalid_input",
+        "durationSeconds={beyond} is beyond the wire range: {refused}"
+    );
+    assert_eq!(
+        creates(),
+        0,
+        "a value beyond the wire range sends no create request"
+    );
+
+    let task_id = submit(
+        &mut client,
+        "video",
+        "generate",
+        json!({"prompt": "a paper boat on a pond", "durationSeconds": 5}),
+        json!([]),
+        model("bytedance", endpoint),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| {
+                request.method == "POST" && request.path == "/contents/generations/tasks"
+            })
+            .expect("the stub saw the Ark task creation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], endpoint);
+        assert_eq!(
+            body["duration"], 5,
+            "an ordinary duration reaches the create body unchanged: {body}"
+        );
+    }
+    assert_eq!(
+        creates(),
+        1,
+        "the ordinary duration reaches the create path"
+    );
 
     server.shutdown();
     server.join().await.unwrap();
@@ -2672,6 +2889,208 @@ async fn the_bytedance_row_serves_a_seedream_image_and_downloads_it() {
             requests.iter().any(|request| request.path == "/image.png"),
             "the package downloads the URL the endpoint answered"
         );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_validation_follows_the_seedream_image_schema() {
+    // #1927: the Seedream route states only what its package accepts; every
+    // unsupported value fails at submit and sends nothing upstream, while a
+    // plain generation and a prompted, mask-free reference edit still run.
+    let stub = media_stub(0).await;
+    let home = home("seedream-schema");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "bytedance", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/images/generations")
+            .count()
+    };
+    let reference = base64::engine::general_purpose::STANDARD.encode([PNG, b"-reference"].concat());
+    let reference_file = json!([{"name": "reference.png", "media_type": "image/png",
+        "data_base64": reference}]);
+    for (operation, params, files, why) in [
+        (
+            "generate",
+            json!({"prompt": "a red cube", "n": 2}),
+            json!([]),
+            "Seedream takes one image per call",
+        ),
+        (
+            "generate",
+            json!({"prompt": "a red cube", "aspectRatio": "16:9"}),
+            json!([]),
+            "the Seedream route names no aspect ratio",
+        ),
+        (
+            "edit",
+            json!({"prompt": "a red cube", "mask": "reference.png"}),
+            reference_file.clone(),
+            "Seedream takes no mask",
+        ),
+        (
+            "edit",
+            json!({}),
+            reference_file.clone(),
+            "a Seedream edit requires a prompt",
+        ),
+    ] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "image", "operation": operation, "params": params,
+                    "files": files, "model": model("bytedance", "doubao-seedream-4-0-250828")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{why} — refused before anything is written: {refused}"
+        );
+    }
+    assert_eq!(creates(), 0, "every schema refusal sends nothing upstream");
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "generate",
+        json!({"prompt": "a red cube"}),
+        json!([]),
+        model("bytedance", "doubao-seedream-4-0-250828"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "edit",
+        json!({"prompt": "a red cube"}),
+        reference_file,
+        model("bytedance", "doubao-seedream-4-0-250828"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(
+        creates(),
+        2,
+        "one generation and one reference edit reach the endpoint"
+    );
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let bodies: Vec<Value> = requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/images/generations")
+            .map(|request| serde_json::from_slice(&request.body).unwrap())
+            .collect();
+        assert!(
+            bodies[0].get("image").is_none(),
+            "a generation sends no reference image: {}",
+            bodies[0]
+        );
+        assert_eq!(
+            bodies[1]["prompt"], "a red cube",
+            "the edit prompt travels: {}",
+            bodies[1]
+        );
+        assert!(
+            bodies[1].get("image").is_some() && bodies[1].get("mask").is_none(),
+            "the reference image travels and no mask does: {}",
+            bodies[1]
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_validation_follows_the_h3_image_schema() {
+    // #1928: the MiniMax H3 image route states only what its package accepts;
+    // n = 1, no seed, no mask and a prompt are enforced before anything is
+    // sent, and a plain generation still runs.
+    let stub = media_stub(0).await;
+    let home = home("h3-image-schema");
+    let server = start_in(home.clone()).await;
+    let mut client = Client::new(&server).await;
+    point_at_stub(&mut client, "minimax", &stub.root).await;
+
+    let creates = || {
+        stub.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/v1/images/generations")
+            .count()
+    };
+    for (params, why) in [
+        (
+            json!({"prompt": "a red cube", "n": 2}),
+            "MiniMax H3 takes one image per call",
+        ),
+        (
+            json!({"prompt": "a red cube", "seed": 1}),
+            "the MiniMax H3 route names no seed",
+        ),
+        (
+            json!({"prompt": "a red cube", "mask": "reference.png"}),
+            "the MiniMax H3 route takes no mask",
+        ),
+        (json!({}), "a MiniMax H3 generation requires a prompt"),
+    ] {
+        let refused = client
+            .rpc(
+                "modality.task.submit",
+                json!({"category": "image", "operation": "generate", "params": params,
+                    "files": [], "model": model("minimax", "MiniMax-H3-Image")}),
+            )
+            .await;
+        assert_eq!(
+            app_error(&refused),
+            "invalid_input",
+            "{why} — refused before anything is written: {refused}"
+        );
+    }
+    assert_eq!(creates(), 0, "every schema refusal sends nothing upstream");
+
+    let task_id = submit(
+        &mut client,
+        "image",
+        "generate",
+        json!({"prompt": "a red cube", "aspectRatio": "1:1"}),
+        json!([]),
+        model("minimax", "MiniMax-H3-Image"),
+    )
+    .await;
+    let task = wait_state(&mut client, &task_id, &["succeeded"]).await;
+    assert_no_credential(&task);
+    assert_eq!(creates(), 1, "one generation reaches the endpoint");
+
+    {
+        let requests = stub.requests.lock().unwrap();
+        let create = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/v1/images/generations")
+            .expect("the stub saw the MiniMax image generation");
+        let body: Value = serde_json::from_slice(&create.body).unwrap();
+        assert_eq!(body["model"], "MiniMax-H3-Image");
+        assert_eq!(body["prompt"], "a red cube");
+        assert_eq!(body["n"], 1, "the package sends one image: {body}");
+        assert_eq!(body["aspect_ratio"], "1:1", "the ratio travels: {body}");
+        assert!(body.get("seed").is_none(), "no seed travels: {body}");
     }
 
     server.shutdown();
