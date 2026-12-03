@@ -1275,7 +1275,7 @@ async fn recent_window_query_steps(configurations: usize) -> i64 {
         .timeline_diagnostics()
         .take_query_statistics()
         .iter()
-        .map(|stat| i64::from(stat.vm_steps))
+        .map(|stat| stat.rows as i64)
         .sum();
     drop(client);
     drop(session);
@@ -1292,7 +1292,7 @@ async fn a_recent_transcript_window_does_not_read_older_configuration_pages() {
     let short = recent_window_query_steps(0).await;
     let long = recent_window_query_steps(300).await;
     assert!(
-        long <= short.saturating_mul(2),
-        "300 older configurations multiplied the query work: short={short}, long={long}"
+        long <= short + 4,
+        "300 older configurations changed the rows a recent window reads: short={short}, long={long}"
     );
 }
