@@ -369,16 +369,31 @@ pub(crate) fn status(
 }
 
 /// The recent runs a status read without a run id answers.
-pub(crate) fn recent(shared: &Shared, limit: Option<u32>) -> Result<Value, WorkflowError> {
-    let limit = limit_value(limit)?;
+pub(crate) fn recent(
+    shared: &Shared,
+    limit: Option<u32>,
+    viewer: Option<&Caller>,
+) -> Result<Value, WorkflowError> {
+    let limit = limit_value(limit)? as usize;
     let index = shared.archive.read_index()?;
-    let total = index.runs.len();
-    let runs: Vec<&crate::run_archive::RunIndexEntry> =
-        index.runs.iter().take(limit as usize).collect();
+    let mut runs = Vec::new();
+    let mut visible_total = 0usize;
+    for entry in &index.runs {
+        let Ok(run) = shared.archive.read_run(&entry.run_id) else {
+            continue;
+        };
+        if viewer.is_some_and(|caller| !visible(&run, caller)) {
+            continue;
+        }
+        visible_total += 1;
+        if runs.len() < limit {
+            runs.push(summary(shared, &run));
+        }
+    }
     Ok(json!({
         "runs": runs,
-        "total": total,
-        "truncated": total > runs.len(),
+        "total": visible_total,
+        "truncated": visible_total > runs.len(),
     }))
 }
 

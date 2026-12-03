@@ -110,7 +110,7 @@ impl DynPlugin for WorkflowSession {
 fn declaration() -> ToolDefinition {
     let mut tool = definition(
         TOOL,
-        "Run a JavaScript workflow: the script delegates work to stages and returns one final result. Use it only when the user explicitly asks for a workflow; it is not the way to run an ordinary subtask. list names the saved scripts, start runs one, submit runs a new script under the current tool permission, status reads a run and its stages, control pauses, resumes or stops a run. Required: list none; start name; submit script; status none; control run_id and control. All other fields are optional. A finished run reports its result back to this Session. Read the workflow-authoring Skill before submitting a script.",
+        "Run a JavaScript workflow: the script delegates work to stages and returns one final result. Use it only when the user explicitly asks for a workflow; it is not the way to run an ordinary subtask. list names the saved scripts, start runs one, submit runs a new script under the current tool permission, status reads a run and its stages, or recent runs without run_id, control pauses, resumes or stops a run. Required: list none; start name; submit script; status none; control run_id and control. Other fields are optional only for the action they name; unrelated fields are rejected. A finished run reports its result back to this Session. Read the workflow-authoring Skill before submitting a script.",
         serde_json::json!({
             "type": "object",
             "required": ["action"],

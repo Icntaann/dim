@@ -133,6 +133,64 @@ pub struct RunRequest {
     pub caller: Caller,
 }
 
+impl RunRequest {
+    /// Rejects fields that belong to another action. The flat tool schema
+    /// keeps providers compatible; the action contract is enforced here.
+    fn validate_action_fields(&self) -> Result<(), WorkflowError> {
+        let allowed: &[&str] = match self.action {
+            RunAction::List => &[],
+            RunAction::Start => &["name", "source", "params"],
+            RunAction::Submit => &["script", "args"],
+            RunAction::Status => &["run_id", "cursor", "limit"],
+            RunAction::Control => &["run_id", "control"],
+        };
+        let mut rejected = Vec::new();
+        for (name, present) in [
+            ("name", self.name.is_some()),
+            ("source", self.source.is_some()),
+            ("params", self.params.is_some()),
+            ("script", self.script.is_some()),
+            ("args", self.args.is_some()),
+            ("run_id", self.run_id.is_some()),
+            ("control", self.control.is_some()),
+            ("cursor", self.cursor.is_some()),
+            ("limit", self.limit.is_some()),
+        ] {
+            if present && !allowed.contains(&name) {
+                rejected.push(name);
+            }
+        }
+        if !rejected.is_empty() {
+            return Err(WorkflowError::invalid_params(format!(
+                "{} does not accept {}",
+                self.action.name(),
+                rejected.join(", ")
+            )));
+        }
+        if matches!(self.action, RunAction::Status)
+            && self.run_id.is_none()
+            && self.cursor.is_some()
+        {
+            return Err(WorkflowError::invalid_params(
+                "status without a run id does not accept a cursor",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RunAction {
+    fn name(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Start => "start",
+            Self::Submit => "submit",
+            Self::Status => "status",
+            Self::Control => "control",
+        }
+    }
+}
+
 /// What the model reads and what the Session keeps.
 #[derive(Debug, Clone, Serialize)]
 pub struct RunReply {
@@ -242,6 +300,7 @@ impl WorkflowRuns {
     }
 
     async fn call_checked(&self, request: RunRequest) -> Result<RunReply, WorkflowError> {
+        request.validate_action_fields()?;
         let shared = &self.shared;
         shared.available()?;
         let caller = request.caller.clone();
@@ -304,20 +363,22 @@ impl WorkflowRuns {
                 .await?;
                 Ok(started_reply(&run))
             }
-            RunAction::Status => {
-                let run_id = request
-                    .run_id
-                    .clone()
-                    .ok_or_else(|| WorkflowError::invalid_params("status needs a run id"))?;
-                let value = script_run::status(
-                    shared,
-                    &run_id,
-                    request.cursor.as_deref(),
-                    request.limit,
-                    Some(&caller),
-                )?;
-                Ok(status_reply(&value))
-            }
+            RunAction::Status => match request.run_id.clone() {
+                Some(run_id) => {
+                    let value = script_run::status(
+                        shared,
+                        &run_id,
+                        request.cursor.as_deref(),
+                        request.limit,
+                        Some(&caller),
+                    )?;
+                    Ok(status_reply(&value))
+                }
+                None => {
+                    let value = script_run::recent(shared, request.limit, Some(&caller))?;
+                    Ok(recent_reply(&value))
+                }
+            },
             RunAction::Control => {
                 let run_id = request
                     .run_id
@@ -396,6 +457,32 @@ fn status_reply(value: &Value) -> RunReply {
     );
     if let Some(preview) = run["result"]["preview"].as_str() {
         content.push_str(&format!("\nresult: {preview}"));
+    }
+    RunReply::with_structured(content, value.clone())
+}
+
+fn recent_reply(value: &Value) -> RunReply {
+    let runs = value["runs"].as_array().cloned().unwrap_or_default();
+    let mut content = if runs.is_empty() {
+        "workflow: no runs".to_string()
+    } else {
+        format!(
+            "workflow runs: {}{}",
+            runs.len(),
+            if value["truncated"].as_bool() == Some(true) {
+                " (page)"
+            } else {
+                ""
+            }
+        )
+    };
+    for run in &runs {
+        content.push_str(&format!(
+            "\n{}: {} ({})",
+            run["name"].as_str().unwrap_or_default(),
+            run["state"].as_str().unwrap_or_default(),
+            run["run_id"].as_str().unwrap_or_default()
+        ));
     }
     RunReply::with_structured(content, value.clone())
 }
@@ -819,7 +906,7 @@ async fn dispatch(
                     None,
                 )
                 .map_err(rpc)?,
-                None => script_run::recent(shared, request.limit).map_err(rpc)?,
+                None => script_run::recent(shared, request.limit, None).map_err(rpc)?,
             }
         }
         "workflow.control" => {
@@ -913,4 +1000,89 @@ struct StatusParams {
 struct ControlParams {
     run_id: String,
     action: ControlAction,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(action: RunAction) -> RunRequest {
+        RunRequest {
+            action,
+            name: None,
+            source: None,
+            params: None,
+            script: None,
+            args: None,
+            run_id: None,
+            control: None,
+            cursor: None,
+            limit: None,
+            caller: Caller {
+                session_id: "s".into(),
+                branch_id: "main".into(),
+                call_id: "c".into(),
+                cwd: "/workspace".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn each_action_accepts_only_its_fields() {
+        let mut list = request(RunAction::List);
+        list.name = Some("review".into());
+        assert_eq!(
+            list.validate_action_fields().unwrap_err().code,
+            "invalid_params"
+        );
+
+        let mut start = request(RunAction::Start);
+        start.name = Some("review".into());
+        start.source = Some(RunSource::User);
+        start.params = Some(Map::new());
+        start.validate_action_fields().unwrap();
+
+        let mut submit = request(RunAction::Submit);
+        submit.script = Some("script".into());
+        submit.args = Some(json!({"files": []}));
+        submit.validate_action_fields().unwrap();
+
+        let mut status = request(RunAction::Status);
+        status.run_id = Some("run".into());
+        status.cursor = Some("0:0".into());
+        status.limit = Some(50);
+        status.validate_action_fields().unwrap();
+
+        let mut control = request(RunAction::Control);
+        control.run_id = Some("run".into());
+        control.control = Some(ControlAction::Pause);
+        control.validate_action_fields().unwrap();
+    }
+
+    #[test]
+    fn status_without_a_run_rejects_a_cursor_and_other_actions_reject_foreign_fields() {
+        let mut recent = request(RunAction::Status);
+        recent.cursor = Some("0:0".into());
+        assert_eq!(
+            recent.validate_action_fields().unwrap_err().code,
+            "invalid_params"
+        );
+
+        let mut submit = request(RunAction::Submit);
+        submit.script = Some("script".into());
+        submit.run_id = Some("run".into());
+        assert_eq!(
+            submit.validate_action_fields().unwrap_err().message,
+            "submit does not accept run_id"
+        );
+
+        let mut control = request(RunAction::Control);
+        control.run_id = Some("run".into());
+        control.control = Some(ControlAction::Stop);
+        control.limit = Some(1);
+        assert_eq!(
+            control.validate_action_fields().unwrap_err().message,
+            "control does not accept limit"
+        );
+    }
 }
