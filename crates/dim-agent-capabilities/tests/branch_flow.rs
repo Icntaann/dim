@@ -14588,31 +14588,32 @@ async fn failed_create_logs_the_original_error_and_source() {
         panic!("the read failure is a failed create: {failure:?}");
     };
     assert_eq!(error, "branch creation failed", "the event text is fixed");
-    let captured = log.events.lock().unwrap();
-    let logged = captured
-        .iter()
-        .find(|event| {
-            event.level == tracing::Level::ERROR
-                && event.fields.get("branch") == Some(&create.branch)
-        })
-        .unwrap_or_else(|| panic!("the failure is logged: {:?}", *captured));
+    let logged = {
+        let captured = log.events.lock().unwrap();
+        captured
+            .iter()
+            .find(|event| {
+                event.level == tracing::Level::ERROR
+                    && event.fields.get("branch") == Some(&create.branch)
+            })
+            .unwrap_or_else(|| panic!("the failure is logged: {:?}", *captured))
+            .fields
+            .clone()
+    };
     assert_eq!(
-        logged.fields.get("session_id").map(String::as_str),
+        logged.get("session_id").map(String::as_str),
         Some(session.id())
     );
+    assert_eq!(logged.get("parent").map(String::as_str), Some("main"));
+    assert_eq!(logged.get("turn_id"), Some(turn_id));
+    assert_eq!(logged.get("request_id"), Some(request_id));
+    assert_eq!(logged.get("call_id"), Some(call_id));
     assert_eq!(
-        logged.fields.get("parent").map(String::as_str),
-        Some("main")
-    );
-    assert_eq!(logged.fields.get("turn_id"), Some(turn_id));
-    assert_eq!(logged.fields.get("request_id"), Some(request_id));
-    assert_eq!(logged.fields.get("call_id"), Some(call_id));
-    assert_eq!(
-        logged.fields.get("message").map(String::as_str),
+        logged.get("message").map(String::as_str),
         Some("branch creation failed")
     );
     assert_eq!(
-        logged.fields.get("error").map(String::as_str),
+        logged.get("error").map(String::as_str),
         Some("storage: injected opening read failure"),
         "the log keeps the original error: {logged:?}",
     );
