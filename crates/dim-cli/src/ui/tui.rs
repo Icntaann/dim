@@ -8786,6 +8786,7 @@ impl App {
                 self.host.send(Command::Earlier {
                     line: self.target_line(),
                     session: self.target_session(),
+                    report_start,
                 });
                 self.reveal_pending = true;
             }
@@ -25776,7 +25777,21 @@ mod tests {
         let before = drawn.transcript();
         drawn.app.show_earlier(false);
         assert_eq!(sent.borrow().len(), 1, "an unread prefix is requested");
-        assert!(matches!(sent.borrow()[0], Command::Earlier { .. }));
+        assert!(matches!(
+            sent.borrow()[0],
+            Command::Earlier {
+                report_start: false,
+                ..
+            }
+        ));
+        drawn.app.show_earlier(true);
+        assert!(matches!(
+            sent.borrow()[1],
+            Command::Earlier {
+                report_start: true,
+                ..
+            }
+        ));
         drawn.draw();
         assert_eq!(drawn.transcript(), before, "the request draws nothing");
         let queued = drawn.app.snapshot.as_ref().unwrap().clone();

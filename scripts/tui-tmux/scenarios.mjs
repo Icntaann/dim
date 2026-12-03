@@ -37,10 +37,10 @@ function lastTurnText(model) {
   return userText(turn.body);
 }
 
-async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request'} = {}) {
+async function waitForRequest(model, predicate, {timeout = 20_000, describe = 'a fixture request', after = 0} = {}) {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const found = model.requests.find((entry) => predicate(entry.body));
+    const found = model.requests.find((entry) => entry.index >= after && predicate(entry.body));
     if (found) return found;
     if (Date.now() >= deadline) {
       throw new Error(
@@ -713,8 +713,9 @@ const scenarios = [
           assert.deepEqual(after, [3, before[1] + 1], `end caret must occupy the next row: ${before} -> ${after}\n${terminal.capture()}`);
           terminal.key('BSpace');
           await sleep(150);
+          const beforeFullRow = tui.model.requests.length;
           terminal.key('Enter');
-          await waitForRequest(tui.model, (request) => userText(request) === draft.slice(0, -1));
+          await waitForRequest(tui.model, (request) => userText(request) === draft.slice(0, -1), {after: beforeFullRow});
           await terminal.waitFor('deterministic.');
           terminal.paste('0123456789\nab界cd\n0123456789');
           await terminal.waitFor('ab界cd');
@@ -740,8 +741,9 @@ const scenarios = [
           await sleep(150);
           assert.deepEqual(cursor(), bottom);
           terminal.send('X');
+          const beforeMixed = tui.model.requests.length;
           terminal.key('Enter');
-          await waitForRequest(tui.model, (request) => userText(request) === '0123456789\nab界cd\n012X3456789');
+          await waitForRequest(tui.model, (request) => userText(request) === '0123456789\nab界cd\n012X3456789', {after: beforeMixed});
           await terminal.waitFor('deterministic.');
           terminal.send('/exit');
           terminal.key('Enter');
