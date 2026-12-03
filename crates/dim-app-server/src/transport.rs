@@ -709,6 +709,7 @@ async fn run_connection(
                                             "session.input.pending.blockPresence",
                                             "session.submit",
                                             "session.submit.webSearch",
+                                            "session.submit.citations",
                                             "session.stop",
                                             "session.keys",
                                             "session.input_lookup",

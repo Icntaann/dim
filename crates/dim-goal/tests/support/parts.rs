@@ -1821,6 +1821,7 @@ pub fn raw(text: &str, key: Option<&str>, retire: bool) -> InputBlock {
 pub fn user(text: &str, mode: InputMode) -> EventKind {
     EventKind::InputMessage(InputMessageData {
         user: Some(dim_agent_types::UserInput {
+            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text { text: text.into() }],
         }),
         mode: Some(mode),
@@ -1831,6 +1832,7 @@ pub fn user(text: &str, mode: InputMode) -> EventKind {
 pub fn user_with_blocks(text: &str, mode: InputMode, blocks: Vec<InputBlock>) -> EventKind {
     EventKind::InputMessage(InputMessageData {
         user: Some(dim_agent_types::UserInput {
+            citations: vec![],
             content: vec![dim_agent_types::ContentBlock::Text { text: text.into() }],
         }),
         blocks,

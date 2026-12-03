@@ -3613,6 +3613,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             Withdrawal::NotHeld
         );
         let user = UserInput {
+            citations: vec![],
             content: vec![ContentBlock::Text {
                 text: "second, now as steer".into(),
             }],
@@ -3705,6 +3706,7 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
 fn handover_input(text: &str, turn_id: &str, request_id: &str) -> InputMessageData {
     InputMessageData {
         user: Some(UserInput {
+            citations: vec![],
             content: vec![ContentBlock::Text { text: text.into() }],
         }),
         mode: Some(InputMode::Queue),
@@ -4363,6 +4365,7 @@ async fn vision_and_text_models_route_images_without_changing_history() {
             .input(
                 InputMessageData {
                     user: Some(UserInput {
+                        citations: vec![],
                         content: vec![
                             ContentBlock::Text { text: "look".into() },
                             image("image/png", Some(png), None),
@@ -4583,6 +4586,7 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
+                    citations: vec![],
                     content: retained.clone(),
                 }),
                 mode: Some(InputMode::Queue),
@@ -4806,6 +4810,7 @@ async fn a_gemini_request_does_not_charge_a_gif_against_the_encoded_image_budget
         .input(
             InputMessageData {
                 user: Some(UserInput {
+                    citations: vec![],
                     content: vec![
                         file_image("image/gif", "frame.gif"),
                         file_image("image/png", "one.png"),
@@ -4942,6 +4947,7 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
             .input(
                 InputMessageData {
                     user: Some(UserInput {
+                        citations: vec![],
                         content: vec![
                             file_image("image/gif", "frame.gif"),
                             file_image("image/webp", "photo.webp"),
@@ -5080,6 +5086,7 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
         .input(
             InputMessageData {
                 user: Some(UserInput {
+                    citations: vec![],
                     content: vec![
                         file_image("image/gif", "frame.gif"),
                         file_image("image/webp", "photo.webp"),
@@ -5200,6 +5207,7 @@ async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_ret
             .input(
                 InputMessageData {
                     user: Some(UserInput {
+                        citations: vec![],
                         content: vec![
                             ContentBlock::Text { text: text.into() },
                             image("image/png", Some(pixels), None),
@@ -5458,6 +5466,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
+                    citations: vec![],
                     content: vec![attachment.clone()],
                 }),
                 mode: Some(InputMode::Queue),
@@ -5527,6 +5536,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
             .input(
                 InputMessageData {
                     user: Some(UserInput {
+                        citations: vec![],
                         content: vec![attachment.clone()],
                     }),
                     ..Default::default()
