@@ -7483,6 +7483,17 @@ async fn open_requests_hold_their_leader_until_the_last_result() {
     .await;
     idle(&mut client, &lead).await;
     assert!(last_error(&events(&lead_session).await).starts_with("busy"));
+    let history = client
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&history);
+    let refused = &history["result"]["requests"][0];
+    assert_eq!(refused["status"], "failed");
+    assert_eq!(refused["agentId"], holder);
+    assert_eq!(refused["childSessionId"], cancelled);
     say(
         &mut client,
         &lead,

@@ -135,9 +135,9 @@ owner's settled tasks at the window's cutoff, read before its unfinished ones:
 | Method | Owner | Reply |
 | --- | --- | --- |
 | `session.exec.finished {sessionId, branchId, through?}` | WorkspaceTools | `branchId`, fixed `through`, `tasks`: up to 50 `FinishedExec` items `{start, endedAt, end}`, newest end first. `start` is the item `session.exec.pending` returns; `end` is the `exec/ended` data |
-| `session.collaboration.finished {sessionId, branchId, through?, after?}` | CollaborationSession | `branchId`, fixed `through`, `requests`: up to 50 `FinishedDelegation` items `{start, endedAt, result}`, newest end first, with opaque `next` when older terminal rows remain. `start` is the item `session.collaboration.pending` returns, with its latest delivery; `result` is the `collaboration/result` data, or null when a failed delivery ended it. `after` must be the `next` cursor from the same branch and fixed `through` |
+| `session.collaboration.finished {sessionId, branchId, through?, after?}` | CollaborationSession | `branchId`, fixed `through`, `requests`: up to 50 `FinishedDelegation` items `{start, endedAt, result}`, newest end first, with `next` set to an opaque cursor or `null` on the last page. `start` is the item `session.collaboration.pending` returns, with its latest delivery; `result` is the `collaboration/result` data, or null when a failed delivery ended it. `after` must be the `next` cursor from the same branch and fixed `through` |
 
-Both are nonmutating. The collaboration read is a stable, bounded page: 50 matches the task list's first finished-row retention, not a complete history on the first page. Callers that need older collaboration rows continue with `next` at the same fixed cutoff. Older results remain in the Timeline and their original conversation; the inventory does not restore every past task.
+Both are nonmutating. The collaboration read uses stable pages of up to 50 rows, matching the task list's finished-row retention. Callers that need older rows continue with a non-null `next` at the same fixed cutoff. Older daemons may omit `next` and offer only the first page. Older results remain in the Timeline and their original conversation.
 They read only
 the terminal facts and the starts those facts name. The client folds a reported
 task once, by branch and start event, whether or not the window also held it;

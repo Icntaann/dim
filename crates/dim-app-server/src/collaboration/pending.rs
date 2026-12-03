@@ -390,8 +390,6 @@ async fn finished(
             })
             .collect();
         if summary {
-            // Results already carry the admitted member identity. A refused delivery
-            // has no child link. Neither needs the CLI's delivery or call-position joins.
             let rows: Vec<_> = ends
                 .into_iter()
                 .filter_map(|(id, ended_at, result)| {
@@ -477,11 +475,13 @@ fn history_row(
     ended_at: u64,
     result: Option<CollaborationResultData>,
 ) -> FinishedDelegationSummary {
-    let (target_agent, agent_name) = match start.request.target {
-        CollaborationTarget::Agent { agent_id } | CollaborationTarget::Member { agent_id, .. } => {
-            (Some(agent_id), None)
-        }
-        CollaborationTarget::Temporary { profile } => (None, Some(profile.name)),
+    let (target_agent, target_session, agent_name) = match start.request.target {
+        CollaborationTarget::Agent { agent_id } => (Some(agent_id), None, None),
+        CollaborationTarget::Member {
+            agent_id,
+            session_id,
+        } => (Some(agent_id), Some(session_id), None),
+        CollaborationTarget::Temporary { profile } => (None, None, Some(profile.name)),
     };
     let (status, agent_id, child_session_id) = match result {
         Some(result) => {
@@ -492,7 +492,11 @@ fn history_row(
             };
             (status, Some(result.agent_id), Some(result.session_id))
         }
-        None => (FinishedDelegationStatus::Failed, target_agent, None),
+        None => (
+            FinishedDelegationStatus::Failed,
+            target_agent,
+            target_session,
+        ),
     };
     FinishedDelegationSummary {
         request_event_id: start.event_id,

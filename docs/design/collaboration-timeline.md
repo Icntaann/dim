@@ -300,12 +300,12 @@ The same registration serves nonmutating `session.collaboration.finished` for th
 [task list's settled rows](background-task-list.md#2-discover-and-fold-tasks). Parameters:
 `sessionId`, `branchId`, optional published `through`, and optional opaque `after`. Reply:
 `branchId`, fixed `through`, `requests`: up to 50 terminal facts at that cutoff, newest first,
-and `next` when older facts remain. A terminal fact is a `collaboration/result` or a failed
-`collaboration/delivered`; `start` is the item above with that request's latest delivery,
-`endedAt` the terminal fact's `create_at`, and `result` the result data, null for a failed
-delivery. A terminal fact whose request is not on the branch is omitted. A continuation must
-supply the `next` cursor with the same branch and `through`; publishing new facts after the
-cutoff cannot change any page. `start.startedAt` and `endedAt` are the durable event times
+and `next`, an opaque cursor or `null` when older facts do not remain. A terminal fact is a
+`collaboration/result` or a failed `collaboration/delivered`. `start` is the item above with
+that request's latest delivery, `endedAt` is the terminal fact's `create_at`, and `result` is
+the result data or `null` for a failed delivery. A terminal fact appears only if its request is
+on the branch. Continue with the `next` cursor using the same branch and `through`. Facts
+published after the cutoff appear in a fresh window. `start.startedAt` and `endedAt` are the durable event times
 from which clients can derive elapsed time. A temporary target's stored profile exposes its
 requested name and optional requested model; an Agent or member target exposes only IDs, and
 these requested values do not identify the policy-selected provider/model. No actual model
@@ -315,24 +315,27 @@ selection, ID-target name lookup or usage statistics are added to this read.
 
 Discover `session.collaboration.history` in the parent Session's method table. It accepts
 `sessionId`, `branchId`, optional `through` and optional `after`. The reply carries `branchId`,
-`through`, `requests` and `next`. Its terminal filter, descending position order, 50-row limit
-and cutoff follow `finished`. A client can resume on another connection with the original
-`through` and `next`. Refreshing without a cutoff includes subsequent terminal facts.
+`through`, `requests` and `next`. Its terminal filter, descending position order, 50-row limit,
+cutoff and cursor follow `finished`. With a non-null `next`, a client can resume on another
+connection with the original `through`. Refreshing without a cutoff includes subsequent
+terminal facts.
 
 Each item has `requestEventId`, `startedAt`, `endedAt`, and `status` (`completed`, `failed` or
 `cancelled`). The request supplies optional `title` and, for a temporary target, `agentName`.
-A result supplies `agentId` and `childSessionId`. A refused delivery yields `failed` and can
-identify the targeted Agent, but has no child link. Merge live, running and terminal rows by
-`(branchId, requestEventId)` within the parent Session. The terminal `requestEventId` is the
+A result supplies `agentId` and `childSessionId`. A refused delivery yields `failed` and keeps
+both IDs from an existing member target. A refused Agent target keeps only `agentId`, and a
+refused temporary target keeps its requested `agentName`. Merge live, running and terminal rows
+by `(branchId, requestEventId)` within the parent Session. The terminal `requestEventId` is the
 `eventId` of the corresponding `pending` row. Separate assignments to the same child retain
 separate IDs. Clients can
 calculate elapsed time from the two timestamps and open a recorded child through its normal
 Session attach/history methods. The parent overview returns only these display fields.
 
-On a daemon advertising only `finished`, clients can use its available first page. On a daemon
-advertising neither read, use the running baseline and facts in the loaded Timeline. The
-Collaboration owner performs the read against the published parent branch. The existing Session
-method dispatch handles access, lifecycle and cancellation.
+On a daemon advertising only `finished`, clients can use its detailed rows. Continue only if the
+reply contains a non-null `next`. An older daemon may omit `next` and offer only the first page.
+On a daemon advertising neither read, use the running baseline and facts in the loaded Timeline.
+The Collaboration owner performs the read against the published parent branch. The existing
+Session method dispatch handles access, lifecycle and cancellation.
 
 **Impact and rule check.** Desktop consumes the new method and the summary row in the shared
 activity types. The full `finished` row remains the CLI contract. CollaborationSession selects
