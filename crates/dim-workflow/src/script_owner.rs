@@ -659,11 +659,13 @@ impl DynPlugin for WorkflowPlugin {
                     Ok(())
                 }
             })?;
-            recover_archive(&shared.archive, &shared.reports).map_err(|error| {
-                Error::from(rutis::host::ErrorKind::PluginFailed(
-                    format!("workflow runs: {error}").into(),
-                ))
-            })?;
+            recover_archive(&shared.engine, &shared.reports)
+                .await
+                .map_err(|error| {
+                    Error::from(rutis::host::ErrorKind::PluginFailed(
+                        format!("workflow runs: {error}").into(),
+                    ))
+                })?;
             shared.log_legacy(&crate::script_definition::legacy_product_artifacts(
                 &product,
             ));
@@ -801,8 +803,10 @@ fn write_if_changed(path: &std::path::Path, text: &str) -> std::io::Result<()> {
 /// a crash between a run write and its index update hides nothing, turns
 /// unfinished runs into a resumable state and arms the reports a previous
 /// process left pending. A run whose result committed before its terminal write
-/// is completed from that result; no run is resumed automatically.
-pub fn recover_archive(archive: &RunArchive, reports: &Reports) -> Result<(), ArchiveError> {
+/// is completed from that result, unless its starting branch is gone; no run is
+/// resumed automatically.
+pub async fn recover_archive(engine: &RunEngine, reports: &Reports) -> Result<(), ArchiveError> {
+    let archive = engine.archive();
     let rebuilt = archive.rebuild_index()?;
     for orphan in &rebuilt.orphans {
         tracing::warn!(
@@ -817,11 +821,18 @@ pub fn recover_archive(archive: &RunArchive, reports: &Reports) -> Result<(), Ar
         };
         let changed = match run.state {
             RunState::Running if archive.read_result(&entry.run_id).is_ok() => {
-                run.state = RunState::Completed;
-                run.result_file = Some(crate::run_archive::RESULT_FILE.to_string());
-                run.ended_at = Some(now());
-                if run.report_to.is_some() {
-                    run.report = script_report::pending_report(&run.run_id);
+                if engine.starter_gone(&run).await {
+                    run.state = RunState::Stopped;
+                    run.result_file = None;
+                    run.report = Default::default();
+                    run.ended_at = Some(now());
+                } else {
+                    run.state = RunState::Completed;
+                    run.result_file = Some(crate::run_archive::RESULT_FILE.to_string());
+                    run.ended_at = Some(now());
+                    if run.report_to.is_some() {
+                        run.report = script_report::pending_report(&run.run_id);
+                    }
                 }
                 run.updated_at = now();
                 true

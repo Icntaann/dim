@@ -456,6 +456,18 @@ impl RunEngine {
         &self.archive
     }
 
+    /// Whether a tool-started run's starting branch is gone.
+    ///
+    /// A management-started run names no starter and is never stopped by a
+    /// branch close. An unreadable Sessions service answers unknown, so the
+    /// caller keeps its current state and the next check tries again.
+    pub async fn starter_gone(&self, run: &RunRecord) -> bool {
+        let Some(starter) = starter_of(run) else {
+            return false;
+        };
+        self.runner.starter(&starter).await == StarterStatus::Gone
+    }
+
     /// Runs one attempt of `run_id` to settlement and returns how it ended.
     ///
     /// A `running` run is executed; a `paused` run is resumed by replaying its
@@ -493,25 +505,31 @@ impl RunEngine {
         let definition = match ScriptDefinition::parse(source.as_bytes()) {
             Ok(definition) if definition.source_hash == run.snapshot.source_hash => definition,
             Ok(_) => {
-                return self.fail_run(
-                    run,
-                    control,
-                    "invalid_script",
-                    "the script snapshot does not match its recorded hash",
-                );
+                return self
+                    .fail_run(
+                        run,
+                        control,
+                        "invalid_script",
+                        "the script snapshot does not match its recorded hash",
+                    )
+                    .await;
             }
             Err(error) => {
-                return self.fail_run(run, control, "invalid_script", &error.to_string());
+                return self
+                    .fail_run(run, control, "invalid_script", &error.to_string())
+                    .await;
             }
         };
         let args = self.archive.read_args(run_id)?;
         if serde_json::from_str::<Value>(&args).is_err() {
-            return self.fail_run(
-                run,
-                control,
-                "invalid_args",
-                "the args snapshot is not JSON",
-            );
+            return self
+                .fail_run(
+                    run,
+                    control,
+                    "invalid_args",
+                    "the args snapshot is not JSON",
+                )
+                .await;
         }
         let records = self.archive.list_activities(run_id)?;
         let attempt = Arc::new(Attempt::new(self, &run, &definition, records, control));
@@ -594,13 +612,22 @@ impl RunEngine {
         })
     }
 
-    fn fail_run(
+    /// Fails a run that never started its attempt.
+    ///
+    /// A tool-started run whose starting branch is gone is stopped instead:
+    /// no stage may run, and a stopped run writes no result and reports
+    /// nothing.
+    async fn fail_run(
         &self,
         run: RunRecord,
         control: &RunControl,
         code: &str,
         message: &str,
     ) -> Result<RunOutcome, EngineError> {
+        if self.starter_gone(&run).await {
+            control.stop();
+            return self.settle_stopped(run);
+        }
         let run_id = run.run_id.clone();
         self.archive.with_run_lock(&run_id, || {
             let current = self.archive.read_run(&run_id)?;
@@ -708,6 +735,17 @@ struct Progress {
     log_bytes: usize,
 }
 
+/// The branch a tool-started run belongs to.
+fn starter_of(run: &RunRecord) -> Option<SessionRef> {
+    match run.started_by {
+        StartedBy::Tool => Some(SessionRef {
+            session_id: run.caller.session_id.clone(),
+            branch_id: run.caller.branch_id.clone(),
+        }),
+        StartedBy::Management => None,
+    }
+}
+
 struct Attempt {
     archive: Arc<RunArchive>,
     runner: Arc<dyn StageRunner>,
@@ -790,13 +828,7 @@ impl Attempt {
             stages: Mutex::new(Vec::new()),
             writes: Mutex::new(()),
             first_launch: tokio::sync::Mutex::new(()),
-            starter: match run.started_by {
-                StartedBy::Tool => Some(SessionRef {
-                    session_id: run.caller.session_id.clone(),
-                    branch_id: run.caller.branch_id.clone(),
-                }),
-                StartedBy::Management => None,
-            },
+            starter: starter_of(run),
             control: control.clone(),
             starter_closed: AtomicBool::new(false),
             fault: AtomicBool::new(false),
@@ -1288,6 +1320,15 @@ impl Attempt {
             })
         };
         if !self.admit_starter().await {
+            // A recorded child outlives the admission check: release it and
+            // keep its id instead of overwriting the `running` record with a
+            // fresh one that names no Session.
+            if prior
+                .as_ref()
+                .is_some_and(|prior| prior.session_id.is_some())
+            {
+                return self.cancel_prior(dispatch, prior).await;
+            }
             return self.finish(dispatch, StageError::StarterClosed);
         }
         let child_known = prior

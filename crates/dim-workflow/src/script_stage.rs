@@ -783,8 +783,8 @@ struct Launch {
 /// carries the policy the run recorded at its first launch. The first launch
 /// records that policy, so a later change of the starting branch can only
 /// narrow a stage, never widen it. A management-started run names no starter:
-/// its first launch takes the host's Session defaults and every later launch
-/// carries the recorded policy.
+/// the run records the host's Session default when it is created, so its first
+/// launch already carries the recorded policy.
 fn stage_launch(run: &RunRecord, request: &StageRequest, use_policy: bool) -> Launch {
     let starter = match run.started_by {
         StartedBy::Tool => Some(Starter {

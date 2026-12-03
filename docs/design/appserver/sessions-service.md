@@ -12,7 +12,7 @@ merged in [#94](https://github.com/arcships/dim/pull/94)). Contract:
 [session access A.1](../contracts/session-access.md#a1-the-sessions-service). Overview:
 [Appendix B.2](../overview.md#b2-app-server-process-plugins), Agents row. Scope: [ADR 002](../../adr/002-plugin-scope.md)
 process scope, inside the existing Agents plugin. Consumers: [Scheduler](../plugins/Scheduler.md) (P6) and
-[Workflow](../plugins/Workflow.md) (P7), both TypeScript.
+[Workflow](../plugins/Workflow.md) (P7), both Rust.
 
 The [target process binding](../contracts/process-owner-operations.md) places `permission` and `permissionDefaults` directly on `sessions`. Consumers change their injection from `sessionPermissions` to `sessions` and retain the values and typed errors of both reads. Retire the old name with its consumers.
 
@@ -62,7 +62,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   Loaded Sessions accumulated (§2, finding 6) until idle unload ([#126](https://github.com/arcships/dim/issues/126)):
   Agents now unloads a Session that no lease has held for the grace period, and the next call restores it (§8.6).
   Stored Sessions accumulate too, so a consumer deletes each run's Session when it drops the run's record, through
-  `sessions.delete`, which forwards to S5c's delete (§6.8, §8.7).
+  `sessions.delete`, which forwards to S5c's delete (§6.8, §8.7). Workflow keeps every run record, so it deletes no
+  stage Session; those Sessions stay in storage under the internal origin that hides them from the default list.
 
 No new plugin, no Timeline event, no storage format change, no runtime or facade change, and no requirement on
 rutis.
@@ -103,7 +104,7 @@ the contract refinements in §12.
 | D11 | `history` pages the branch's own events with `after`, `limit` and a fixed `through`, as `AgentEvent` records | One reply with the whole history, ancestors included | That reply has no size bound across the bridge. Each branch numbers its own sequences, so one cursor cannot page across ancestors. Launched Sessions are read on `main`, which has no ancestors |
 | D12 | `sessions` has no `close` or `release`; Agents owns launched Sessions | Closing a run's Session when the caller is done; counting releases | Closing ends the Session for every user of it (design rules §4 rule 8: detaching is not closing). Unloading is a host decision, and it must cover client Sessions too (§8.6) |
 | D13 | No `sessions.fork` | Adding one with S2 | It has no consumer. S5c owns creation from a cut (`AgentIndex::fork`, [#97](https://github.com/arcships/dim/pull/97)) |
-| D14 | The consumer that launched a Session deletes it when it drops the last record that names it, through `sessions.delete`, which forwards to S5c's `AgentIndex::delete` (§8.7) | The user cleans up by hand; deleting the Session when its run ends | One job every five minutes adds about 288 Sessions a day to every client's list, and once a run record expires nothing ties its Session to the job. A run must stay readable while its record exists. The consumer's run retention (Scheduler A8, Workflow A9) already decides how long that is, so Sessions are bounded by it and none is left that no record names |
+| D14 | The consumer that launched a Session deletes it when it drops the last record that names it, through `sessions.delete`, which forwards to S5c's `AgentIndex::delete` (§8.7) | The user cleans up by hand; deleting the Session when its run ends | One job every five minutes adds about 288 Sessions a day to every client's list, and once a run record expires nothing ties its Session to the job. A run must stay readable while its record exists. Scheduler's run retention (A8) bounds its Sessions; Workflow keeps run records permanently, so it deletes no stage Session and those Sessions accumulate by design |
 
 ## 4. Structure
 
@@ -626,7 +627,7 @@ D2).
 Idle unload bounds memory, but every launched Session also stays in storage and in every client's Session list. One
 job every five minutes adds about 288 a day. So the consumers delete them (D14):
 
-- **Who and when.** The consumer that launched a Session deletes it when it drops the last record that names it. Scheduler does so when a launched Session's delivery falls out of its delivery history (A8, the last 100 deliveries per job) and the Session's stop time has passed, or when the job is deleted. A job's target Session that Scheduler did not launch is never deleted; a Session Scheduler launched for a legacy `reuse` job goes with the job, and a Session the job only reused is never deleted. Workflow does so when a run record falls out of its retention (A9, the last 100 runs); the record names every stage Session of the run.
+- **Who and when.** The consumer that launched a Session deletes it when it drops the last record that names it. Scheduler does so when a launched Session's delivery falls out of its delivery history (A8, the last 100 deliveries per job) and the Session's stop time has passed, or when the job is deleted. A job's target Session that Scheduler did not launch is never deleted; a Session Scheduler launched for a legacy `reuse` job goes with the job, and a Session the job only reused is never deleted. Workflow keeps run records permanently (its script-only design), so it deletes no stage Session; the record names every stage Session of the run, and those Sessions stay under the internal origin that hides them from the default list.
 - **Finished runs only.** A delete closes the Session and so stops its turn. A consumer deletes a run's Session only once the run is terminal; Scheduler's launch target stops its Session at the job's saved maximum and deletes it only after that stop time. A run that outlives its job's deletion (Scheduler A14) has its Session deleted when it ends.
 - **Order.** The consumer deletes the Session first and drops the record after. A failed delete keeps the record, so
   the next pass retries; a delete of a Session that is already gone succeeds, so a crash between the two steps is
@@ -809,7 +810,7 @@ For the Scheduler and Workflow design reviews (zerob13); S2 does not edit those 
 - **Loaded Sessions.** Agents unloads a run Session that no lease has held for the grace period, and the next call
   restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is idempotent when the caller supplies
   `launchId`; without it, a lost reply can leave an empty Session (§6.1).
-- **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler and Workflow delete each Session they launched when they drop the last record that names it (Scheduler: a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time; Workflow: a run leaving the last 100), Session first and record after, through `sessions.delete`. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
+- **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler deletes each Session it launched when it drops the last record that names it (a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time), Session first and record after, through `sessions.delete`; Workflow keeps run records permanently and deletes none. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
 - **Waiting again.** "Not consumed yet, wait again" must not loop on `idle`: on an idle branch it returns at once.
   An input with neither result at the cutoff is held (§6.4, item 2).
 

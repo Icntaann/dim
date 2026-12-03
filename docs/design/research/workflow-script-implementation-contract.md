@@ -174,6 +174,7 @@ message
 stage_failed
 stage_cancelled
 stage_lost
+starter_closed
 limit_exceeded
 ```
 
@@ -287,6 +288,7 @@ script_result_invalid
 stage_failed
 stage_cancelled
 stage_lost
+starter_closed
 report_failed
 service_reloading
 service_unavailable
@@ -301,9 +303,9 @@ service_unavailable
 | `workflow.list` | `cwd` | 脚本列表 |
 | `workflow.save` | `source`，`name`，`script`，`overwrite?` | 保存结果 |
 | `workflow.enable` | `cwd`，`name`，`enabled`，`expected_revision?` | 启用状态 |
-| `workflow.start` | `name`，`source?`，`params?`，`cwd`，`report_to?` | 运行编号 |
+| `workflow.start` | `name`，`source?`，`args?`，`cwd`，`report_to?` | 运行编号 |
 | `workflow.submit` | `script`，`args?`，`cwd`，`report_to?` | 运行编号 |
-| `workflow.status` | `run_id?`，`cursor?`，`limit?` | 运行摘要或最近运行 |
+| `workflow.status` | `run_id?`，`session_id?`，`cursor?`，`limit?` | 运行摘要或最近运行 |
 | `workflow.control` | `run_id`，`action` | 控制后的运行摘要 |
 
 `workflow.status` 不传 `run_id` 时返回最近运行摘要，默认最多 50 条。

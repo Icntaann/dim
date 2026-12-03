@@ -98,7 +98,8 @@ queued | running | completed | failed | cancelled | lost
 **生命周期。** 工具发起的运行属于发起它的分支。每个阶段准入前和写入终态运行记录前，运行都
 经 `sessionPermissions.permission` 检查该分支。Session 或分支已不存在时，不再准入新阶段：
 正在运行的阶段先结束，运行以 `stopped` 结束且不报告，与它竞争完成的 `completed`、`failed`
-或 `paused` 不会被写入。分支关闭时已经运行中的阶段仍会结束，运行在它结束后停止。因为
+或 `paused` 不会被写入。恢复的阶段如果已有记录的子 Session，会先释放它而不是重新准入，使没有
+阶段 Session 留在指向它的记录之外。分支关闭时已经运行中的阶段仍会结束，运行在它结束后停止。因为
 Sessions 服务正在重载而无法读取的检查会短暂重试，之后视为未知，由下一次检查或终态检查再试。
 管理方法发起的运行没有启动方，不受任何 Session 关闭影响。
 

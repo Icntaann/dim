@@ -116,9 +116,11 @@ policy cap before any stage starts, and every stage carries the recorded policy.
 and before the terminal run record is written, the run checks that branch through
 `sessionPermissions.permission`. If the Session or branch is gone, no new stage is admitted:
 in-flight stages settle, the run is stopped without a report, and a completion, failure or pause
-that raced it is not written. A stage already running when the branch closes still settles, and
-the run stops after it. A check that cannot be read because the Sessions service is reloading is
-retried briefly and then treated as unknown, and the next check or the terminal check tries again.
+that raced it is not written. A resumed stage whose recorded child exists is released instead of
+being admitted again, so no stage Session outlives the record that names it. A stage already
+running when the branch closes still settles, and the run stops after it. A check that cannot be
+read because the Sessions service is reloading is retried briefly and then treated as unknown, and
+the next check or the terminal check tries again.
 A management-started run has no starting branch and is unaffected by a Session close.
 
 Pause terminates the script runtime and stops new dispatch. In-flight stages settle. Resume

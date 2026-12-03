@@ -11,14 +11,51 @@ use dim_workflow::script_definition::{
     MAX_META_BYTES, MAX_SOURCE_BYTES, ScriptDefinition, ScriptDefinitionError, project_script_path,
     source_hash, user_script_path,
 };
+use dim_workflow::script_engine::{
+    RunEngine, StageError, StageFuture, StageLaunch, StageReference, StageRequest, StageRunner,
+    StageSession,
+};
 use dim_workflow::script_owner::recover_archive;
 use dim_workflow::script_report::Reports;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const CREATED: &str = "2026-12-02T00:00:00.000Z";
 const LATER: &str = "2026-12-02T00:00:01.000Z";
+
+/// A runner whose starting branch is present; recovery never launches a stage.
+struct RecoveryRunner;
+
+impl StageRunner for RecoveryRunner {
+    fn launch<'a>(
+        &'a self,
+        _request: StageRequest,
+        _prior: Option<StageReference>,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, StageLaunch> {
+        Box::pin(async { unreachable!("recovery does not launch stages") })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _request: StageRequest,
+        _session: StageSession,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<(), StageError>> {
+        Box::pin(async { unreachable!("recovery does not deliver stage input") })
+    }
+
+    fn settle<'a>(
+        &'a self,
+        _session: StageSession,
+        _cancel: CancellationToken,
+    ) -> StageFuture<'a, Result<String, StageError>> {
+        Box::pin(async { unreachable!("recovery does not settle stages") })
+    }
+}
 
 fn meta() -> Value {
     json!({
@@ -732,7 +769,8 @@ fn simultaneous_index_updates_keep_every_run() {
 #[tokio::test]
 async fn startup_recovery_reconciles_a_stale_index() {
     let home = tempfile::tempdir().unwrap();
-    let archive = RunArchive::new(home.path());
+    let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
+    let archive = engine.archive();
 
     let running = record("run-running", SCRIPT);
     archive.create_run(&running, SCRIPT, "{}").unwrap();
@@ -760,7 +798,7 @@ async fn startup_recovery_reconciles_a_stale_index() {
     archive.write_index(&RunIndex::empty()).unwrap();
 
     let reports = Reports::default();
-    recover_archive(&archive, &reports).unwrap();
+    recover_archive(&engine, &reports).await.unwrap();
 
     assert_eq!(
         archive
@@ -792,7 +830,8 @@ async fn startup_recovery_reconciles_a_stale_index() {
 #[tokio::test]
 async fn startup_completes_a_run_whose_result_committed_before_its_terminal_record() {
     let home = tempfile::tempdir().unwrap();
-    let archive = RunArchive::new(home.path());
+    let engine = RunEngine::new(home.path(), Arc::new(RecoveryRunner));
+    let archive = engine.archive();
     let mut running = record("run-result", SCRIPT);
     running.report_to = Some(ReportTarget {
         session_id: "session-1".into(),
@@ -804,7 +843,7 @@ async fn startup_completes_a_run_whose_result_committed_before_its_terminal_reco
         .unwrap();
 
     let reports = Reports::default();
-    recover_archive(&archive, &reports).unwrap();
+    recover_archive(&engine, &reports).await.unwrap();
 
     let recovered = archive.read_run("run-result").unwrap();
     assert_eq!(recovered.state, RunState::Completed);

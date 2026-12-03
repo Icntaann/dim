@@ -3,7 +3,8 @@
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_workflow::run_archive::{
     ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, Failure, ReportState,
-    RunArchive, RunLimits, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
+    ResultRecord, RunArchive, RunLimits, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy,
+    now,
 };
 use dim_workflow::script_definition::source_hash;
 use dim_workflow::script_engine::{
@@ -12,6 +13,8 @@ use dim_workflow::script_engine::{
     StarterStatus, stage_input_hash,
 };
 use dim_workflow::script_events::{EVENT_VERSION, EventSink, EventType, Events, WorkflowEvent};
+use dim_workflow::script_owner::recover_archive;
+use dim_workflow::script_report::Reports;
 use dim_workflow::script_stage::SessionStages;
 use rutis_bridge::session::{HostDispatch, Reply as DispatchReply, Value as RpcValue};
 use serde_json::{Value, json};
@@ -2030,6 +2033,125 @@ async fn a_lost_stage_session_is_recorded_and_not_dispatched_again() {
     assert_eq!(activities[0].state, ActivityState::Lost);
     assert_eq!(activities[0].session_id.as_deref(), Some("session-gone"));
     assert_eq!(activities[0].error.as_ref().unwrap().code, "stage_lost");
+}
+
+/// A resumed stage whose starting branch closed before it could reconcile
+/// keeps the child Session its `running` record names and releases it, so no
+/// Session outlives the record that points at it.
+#[tokio::test]
+async fn a_resumed_stage_keeps_its_child_when_the_starter_closed() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script("return await workflow.stage({ prompt: \"first\" });");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let record = ActivityRecord {
+        format: ACTIVITY_FORMAT.to_string(),
+        run_id: "run-1".into(),
+        call_index: 0,
+        attempt: 0,
+        kind: ActivityKind::Stage,
+        label: None,
+        phase: None,
+        agent: None,
+        model: None,
+        tools: None,
+        skills: None,
+        input_hash: stage_input_hash(&StageInput {
+            prompt: "first".into(),
+            ..StageInput::default()
+        }),
+        state: ActivityState::Running,
+        session_id: Some("session-kept".into()),
+        submission_id: "run-1:0:0".into(),
+        launch_reserved: false,
+        input_event_id: None,
+        output: None,
+        error: None,
+        created_at: now(),
+        updated_at: now(),
+    };
+    archive.write_activity(&record).unwrap();
+    let fake = Fake::default();
+    fake.starter_statuses(vec![StarterStatus::Gone]);
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, RunOutcome::Stopped);
+    assert_eq!(fake.released(), vec!["session-kept".to_string()]);
+    assert_eq!(fake.attached(), Vec::<String>::new());
+    assert_eq!(fake.launches(), Vec::<String>::new());
+    let activity = archive.read_activity("run-1", 0, 0).unwrap();
+    assert_eq!(activity.state, ActivityState::Cancelled);
+    assert_eq!(activity.session_id.as_deref(), Some("session-kept"));
+    assert_eq!(
+        activity.error.as_ref().map(|error| error.code.as_str()),
+        Some("stage_cancelled")
+    );
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Stopped);
+    assert!(stored.result_file.is_none());
+    assert_eq!(stored.report.state, ReportState::None);
+}
+
+/// A tool-started run that fails before its attempt starts is stopped when
+/// its starting branch is already gone: the failure is not written and no
+/// report is armed.
+#[tokio::test]
+async fn a_failing_tool_run_is_stopped_when_its_starter_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script("return 1;");
+    let run = create_run(&archive, "run-1", &source, "not json", None);
+    let fake = Fake::default();
+    fake.starter_statuses(vec![StarterStatus::Gone]);
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, RunOutcome::Stopped);
+    assert_eq!(fake.starter_checks(), 1);
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Stopped);
+    assert!(stored.error.is_none(), "a gone starter wins: {stored:?}");
+    assert!(stored.result_file.is_none());
+    assert_eq!(stored.report.state, ReportState::None);
+}
+
+/// Startup recovery does not complete a tool-started run whose starting
+/// branch is gone, even when its result committed before its terminal record.
+#[tokio::test]
+async fn startup_recovery_stops_a_tool_run_whose_starter_is_gone() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script("return 1;");
+    create_run(&archive, "run-1", &source, "{}", None);
+    archive
+        .write_result(&ResultRecord::new("run-1", json!({"ok": true})).unwrap())
+        .unwrap();
+    let fake = Fake::default();
+    fake.starter_statuses(vec![StarterStatus::Gone]);
+    let engine = RunEngine::with_archive(archive.clone(), Arc::new(fake));
+    let reports = Reports::default();
+
+    recover_archive(&engine, &reports).await.unwrap();
+
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Stopped);
+    assert!(stored.result_file.is_none(), "{stored:?}");
+    assert_eq!(stored.report.state, ReportState::None);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), reports.next())
+            .await
+            .is_err(),
+        "a stopped run does not report"
+    );
 }
 
 #[tokio::test]
