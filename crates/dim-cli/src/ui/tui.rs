@@ -5433,14 +5433,16 @@ impl App {
                 session_id,
                 projection_id,
             }),
-            Effect::StopWorkflow {
+            Effect::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
-            } => self.host.send(Command::StopWorkflow {
+                action,
+            } => self.host.send(Command::WorkflowControl {
                 session_id,
                 projection_id,
                 run_id,
+                action,
             }),
             Effect::LanguagePreview(locale) => {
                 i18n::set(locale.unwrap_or_else(i18n::system_locale));

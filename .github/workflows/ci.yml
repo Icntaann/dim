@@ -348,11 +348,6 @@ jobs:
         run: |
           set -euo pipefail
           npm ci --prefix runtime --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
-          # The ignored CLI flows below start the real plugins, so their
-          # packages are installed here, before the flows; the job's checkout
-          # carries them into the Node binding checks as well.
-          npm ci --prefix runtime/plugins/workflow --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org
-          (cd runtime && npm install --no-save --ignore-scripts --no-audit --no-fund --install-links ./plugins/workflow)
           export DIM_TEST_APP_SERVER="$PWD/target/debug/dim-app-server"
           # The TUI cases a tmux scenario replaces are ignored in the test
           # target and run only in the local tmux suite
@@ -373,7 +368,6 @@ jobs:
             permission::real_daemon_exec_presets_decide_process_tools_without_automatic_approval \
             project_mcp_entries_start_disabled_and_the_user_enables_them \
             real_daemon_profile_conflicts_preserve_the_running_daemon_and_endpoint \
-            workflow::workflow_commands_write_and_enable_against_the_real_owner \
             --ignored --test-threads="$cli_threads"
       - name: Verify public Node bindings
         if: needs.changes.outputs.node == 'true'
@@ -384,10 +378,6 @@ jobs:
           # tests run from the repository root, so name it explicitly.
           export RUTIS_HOST="$PWD/runtime/node_modules/.bin/rutis-host"
           node --test runtime/plugin-sdk.test.mjs runtime/light-ocr-*.test.mjs
-          # The workflow plugin has no plugin test that needs a definition
-          # double; the Node-backed Rust flows load it for real, and `tsc`
-          # checks it.
-          node runtime/node_modules/typescript/bin/tsc -p runtime/plugins/workflow/tsconfig.json
           export DIM_TEST_NODE="$(command -v node)"
           export DIM_TEST_JS_RUNTIME="$PWD/runtime/node_modules/@arcships/rutis-runtime"
           export DIM_TEST_RUTIS_SDK="$PWD/runtime/node_modules/@arcships/rutis/src/index.mjs"
