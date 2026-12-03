@@ -3876,8 +3876,9 @@ async fn a_declared_realtime_operation_the_binding_does_not_serve_reports_the_ad
     );
     assert_eq!(
         avatar["options"],
-        json!([{"providerId": created, "modelId": "avatar", "available": true}]),
-        "the option follows the transport declaration: {avatar}"
+        json!([{"providerId": created, "modelId": "avatar", "available": false,
+            "reason": {"dimension": "adapter", "detail": "No available adapter serves the model"}}]),
+        "the option follows the transport declaration and its own binding: {avatar}"
     );
     assert!(avatar["effective"].is_null(), "{avatar}");
     for operation in ["voice", "transcribe"] {
@@ -3904,7 +3905,7 @@ async fn a_declared_realtime_operation_the_binding_does_not_serve_reports_the_ad
         refused["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("No available adapter serves realtime.avatar"),
+            .contains("No available adapter serves"),
         "{refused}"
     );
     assert!(

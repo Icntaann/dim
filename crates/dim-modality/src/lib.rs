@@ -645,12 +645,6 @@ impl Evaluation {
             .get_at(&adapter_key(provider_id))
             .or_else(|| self.ctx.get_at(&Key::<ModalityAdapterService>::of()))
     }
-    fn adapter_available(&self) -> bool {
-        self.candidates().any(|model| {
-            self.adapter(&model.provider_id)
-                .is_some_and(|adapter| adapter.0.available())
-        })
-    }
     /// Whether the build implements `category` at all: the family copy or an
     /// adapter resolved for a candidate model declares it (A.2 `categories`).
     /// This is the fact that separates `build` from `configuration` and
@@ -714,26 +708,6 @@ impl Evaluation {
                     .any(|served| served.category == category)
             })
         })
-    }
-    /// Whether a model that declares this operation has an adapter serving
-    /// it. Realtime options follow the transport declaration, so the
-    /// operation's own answer cannot come from the option list.
-    fn serves_declared_operation(&self, category: &str, row: &OperationRow) -> bool {
-        self.declared
-            .iter()
-            .filter(|model| declares(&model.operations, category, row.operation))
-            .any(|model| {
-                self.adapter(&model.target.provider_id)
-                    .is_some_and(|adapter| {
-                        adapter
-                            .0
-                            .operations(&model.target, self.declared_protocol(&model.target))
-                            .iter()
-                            .any(|served| {
-                                served.category == category && served.operation == row.operation
-                            })
-                    })
-            })
     }
     fn selectable(&self, provider_id: &str, model_id: &str) -> Option<&ModelCapabilitySnapshot> {
         self.selectable.iter().find(|model| {
@@ -822,10 +796,10 @@ impl Evaluation {
     /// model for understanding, and otherwise the models Provider declares
     /// for the operation id (Modality §9.2), in Provider's order. A realtime
     /// session's adapter is handed the transport its entry declares, so the
-    /// entry is the per-model answer (A.3, D2). Any other declared model is
-    /// available only when an available adapter serves the operation for it;
-    /// one no adapter serves stays listed with its reason, so an option and
-    /// the operation never disagree.
+    /// list stays the transport-driven one; each declared model is available
+    /// only when its own binding is live and serves the operation, and is
+    /// otherwise listed with that binding's reason. So an option and the
+    /// operation never disagree.
     fn candidates_for(&self, category: &str, row: &OperationRow) -> Vec<OptionSnapshot> {
         if host_target(category, row.operation).is_some() {
             // A host target this platform or build cannot run is absent, never
@@ -843,9 +817,6 @@ impl Evaluation {
                 .iter()
                 .filter(|model| declares(&model.operations, category, row.operation))
                 .map(|model| {
-                    if is_realtime(category) {
-                        return Self::option(&model.target);
-                    }
                     let reason = self
                         .operation_spec(&model.target, category, row.operation)
                         .err();
@@ -964,25 +935,6 @@ impl Evaluation {
                         vec![reason("configuration", "No selectable vision model")],
                     )
                 }
-            } else if is_realtime(category) {
-                if !self.implements(category) {
-                    (false, vec![reason("build", "Not in this build")])
-                } else if !self.category_candidates(category) {
-                    (false, vec![self.no_configured_model(category, row)])
-                } else if self.serves_declared_operation(category, row) {
-                    match self.adapter_available() {
-                        false => (false, vec![reason("runtime", "The adapter is unavailable")]),
-                        true => (true, vec![]),
-                    }
-                } else {
-                    (
-                        false,
-                        vec![reason(
-                            "adapter",
-                            format!("No available adapter serves {}", row.id(category)),
-                        )],
-                    )
-                }
             } else if host_target(category, row.operation).is_some() {
                 if served {
                     (true, vec![])
@@ -996,6 +948,10 @@ impl Evaluation {
                     }
                     (false, reasons)
                 }
+            } else if is_realtime(category) && !self.implements(category) {
+                (false, vec![reason("build", "Not in this build")])
+            } else if is_realtime(category) && !self.category_candidates(category) {
+                (false, vec![self.no_configured_model(category, row)])
             } else if served {
                 (true, vec![])
             } else if let Some(runtime) = options
@@ -1032,7 +988,7 @@ impl Evaluation {
                 }
             } else if !self.implements(category) {
                 (false, vec![reason("build", "Not in this build")])
-            } else if has_candidates {
+            } else if has_candidates || is_realtime(category) {
                 (
                     false,
                     vec![reason(
