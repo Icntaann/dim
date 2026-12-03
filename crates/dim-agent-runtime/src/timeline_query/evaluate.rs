@@ -1,4 +1,3 @@
-use super::MemorySession;
 use crate::{
     AgentError, QueryComparison, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOrderKey,
     QueryOutput, QueryPage, QueryPick, QueryResult, QueryRow, QuerySelect, QuerySpec, QueryValue,
@@ -30,7 +29,7 @@ impl Record<'_> {
 }
 
 struct Source<'a> {
-    session: &'a MemorySession,
+    stored: &'a [&'a [crate::StoredEvent]],
     scope: &'a TimelineReadScope,
 }
 
@@ -39,13 +38,13 @@ impl<'a> Source<'a> {
         &self,
         after: Option<(usize, u64, bool)>,
     ) -> impl DoubleEndedIterator<Item = Record<'a>> + use<'a> {
-        let session = self.session;
+        let stored = self.stored;
         self.scope
             .segments
             .iter()
             .enumerate()
             .flat_map(move |(ordinal, segment)| {
-                let events = &session.branches[&segment.branch_id].events;
+                let events = stored[ordinal];
                 let mut low = segment.from;
                 let mut high = segment.through;
                 if let Some((at, sequence, descending)) = after {
@@ -59,12 +58,9 @@ impl<'a> Source<'a> {
                         _ => (),
                     }
                 }
-                let from = usize::try_from(low.saturating_sub(1))
-                    .unwrap_or(usize::MAX)
-                    .min(events.len());
-                let through = usize::try_from(segment.stored_through.min(high))
-                    .unwrap_or(usize::MAX)
-                    .min(events.len());
+                let from = events.partition_point(|r| r.event.sequence < low);
+                let through = events
+                    .partition_point(|r| r.event.sequence <= segment.stored_through.min(high));
                 events[from.min(through)..through]
                     .iter()
                     .map(|record| &record.event)
@@ -630,22 +626,19 @@ fn order_keys(query: &QuerySpec, candidate: &Candidate<'_>) -> Result<Vec<SortKe
     Ok(keys)
 }
 
-pub(super) fn execute<'a>(
-    session: &'a MemorySession,
+/// Evaluates a validated logical query on ordered candidates per segment and its fixed tail.
+/// A storage adapter may prune candidates only if they cannot affect any result,
+/// including correlated filters and partitioned text matches.
+pub fn evaluate_timeline_query<'a>(
+    stored: &'a [&'a [crate::StoredEvent]],
     scope: &'a TimelineReadScope,
     query: &'a QuerySpec,
     page: Option<&QueryPage>,
 ) -> Result<QueryResult> {
-    for segment in &scope.segments {
-        let branch = session
-            .branches
-            .get(&segment.branch_id)
-            .ok_or_else(|| AgentError::Storage(format!("unknown branch {}", segment.branch_id)))?;
-        if segment.stored_through.min(segment.through) > branch.events.len() as u64 {
-            return Err(AgentError::Storage(
-                "property read exceeds stored history".into(),
-            ));
-        }
+    if stored.len() != scope.segments.len() {
+        return Err(AgentError::Storage(
+            "incomplete Timeline query scope".into(),
+        ));
     }
     let binding = scope.query_binding(query)?;
     if page
@@ -657,7 +650,7 @@ pub(super) fn execute<'a>(
         ));
     }
     let mut evaluation = Evaluation {
-        source: Source { session, scope },
+        source: Source { stored, scope },
         related: Vec::new(),
         text_groups: Vec::new(),
     };

@@ -4196,7 +4196,7 @@ impl App {
 
     /// Gives back the draft Ctrl+O replaced once command entry has ended.
     fn restore_stashed_draft(&mut self) {
-        if self.prompt.is_none()
+        if (self.prompt.is_none() || self.decision_allows_commands())
             && !self.composer.palette_open()
             && self.palette_return.is_none()
             && self.pending_menu_return.is_none()
@@ -26639,6 +26639,39 @@ mod tests {
                 draft,
                 "the last Esc restores the draft and its token"
             );
+        }
+    }
+
+    /// The draft Ctrl+O replaced over an open question comes back when the
+    /// command bar closes; the question keeps the screen.
+    #[test]
+    fn closing_the_command_bar_over_a_question_restores_the_stashed_draft() {
+        for fullscreen in [false, true] {
+            let (mut app, _sent, _home) = asked();
+            app.fullscreen = fullscreen;
+            assert!(matches!(app.prompt, Some(Prompt::Ask(_))));
+            app.composer.prepend_skill("/skill:review");
+            typed(&mut app, "remote draft");
+            let draft = app.composer.text().to_owned();
+            assert_eq!(draft, "/skill:review remote draft");
+
+            let ctrl_o = crate::ui::terminal::KeyEvent::new(KeyCode::Char('o'), Modifiers::CTRL);
+            app.handle(InputEvent::Key(ctrl_o));
+            assert!(app.palette_stash.is_some());
+            assert_eq!(app.composer.text(), "/");
+
+            press(&mut app, KeyCode::Esc);
+            assert!(!app.composer.palette_open());
+            assert_eq!(
+                app.composer.text(),
+                draft,
+                "closing the command bar restores the draft and its token"
+            );
+            assert!(
+                matches!(app.prompt, Some(Prompt::Ask(_))),
+                "the question keeps the screen"
+            );
+            assert!(app.palette_stash.is_none());
         }
     }
 
