@@ -471,6 +471,7 @@ impl Connection {
     /// Replies the attached Session's directory record, then forwards the
     /// Session broadcast from this point on. Events before the listener are
     /// not replayed; pending approvals are.
+    #[tracing::instrument(parent = None, target = "dim_app_server::startup_timing", level = "trace", name = "session.attach", skip_all)]
     pub(super) async fn attach(
         self: &Arc<Self>,
         rpc: &Arc<RpcService>,

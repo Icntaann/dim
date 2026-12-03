@@ -42,6 +42,7 @@ use std::{
 };
 use subscription::Attachment;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tracing::Instrument;
 pub(crate) use upload_staging::UploadStaging;
 
 const MAX_REQUESTS: usize = 64;
@@ -1126,9 +1127,19 @@ impl Connection {
             _ => None,
         };
         let usage = if let Some(session_id) = session_id {
+            let timing = match &call {
+                Call::Attach(_) => tracing::trace_span!(
+                    target: "dim_app_server::startup_timing", parent: None, "session.attach.acquire"
+                ),
+                Call::History(_) | Call::HistoryDisplay(..) => tracing::trace_span!(
+                    target: "dim_app_server::startup_timing", parent: None, "session.history.acquire"
+                ),
+                _ => tracing::Span::none(),
+            };
             match rpc
                 .index
                 .acquire_checked(session_id, expected_cwd.as_deref())
+                .instrument(timing)
                 .await
             {
                 Ok(usage) => Some(usage),
