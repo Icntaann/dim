@@ -954,11 +954,15 @@ mod tests {
 
     /// One `step/text` event, as the daemon sends it on the wire and in a page.
     fn text(sequence: u64, request: &str, delta: &str) -> serde_json::Value {
-        text_with_id(sequence, &format!("text-{sequence}"), request, delta)
+        json!({
+            "id": format!("text-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "text",
+            "data": {"turn_id": "t2", "request_id": request, "delta": delta}
+        })
     }
 
-    /// A `step/text` event whose durable id the test chooses: the same block
-    /// can arrive as one id on every delta or as one id per event.
+    /// The same event with a durable id the test chooses: the same block can
+    /// arrive as one id on every delta or as one id per event.
     fn text_with_id(sequence: u64, id: &str, request: &str, delta: &str) -> serde_json::Value {
         json!({
             "id": id, "sequence": sequence, "create_at": 2000,
