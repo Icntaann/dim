@@ -784,7 +784,11 @@ export const useChatStore = defineStore("chat", () => {
     const window = new HistoryWindow(before, through, tail, transcript, entries)
     for (;;) {
       const page = await client().call(display ? "session.history.display" : "session.history", window.params(channel.view.sessionId, branchId), display ? readDisplayHistory : readHistory, HISTORY_TIMEOUT_MS)
-      if (window.push(page)) break
+        .catch((error: unknown) => {
+          if (error instanceof ConnectionLost || error instanceof ProtocolError
+            || (error instanceof RpcError && error.appError === "session_closed") || !window.abandonProbe()) throw error
+        })
+      if (page === undefined || window.push(page)) break
     }
     const events = window.take()
     const projection = new Projection()
