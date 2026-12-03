@@ -649,7 +649,7 @@ Dim does not read Claude or Codex files and has no import command. To migrate, c
 
 ### G.2 Tool names
 
-Matchers are tested against the Dim tool name and its alias, so pasted matchers keep selecting the same tools; `tool_name` on stdin is always the Dim name. The alias is a property of the tool's declaration, and `HooksBranch` resolves it the same way on every tool event: when the branch has adopted a tool part, the aliases come from that part's declarations, and the registry is read only when it has adopted none.
+Matchers are tested against the Dim tool name and its alias, so pasted matchers keep selecting the same tools; `tool_name` on stdin is always the Dim name. The alias is a property of the tool's declaration, and `HooksBranch` resolves it the same way on every tool event: a call's aliases come from the declaration its own request bound. The request records the tools it declared in `model/call` and names the `context/configured` revision it was prepared from, so a tool-list refresh while the call is in flight — after the request bound its declarations and before the result settles — does not change which saved matcher selects it, at `PreToolUse`, `PermissionRequest`, `PostToolUse` or `PostToolUseFailure`. An event whose source is not a tool call, and a call whose request recorded no declaration, read the aliases from the configuration in force at the triggering position; the registry is read only when the branch has adopted no tool part.
 
 | Dim tool | Alias accepted by matchers |
 | --- | --- |
@@ -659,7 +659,7 @@ Matchers are tested against the Dim tool name and its alias, so pasted matchers 
 | `edit` | `Edit` |
 | `glob` | `Glob` |
 | `grep` | `Grep` |
-| MCP tools (Dim names them `mcp_<server>_<tool>_h<12 lowercase hex>`) | `mcp__<server id>__<original tool name>` and the former opaque spelling `mcp_<label>_<digest>` — matchers saved before the readable minting keep selecting the same tool, both from the declaration's `metadata.mcpServerId` and `metadata.mcpOriginalToolName`, which `HooksBranch` reads from the branch's adopted `context/configured`; MCP tools are always declared through an adopted tool part ([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)) |
+| MCP tools (Dim names them `mcp_<server>_<tool>_h<12 lowercase hex>`) | `mcp__<server id>__<original tool name>` and the former opaque spelling `mcp_<label>_<digest>` — matchers saved before the readable minting keep selecting the same tool, both from the declaration's `metadata.mcpServerId` and `metadata.mcpOriginalToolName`, which `HooksBranch` reads from the declaration the call's own request bound — the tools its persisted `model/call` records and the `context/configured` revision that request names; MCP tools are always declared through an adopted tool part ([tool contributions §7](../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)) |
 
 Codex `apply_patch` has no alias: its input is a patch, while Dim's `write` and `edit` take file arguments, so a script for it must be rewritten.
 

@@ -647,7 +647,7 @@ Dim 不读取 Claude 或 Codex 的文件，也没有导入命令。迁移时复�
 
 ### G.2 工具名
 
-匹配器同时对 Dim 工具名和别名测试，所以粘贴过来的匹配器仍选中相同的工具；stdin 上的 `tool_name` 始终是 Dim 名。别名是工具声明的属性，`HooksBranch` 在每个工具事件上用同一种方式解析它：分支已采用工具部分时，别名来自该部分的声明；只有分支未采用任何工具部分时，才读取注册表。
+匹配器同时对 Dim 工具名和别名测试，所以粘贴过来的匹配器仍选中相同的工具；stdin 上的 `tool_name` 始终是 Dim 名。别名是工具声明的属性，`HooksBranch` 在每个工具事件上用同一种方式解析它：一次调用的别名来自它自己的请求所绑定的声明。请求把声明的工具记在 `model/call` 里，并记下准备时用的 `context/configured` 修订，所以调用进行中（请求绑定声明之后、结果结算之前）刷新工具列表不会改变哪条已保存的匹配器选中它——`PreToolUse`、`PermissionRequest`、`PostToolUse` 与 `PostToolUseFailure` 都是如此。来源不是工具调用的事件，以及请求没有记下声明的调用，按触发位置的现有配置读取别名；只有分支未采用任何工具部分时，才读取注册表。
 
 | Dim 工具 | 匹配器接受的别名 |
 | --- | --- |
@@ -657,7 +657,7 @@ Dim 不读取 Claude 或 Codex 的文件，也没有导入命令。迁移时复�
 | `edit` | `Edit` |
 | `glob` | `Glob` |
 | `grep` | `Grep` |
-| MCP 工具（Dim 把它们命名为 `mcp_<server>_<tool>_h<12 位小写十六进制>`） | `mcp__<server id>__<original tool name>` 与旧铸名格式 `mcp_<label>_<digest>`——改名前保存的匹配器继续选中同一工具，二者取自声明的 `metadata.mcpServerId` 与 `metadata.mcpOriginalToolName`，`HooksBranch` 从分支已采用的 `context/configured` 读取；MCP 工具总是经已采用的工具部分声明（[工具贡献 §7](../../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)） |
+| MCP 工具（Dim 把它们命名为 `mcp_<server>_<tool>_h<12 位小写十六进制>`） | `mcp__<server id>__<original tool name>` 与旧铸名格式 `mcp_<label>_<digest>`——改名前保存的匹配器继续选中同一工具，二者取自声明的 `metadata.mcpServerId` 与 `metadata.mcpOriginalToolName`，`HooksBranch` 从该调用自己的请求所绑定的声明读取——请求在 `model/call` 里记下的工具，和它指名的 `context/configured` 修订；MCP 工具总是经已采用的工具部分声明（[工具贡献 §7](../../../architecture/rust-agent/tool-contributions.md#7-动态工具来源)） |
 
 Codex 的 `apply_patch` 没有别名：它的输入是补丁，而 Dim 的 `write` 与 `edit` 接受文件参数，所以针对它的脚本必须改写。
 

@@ -122,7 +122,11 @@ for the tag and legacy queued-input contract.
 Mount registers the Dispatcher handover at the committed cutoff without a history
 read. It queues no historical command and rebuilds no runtime view. Tool arguments
 are located by call_event_id at actual post-tool points, and aliases come from the
-configuration at the triggering position. Recovery-settled results start no script.
+declaration the call's request bound: its persisted `model/call` carries the request's
+tools and names the `context/configured` revision it was prepared from, so a tool-list
+refresh while the call is in flight keeps the saved matcher of the declaration it bound.
+An event whose source is not a tool call reads the configuration at the triggering
+position. Recovery-settled results start no script.
 Output validation reads only inputs consumed after that output's trigger, followed
 by input-identity queries; no operator-input ID collection is retained.
 

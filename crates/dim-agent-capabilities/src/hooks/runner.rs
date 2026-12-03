@@ -30,8 +30,9 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalDecision, ApprovalRequestData, BranchSource, ContentBlock, EventKind,
-    InputBlock, InputMessageData, InputMode, JsonObject, PermissionPreset, ROOT_BRANCH_ID,
-    TimelinePosition, ToolCall, ToolResultData, TurnOutcome, UserInput,
+    InputBlock, InputMessageData, InputMode, JsonObject, PermissionPreset, PromptReference,
+    ROOT_BRANCH_ID, TimelinePosition, ToolCall, ToolDefinition, ToolResultData, TurnOutcome,
+    UserInput,
 };
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -1250,6 +1251,176 @@ impl Branch {
         Ok(Some(aliases))
     }
 
+    /// The aliases of the declarations bound to `request_id`: the request
+    /// persisted the tools it declared and the configuration revision it was
+    /// prepared from with its `model/call`, so a tool-list refresh while the
+    /// call is in flight keeps every saved matcher on the declaration it
+    /// bound. `None` when no such record reaches `through`.
+    async fn bound_aliases(
+        &self,
+        request_id: &str,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Branch,
+                from: None,
+                through: Some(through),
+                include_publishing: true,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["model/call".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.request_id".into(),
+                                },
+                                values: vec![request_id.into()],
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: ["data.request.tools", "data.configuration"]
+                            .map(String::from)
+                            .to_vec(),
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("bound request declarations")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let [tools, configuration] = <[_; 2]>::try_from(row.values).expect("two request fields");
+        let tools: Option<Vec<ToolDefinition>> = match tools {
+            QueryValue::Missing => None,
+            QueryValue::Value { value } => {
+                serde_json::from_value(value).expect("request tools follow their event contract")
+            }
+            QueryValue::Elements { .. } => unreachable!("request tools are one array"),
+        };
+        let configuration: Option<PromptReference> = match configuration {
+            QueryValue::Missing => None,
+            QueryValue::Value { value } => serde_json::from_value(value)
+                .expect("the configuration reference follows its event contract"),
+            QueryValue::Elements { .. } => unreachable!("one configuration reference"),
+        };
+        let declared = match configuration {
+            Some(configuration) => self.configured_tools(&configuration, through).await?,
+            None => None,
+        };
+        let mut aliases = HashMap::new();
+        for tool in tools
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .chain(declared.as_deref().unwrap_or_default())
+        {
+            let values = alias(
+                &tool.name,
+                tool.risk.as_deref(),
+                tool.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_server_id.as_deref()),
+                tool.metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.mcp_original_tool_name.as_deref()),
+            );
+            if !values.is_empty() {
+                aliases.entry(tool.name.clone()).or_insert(values);
+            }
+        }
+        Ok(Some(aliases))
+    }
+
+    /// The tool declarations of the `context/configured` a request names: the
+    /// revision is unique, and the chain reaches a configuration a child
+    /// branch inherited.
+    async fn configured_tools(
+        &self,
+        configuration: &PromptReference,
+        through: u64,
+    ) -> dim_agent_runtime::Result<Option<Vec<ToolDefinition>>> {
+        let reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Chain,
+                from: None,
+                through: Some(through),
+                include_publishing: false,
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["context/configured".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.revision".into(),
+                                },
+                                values: vec![configuration.revision.clone().into()],
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Fields {
+                        fields: vec!["data.settings.tools".into()],
+                    },
+                    group_by: vec![],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                }),
+            })
+            .await?;
+        let QueryOutput::Rows { rows } = reply.result else {
+            unreachable!("configured tool declarations")
+        };
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let Some(QueryValue::Value { value }) = row.values.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_value(value).expect("configured tools follow their event contract"))
+    }
+
+    /// The aliases the declarations of one call select: the declaration its
+    /// own request bound, or, when the event's source is not a tool call or
+    /// its request recorded none, the configuration in force at `trigger`.
+    async fn tool_aliases(
+        &self,
+        request_id: Option<&str>,
+        trigger: u64,
+    ) -> dim_agent_runtime::Result<Option<HashMap<String, Vec<String>>>> {
+        if let Some(request_id) = request_id
+            && let Some(aliases) = self.bound_aliases(request_id, trigger).await?
+        {
+            return Ok(Some(aliases));
+        }
+        self.aliases(trigger).await
+    }
+
     fn alias(&self, aliases: &Option<HashMap<String, Vec<String>>>, name: &str) -> Vec<String> {
         if let Some(aliases) = aliases {
             return aliases.get(name).cloned().unwrap_or_default();
@@ -1869,7 +2040,7 @@ impl Branch {
             .into_iter()
             .map(|call| (call.id, (call.name, call.input)))
             .collect();
-        let aliases = self.aliases(trigger).await?;
+        let aliases = self.tool_aliases(Some(&data.request_id), trigger).await?;
         let mut blocks = Vec::new();
         for item in results {
             let Some((name, input)) = calls.remove(&item.call_id) else {
@@ -1994,7 +2165,11 @@ impl Branch {
         {
             return Ok(());
         }
-        let aliases = self.aliases(trigger).await?;
+        let request_id = match &data.source {
+            BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        };
+        let aliases = self.tool_aliases(request_id, trigger).await?;
         let alias = self.alias(&aliases, &data.call.name);
         let runs = approval_point(
             &self.runtime,
@@ -2043,8 +2218,12 @@ impl Branch {
         if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
             return Ok(ToolAdviceReply::None);
         }
+        let request_id = match &request.source {
+            BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
+            _ => None,
+        };
         let aliases = self
-            .aliases(trigger)
+            .tool_aliases(request_id, trigger)
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let alias = self.alias(&aliases, &request.call.name);

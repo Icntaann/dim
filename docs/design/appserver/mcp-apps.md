@@ -118,7 +118,10 @@ identities ([design rules §4 rule 8](../../architecture/rust-agent/principles.m
 
 A `tool/call` fact carries the published tool name (`mcp_<server>_<tool>_h<12 lowercase hex>`), not the entry and not the
 server's own tool name. So the mount read takes the published name, and its reply names the entry and
-the server's tool, which the view's later calls need. It returns the document and everything the host
+the server's tool, which the view's later calls need. The published name and the former opaque
+spelling (`mcp_<label>_<digest>`) are derived from the same identity — the entry id and the server's
+own tool name — so the mount read accepts either, and a view read for a `tool/call` persisted before
+the readable minting still mounts. It returns the document and everything the host
 must apply to render it: the MIME type, the content, and `_meta.ui` (CSP domains, sandbox
 permissions, dedicated domain, border preference). It also returns the tool's description and input
 schema, which the host needs for `hostContext.toolInfo`.
@@ -311,12 +314,14 @@ entry's connection as any request on it would.
 
 ### 4.1 Mount read (`session.mcp.app.widget`)
 
-The request carries no entry: the published tool name is all a client has when it reads a `tool/call`
-fact, and resolving that name to its entry is this method's job (D3, D4).
+The request carries no entry: the published name is all a client has when it reads a `tool/call`
+fact, and resolving that name to its entry is this method's job (D3, D4). Either spelling of the same
+tool resolves — the current `mcp_<server>_<tool>_h<12 lowercase hex>` and the former opaque
+`mcp_<label>_<digest>` — so a call persisted before the readable minting still mounts.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `tool` | string | The published tool name from the `tool/call` fact |
+| `tool` | string | The published name from the `tool/call` fact, in the current or the former spelling |
 | `server` | string | The entry the tool belongs to: the id `session.mcp` reports, and what `session.mcp.app.call` takes |
 | `name` | string | The server's own tool name: what the view's `tools/call` sends |
 | `description` | string or absent | The tool's description, as declared |
@@ -514,8 +519,11 @@ through this contract is fixed by one binding, and nothing else is reachable.
   context. A view's call cannot be confused with one, because it is a different method.
 - No method is added to a management namespace, so no client needs a new capability check beyond the
   names in `hello.features`.
-- The MCP business documents, entry sources, credential store and tool publication keep their formats;
-  the tool name a Session publishes is unchanged, so no client's naming breaks.
+- The MCP business documents, entry sources and credential store keep their formats. The published
+  tool name changes: a Session names an MCP tool `mcp_<server>_<tool>_h<12 lowercase hex>`, and the
+  mount read resolves either that spelling or the former opaque one for the same tool, so a view
+  persisted under either name still mounts. A client that classifies a tool by its name must accept
+  both spellings; `hello.features` and the method surface are unchanged.
 - No Timeline event is added or changed. In particular the `tool/call` and `tool/result` facts, and the
   shape of a tool result, stay as they are: the tool result's `_meta` is not persisted.
 - No new plugin, part, port or notification; the MCP Session part serves its own data face
