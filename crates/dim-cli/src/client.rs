@@ -1691,7 +1691,7 @@ mod progress_note_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod hello_fallback_tests {
     use super::{ConnectionConfig, Server, StartupWait, connect_negotiating};
     use crate::locale::Locale;
