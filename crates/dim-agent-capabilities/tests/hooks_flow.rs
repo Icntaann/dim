@@ -4365,17 +4365,14 @@ fn allowing(path: &Path) -> String {
     )
 }
 
-/// A `PermissionRequest` handler that answers allow, and denies a call whose
-/// input asks for `deny`, so one document covers a call that runs and one
-/// whose result is an error.
-fn deciding(path: &Path) -> String {
+/// A `PermissionRequest` handler that appends `ran` and answers deny, so the
+/// call's error result settles at `PostToolUseFailure`.
+fn denying(path: &Path) -> String {
     format!(
-        "printf 'ran\\n' >> {path}; input=$(cat); case \"$input\" in \
-         *'\"query\":\"deny\"'*) printf '%s' '{deny}';; *) printf '%s' '{allow}';; esac",
+        "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
         path = path.display(),
-        deny =
+        decision =
             r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
-        allow = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
     )
 }
 
@@ -4788,8 +4785,8 @@ async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound()
     };
     env.sources.set(document(serde_json::json!({
         "PermissionRequest": [
-            marked(claude, deciding(&permission[0])),
-            marked(&former, deciding(&permission[1])),
+            marked(claude, denying(&permission[0])),
+            marked(&former, denying(&permission[1])),
         ],
         "PostToolUseFailure": [
             marked(claude, marking(&failure[0], "failure")),
@@ -4800,7 +4797,7 @@ async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound()
     let release = env.model.hold(1);
     session
         .submit(
-            "tool:lookup {\"query\":\"deny\"}".into(),
+            "tool:lookup {\"query\":\"x\"}".into(),
             InputMode::Queue,
             "main",
         )
