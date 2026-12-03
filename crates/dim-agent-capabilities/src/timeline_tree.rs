@@ -3358,6 +3358,14 @@ impl TimelineLifecycle for TimelineTree {
                             let error = AgentError::Build(
                                 "branch creation interrupted by process restart".into(),
                             );
+                            let source = {
+                                let parent =
+                                    next.parent.as_deref().expect("failed child has parent");
+                                let anchor = next.create_anchor.expect("child creation position");
+                                self.creation_source(parent, &next.id, anchor).await
+                            };
+                            self.step_finished().await;
+                            next.source = source.ok().flatten();
                             self.record_create_failed(&next, &error)?;
                         }
                         remaining.remove(&next.id);

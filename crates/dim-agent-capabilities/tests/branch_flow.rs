@@ -1340,6 +1340,13 @@ struct TestStore {
     /// The branch whose next submission lookup fails at the read, before the
     /// store writes anything: a transitory failure a delivery can retry.
     fail_lookup: Mutex<Option<String>>,
+    /// The branch whose next `data.source` lookup fails at the read: the
+    /// diagnostic enrichment a restart tries before it settles an interrupted
+    /// create.
+    fail_source_lookup: Mutex<Option<String>>,
+    /// The branches `data.source` was looked up on, in the order restores
+    /// asked.
+    source_lookups: Mutex<Vec<String>>,
     /// The hold seam and the queue it keeps back, under one lock so arming a
     /// hold and deciding that an append queues behind it cannot interleave.
     seam: Mutex<Seam>,
@@ -1396,6 +1403,14 @@ impl TestStore {
     /// Fails the next submission lookup on `branch`, then answers normally.
     fn fail_next_lookup(&self, branch: &str) {
         *self.fail_lookup.lock().unwrap() = Some(branch.into());
+    }
+    /// Fails the next `data.source` lookup on `branch`, then answers normally.
+    fn fail_next_source_lookup(&self, branch: &str) {
+        *self.fail_source_lookup.lock().unwrap() = Some(branch.into());
+    }
+    /// The branches whose `data.source` the restores looked up.
+    fn source_lookups(&self) -> Vec<String> {
+        self.source_lookups.lock().unwrap().clone()
     }
     /// Accepts the next `branch/default` append to `branch` and holds its
     /// publication, so a caller can assert what the tree answers before the
@@ -1521,6 +1536,22 @@ impl TimelineStore for TestStore {
                 if armed.as_deref() == Some(scope.key.branch_id.as_str()) {
                     *armed = None;
                     return Err(AgentError::Storage("injected lookup failure".into()));
+                }
+            }
+            let source_lookup = matches!(
+                &query.select,
+                dim_agent_runtime::QuerySelect::Fields { fields }
+                    if fields.iter().map(String::as_str).eq(["data.source"])
+            );
+            if source_lookup {
+                self.source_lookups
+                    .lock()
+                    .unwrap()
+                    .push(scope.key.branch_id.clone());
+                let mut armed = self.fail_source_lookup.lock().unwrap();
+                if armed.as_deref() == Some(scope.key.branch_id.as_str()) {
+                    *armed = None;
+                    return Err(AgentError::Storage("injected source lookup failure".into()));
                 }
             }
             self.queries
@@ -14617,5 +14648,214 @@ async fn failed_create_logs_the_original_error_and_source() {
         "the log keeps the original error: {logged:?}",
     );
     store.disarm();
+    soon(agent.close()).await.unwrap();
+}
+
+/// Seeds a Session whose process stopped after `main` committed a child's
+/// `branch/create` and before the child's first queued input. The child keeps
+/// only its `branch/start`.
+async fn seed_interrupted_create(store: Arc<dyn TimelineStore>, source: BranchSource) -> u64 {
+    store
+        .create_session("saved", &SessionConfig::default())
+        .await
+        .unwrap();
+    let main = Timeline::new(
+        rutis::Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "saved".into(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        store.clone(),
+    );
+    let create = main
+        .append(
+            EventKind::BranchCreate(BranchCreateData {
+                at: BranchCreateAt::Create {},
+                source,
+                branch: "interrupted".into(),
+                prompt: "interrupted".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    let child = Timeline::new(
+        rutis::Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: "saved".into(),
+            branch_id: "interrupted".into(),
+        },
+        vec![("main".into(), create.sequence)],
+        store.clone(),
+    );
+    child
+        .append(
+            EventKind::BranchStart(BranchStartData {
+                parent: Some("main".into()),
+                create_event: Some(create.sequence),
+            })
+            .into(),
+        )
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&child)
+        .await
+        .unwrap();
+    dim_agent_runtime::core::close_timeline(&main)
+        .await
+        .unwrap();
+    create.sequence
+}
+
+/// The failed-create facts `parent` holds.
+async fn create_failures(session: &Session, parent: &str) -> Vec<BranchCreateFailedData> {
+    branch_events(session, parent, ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreateFailed(data) => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The ERROR lines `log` captured for `branch`.
+fn failure_logs(
+    log: &CapturedLog,
+    branch: &str,
+) -> Vec<std::collections::BTreeMap<String, String>> {
+    log.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|event| {
+            event.level == tracing::Level::ERROR
+                && event.fields.get("branch").map(String::as_str) == Some(branch)
+        })
+        .map(|event| event.fields.clone())
+        .collect()
+}
+
+/// A restart that interrupts a create after `branch/create` logs the source
+/// recorded at the parent's creation anchor, and one sanitized failure fact
+/// that stays single across restores (timeline branches §7.1.1).
+#[tokio::test]
+async fn a_restart_settles_an_interrupted_create_with_its_original_source() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let store = Arc::new(MemoryTimelineStore::default());
+    let source = BranchSource::Tool {
+        turn_id: "turn-restart".into(),
+        request_id: "request-restart".into(),
+        call_id: "call-restart".into(),
+    };
+    let create_event = seed_interrupted_create(store.clone(), source).await;
+    let probe = Arc::new(Probe::default());
+    let mut builder = builder(&probe);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store));
+
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+    assert_eq!(
+        create_failures(&session, "main").await,
+        [BranchCreateFailedData::Failed {
+            branch: "interrupted".into(),
+            create_event,
+            error: "branch creation failed".into(),
+        }],
+        "the restart records one sanitized failure"
+    );
+    let logged = failure_logs(&log, "interrupted");
+    assert_eq!(
+        logged.len(),
+        1,
+        "the restart logs the failure once: {logged:?}"
+    );
+    assert_eq!(
+        logged[0].get("turn_id").map(String::as_str),
+        Some("turn-restart"),
+        "the log names the creating call: {logged:?}"
+    );
+    assert_eq!(
+        logged[0].get("request_id").map(String::as_str),
+        Some("request-restart")
+    );
+    assert_eq!(
+        logged[0].get("call_id").map(String::as_str),
+        Some("call-restart")
+    );
+    assert_eq!(logged[0].get("parent").map(String::as_str), Some("main"));
+    assert_eq!(
+        logged[0].get("error").map(String::as_str),
+        Some("initialization failed: branch creation interrupted by process restart")
+    );
+    soon(agent.close()).await.unwrap();
+
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+    assert_eq!(
+        create_failures(&session, "main").await.len(),
+        1,
+        "the second restore keeps the fact single"
+    );
+    assert_eq!(
+        failure_logs(&log, "interrupted").len(),
+        1,
+        "the second restore logs no second failure"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A restart whose source lookup fails still settles the interrupted create:
+/// the failure is logged without a source and recorded once.
+#[tokio::test]
+async fn a_restart_settles_an_interrupted_create_when_the_source_lookup_fails() {
+    let log = CapturedLog::default();
+    let _guard = tracing::subscriber::set_default(log.clone());
+    let store = Arc::new(TestStore::default());
+    let source = BranchSource::Tool {
+        turn_id: "turn-restart".into(),
+        request_id: "request-restart".into(),
+        call_id: "call-restart".into(),
+    };
+    let create_event = seed_interrupted_create(store.clone(), source).await;
+    store.fail_next_source_lookup("main");
+    let probe = Arc::new(Probe::default());
+    let mut builder = builder(&probe);
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+
+    let agent = MinimalHost::start(&builder).await.unwrap();
+    let session = soon(agent.restore_session("saved".into(), Default::default()))
+        .await
+        .unwrap();
+    soon(session.idle("main")).await.unwrap();
+    assert_eq!(
+        create_failures(&session, "main").await,
+        [BranchCreateFailedData::Failed {
+            branch: "interrupted".into(),
+            create_event,
+            error: "branch creation failed".into(),
+        }],
+        "the failed lookup does not block settlement"
+    );
+    let logged = failure_logs(&log, "interrupted");
+    assert_eq!(logged.len(), 1, "the failure is logged once: {logged:?}");
+    for field in ["turn_id", "request_id", "call_id", "operation_id"] {
+        assert!(
+            !logged[0].contains_key(field),
+            "the log names no source when the lookup fails: {logged:?}"
+        );
+    }
+    assert_eq!(
+        store.source_lookups(),
+        ["main"],
+        "the restart tried the source lookup"
+    );
     soon(agent.close()).await.unwrap();
 }
