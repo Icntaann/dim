@@ -2358,6 +2358,14 @@ async fn members_cancel_close_and_leave_the_team() {
     let temporary = started["agentId"].as_str().unwrap().to_owned();
     let member = started["sessionId"].as_str().unwrap().to_owned();
     assert_ne!(temporary, default_agent);
+    let parent = json!({"sessionId": lead, "branchId": "main"});
+    let pending = client
+        .rpc("session.collaboration.pending", parent.clone())
+        .await;
+    assert_ok(&pending);
+    let request_event_id = pending["result"]["requests"][0]["eventId"]
+        .as_str()
+        .unwrap();
     let agents = client.rpc("agent.list", json!({})).await;
     assert_eq!(
         agents["result"].as_array().unwrap().len(),
@@ -2379,6 +2387,16 @@ async fn members_cancel_close_and_leave_the_team() {
         [CollaborationOutcome::Cancelled { .. }]
     ));
     assert!(agent_results(&timeline)[0].contains("Status: cancelled."));
+    let history = client
+        .rpc("session.collaboration.history", parent.clone())
+        .await;
+    assert_ok(&history);
+    let cancelled = &history["result"]["requests"][0];
+    assert_eq!(cancelled["requestEventId"], request_event_id);
+    assert_eq!(cancelled["childSessionId"], member);
+    assert_eq!(cancelled["status"], "cancelled");
+    let pending = client.rpc("session.collaboration.pending", parent).await;
+    assert_eq!(pending["result"]["requests"], json!([]));
     say(&mut client, &lead, tool(json!({"action": "list"})), "queue").await;
     idle(&mut client, &lead).await;
     let listed = last_ok(&events(&lead_session).await);
@@ -2645,6 +2663,16 @@ async fn members_cancel_close_and_leave_the_team() {
             .contains("Status: failed.\nResult preview:\nmember closed")
     );
     assert_pairing(&timeline);
+    let history = client
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&history);
+    let failed = &history["result"]["requests"][0];
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["childSessionId"], member);
 
     say(
         &mut client,
@@ -3078,7 +3106,8 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
     say(
         &mut client,
         &lead,
-        tool(json!({"action": "request", "agentId": default_agent, "prompt": "done"})),
+        tool(json!({"action": "request", "title": "Finish the task", "prompt": "done",
+            "profile": {"name": "helper", "description": "temporary", "systemPrompt": "profile instructions"}})),
         "queue",
     )
     .await;
@@ -3160,6 +3189,25 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
     assert_eq!(newest.len(), 50);
     assert_eq!(newest[0]["start"]["request"]["prompt"], "newest failure");
     assert_eq!(&newest[1..], &expected[..49]);
+    let history = client
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&history);
+    let history = &history["result"];
+    assert_eq!(history["branchId"], "main");
+    let summary = history["requests"].as_array().unwrap();
+    assert_eq!(summary.len(), newest.len());
+    for (row, full) in summary.iter().zip(newest) {
+        assert_eq!(
+            *row,
+            json!({"requestEventId": full["start"]["eventId"],
+            "startedAt": full["start"]["startedAt"], "endedAt": full["endedAt"],
+            "status": "failed", "agentId": "no-such-agent"})
+        );
+    }
     // A terminal row published after the first page's cutoff must not move the
     // continuation. A fresh connection can still resume that fixed window.
     say(
@@ -3190,6 +3238,33 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
     assert_eq!(next_rows, &expected[49..]);
     assert_eq!(next["result"]["through"], newest_value["result"]["through"]);
     assert!(next["result"]["next"].is_null());
+    let page = reconnect
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead,
+        "branchId": "main", "through": history["through"], "after": history["next"]}),
+        )
+        .await;
+    assert_ok(&page);
+    let completed = &expected[49];
+    assert_eq!(
+        page["result"],
+        json!({"branchId": "main", "through": history["through"], "next": null,
+        "requests": [{"requestEventId": completed["start"]["eventId"], "startedAt": completed["start"]["startedAt"],
+            "endedAt": completed["endedAt"], "status": "completed", "agentName": "helper", "title": "Finish the task",
+            "agentId": completed["result"]["agent_id"], "childSessionId": completed["result"]["session_id"]}]})
+    );
+    let missing_cutoff = reconnect
+        .rpc(
+            "session.collaboration.history",
+            json!({"sessionId": lead,
+        "branchId": "main", "after": history["next"]}),
+        )
+        .await;
+    assert_eq!(
+        missing_cutoff["error"]["data"]["appError"],
+        "invalid_params"
+    );
     let mismatched_cutoff = reconnect
         .rpc(
             "session.collaboration.finished",
@@ -6017,6 +6092,38 @@ async fn a_member_withdraw_of_the_request_input_ends_the_carried_out_stop() {
         })
         .await;
         assert_eq!(outcomes.last(), Some(&CollaborationOutcome::Completed));
+        let history = client
+            .rpc(
+                "session.collaboration.history",
+                json!({"sessionId": lead, "branchId": "main"}),
+            )
+            .await;
+        assert_ok(&history);
+        let assignments = history["result"]["requests"].as_array().unwrap();
+        assert_eq!(assignments.len(), 3);
+        assert!(
+            assignments
+                .iter()
+                .all(|row| row["childSessionId"] == member)
+        );
+        assert_eq!(assignments[0]["status"], "completed");
+        assert_eq!(assignments[1]["status"], "cancelled");
+        let timeline = events(&lead_session).await;
+        let request_ids: Vec<_> = timeline
+            .iter()
+            .rev()
+            .filter_map(|event| {
+                matches!(event.kind, EventKind::CollaborationRequest(_))
+                    .then_some(event.id.as_str())
+            })
+            .collect();
+        assert_eq!(
+            assignments
+                .iter()
+                .map(|row| row["requestEventId"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            request_ids
+        );
 
         server.shutdown();
         server.join().await.unwrap();

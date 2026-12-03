@@ -33,19 +33,22 @@ pub(super) fn install(
             Box::pin(async move { read(&tree, call.params, &cancel).await })
         }),
     )?;
-    methods.register(
-        ctx,
-        "session.collaboration.finished",
-        vec![MethodDecl::new(
-            "session.collaboration.finished",
-            false,
-            Interruption::Report,
-        )],
-        Arc::new(move |call, cancel, _| {
-            let tree = finished_tree.clone();
-            Box::pin(async move { finished(&tree, call.params, &cancel).await })
-        }),
-    )
+    for (name, summary) in [
+        ("session.collaboration.finished", false),
+        ("session.collaboration.history", true),
+    ] {
+        let tree = finished_tree.clone();
+        methods.register(
+            ctx,
+            name,
+            vec![MethodDecl::new(name, false, Interruption::Report)],
+            Arc::new(move |call, cancel, _| {
+                let tree = tree.clone();
+                Box::pin(async move { finished(&tree, call.params, &cancel, summary).await })
+            }),
+        )?;
+    }
+    Ok(())
 }
 
 async fn read(
@@ -234,16 +237,8 @@ async fn finished(
     tree: &TimelineTree,
     value: Value,
     cancel: &CancellationToken,
+    summary: bool,
 ) -> std::result::Result<Value, RpcError> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    struct Params {
-        #[serde(rename = "sessionId")]
-        _session_id: String,
-        branch_id: String,
-        through: Option<u64>,
-        after: Option<QueryCursor>,
-    }
     let p: Params = params(value)?;
     if p.after.is_some() && p.through.is_none() {
         return Err(RpcError::invalid(
@@ -394,6 +389,19 @@ async fn finished(
                 )
             })
             .collect();
+        if summary {
+            // Results already carry the admitted member identity. A refused delivery
+            // has no child link. Neither needs the CLI's delivery or call-position joins.
+            let rows: Vec<_> = ends
+                .into_iter()
+                .filter_map(|(id, ended_at, result)| {
+                    Some(history_row(requests.remove(&id)?, ended_at, result))
+                })
+                .collect();
+            return Ok(
+                json!({"branchId":p.branch_id,"through":through,"requests":rows,"next":next}),
+            );
+        }
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
                 kind("collaboration/delivered"),
@@ -462,4 +470,38 @@ async fn finished(
         }
     }
     Ok(json!({"branchId":p.branch_id,"through":through,"requests":delegations,"next":next}))
+}
+
+fn history_row(
+    start: PendingDelegation,
+    ended_at: u64,
+    result: Option<CollaborationResultData>,
+) -> FinishedDelegationSummary {
+    let (target_agent, agent_name) = match start.request.target {
+        CollaborationTarget::Agent { agent_id } | CollaborationTarget::Member { agent_id, .. } => {
+            (Some(agent_id), None)
+        }
+        CollaborationTarget::Temporary { profile } => (None, Some(profile.name)),
+    };
+    let (status, agent_id, child_session_id) = match result {
+        Some(result) => {
+            let status = match result.outcome {
+                CollaborationOutcome::Completed => FinishedDelegationStatus::Completed,
+                CollaborationOutcome::Failed { .. } => FinishedDelegationStatus::Failed,
+                CollaborationOutcome::Cancelled { .. } => FinishedDelegationStatus::Cancelled,
+            };
+            (status, Some(result.agent_id), Some(result.session_id))
+        }
+        None => (FinishedDelegationStatus::Failed, target_agent, None),
+    };
+    FinishedDelegationSummary {
+        request_event_id: start.event_id,
+        started_at: start.started_at,
+        ended_at,
+        status,
+        title: start.request.title,
+        agent_name,
+        agent_id,
+        child_session_id,
+    }
 }

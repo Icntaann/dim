@@ -310,3 +310,36 @@ from which clients can derive elapsed time. A temporary target's stored profile 
 requested name and optional requested model; an Agent or member target exposes only IDs, and
 these requested values do not identify the policy-selected provider/model. No actual model
 selection, ID-target name lookup or usage statistics are added to this read.
+
+### Terminal history for a thread overview
+
+Discover `session.collaboration.history` in the parent Session's method table. It accepts
+`sessionId`, `branchId`, optional `through` and optional `after`. The reply carries `branchId`,
+`through`, `requests` and `next`. Its terminal filter, descending position order, 50-row limit
+and cutoff follow `finished`. A client can resume on another connection with the original
+`through` and `next`. Refreshing without a cutoff includes subsequent terminal facts.
+
+Each item has `requestEventId`, `startedAt`, `endedAt`, and `status` (`completed`, `failed` or
+`cancelled`). The request supplies optional `title` and, for a temporary target, `agentName`.
+A result supplies `agentId` and `childSessionId`. A refused delivery yields `failed` and can
+identify the targeted Agent, but has no child link. Merge live, running and terminal rows by
+`(branchId, requestEventId)` within the parent Session. The terminal `requestEventId` is the
+`eventId` of the corresponding `pending` row. Separate assignments to the same child retain
+separate IDs. Clients can
+calculate elapsed time from the two timestamps and open a recorded child through its normal
+Session attach/history methods. The parent overview returns only these display fields.
+
+On a daemon advertising only `finished`, clients can use its available first page. On a daemon
+advertising neither read, use the running baseline and facts in the loaded Timeline. The
+Collaboration owner performs the read against the published parent branch. The existing Session
+method dispatch handles access, lifecycle and cancellation.
+
+**Impact and rule check.** Desktop consumes the new method and the summary row in the shared
+activity types. The full `finished` row remains the CLI contract. CollaborationSession selects
+published facts and projects them on demand (principles §1 and §4.4, 7, 9). A read has no write,
+handoff, before callback, atomic append or model input (§4.1–3, 5–6). Its dependencies are the
+existing Session method registry and TimelineTree (§4.8, ADR 002 D1–D3). The contract is JSON
+and requires no configuration (D4–D5).
+
+**Requirements raised to mechanism owners.** None. The property-query cursor already binds the
+branch, cutoff and query. A summary needs only the selected terminal facts and their requests.
