@@ -13,6 +13,7 @@
 use crate::run_archive::{MAX_STAGE_OUTPUT_BYTES, RunArchive, RunRecord, StartedBy};
 use crate::script_engine::{
     StageError, StageFuture, StageLaunch, StageReference, StageRequest, StageRunner, StageSession,
+    StarterStatus,
 };
 use crate::script_owner::WorkflowError;
 use dim_agent_types::markup::escaped;
@@ -20,6 +21,7 @@ use dim_agent_types::{
     ContentBlock, DEFAULT_BRANCH_ID, InputBlock, InputMessageData, InputMode, ModelId,
     PermissionPolicy, UserInput,
 };
+use dim_app_server::{SessionPermissions, SessionRef};
 use rutis_bridge::session::{HostDispatch, settle};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -279,11 +281,43 @@ pub(crate) fn publication_unknown(code: &str) -> bool {
 pub struct SessionStages {
     archive: Arc<RunArchive>,
     sessions: Arc<dyn HostDispatch>,
+    /// The read-only permission service: a tool-started run checks its
+    /// starting branch through it before admitting a stage.
+    permissions: Option<Arc<SessionPermissions>>,
 }
 
 impl SessionStages {
-    pub fn new(archive: Arc<RunArchive>, sessions: Arc<dyn HostDispatch>) -> Self {
-        Self { archive, sessions }
+    pub fn new(
+        archive: Arc<RunArchive>,
+        sessions: Arc<dyn HostDispatch>,
+        permissions: Option<Arc<SessionPermissions>>,
+    ) -> Self {
+        Self {
+            archive,
+            sessions,
+            permissions,
+        }
+    }
+
+    /// The starting branch's state. A reloading index is retried a bounded
+    /// number of times and then reported unknown; every other refusal means
+    /// the branch is gone.
+    async fn starter_status(&self, starter: &SessionRef) -> StarterStatus {
+        const TRIES: usize = 3;
+        let Some(permissions) = &self.permissions else {
+            return StarterStatus::Present;
+        };
+        for attempt in 0..TRIES {
+            match permissions.permission(starter.clone()).await {
+                Ok(_) => return StarterStatus::Present,
+                Err(error) if error.retryable() && attempt + 1 < TRIES => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) if error.retryable() => return StarterStatus::Unknown,
+                Err(_) => return StarterStatus::Gone,
+            }
+        }
+        StarterStatus::Unknown
     }
 
     async fn launch_session(
@@ -641,6 +675,10 @@ impl StageRunner for SessionStages {
         cancel: CancellationToken,
     ) -> StageFuture<'a, Result<String, StageError>> {
         Box::pin(async move { self.wait(session, cancel).await })
+    }
+
+    fn starter<'a>(&'a self, starter: &'a SessionRef) -> StageFuture<'a, StarterStatus> {
+        Box::pin(async move { self.starter_status(starter).await })
     }
 }
 

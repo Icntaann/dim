@@ -2,14 +2,14 @@
 
 use dim_agent_types::{PermissionPolicy, PermissionPreset};
 use dim_workflow::run_archive::{
-    ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, Failure, RunArchive,
-    RunLimits, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
+    ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, CallerRef, Failure, ReportState,
+    RunArchive, RunLimits, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy, now,
 };
 use dim_workflow::script_definition::source_hash;
 use dim_workflow::script_engine::{
     EngineError, ProgressEvent, RunControl, RunEngine, RunObserver, RunOutcome, StageError,
     StageFuture, StageInput, StageLaunch, StageReference, StageRequest, StageRunner, StageSession,
-    stage_input_hash,
+    StarterStatus, stage_input_hash,
 };
 use dim_workflow::script_events::{EVENT_VERSION, EventSink, EventType, Events, WorkflowEvent};
 use dim_workflow::script_stage::SessionStages;
@@ -59,6 +59,24 @@ fn create_run(
     run
 }
 
+fn create_managed_run(archive: &RunArchive, run_id: &str, source: &str) -> RunRecord {
+    let run = RunRecord::new(
+        run_id,
+        "review-changes",
+        RunSource::Submit,
+        StartedBy::Management,
+        "/workspace",
+        CallerRef {
+            session_id: "management".into(),
+            branch_id: "management".into(),
+            call_id: "management".into(),
+        },
+        ScriptSnapshot::new(source_hash(source.as_bytes())),
+    );
+    archive.create_run(&run, source, "{}").unwrap();
+    run
+}
+
 #[derive(Clone)]
 enum Reply {
     Text(String),
@@ -86,6 +104,8 @@ struct FakeState {
     block_running: Mutex<bool>,
     blocked: Mutex<Option<PathBuf>>,
     fail_next: Mutex<usize>,
+    starter: Mutex<std::collections::VecDeque<StarterStatus>>,
+    starter_checks: Mutex<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -116,6 +136,18 @@ impl Fake {
 
     fn fail_next_launch(&self) {
         *self.state.fail_next.lock().unwrap() += 1;
+    }
+
+    /// The statuses the runner answers for successive starting-branch checks;
+    /// absent: present.
+    fn starter_statuses(&self, statuses: Vec<StarterStatus>) {
+        let mut queue = self.state.starter.lock().unwrap();
+        queue.clear();
+        queue.extend(statuses);
+    }
+
+    fn starter_checks(&self) -> usize {
+        *self.state.starter_checks.lock().unwrap()
     }
 
     fn attached(&self) -> Vec<String> {
@@ -339,6 +371,21 @@ impl StageRunner for Fake {
                 Some(Reply::Failed(message)) => Err(StageError::failed(message)),
                 None => Ok("stage-output".to_string()),
             }
+        })
+    }
+
+    fn starter<'a>(
+        &'a self,
+        _starter: &'a dim_app_server::SessionRef,
+    ) -> StageFuture<'a, StarterStatus> {
+        Box::pin(async move {
+            *self.state.starter_checks.lock().unwrap() += 1;
+            self.state
+                .starter
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(StarterStatus::Present)
         })
     }
 }
@@ -1705,7 +1752,7 @@ async fn a_cancelled_delivery_stops_retrying_publication() {
     let source = script("return 1;\n");
     let run = create_run(&archive, "run-1", &source, "{}", None);
     let service = Arc::new(Reloading::default());
-    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone()));
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
     let cancel = CancellationToken::new();
 
     let request = StageRequest {
@@ -1835,7 +1882,7 @@ async fn a_launch_cancelled_while_locating_its_input_stops_the_child() {
     let source = script("return 1;\n");
     let run = create_run(&archive, "run-1", &source, "{}", None);
     let service = Arc::new(LookupHangs::default());
-    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone()));
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
     let cancel = CancellationToken::new();
     let launching = {
         let runner = runner.clone();
@@ -1887,7 +1934,7 @@ async fn a_release_the_owner_cannot_confirm_is_recorded_as_lost() {
         refuse_stop: true,
         ..Reloading::default()
     });
-    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone()));
+    let runner = Arc::new(SessionStages::new(archive.clone(), service.clone(), None));
     let cancel = CancellationToken::new();
     let launching = {
         let runner = runner.clone();
@@ -1920,5 +1967,102 @@ async fn a_release_the_owner_cannot_confirm_is_recorded_as_lost() {
                 session_id: "stage-1".into(),
             }),
         }
+    );
+}
+
+/// A tool-started run belongs to the branch that started it: once that branch
+/// is gone, the next stage is refused and the run stops without a result or a
+/// report.
+#[tokio::test]
+async fn a_tool_run_stops_before_the_next_stage_when_its_starting_branch_closes() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script(
+        "const first = await workflow.stage({ prompt: \"a\" });\n\
+         const second = await workflow.stage({ prompt: \"b\" });\n\
+         return { first, second };",
+    );
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.starter_statuses(vec![StarterStatus::Present, StarterStatus::Gone]);
+    fake.reply("run-1:0:0", Reply::Text("a".to_string()));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, RunOutcome::Stopped);
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Stopped);
+    assert!(stored.result_file.is_none(), "{stored:?}");
+    assert_eq!(stored.report.state, ReportState::None);
+    let activities = archive.list_activities("run-1").unwrap();
+    assert_eq!(activities[0].state, ActivityState::Completed);
+    assert_eq!(activities[1].state, ActivityState::Cancelled);
+    assert_eq!(
+        activities[1]
+            .error
+            .as_ref()
+            .map(|error| error.code.as_str()),
+        Some("starter_closed")
+    );
+}
+
+/// A stage already running when the starting branch closes settles first; the
+/// run then stops instead of completing.
+#[tokio::test]
+async fn a_run_whose_starting_branch_closes_during_a_stage_settles_stopped_after_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script("return await workflow.stage({ prompt: \"a\" });");
+    let run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.starter_statuses(vec![StarterStatus::Present, StarterStatus::Gone]);
+    fake.reply("run-1:0:0", Reply::Text("a".to_string()));
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, RunOutcome::Stopped);
+    let stored = archive.read_run("run-1").unwrap();
+    assert_eq!(stored.state, RunState::Stopped);
+    assert!(stored.result_file.is_none(), "{stored:?}");
+    assert_eq!(stored.report.state, ReportState::None);
+    let activities = archive.list_activities("run-1").unwrap();
+    assert_eq!(activities[0].state, ActivityState::Completed);
+}
+
+/// A management-started run has no starting branch, so it never consults one
+/// and completes even when every branch the runner could name is gone.
+#[tokio::test]
+async fn a_management_run_is_not_stopped_by_a_branch_close() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = RunArchive::new(temp.path());
+    let source = script("return await workflow.stage({ prompt: \"a\" });");
+    let run = create_managed_run(&archive, "run-1", &source);
+    let fake = Fake::default();
+    fake.starter_statuses(vec![StarterStatus::Gone, StarterStatus::Gone]);
+    let engine = RunEngine::new(temp.path(), Arc::new(fake.clone()));
+
+    let outcome = engine
+        .execute(&run.run_id, &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome,
+        RunOutcome::Completed {
+            result: json!("stage-output")
+        }
+    );
+    assert_eq!(fake.starter_checks(), 0);
+    assert_eq!(
+        archive.read_run("run-1").unwrap().state,
+        RunState::Completed
     );
 }

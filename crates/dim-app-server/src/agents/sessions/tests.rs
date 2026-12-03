@@ -186,8 +186,10 @@ async fn launch_id_is_idempotent_and_survives_deletion() {
     server.join().await.unwrap();
 }
 
+/// Without a starter, a launch that chooses no policy is read-only; a wider
+/// request is still capped by the host Session default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_launch_without_a_starter_runs_under_the_host_default_policy() {
+async fn a_launch_without_a_starter_is_read_only_unless_it_requests_a_policy() {
     use crate::agents::sessions::LaunchRequest;
     use dim_agent_types::{PermissionPolicy, PermissionPreset};
 
@@ -240,8 +242,9 @@ async fn a_launch_without_a_starter_runs_under_the_host_default_policy() {
         .await
         .unwrap();
     assert_eq!(
-        launched.policy, defaults.permission_policy,
-        "a launch that chooses no policy runs under the host Session default"
+        launched.policy,
+        PermissionPolicy::default(),
+        "a launch that names neither a starter nor a policy is read-only"
     );
 
     let wider = PermissionPolicy {

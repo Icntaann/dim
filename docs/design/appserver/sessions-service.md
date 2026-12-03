@@ -40,12 +40,10 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   `host_key("sessions")`, shared across languages through the service catalog like `pluginFiles`. Agents' directory
   part, which never reloads, provides it and looks up the Agents index on each call. Consumers therefore never reload
   with the index (#35).
-- **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request, else the bound,
-  capped by the bound: the starter branch's current policy, which is the `PermissionState` folded from
-  `permission/changed` facts, or the host's Session defaults without a starter. A launch that names neither a starter
-  nor a policy therefore runs exactly under the host Session default, never a read-only fallback of its own; this is
-  the bound a management-started workflow inherits. Agents applies the cap before creation, through
-  `SessionConfig.permission_policy`.
+- **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request capped by the
+  starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. Without a
+  starter, the bound is the host's Session defaults and a request that names no policy is read-only. Agents applies
+  the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
   ([#2027](https://github.com/arcships/dim/issues/2027)). It commits `input/message` and replies
   `InputWrite {event, written}` at commit, before publication; a caller that reads history next waits with
@@ -202,7 +200,7 @@ removed override keys are ignored when the policy object is read.
                   yes /                  \ no
  bound = PermissionState of               bound = host Session defaults
    starter.branchId (read at launch)        (ServerConfig.session_defaults.permission_policy)
- requested = policy, else bound           requested = policy, else bound
+ requested = policy, else bound           requested = policy, else read-only
                   \                      /
              effective = cap(requested, bound)
                 preset      the lower one: read-only < workspace-write < full-access
@@ -217,9 +215,10 @@ than either side (finding 2). A tool listed in `allowedTools` on only one side i
 the listing side has the lower preset, that is stricter than the pointwise minimum, which would follow the other
 side's preset.
 
-A launch without a starter chooses no policy of its own: its bound is the host's Session default, so it runs under
-that default. A management-started workflow uses this path and a tool-started stage names its starting branch as the
-starter ([Workflow §5](../plugins/Workflow.md#5-run-and-activity)).
+A launch without a starter keeps its own default: a request that names no policy is read-only, while the host's
+Session default remains the bound. A consumer that must run under the host default, such as a management-started
+Workflow run, reads `sessionPermissions.permissionDefaults` and passes that policy explicitly
+([Workflow §5](../plugins/Workflow.md#5-run-and-activity)).
 
 **Creation.** Launch composes Agents' existing creation steps, as Collaboration does for members:
 
@@ -838,8 +837,8 @@ does) and the test calls it, exercising the neutral path. The plan's cases map t
 2. **Launch** (`launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defaults`). With a starter narrowed
    by `permission/changed`, the launched Session is non-interactive and its
    `PermissionState` equals the cap, which the reply also returns. Without a starter: a full-access request is capped
-   by the host defaults, and no policy runs under those defaults. An unknown Agent fails `agent_unknown`, a bad `cwd`
-   fails `rejected`, and a closed starter fails `session_closed`.
+   by the host defaults, and no policy means read-only. An unknown Agent fails `agent_unknown`, a bad `cwd` fails
+   `rejected`, and a closed starter fails `session_closed`.
 3. **Input and lookup** (`input_replies_after_publication_and_lookup_waits_for_committed_inputs`). The marker comes
    first and the user content after it. `history {atLeast: sequence}` succeeds right after the reply. `lookup` returns
    `accepted` for the written id and `unknown` for another. A resubmission with the same id replies the first receipt

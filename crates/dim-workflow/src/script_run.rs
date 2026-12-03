@@ -15,6 +15,7 @@ use crate::script_engine::{EngineError, RunControl, RunOutcome};
 use crate::script_events::Events;
 use crate::script_owner::{Caller, RunControls, Shared, WorkflowError};
 use crate::script_report::truncate;
+use dim_agent_types::PermissionPolicy;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -41,6 +42,9 @@ pub(crate) struct StartRun {
     pub report_to: Option<ReportTarget>,
     pub caller: CallerRef,
     pub started_by: StartedBy,
+    /// The policy a management-started run runs under, read before its record
+    /// exists; a tool-started run records the policy of its first launch.
+    pub policy_cap: Option<PermissionPolicy>,
     /// Cancelled while the call is still pending: the run is not created.
     pub cancel: Option<CancellationToken>,
 }
@@ -52,6 +56,9 @@ pub(crate) struct SubmitRun {
     pub report_to: Option<ReportTarget>,
     pub caller: CallerRef,
     pub started_by: StartedBy,
+    /// The policy a management-started run runs under, read before its record
+    /// exists; a tool-started run records the policy of its first launch.
+    pub policy_cap: Option<PermissionPolicy>,
     /// Cancelled while the call is still pending: the run is not created.
     pub cancel: Option<CancellationToken>,
 }
@@ -92,6 +99,7 @@ pub(crate) async fn start(
         ScriptSnapshot::new(saved.definition.source_hash.clone()),
     );
     run.report_to = request.report_to;
+    run.policy_cap = request.policy_cap;
     create_and_run(
         shared,
         run,
@@ -121,6 +129,7 @@ pub(crate) async fn submit(
         ScriptSnapshot::new(definition.source_hash.clone()),
     );
     run.report_to = request.report_to;
+    run.policy_cap = request.policy_cap;
     create_and_run(
         shared,
         run,

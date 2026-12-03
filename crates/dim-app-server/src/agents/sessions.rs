@@ -99,8 +99,8 @@ pub struct LaunchRequest {
     #[serde(default)]
     pub model: Option<ModelId>,
     /// The effective policy: the request capped by the bound; absent: the
-    /// bound itself, which is the starter's policy or the host's Session
-    /// defaults.
+    /// starter's policy, or read-only without a starter. The bound without a
+    /// starter is the host's Session defaults.
     #[serde(default)]
     pub policy: Option<PermissionPolicy>,
     /// The branch whose current policy bounds the launch; absent: the host's
@@ -486,7 +486,8 @@ impl AgentIndex {
 
     /// Creates a non-interactive Session whose policy is the request capped
     /// by the bound: the starter branch's current policy, or the host's
-    /// Session defaults without a starter.
+    /// Session defaults without a starter. A request that names neither a
+    /// starter nor a policy is read-only.
     pub async fn launch(
         self: &Arc<Self>,
         request: LaunchRequest,
@@ -600,7 +601,8 @@ impl AgentIndex {
                 };
                 let requested = match request.policy {
                     Some(policy) => policy,
-                    None => bound.clone(),
+                    None if request.starter.is_some() => bound.clone(),
+                    None => PermissionPolicy::default(),
                 };
                 let policy = requested.cap(&bound);
                 if let Some(name) = request

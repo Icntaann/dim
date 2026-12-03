@@ -21,8 +21,10 @@ use dim_agent_capabilities::methods::{
     Handler, Interruption, MethodCall, MethodDecl, RpcError, params,
 };
 use dim_agent_runtime::{AgentBuilder, Names, PartRegistry, PartScope, PublicService};
-use dim_app_server::ProcessActivity;
+use dim_agent_types::PermissionPolicy;
 use dim_app_server::methods::ManagementMethods;
+use dim_app_server::protocol::Empty;
+use dim_app_server::{ProcessActivity, SessionPermissions};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::session::{HostDispatch, host_key};
@@ -217,6 +219,8 @@ pub struct Shared {
     pub archive: Arc<RunArchive>,
     pub engine: Arc<RunEngine>,
     pub sessions: Arc<dyn HostDispatch>,
+    /// The host's Session defaults and live branch policies.
+    pub permissions: Arc<SessionPermissions>,
     pub activity: Arc<ProcessActivity>,
     pub closing: CancellationToken,
     pub tasks: TaskTracker,
@@ -236,6 +240,15 @@ impl Shared {
             return Err(WorkflowError::service_reloading());
         }
         Ok(())
+    }
+
+    /// The host's Session default policy, which a management-started run
+    /// records before its stages start.
+    pub async fn host_policy(&self) -> Result<PermissionPolicy, WorkflowError> {
+        self.permissions
+            .permission_defaults(Empty {})
+            .await
+            .map_err(|error| WorkflowError::new("service_reloading", error.to_string()))
     }
 
     /// Spawns work that holds process admission.
@@ -361,6 +374,7 @@ impl WorkflowRuns {
                         report_to: Some(report_to),
                         caller: caller_ref(&caller),
                         started_by,
+                        policy_cap: None,
                         cancel: None,
                     },
                 )
@@ -385,6 +399,7 @@ impl WorkflowRuns {
                         report_to: Some(report_to),
                         caller: caller_ref(&caller),
                         started_by,
+                        policy_cap: None,
                         cancel: None,
                     },
                 )
@@ -542,6 +557,9 @@ pub struct WorkflowPlugin {
     activity: Key<ProcessActivity>,
     methods: Key<ManagementMethods>,
     sessions: Key<dyn HostDispatch>,
+    /// The read-only permission service: management starts record the host
+    /// default, and a tool-started run checks its starting branch.
+    permissions: Key<SessionPermissions>,
     /// The process Skills catalog, when the product installs one. The plugin
     /// works without it; the authoring Skill is simply not offered.
     skills: Key<dyn HostDispatch>,
@@ -555,6 +573,7 @@ impl WorkflowPlugin {
             activity: names.key()?,
             methods: names.key()?,
             sessions: host_key("sessions"),
+            permissions: names.key()?,
             skills: host_key("skillsCatalog"),
             parts: names.key()?,
             product,
@@ -572,6 +591,7 @@ impl DynPlugin for WorkflowPlugin {
             self.activity.erase(),
             self.methods.erase(),
             self.sessions.erase(),
+            self.permissions.erase(),
             self.parts.erase(),
         ]
     }
@@ -586,6 +606,7 @@ impl DynPlugin for WorkflowPlugin {
             })?;
             let methods = ctx.require_at(&self.methods)?;
             let sessions = ctx.require_at(&self.sessions)?;
+            let permissions = ctx.require_at(&self.permissions)?;
             let parts = ctx.require_at(&self.parts)?;
             let Some(product) = self.product.clone() else {
                 tracing::warn!(
@@ -600,7 +621,11 @@ impl DynPlugin for WorkflowPlugin {
             let engine = Arc::new(
                 RunEngine::with_archive(
                     archive.clone(),
-                    Arc::new(SessionStages::new(archive.clone(), sessions.clone())),
+                    Arc::new(SessionStages::new(
+                        archive.clone(),
+                        sessions.clone(),
+                        Some(permissions.clone()),
+                    )),
                 )
                 .with_observer(Arc::new(ReportSink))
                 .with_observer(events.clone()),
@@ -609,6 +634,7 @@ impl DynPlugin for WorkflowPlugin {
                 archive,
                 engine,
                 sessions,
+                permissions,
                 activity,
                 closing: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
@@ -896,6 +922,7 @@ async fn dispatch(
         }
         "workflow.start" => {
             let request: StartParams = params(call.params)?;
+            let policy_cap = shared.host_policy().await.map_err(rpc)?;
             let run = script_run::start(
                 shared,
                 StartRun {
@@ -906,6 +933,7 @@ async fn dispatch(
                     report_to: request.report_to,
                     caller: script_run::management_caller(),
                     started_by: StartedBy::Management,
+                    policy_cap: Some(policy_cap),
                     cancel: Some(cancel.clone()),
                 },
             )
@@ -915,6 +943,7 @@ async fn dispatch(
         }
         "workflow.submit" => {
             let request: SubmitParams = params(call.params)?;
+            let policy_cap = shared.host_policy().await.map_err(rpc)?;
             let run = script_run::submit(
                 shared,
                 SubmitRun {
@@ -924,6 +953,7 @@ async fn dispatch(
                     report_to: request.report_to,
                     caller: script_run::management_caller(),
                     started_by: StartedBy::Management,
+                    policy_cap: Some(policy_cap),
                     cancel: Some(cancel.clone()),
                 },
             )

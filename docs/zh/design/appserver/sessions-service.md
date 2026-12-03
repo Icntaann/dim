@@ -15,7 +15,7 @@ Agents 的稳定目录还提供生成的只读服务 `sessionPermissions`：`per
 Agents 提供进程服务 `sessions`，让任何语言的进程插件都能像 Collaboration 那样启动和驱动 Session。方法为 `launch`、`exists`、`history`、`defaultBranchId`、`delete` 和 `call`；线上的输入、查找、停止、空闲与撤回经 `call` 到达线自己的数据面，每个都映射到 Agents 现有的 Session 创建与准入（`AgentIndex`）和公共 Session 门面。`delete` 转交给 S5c 的 `AgentIndex::delete`，撤回是分支的 `inputQueue.withdraw`。
 
 - **形态。** 一个具名进程服务 `sessions`，没有实例 key。它是 `host_key("sessions")` 上的 `dyn HostDispatch`，像 `pluginFiles` 一样经服务目录跨语言共享。由 Agents 中从不重载的目录部分提供，每次调用时查找 Agents 索引，因此使用方从不随索引重载（#35）。
-- **启动。** `launch` 创建非交互 Session。它的权限策略是请求的策略，以启动方分支的当前策略为上限；当前策略即由 `permission/changed` 事实折叠出的 `PermissionState`。没有启动方时，上限是宿主的 Session 默认值。Agents 在创建前经 `SessionConfig.permission_policy` 施加上限。
+- **启动。** `launch` 创建非交互 Session。它的权限策略是请求的策略，以启动方分支的当前策略为上限；当前策略即由 `permission/changed` 事实折叠出的 `PermissionState`。没有启动方时，上限是宿主的 Session 默认值，而不带策略的请求为 read-only。Agents 在创建前经 `SessionConfig.permission_policy` 施加上限。
 - **输入。** 输入是线自己的操作 `timelineContext.input`，经 `sessions.call` 调用（[#2027](https://github.com/arcships/dim/issues/2027)）。它提交 `input/message`，在提交时回复 `InputWrite {event, written}`，早于发布；接着要读历史的调用方先用 `timelineContext.waitPublished(event.sequence)` 等待。线对每个 `submissionId` 只接受一次：重复提交不写入，回复第一条输入并带 `written: false`。按 `submissionId` 的 `timelineContext.lookup` 读同一个索引，不写入。
 - **存在。** `exists` 回答某个 Session id 是否仍存在：`false` 表示已被删除，已关闭但可恢复的 Session 为 `true`。它从不取得或恢复 Session，因此对空闲卸载没有影响，也不写入任何东西。
 - **空闲。** `idle` 就是线的 `timelineContext.idle`，经 `sessions.call` 调用：Loop 没有未结束的 turn，没有等待发布的事件，分发已追到尾部。待处理的审批或提问会让 turn 保持未结束，因此调用方用 `stop` 给等待设上限。
@@ -146,7 +146,7 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
                   是 /                   \ 否
  上限 = starter.branchId 的                上限 = 宿主 Session 默认值
    PermissionState（启动时读取）             （ServerConfig.session_defaults.permission_policy）
- 请求 = policy，否则为上限                 请求 = policy，否则为上限
+ 请求 = policy，否则为上限                 请求 = policy，否则为 read-only
                   \                      /
              生效 = cap(请求, 上限)
                 preset      取较低者：read-only < workspace-write < full-access
@@ -156,6 +156,8 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
 ```
 
 目前的宿主上限：产品与 API-key 配置为 workspace-write；开发宿主为 read-only，并允许 `echo` 与 `wait`（[main.rs](../../../../crates/dim-app-server/src/main.rs)）。上限从不比任一方更宽（第 2 条）。只列在一方 `allowedTools` 中的工具，按较低的预设决定。列出它的一方预设较低时，这比逐点取最小更严：逐点最小会按另一方的预设决定。
+
+没有启动方的启动保持自己的默认值：不带策略的请求是 read-only，宿主 Session 默认值仍是上限。需要按宿主默认值运行的使用方，例如管理方法发起的 Workflow 运行，读取 `sessionPermissions.permissionDefaults`，并把该策略作为请求策略显式传入（[Workflow §5](../plugins/Workflow.md#5-运行和阶段)）。
 
 **创建。** 启动组合 Agents 现有的创建步骤，与 Collaboration 创建成员的方式相同：
 
@@ -562,7 +564,7 @@ S1 合入后在 [#98](https://github.com/arcships/dim/pull/98) 上实现，`sess
 流程测试在 [transport_flow/sessions.rs](../../../../crates/dim-app-server/tests/transport_flow/sessions.rs)。`serve` 不接受额外的进程行，因此由一个测试 Session 部分按名称注入 `sessions`（`Keyed<dyn HostDispatch>`，与 `plugin_files_flow` 相同），测试再调用它，从而走语言中立路径。计划中的用例对应如下：
 
 1. **Issue #62 的完成标准**（`a_consumer_launches_writes_waits_and_withdraws_by_input_id`）。该插件启动一个 Session，写入输入，等待空闲，并按 `input_id` 撤回一条被持有的输入（`deleted`）；`input/applied` 之后的撤回回复 `notHeld`。
-2. **启动**（`launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defaults`）。启动方被 `permission/changed` 收窄后，启动的 Session 为非交互，其 `PermissionState` 等于上限，回复中也返回该上限。没有启动方时：full-access 请求被宿主默认值限制，不带策略即为宿主默认值。未知 Agent 以 `agent_unknown` 失败，错误的 `cwd` 以 `rejected` 失败，已关闭的启动方以 `session_closed` 失败。
+2. **启动**（`launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defaults`）。启动方被 `permission/changed` 收窄后，启动的 Session 为非交互，其 `PermissionState` 等于上限，回复中也返回该上限。没有启动方时：full-access 请求被宿主默认值限制，不带策略即为 read-only。未知 Agent 以 `agent_unknown` 失败，错误的 `cwd` 以 `rejected` 失败，已关闭的启动方以 `session_closed` 失败。
 3. **输入与查找**（`input_replies_after_publication_and_lookup_waits_for_committed_inputs`）。标记在前，user 内容在后。回复后立即调用 `history {atLeast: sequence}` 成功。`lookup` 对写入的 id 返回 `accepted`，对其他 id 返回 `unknown`。以同一 id 重新提交回复第一条回执且不写入；另一个 id 会写入。原生存储被锁住、发布暂停时，`input` 的回复和提交后开始的 `lookup` 都会等待，之后 `lookup` 读到 `accepted`。
 4. **空闲**（`idle_covers_written_turns_and_waits_on_a_pending_approval_until_stop`）。截止点覆盖每条输入的消费及其 `turn/end`。审批待处理时，`idle` 一直等待，直到 `stop`。
 5. **重载与关闭**（`idle_ends_reloading_on_an_index_reload_and_session_closed_on_close`）。`idle` 期间 Agents 索引重载，以 `reloading` 结束它；测试部分保持装载，下一次调用成功。`idle` 期间关闭 Session，以 `session_closed` 结束它。`launch` 等待被锁住的原生存储时重载（`launch_admitted_before_an_index_reload_replies_the_created_session`），回复已创建的 Session。

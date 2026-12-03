@@ -42,6 +42,13 @@ these decisions into the sections below.
 14. **`submit` uses the ordinary tool permission path.** It is a high-risk action of the
     `workflow` tool. Presets that ask will ask; `FullAccess` allows it without an extra prompt.
     There is no second approval mechanism.
+15. **A tool-started run belongs to the branch that started it.** Before a stage is admitted and
+    before the terminal record is written, the run checks that branch through
+    `sessionPermissions.permission`. A gone branch admits no new stage, lets in-flight stages
+    settle, and settles the run as `stopped` without a report; a completion, failure or pause
+    that raced it is not written. A management-started run has no starting branch and instead
+    records the host Session default, read through `sessionPermissions.permissionDefaults`, as
+    its policy cap before any stage starts.
 
 ## 1. 固定范围
 
@@ -427,7 +434,9 @@ lost
 
 `source` 只表示定义来源：`submit`、`project`、`user`。`started_by` 表示发起方式：`tool` 或 `management`。
 
-`policy_cap` 是这个运行的有效策略上限。工具发起的运行，每个阶段启动时都带上发起分支，会话服务按该分支当时的策略封顶；运行把第一个阶段启动得到的实际策略写入 `policy_cap`，之后每个阶段在请求策略里都带上它，因此发起分支之后的策略变化只能收紧阶段，不能放宽。同一尝试的第一个阶段启动独占准入，直到 `policy_cap` 写入运行记录；并行兄弟阶段等它返回后，再按已记录的上限启动。管理方法发起的运行不带发起分支，第一个阶段以宿主会话默认值同时作为边界和请求策略，之后每个阶段都带上已记录的上限。阶段会话在启动后不可改，改权限必须新开运行。重启后的运行没有已记录的 `policy_cap` 时，第一个新建的阶段会话重新记录一次。
+`policy_cap` 是这个运行的有效策略上限。工具发起的运行，每个阶段启动时都带上发起分支，会话服务按该分支当时的策略封顶；运行把第一个阶段启动得到的实际策略写入 `policy_cap`，之后每个阶段在请求策略里都带上它，因此发起分支之后的策略变化只能收紧阶段，不能放宽。同一尝试的第一个阶段启动独占准入，直到 `policy_cap` 写入运行记录；并行兄弟阶段等它返回后，再按已记录的上限启动。管理方法发起的运行不带发起分支，它在创建运行时经 `sessionPermissions.permissionDefaults` 读取宿主 Session 默认值并写入 `policy_cap`，之后每个阶段都带上已记录的上限。阶段会话在启动后不可改，改权限必须新开运行。重启后的运行没有已记录的 `policy_cap` 时，第一个新建的阶段会话重新记录一次。
+
+工具发起的运行属于发起它的分支。每个阶段准入前和写入终态运行记录前，运行经 `sessionPermissions.permission` 检查该分支是否存在且可读。分支已消失时，运行不再准入新阶段：正在运行的阶段先结束，运行以 `stopped` 结束且不报告，与它竞争完成的 `completed`、`failed` 或 `paused` 不写入。分支关闭时已经运行中的阶段仍会结束，运行在它结束后停止。检查因 Sessions 服务重载而无法读取时，短暂重试后视为未知，由下一次准入检查或终态检查再试；这不会立即中断正在运行的阶段。管理方法发起的运行没有发起分支，不受任何 Session 关闭影响。
 
 `report.state`：
 

@@ -26,11 +26,12 @@
 use crate::run_archive::{
     ACTIVITY_FORMAT, ActivityKind, ActivityRecord, ActivityState, ArchiveError, Failure,
     MAX_CONCURRENT_STAGES, MAX_FAILURE_MESSAGE_BYTES, RESULT_FILE, ResultRecord, RunArchive,
-    RunLimits, RunRecord, RunState, now,
+    RunLimits, RunRecord, RunState, StartedBy, now,
 };
 use crate::script_definition::ScriptDefinition;
 use crate::script_definition::{MAX_PROMPT_BYTES, json_depth_within};
 use dim_agent_types::{ModelId, PermissionPolicy};
+use dim_app_server::SessionRef;
 use rquickjs::{AsyncContext, AsyncRuntime, Ctx, Function, Object, Promise, prelude::*};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -254,10 +255,17 @@ pub enum StageLaunch {
 /// Why one stage did not return a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageError {
-    Failed { message: String },
+    Failed {
+        message: String,
+    },
     Cancelled,
     Lost,
-    LimitExceeded { message: String },
+    /// The tool-started run's starting branch is gone, so its stage was not
+    /// admitted and the run stops.
+    StarterClosed,
+    LimitExceeded {
+        message: String,
+    },
 }
 
 impl StageError {
@@ -279,6 +287,7 @@ impl StageError {
             Self::Failed { .. } => "stage_failed",
             Self::Cancelled => "stage_cancelled",
             Self::Lost => "stage_lost",
+            Self::StarterClosed => "starter_closed",
             Self::LimitExceeded { .. } => "limit_exceeded",
         }
     }
@@ -288,13 +297,14 @@ impl StageError {
             Self::Failed { message } | Self::LimitExceeded { message } => message,
             Self::Cancelled => "the stage was cancelled",
             Self::Lost => "the stage result is unknown",
+            Self::StarterClosed => "the run's starting branch is closed",
         }
     }
 
     fn state(&self) -> ActivityState {
         match self {
             Self::Failed { .. } | Self::LimitExceeded { .. } => ActivityState::Failed,
-            Self::Cancelled => ActivityState::Cancelled,
+            Self::Cancelled | Self::StarterClosed => ActivityState::Cancelled,
             Self::Lost => ActivityState::Lost,
         }
     }
@@ -302,6 +312,17 @@ impl StageError {
 
 /// The future a [`StageRunner`] returns.
 pub type StageFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// What a [`StageRunner`] can say about a tool-started run's starting branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterStatus {
+    /// The branch is present and its Permission is readable.
+    Present,
+    /// The Session or branch is gone.
+    Gone,
+    /// The Session service could not be read; the next check tries again.
+    Unknown,
+}
 
 /// Executes one stage of a run.
 ///
@@ -330,6 +351,16 @@ pub trait StageRunner: Send + Sync {
         session: StageSession,
         cancel: CancellationToken,
     ) -> StageFuture<'a, Result<String, StageError>>;
+
+    /// Whether a tool-started run's starting branch is still present and
+    /// readable.
+    ///
+    /// The engine checks this before it admits a stage and before it writes a
+    /// terminal record. The default reports a runner that keeps no such
+    /// reference; the Session-backed runner reads the branch's Permission.
+    fn starter<'a>(&'a self, _starter: &'a SessionRef) -> StageFuture<'a, StarterStatus> {
+        Box::pin(async { StarterStatus::Present })
+    }
 }
 
 /// A progress annotation: display only, never written to the run archive and
@@ -452,6 +483,7 @@ impl RunEngine {
         if run.policy_cap.is_none() {
             run.policy_cap = attempt.policy_cap();
         }
+        let outcome = attempt.terminal_starter(outcome).await;
         self.settle(run, outcome, control)
     }
 
@@ -674,6 +706,13 @@ struct Attempt {
     first_launch: tokio::sync::Mutex<()>,
     /// Set once the first launch has been acknowledged and its policy adopted.
     admitted: tokio::sync::OnceCell<()>,
+    /// The starting branch of a tool-started run; a management-started run has
+    /// none and outlives any branch.
+    starter: Option<SessionRef>,
+    /// The run's control, so a closed starter can stop the run permanently.
+    control: RunControl,
+    /// Set once the starting branch is gone; every later admission refuses.
+    starter_closed: AtomicBool,
     fault: AtomicBool,
 }
 
@@ -729,6 +768,15 @@ impl Attempt {
             policy_cap: Mutex::new(None),
             first_launch: tokio::sync::Mutex::new(()),
             admitted: tokio::sync::OnceCell::new(),
+            starter: match run.started_by {
+                StartedBy::Tool => Some(SessionRef {
+                    session_id: run.caller.session_id.clone(),
+                    branch_id: run.caller.branch_id.clone(),
+                }),
+                StartedBy::Management => None,
+            },
+            control: control.clone(),
+            starter_closed: AtomicBool::new(false),
             fault: AtomicBool::new(false),
         }
     }
@@ -805,8 +853,9 @@ impl Attempt {
             self.cancel.cancel();
         }
         self.settle_stages().await;
-        // A control accepted while the stages drained decides this attempt.
-        if control.is_stop_requested() {
+        // A control accepted while the stages drained decides this attempt; a
+        // closed starting branch is a permanent stop of a tool-started run.
+        if self.starter_closed.load(Ordering::Acquire) || control.is_stop_requested() {
             return AttemptOutcome::Stopped;
         }
         if self.pause.is_cancelled() {
@@ -1271,15 +1320,22 @@ impl Attempt {
     /// Launches one stage, admitting the attempt's first launch before any
     /// sibling so they all carry the recorded policy.
     ///
-    /// The gate covers the first launch only: once its effective policy is in
-    /// the run record, later stages launch in parallel and read that policy
-    /// themselves.
+    /// A tool-started run first checks its starting branch: a branch that is
+    /// gone refuses the stage and stops the run. The gate covers the first
+    /// launch only: once its effective policy is in the run record, later
+    /// stages launch in parallel and read that policy themselves.
     async fn launch_stage(
         self: &Arc<Self>,
         request: StageRequest,
         prior: Option<StageReference>,
         cancel: CancellationToken,
     ) -> StageLaunch {
+        if !self.admit_starter().await {
+            return StageLaunch::Failed {
+                error: StageError::StarterClosed,
+                session: None,
+            };
+        }
         if self.policy_recorded() {
             let launch = self.runner.launch(request, prior, cancel).await;
             if let StageLaunch::Session { policy, .. } = &launch {
@@ -1302,6 +1358,47 @@ impl Attempt {
             let _ = self.admitted.set(());
         }
         launch
+    }
+
+    /// Whether the attempt may admit a stage: a tool-started run needs its
+    /// starting branch, and a gone branch stops the run for good.
+    async fn admit_starter(&self) -> bool {
+        let Some(starter) = &self.starter else {
+            return true;
+        };
+        if self.starter_closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.runner.starter(starter).await == StarterStatus::Gone {
+            self.close_starter();
+            return false;
+        }
+        true
+    }
+
+    /// Stops the run because its starting branch is gone. The stop is
+    /// permanent, so a pause that raced it cannot make the run resumable.
+    fn close_starter(&self) {
+        self.starter_closed.store(true, Ordering::Release);
+        self.control.stop();
+    }
+
+    /// Applies the branch-owned lifetime rule at the terminal write: a
+    /// tool-started run whose starting branch is gone settles `stopped`
+    /// instead of completing, failing or pausing.
+    async fn terminal_starter(self: &Arc<Self>, outcome: AttemptOutcome) -> AttemptOutcome {
+        if matches!(outcome, AttemptOutcome::Stopped) {
+            return outcome;
+        }
+        let Some(starter) = &self.starter else {
+            return outcome;
+        };
+        if self.runner.starter(starter).await == StarterStatus::Gone {
+            self.close_starter();
+            AttemptOutcome::Stopped
+        } else {
+            outcome
+        }
     }
 
     async fn settle_stage(

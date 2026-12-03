@@ -80,8 +80,10 @@ or grants authority.
 
 Scheduler declares no `sessionPermissions` and reads no permission state: a `session` target carries no policy, and a save only stores a `launch` target's optional preset. A launch passes that preset to `sessions.launch`, and Agents caps it against the live host bound as it does for every launch. The save, launch and recorded-policy rules are in [Scheduler §3.3](plugins/Scheduler.md#33-permission-of-a-run): a failed save leaves the job unchanged and a stale CAS is returned without retry. No policy is captured, compared or read before the write.
 
-Workflow A17 continues to use the first actual launch reply's policy. These
-methods do not move its capture point or add a new pre-launch policy check.
+Workflow A17 continues to use the first actual launch reply's policy for a tool-started run. A
+management-started run has no starting branch, so it reads `permissionDefaults` when the run is
+created and records that policy before its first stage. These methods add no other pre-launch
+policy check.
 Full Access selection, CLI permission management and independent model approval
 are separate product work; none is implemented by these reads.
 

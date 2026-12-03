@@ -855,16 +855,19 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
     );
     server.shutdown();
 
-    // A management-started run has no starter: its stages run under the host
-    // Session default.
+    // A management-started run reads the host Session default when it is
+    // created and carries it as the recorded policy; closing a client Session
+    // leaves the run alone.
     let managed = home();
     let host_default = PermissionPolicy {
         preset: PermissionPreset::WorkspaceWrite,
         ..PermissionPolicy::default()
     };
-    let server = start_with_defaults(managed.path(), script(), host_default).await;
+    let model = script();
+    model.hold("review a");
+    let server = start_with_defaults(managed.path(), model.clone(), host_default).await;
     let mut client = connect(&server).await;
-    let _session = create_session(&mut client, managed.path()).await;
+    let session = create_session(&mut client, managed.path()).await;
     let submitted: Value = client
         .typed(
             "workflow.submit",
@@ -873,6 +876,15 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
         .await
         .unwrap();
     let run_id = submitted["run_id"].as_str().unwrap().to_string();
+    wait_for(&mut client, &run_id, |status| {
+        status["activities"]["items"][0]["state"] == json!("running")
+    })
+    .await;
+    client
+        .rpc("session.close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    model.release();
     let status = wait_for(&mut client, &run_id, |status| {
         status["run"]["state"] == json!("completed") || status["run"]["state"] == json!("failed")
     })
@@ -881,7 +893,68 @@ async fn a_stage_runs_under_the_policy_its_run_captured() {
     assert_eq!(
         stage_presets(&mut client, &status).await,
         vec!["workspace-write", "workspace-write"],
-        "a management-started run runs under the host Session default"
+        "a management-started run runs under the host Session default it recorded"
+    );
+    server.shutdown();
+}
+
+/// A tool-started run belongs to the branch that started it: closing that
+/// Session while a stage runs lets the stage settle and then settles the run
+/// as stopped, without a result or a report.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_run_stops_when_its_starting_session_closes_during_a_stage() {
+    use dim_agent_types::ToolCall;
+
+    let tool_home = home();
+    let model = script();
+    model.hold("HELD-STAGE-ONE");
+    let server = start_with(tool_home.path(), model.clone()).await;
+    let mut client = connect(&server).await;
+    let session = create_session(&mut client, tool_home.path()).await;
+    let mut input = serde_json::Map::new();
+    input.insert("action".into(), json!("submit"));
+    input.insert(
+        "script".into(),
+        json!(script_with(
+            "review-changes",
+            "return await workflow.stage({ prompt: \"HELD-STAGE-ONE\" });"
+        )),
+    );
+    model.push(vec![ToolCall {
+        id: "call-1".into(),
+        name: "workflow".into(),
+        input,
+    }]);
+    client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "branchId": "main", "text": "run the review workflow"}),
+        )
+        .await
+        .unwrap();
+    let run_id = wait_for_run(tool_home.path(), "tool").await;
+    wait_for(&mut client, &run_id, |status| {
+        status["activities"]["items"][0]["state"] == json!("running")
+    })
+    .await;
+
+    client
+        .rpc("session.close", json!({"sessionId": session}))
+        .await
+        .unwrap();
+    model.release();
+
+    let status = wait_for(&mut client, &run_id, |status| {
+        status["run"]["state"] == json!("stopped")
+    })
+    .await;
+    assert_eq!(status["run"]["state"], json!("stopped"), "{status}");
+    assert_eq!(status["run"]["report"]["state"], json!("none"));
+    assert_eq!(status["run"]["result"], Value::Null);
+    assert_eq!(
+        status["activities"]["items"][0]["state"],
+        json!("completed"),
+        "the in-flight stage settles before the run stops"
     );
     server.shutdown();
 }

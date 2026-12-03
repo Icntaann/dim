@@ -817,7 +817,13 @@ async fn launch_caps_the_policy_by_the_starters_current_policy_or_the_host_defau
         .await;
     assert_launched(&mut client, &agent, &reply, host_policy()).await;
     let reply = sessions.ok("launch", json!({"cwd":cwd})).await;
-    assert_launched(&mut client, &agent, &reply, host_policy()).await;
+    assert_launched(
+        &mut client,
+        &agent,
+        &reply,
+        json!({"preset":"read-only","allowedTools":[],"disallowedTools":["blocked"]}),
+    )
+    .await;
 
     for (request, code) in [
         (json!({"cwd":cwd,"agent":"missing"}), "agent_unknown"),

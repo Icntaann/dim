@@ -104,9 +104,18 @@ current policy; the first launch records the effective policy in `run.json`, and
 carries the same starter and the recorded policy. A later change of the starting branch can
 therefore only narrow a stage, never widen it. The first launch of an attempt is admitted alone
 until that policy is recorded: parallel siblings wait for its acknowledgement and then launch
-under the recorded policy. A management-started run names no starter, so its first stage takes
-the host's Session defaults as both the bound and the requested policy, and every later stage
-carries the recorded policy.
+under the recorded policy. A management-started run names no starter: it reads the host's Session
+default through `sessionPermissions.permissionDefaults` when the run is created, records it as the
+run's policy cap before any stage starts, and every stage carries the recorded policy.
+
+**Lifetime.** A tool-started run belongs to the branch that started it. Before a stage is admitted
+and before the terminal run record is written, the run checks that branch through
+`sessionPermissions.permission`. If the Session or branch is gone, no new stage is admitted:
+in-flight stages settle, the run is stopped without a report, and a completion, failure or pause
+that raced it is not written. A stage already running when the branch closes still settles, and
+the run stops after it. A check that cannot be read because the Sessions service is reloading is
+retried briefly and then treated as unknown, and the next check or the terminal check tries again.
+A management-started run has no starting branch and is unaffected by a Session close.
 
 Pause terminates the script runtime and stops new dispatch. In-flight stages settle. Resume
 creates a new runtime and replays from the snapshot; completed activities with the same input
