@@ -298,9 +298,15 @@ worker or new event; membership/admission and cancellation stay with the existin
 
 The same registration serves nonmutating `session.collaboration.finished` for the
 [task list's settled rows](background-task-list.md#2-discover-and-fold-tasks). Parameters:
-`sessionId`, `branchId`, optional published `through`. Reply: `branchId`, fixed `through` and
-`requests`: the 50 newest terminal facts at that cutoff, newest first, each `{start, endedAt,
-result}`. A terminal fact is a `collaboration/result` or a failed `collaboration/delivered`;
-`start` is the item above with that request's latest delivery, `endedAt` the terminal fact's
-`create_at`, and `result` the result data, null for a failed delivery. A terminal fact whose
-request is not on the branch is omitted. The reply is not paged.
+`sessionId`, `branchId`, optional published `through`, and optional opaque `after`. Reply:
+`branchId`, fixed `through`, `requests`: up to 50 terminal facts at that cutoff, newest first,
+and `next` when older facts remain. A terminal fact is a `collaboration/result` or a failed
+`collaboration/delivered`; `start` is the item above with that request's latest delivery,
+`endedAt` the terminal fact's `create_at`, and `result` the result data, null for a failed
+delivery. A terminal fact whose request is not on the branch is omitted. A continuation must
+supply the `next` cursor with the same branch and `through`; publishing new facts after the
+cutoff cannot change any page. `start.startedAt` and `endedAt` are the durable event times
+from which clients can derive elapsed time. A temporary target's stored profile exposes its
+requested name and optional requested model; an Agent or member target exposes only IDs, and
+these requested values do not identify the policy-selected provider/model. No actual model
+selection, ID-target name lookup or usage statistics are added to this read.

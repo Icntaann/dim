@@ -242,8 +242,14 @@ async fn finished(
         _session_id: String,
         branch_id: String,
         through: Option<u64>,
+        after: Option<QueryCursor>,
     }
     let p: Params = params(value)?;
+    if p.after.is_some() && p.through.is_none() {
+        return Err(RpcError::invalid(
+            "finished delegation pages require the original through",
+        ));
+    }
     let kind = |kind: &str| QueryFilter::In {
         value: QueryOperand::Field {
             path: "kind".into(),
@@ -298,7 +304,7 @@ async fn finished(
         },
         page: Some(QueryPage {
             limit: NonZeroU64::new(FINISHED_LIMIT).unwrap(),
-            after: None,
+            after: p.after,
         }),
     };
     let ends = tokio::select! {
@@ -306,6 +312,7 @@ async fn finished(
         result = tree.read(p.branch_id.clone(), query.clone()) => result?,
     };
     let through = ends.through;
+    let next = ends.next;
     let QueryOutput::Rows { rows } = ends.result else {
         unreachable!("end fields")
     };
@@ -336,6 +343,9 @@ async fn finished(
     if !ends.is_empty() {
         let ids: Vec<Value> = ends.iter().map(|(id, _, _)| json!(id)).collect();
         query.through = Some(through);
+        // The terminal cursor belongs only to the terminal-fact query. The
+        // associated request and delivery lookups have different bindings.
+        query.page.as_mut().unwrap().after = None;
         query.query.filter = Some(QueryFilter::And {
             conditions: vec![
                 kind("collaboration/request"),
@@ -451,5 +461,5 @@ async fn finished(
             }
         }
     }
-    Ok(json!({"branchId":p.branch_id,"through":through,"requests":delegations}))
+    Ok(json!({"branchId":p.branch_id,"through":through,"requests":delegations,"next":next}))
 }

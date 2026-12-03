@@ -3155,10 +3155,34 @@ async fn finished_delegations_exclude_failed_non_request_deliveries_before_the_l
         )
         .await;
     assert_ok(&newest);
-    let newest = newest["result"]["requests"].as_array().unwrap();
+    let newest_value = newest;
+    let newest = newest_value["result"]["requests"].as_array().unwrap();
     assert_eq!(newest.len(), 50);
     assert_eq!(newest[0]["start"]["request"]["prompt"], "newest failure");
     assert_eq!(&newest[1..], &expected[..49]);
+    let next = client
+        .rpc(
+            "session.collaboration.finished",
+            json!({"sessionId": lead, "branchId": "main",
+                "through": newest_value["result"]["through"],
+                "after": newest_value["result"]["next"]}),
+        )
+        .await;
+    assert_ok(&next);
+    assert_eq!(next["result"]["requests"].as_array().unwrap().len(), 1);
+    assert!(next["result"]["next"].is_null());
+    let mismatched_cutoff = client
+        .rpc(
+            "session.collaboration.finished",
+            json!({"sessionId": lead, "branchId": "main",
+                "through": newest_value["result"]["through"].as_u64().unwrap() + 1,
+                "after": newest_value["result"]["next"]}),
+        )
+        .await;
+    assert!(
+        mismatched_cutoff["error"]["data"]["appError"] == "session_invalid_input",
+        "{mismatched_cutoff}"
+    );
     let cutoff = client
         .rpc(
             "session.collaboration.finished",

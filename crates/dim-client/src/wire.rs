@@ -572,6 +572,9 @@ pub struct FinishedDelegations {
     pub branch_id: String,
     pub through: u64,
     pub requests: Vec<dim_agent_types::FinishedDelegation>,
+    /// An opaque cursor for older terminal rows at the same cutoff.
+    #[serde(default)]
+    pub next: Option<Value>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
