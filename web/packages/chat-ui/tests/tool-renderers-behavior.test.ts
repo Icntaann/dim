@@ -72,7 +72,7 @@ describe('command renderer', () => {
       toolParams: { command: 'pnpm build --filter app', title: 'Build the app' },
       toolResult: { output: 'building\nbuilt' },
     })
-    expect(commandRenderer.getPrimaryParameter(titled)).toEqual({ kind: 'text', text: 'Build the app' })
+    expect(commandRenderer.getPrimaryParameter(titled)).toEqual({ kind: 'text', text: 'Build the app', title: 'Build the app' })
     expect(commandRenderer.getDetailSections(titled).map(section => [section.id, section.lines])).toEqual([
       ['command', ['pnpm build --filter app']],
       ['preview', ['building', 'built']],
@@ -83,7 +83,14 @@ describe('command renderer', () => {
     expect(commandRenderer.getPrimaryParameter(block({
       toolName: 'exec',
       toolParams: { command: 'pnpm build', title: 'Build the app\nwith every filter' },
-    }))).toEqual({ kind: 'text', text: 'Build the app' })
+    }))).toEqual({ kind: 'text', text: 'Build the app', title: 'Build the app' })
+  })
+
+  it('keeps the original title case', () => {
+    expect(commandRenderer.getPrimaryParameter(block({
+      toolName: 'exec',
+      toolParams: { command: 'cargo check', title: 'check CLI' },
+    }))).toEqual({ kind: 'text', text: 'check CLI', title: 'check CLI' })
   })
 
   it('keeps the first command token when the title is blank', () => {

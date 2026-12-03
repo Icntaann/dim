@@ -29,7 +29,7 @@ export const commandRenderer: ToolCallRenderer = {
   getPrimaryParameter(block): TimelineToolInlineParameter | null {
     const params = readParamsRecord(block)
     const title = readString(params, ['title'])?.split(/\r?\n/)[0]?.trim()
-    if (title) return { kind: 'text', text: title }
+    if (title) return { kind: 'text', text: title, title }
     const result = readStructuredRecord(block.toolResult)
     const command = readCommandText(params, result)
     if (!command) return null
