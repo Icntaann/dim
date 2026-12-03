@@ -2,7 +2,7 @@
 
 Status: tool/method and leaf broadcast bindings implemented for [C4 #63](https://github.com/arcships/dim/issues/63)
 and [#168](https://github.com/arcships/dim/issues/168), following the approved [#174 contract](https://github.com/arcships/dim/pull/174).
-The runtime uses rutis 0.23.0.
+The runtime uses rutis 0.25.0.
 The verification section distinguishes executable acceptance from platform limits.
 The [spike](session-typescript-spike.md) establishes transport feasibility;
 its private service names and combined fixture are not this API.
@@ -317,8 +317,7 @@ A Session row reads its Session from the Session services every language has
 
 | Service | Contract |
 | --- | --- |
-| `sessionIdentity` | `get()` returns `{sessionId, restored}`. |
-| `sessionConfig` | `get()` returns the creation-time SessionConfig in the serde form ToolCall uses. |
+| `sessionScope` | `describe()` returns `{sessionId, restored, config, agent}`: the identity, whether it was restored, the creation-time configuration in the serde form `ToolCall` uses, and the owning Agent. |
 | `sessionLifecycle` | `activated()`, `closing()`, `hold()` and `release(id)`, the phases and activity holds of the Rust `SessionLifecycle`; `hold()` returns the id of a hold the calling row owns, which lasts until `release(id)` or that row's unload. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
 
 There is no setup call and no `sessionEvents:<part>` entry: the row registers
@@ -326,7 +325,7 @@ There is no setup call and no `sessionEvents:<part>` entry: the row registers
 the routing, not a sandbox: trusted plugins can listen to any channel or emit events. Do not infer
 identity from the first event or a runtime handle.
 
-`sessionConfig` keeps the creation-time form's rule: absent `interactive` means true; only false is
+`sessionScope` keeps the creation-time form's rule: absent `interactive` means true; only false is
 serialized. SessionTitle tests `config.interactive !== false && config.collaborationRole === 'leader'`,
 never truthiness of the omitted field. No consumer fills or rewrites the snapshot. It does not report
 later Prompt/model adoption.
@@ -402,7 +401,7 @@ belongs to PluginManager.
 | App Server `ServerConfig` and assembly | Public embedding input, row boundary validation, catalog names from `provides`, the `toolRegistry` and `sessionMethods` exports, optional Session rows and native resolver factory composition. |
 | ToolRegistry and its page | Foreign `register` through its dispatcher, declaration decoding at registration and the calling row's generation token on each foreign handler. Existing ToolBinding, Prompt and ToolExecutor flow is reused. |
 | C1 `methods` module | The Session's method table and its foreign `register` dispatcher, neutral DTO/error decoding and generation-owned foreign handler construction. No Rpc dispatch replacement. |
-| Session broadcast | Rows listen to `session/{sessionId}` themselves, with the id from `sessionIdentity`. C6 retains notices. |
+| Session broadcast | Rows listen to `session/{sessionId}` themselves, with the id from `sessionScope`. C6 retains notices. |
 | Dependencies | Existing pinned `rutis-bridge` at the language-boundary owners; no new library or rutis change. Run `xtask check` against the assembly. |
 | Documentation | Owner pages, App Server README and Session-boundary Appendix F updated to the actually implemented subset. |
 | Tests and fixture | One real App Server/Node flow using a disposable home and local Rpc; focused malformed-boundary cases in that flow. |

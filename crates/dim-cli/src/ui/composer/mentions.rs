@@ -729,6 +729,7 @@ pub fn render(
             detail: String::new(),
             key: None,
             unavailable: false,
+            active: false,
         })
         .collect();
     let mut content = vec![title(&picker_title(root, inner), inner, p)];

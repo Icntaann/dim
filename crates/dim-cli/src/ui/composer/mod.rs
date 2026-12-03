@@ -213,12 +213,13 @@ impl Composer {
         self.context = context;
     }
 
+    /// Whether [`take_draft`] would return a draft.
+    pub(super) fn has_draft(&self) -> bool {
+        !self.is_empty() || self.shell.is_some() || self.skill_draft || self.history_index.is_some()
+    }
+
     pub(super) fn take_draft(&mut self) -> Option<SavedDraft> {
-        if self.is_empty()
-            && self.shell.is_none()
-            && !self.skill_draft
-            && self.history_index.is_none()
-        {
+        if !self.has_draft() {
             return None;
         }
         Some(SavedDraft {
@@ -1416,11 +1417,6 @@ impl Composer {
             token.label = label.clone();
             self.area.set_element_display(id, Some(token_line(&label)));
         }
-    }
-
-    /// Wrapped row at the top of the rendered textarea.
-    pub fn rendered_scroll(&self) -> u16 {
-        self.state.scroll
     }
 
     /// Place the cursor at `cell` and clear the selection. Both `cell` and the
@@ -2747,6 +2743,22 @@ mod tests {
         let (rows, cursor) = c.render_rows(40, MAX_INPUT_ROWS, &theme.palette);
         assert_eq!(rows.len(), MAX_INPUT_ROWS);
         assert!((cursor.1 as usize) < rows.len());
+
+        for (ending, column) in [("ZZ", 19), ("界", 18)] {
+            let final_line = format!("BND{}{}", "Z".repeat(15), ending);
+            let draft = format!("{}{final_line}", "0123456789\n".repeat(9));
+            c.set_draft(&draft);
+            let (rows, cursor) = c.render_rows(21, MAX_INPUT_ROWS, &theme.palette);
+            assert_eq!(cursor, (0, MAX_INPUT_ROWS as u16 - 1));
+            assert!(drawn_token(&rows).0.contains(&final_line));
+            c.handle_key(key(KeyCode::Backspace));
+            let (_, cursor) = c.render_rows(21, MAX_INPUT_ROWS, &theme.palette);
+            assert_eq!(cursor, (column, MAX_INPUT_ROWS as u16 - 1));
+            assert_eq!(
+                c.text(),
+                &draft[..draft.len() - ending.chars().last().unwrap().len_utf8()]
+            );
+        }
     }
 
     #[test]

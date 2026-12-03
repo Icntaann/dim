@@ -1,9 +1,10 @@
 //! Branch permission through the public Session interfaces.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     approval::{AdmitCall, Approval},
     defaults, file_access,
     host::*,
-    host_platform::{HostPlatform, ShellStatus},
+    host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
     model_provider::ModelProviderPlugin,
     permission::{
         AdmissionDecision, AdviseTool, CommandRules, Decision, NoCommandRules, Permission,
@@ -328,11 +329,10 @@ async fn granted_agent(
         tools,
         grants,
         files,
-        HostPlatform::current(ShellStatus::Unavailable {
+        testing::current(ShellStatus::Unavailable {
             code: "PERMISSION_TEST",
             reason: "The permission flow starts no process".into(),
-        })
-        .unwrap(),
+        }),
         None,
     )
     .await

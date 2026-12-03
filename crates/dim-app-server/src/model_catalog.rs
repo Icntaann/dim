@@ -143,6 +143,7 @@ pub struct ModelEdit {
     pub display_name: Option<String>,
     pub context_window: Option<std::num::NonZeroU64>,
     pub max_output_tokens: Option<std::num::NonZeroU64>,
+    pub input_limits: Option<dim_agent_types::ModelInputLimits>,
     pub tool_calling: Option<bool>,
     pub vision: Option<bool>,
     pub reasoning: Option<ReasoningEdit>,
@@ -979,6 +980,10 @@ impl BundledCatalog {
         if let Some(name) = edit.display_name {
             model.display_name = name;
         }
+        if let Some(limits) = edit.input_limits {
+            model.capabilities.input_limits = Some(limits);
+            declare(&mut model, "inputLimits");
+        }
         if let Some(tool_calling) = edit.tool_calling {
             model.capabilities.tool_calling = tool_calling;
             declare(&mut model, "toolCalling");
@@ -1141,6 +1146,12 @@ fn descriptor_entry(
     let mut caps = CatalogCapabilities::default();
     if let Some(v) = capabilities {
         apply_capabilities(&mut caps, v);
+        if let Some(limits) = v.get("inputLimits") {
+            caps.input_limits = Some(
+                serde_json::from_value(limits.clone())
+                    .map_err(|_| ProjectionError::InvalidLimits)?,
+            );
+        }
     }
     if let Some(v) = input.get("toolCalling").and_then(Value::as_bool) {
         caps.tool_calling = v;
@@ -1557,6 +1568,9 @@ pub fn rebase_override(base: &ModelEntry, pinned: &ModelEntry) -> ModelEntry {
     }
     if marked("maxOutputTokens") {
         merged.capabilities.max_output_tokens = pinned.capabilities.max_output_tokens;
+    }
+    if marked("inputLimits") {
+        merged.capabilities.input_limits = pinned.capabilities.input_limits;
     }
     if marked("toolCalling") {
         merged.capabilities.tool_calling = pinned.capabilities.tool_calling;

@@ -1,10 +1,10 @@
 use super::*;
 use dim_agent_capabilities::{
     approval::{Approval, ApprovalRespondError},
-    input_queue::InputQueue,
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     session_broadcast::{SessionNotice, notify},
 };
+use dim_agent_runtime::LineCall;
 use sha2::{Digest, Sha256};
 
 #[derive(Clone)]
@@ -394,13 +394,15 @@ impl CollaborationSession {
         let branch_id = branch_id.to_owned();
         let approval_id = approval_id.to_owned();
         tasks.spawn(async move {
-            if let Ok(approval) = owner
-                .tree
-                .get(&branch_id)
-                .and_then(|branch| branch.service::<Approval>())
-            {
-                let _ = approval.respond(&approval_id, ApprovalDecision::Deny).await;
-            }
+            let _ = owner
+                .scope
+                .line_call(LineCall::new(
+                    branch_id,
+                    "approval",
+                    "decide",
+                    vec![serde_json::json!(approval_id), serde_json::json!("deny")],
+                ))
+                .await;
         });
     }
 
@@ -463,18 +465,24 @@ impl CollaborationSession {
             },
         );
         self.deny_member(&route.descriptor).await;
-        if let Ok(branch) = self.tree.get(branch_id)
-            && let Ok(queue) = branch.service::<InputQueue>()
-            && let Err(error) = queue
-                .withdraw(InputWithdrawData {
-                    input_id: route.input_id.clone(),
-                    reason: Some("Member approval ended".into()),
-                    steer: None,
-                })
-                .await
-            && !branch.is_closing()
+        if let Err(error) = self
+            .scope
+            .line_call(LineCall::new(
+                branch_id.to_owned(),
+                "inputQueue",
+                "withdraw",
+                vec![
+                    serde_json::to_value(InputWithdrawData {
+                        input_id: route.input_id.clone(),
+                        reason: Some("Member approval ended".into()),
+                        steer: None,
+                    })
+                    .expect("a withdrawal is data"),
+                ],
+            ))
+            .await
         {
-            dispatcher.fail(error);
+            dispatcher.fail(error.into());
         }
     }
 
@@ -534,17 +542,22 @@ impl CollaborationSession {
                 let branch_id = branch_id.to_owned();
                 let input_id = event.id.clone();
                 tasks.spawn(async move {
-                    if let Ok(branch) = owner.tree.get(&branch_id)
-                        && let Ok(queue) = branch.service::<InputQueue>()
-                    {
-                        let _ = queue
-                            .withdraw(InputWithdrawData {
-                                input_id,
-                                reason: Some("Member approval is not active".into()),
-                                steer: None,
-                            })
-                            .await;
-                    }
+                    let _ = owner
+                        .scope
+                        .line_call(LineCall::new(
+                            branch_id,
+                            "inputQueue",
+                            "withdraw",
+                            vec![
+                                serde_json::to_value(InputWithdrawData {
+                                    input_id,
+                                    reason: Some("Member approval is not active".into()),
+                                    steer: None,
+                                })
+                                .expect("a withdrawal is data"),
+                            ],
+                        ))
+                        .await;
                     owner.deny_member(&source.descriptor).await;
                 });
             }
@@ -687,25 +700,42 @@ impl CollaborationSession {
         if p.branch_id.is_empty() || p.request_id.is_empty() {
             return Err(RpcError::invalid("Approval identity must not be empty"));
         }
-        let branch = match self.tree.get(&p.branch_id) {
-            Ok(branch) => branch,
-            Err(
-                AgentError::UnknownBranch(_) | AgentError::BranchEnded(_) | AgentError::Closed(_),
-            ) => return Ok(MemberApprovalDetail::Ended),
-            Err(error) => return Err(error.into()),
-        };
-        if branch.is_closing() {
+        // The one classification every caller of a named line reads.
+        if !matches!(
+            dim_agent_runtime::line_selection(&self.scope, &p.branch_id),
+            dim_agent_runtime::LineSelection::Live
+        ) {
             return Ok(MemberApprovalDetail::Ended);
         }
-        let approval = branch.service::<Approval>()?;
+        let pending: Vec<ApprovalRequestData> = match self
+            .scope
+            .line_call(LineCall::new(
+                p.branch_id.clone(),
+                "approval",
+                "pending",
+                vec![],
+            ))
+            .await
+        {
+            Ok(reply) => serde_json::from_value(reply.unwrap_or_default())
+                .map_err(|error| RpcError::app(-32603, "approval", error.to_string()))?,
+            Err(
+                RouteError::NoLine { .. }
+                | RouteError::LineEnded { .. }
+                | RouteError::SessionClosing(_),
+            ) => {
+                return Ok(MemberApprovalDetail::Ended);
+            }
+            Err(error) => return Err(error.into()),
+        };
         let mut id = None;
-        approval.replay(|request| {
+        for request in &pending {
             if request.approval_id == p.request_id && request.call.name == MEMBER_APPROVAL_ALLOW {
                 id = serde_json::from_value::<Answer>(Value::Object(request.call.input.clone()))
                     .ok()
                     .map(|answer| answer.approval_id);
             }
-        });
+        }
         let route = id.and_then(|id| self.approval_route(&p.branch_id, &id));
         let Some(route) = route else {
             return Ok(MemberApprovalDetail::Ended);

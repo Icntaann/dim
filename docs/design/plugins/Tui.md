@@ -196,8 +196,10 @@ identity, truncation, completion fading and fullscreen clicks follow the
 There is no leading task count, horizontal concatenation or hidden-task summary:
 
 ```text
- ◐ Build the workspace                            1m12s
- ◐ Inspect member code · Reviewer                   34s
+ | Background tasks
+ | ◐ Build the workspace                          1m12s
+ | ◐ Inspect member code · Reviewer                 34s
+
  ╭─ · working…  3s ──────────────── provider / model ─╮
  │ › Ask anything... · Ctrl+J newline                  │
  ╰─────────────────────────────────────────────────────╯
@@ -397,8 +399,14 @@ whether a usable model is configured or not. `/connect`, `/login`, `/models`,
 settings and `/web` remain available without a Session. Home reads the
 [startup model preview](../model-configuration.md#model-preview-before-creation)
 for its model label. A five-second deadline covers parameter preparation,
-including saved model preferences, and the preview request. Failure or timeout
-shows `Cannot preview startup model: …` and leaves Home available.
+including saved model preferences, and the preview request. On clean exhaustion
+of default candidates, Home requests the account diagnostic without waiting to
+accept commands or input. Confirmed expiry for the current login generation
+shows a localized explanation and subscription link above the composer. Other
+failures, unconfirmed expiry and timeout show `Cannot preview startup model: …`.
+A successful preview shows the model without requesting the diagnostic. A
+sign-out, replacement login, observed account-generation change, or an explicit
+usage reply that no longer confirms expiry clears the Home notice.
 Only submitting the first message or shell command creates one, using the launch
 options unless the user selected a model at Home. Shell commands follow the
 [CLI shell contract](../cli-commands.md).
@@ -414,8 +422,19 @@ background setup process is introduced.
 
 ```text
 start -> Tui Home + model preview -> first message -> create / attach -> ui.open / ui.attach -> submit
+         | clean exhaustion -> background account diagnostic -> confirmed: plan notice + renew link
          ` configure or exit: no Session
 resume -> attach -> ui.open / ui.attach
+```
+
+The signed-in Dim OAuth panel opened by `/login` shows the same explanation
+above the plan details when its existing `account.usage` reply confirms expiry.
+It makes no additional request and keeps **View plan** as the account's
+subscription-page action.
+
+```text
+/login -> DimAgent OAuth -> account.usage -> plan details + View plan
+                                          `-> confirmed expired: show warning above plan details
 ```
 
 #### Later: UI events toward the agent (not implemented)

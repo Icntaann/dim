@@ -18,7 +18,7 @@ use crate::{
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use dim_agent_runtime::Names;
+use dim_agent_runtime::{Names, SessionScope};
 use dim_agent_types::{ExecEndedData, JsonObject, ToolContent, ToolEffect, ToolResult};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -57,11 +57,30 @@ enum ShellDialect {
 }
 
 /// Identifies the call an event belongs to.
-#[derive(Clone)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CallContext {
     pub turn_id: String,
     pub request_id: String,
     pub call_id: String,
+}
+
+/// One command a caller runs on a line, through that line's shell.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShellCommandRequest {
+    pub command: String,
+    pub context: CallContext,
+    pub timeout_ms: u64,
+    pub run_in_background: bool,
+}
+
+/// Why a shell command did not run: the session it belonged to is gone.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[error("{reason}")]
+pub struct ShellCommandError {
+    pub reason: String,
 }
 
 struct QueuedCommand {
@@ -112,8 +131,12 @@ pub struct ShellSession {
     /// Owns every shell task's terminal, notice and recovery.
     background: Arc<BackgroundExec>,
     tasks: Arc<tokio::sync::Mutex<TaskTracker>>,
+    /// This line's own session, for the operations that queue onto it: the
+    /// queue processor is a task over the shared instance.
+    this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
+#[rutis::service]
 impl ShellSession {
     /// The branch must mount BackgroundExec: it owns every shell task's
     /// terminal, completion notice and recovery.
@@ -144,11 +167,52 @@ impl ShellSession {
             session_id,
             background,
             tasks: Arc::new(tokio::sync::Mutex::new(TaskTracker::new())),
+            this: std::sync::OnceLock::new(),
         }
     }
 
+    /// Binds the shared instance, so an operation a caller reaches by id can
+    /// queue onto the same shell.
+    fn bind(self: &Arc<Self>) {
+        let _ = self.this.set(Arc::downgrade(self));
+    }
+
+    /// Runs one command for a caller that reaches this line by id: the same
+    /// queue and timeout as [`Self::run`], cancelled when the caller drops the
+    /// call rather than by a token.
+    pub async fn run_command(
+        &self,
+        request: ShellCommandRequest,
+    ) -> Result<ToolResult, ShellCommandError> {
+        let this = self
+            .this
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or_else(|| ShellCommandError {
+                reason: "shell session closed".into(),
+            })?;
+        this.run_in_queue(request).await
+    }
+
+    async fn run_in_queue(
+        self: &Arc<Self>,
+        request: ShellCommandRequest,
+    ) -> Result<ToolResult, ShellCommandError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        self.run(
+            request.command,
+            request.context,
+            request.timeout_ms,
+            request.run_in_background,
+            cancel,
+        )
+        .await
+        .map_err(|reason| ShellCommandError { reason })
+    }
+
     /// Runs a command. Serialized through the queue.
-    pub async fn run(
+    async fn run(
         self: &Arc<Self>,
         command: String,
         context: CallContext,
@@ -451,8 +515,12 @@ impl ShellSession {
             .await
             .map_err(|error| HostError::failed(error.to_string()))?;
         let task_id = reply.task_id.clone();
+        let output_path = reply
+            .output_path
+            .as_deref()
+            .ok_or_else(|| HostError::failed("the persistent shell has no output path"))?;
         if let Err(error) = self
-            .register_output(std::path::Path::new(&reply.output_path))
+            .register_output(std::path::Path::new(output_path))
             .await
         {
             let _ = self
@@ -477,7 +545,7 @@ impl ShellSession {
                     task_id: task_id.clone(),
                 })
                 .await;
-            let _ = std::fs::remove_file(&reply.output_path);
+            let _ = std::fs::remove_file(output_path);
             return Err(HostError::failed(error));
         }
         let dialect = match runtime.edition {
@@ -1142,9 +1210,8 @@ pub struct ShellSessionPlugin {
     facts: Key<crate::file_access::FileAccessFacts>,
     session: Key<ShellSession>,
     host: Key<HostPlatform>,
-    lifecycle: Key<dim_agent_runtime::BranchLifecycle>,
-    session_config: Key<dim_agent_runtime::SessionConfig>,
-    identity: Key<dim_agent_runtime::TimelineIdentity>,
+    session_config: Key<SessionScope>,
+    branch_lifecycle: Key<dim_agent_runtime::BranchLifecycle>,
     config: Option<ShellSessionConfig>,
 }
 
@@ -1163,9 +1230,8 @@ impl ShellSessionPlugin {
             facts: names.key()?,
             session: names.key()?,
             host: names.key()?,
-            lifecycle: names.key()?,
             session_config: names.key()?,
-            identity: names.key()?,
+            branch_lifecycle: names.key()?,
             config: None,
         })
     }
@@ -1179,36 +1245,47 @@ impl DynPlugin for ShellSessionPlugin {
         vec![
             self.background.erase(),
             self.host.erase(),
-            self.lifecycle.erase(),
             self.session_config.erase(),
-            self.identity.erase(),
+            self.branch_lifecycle.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let host = ctx.require_at(&self.host)?;
             let background = ctx.require_at(&self.background)?;
-            let config = ctx.require_at(&self.session_config)?;
-            let identity = ctx.require_at(&self.identity)?;
+            let config = Arc::new(
+                ctx.require_at(&self.session_config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
+            let branch_lifecycle = ctx.require_at(&self.branch_lifecycle)?;
             let owner = ctx.get::<SessionFiles>();
+            let home = host
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?
+                .home;
             let mut session = ShellSession::new(
                 self.config.clone().unwrap_or_else(|| ShellSessionConfig {
                     cwd: PathBuf::from(&config.cwd),
                     member: config.collaboration_role
                         == dim_agent_runtime::CollaborationRole::Member,
-                    output_dir: host
-                        .home
+                    output_dir: Path::new(&home)
                         .join(".dim/exec")
-                        .join(&identity.session_id)
-                        .join(&identity.branch_id),
+                        .join(branch_lifecycle.session_id())
+                        .join(branch_lifecycle.branch_id()),
                 }),
                 host,
                 owner,
-                identity.session_id.clone(),
+                branch_lifecycle.session_id().clone(),
                 background,
             );
             session.facts = Some((ctx.clone(), self.facts.clone()));
             let session = Arc::new(session);
+            session.bind();
             let service = session.clone();
             ctx.effect(move || async move {
                 service.lifecycle.cancel();
@@ -1230,6 +1307,14 @@ impl DynPlugin for ShellSessionPlugin {
                 service.handle_shell_exit(generation, None).await;
                 Ok(())
             })?;
+            // The same face in the instance this copy runs in: the exposer
+            // serves a service type there as its name, which a `lineCall`
+            // reaches.
+            ctx.provide_at(
+                rutis::host::Key::<ShellSession>::of()
+                    .instance(rutis::host::CtxHost::instance(ctx)),
+                session.clone(),
+            )?;
             ctx.provide_at(self.session.clone(), session)?;
             Ok(Effect::Done)
         })
@@ -1344,57 +1429,6 @@ fn shell_exit_note(signal: Option<&str>, exit_code: Option<i32>) -> String {
         (_, Some(code)) => format!("[shell exited: code {code}]"),
         _ => "[shell exited]".to_owned(),
     }
-}
-
-pub(crate) fn regularize_output(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
-    let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next.is_ascii_alphabetic() {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    for next in chars.by_ref() {
-                        if next == '\x07' {
-                            break;
-                        }
-                    }
-                }
-                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
-                    chars.next();
-                    chars.next();
-                }
-                _ => {}
-            }
-        } else if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
-                chars.next();
-                out.push('\n');
-            } else {
-                let mut segment = String::new();
-                while let Some(&next) = chars.peek() {
-                    if next == '\n' {
-                        break;
-                    }
-                    segment.push(next);
-                    chars.next();
-                }
-                out.push_str(&segment);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
 }
 
 struct MarkerPair {

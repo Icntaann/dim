@@ -225,13 +225,7 @@ async fn title_request(
 }
 
 async fn titled(client: &mut Client, id: &str, title: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while summary(client, id).await["title"] != title {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the committed title arrives");
+    titled_by_notice(client, id, |entry| entry["title"] == title).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

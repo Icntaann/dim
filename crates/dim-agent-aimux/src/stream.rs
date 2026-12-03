@@ -532,6 +532,7 @@ fn reply_failure(kind: ModelFailureKind, reason: &str) -> HostError {
         budget: None,
         kind: HostErrorKind::Other,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind,
             reason: Some(reason.to_owned()),
             status: None,
@@ -568,6 +569,7 @@ pub(crate) fn idle_failure(reason: String) -> HostError {
         budget: None,
         kind: HostErrorKind::Transport,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind: ModelFailureKind::Network,
             reason: Some(reason),
             status: None,
@@ -702,6 +704,10 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                     .and_then(|id| one_line(id, FAILURE_CAUSE_CHARS))
             });
             let facts = ModelFailureFacts {
+                http_rejection: origin == ApiCallErrorOrigin::HttpResponse
+                    && detail
+                        .status_code
+                        .is_some_and(|status| (400..600).contains(&status)),
                 kind,
                 reason,
                 status: detail.status_code,
@@ -753,6 +759,7 @@ fn classify(failure: &AiMuxError, locally_refused: bool) -> (HostErrorKind, Mode
                 _ => (ModelFailureKind::Unknown, HostErrorKind::Other),
             };
             let facts = ModelFailureFacts {
+                http_rejection: false,
                 kind,
                 reason: reason_of(failure),
                 status: None,
@@ -884,7 +891,10 @@ fn code_role(code: &str) -> Option<CodeRole> {
         "content_policy_violation" | "safety_block" | "moderation_block" => {
             CodeRole::Condition(ModelFailureKind::ContentFiltered)
         }
-        "max_tokens_exceeded" => CodeRole::Condition(ModelFailureKind::InvalidRequest),
+        "too_many_images"
+        | "request_too_large"
+        | "request_too_large_error"
+        | "max_tokens_exceeded" => CodeRole::Condition(ModelFailureKind::InvalidRequest),
         "rate_limit_exceeded" | "rate_limit_error" => {
             CodeRole::Condition(ModelFailureKind::RateLimited)
         }
@@ -915,7 +925,7 @@ fn status_kind(status: u16) -> Option<ModelFailureKind> {
         402 => ModelFailureKind::QuotaExhausted,
         404 => ModelFailureKind::NotFound,
         408 => ModelFailureKind::ServerError,
-        413 => ModelFailureKind::ContextTooLong,
+        413 => ModelFailureKind::InvalidRequest,
         429 => ModelFailureKind::RateLimited,
         501 | 505 => ModelFailureKind::InvalidRequest,
         500..=599 => ModelFailureKind::ServerError,

@@ -12,14 +12,14 @@ Agents 的稳定目录还提供生成的只读服务 `sessionPermissions`：`per
 
 ## 1. 概要
 
-Agents 提供进程服务 `sessions`，让任何语言的进程插件都能像 Collaboration 那样启动和驱动 Session。方法为 `launch`、`exists`、`history`、`withdraw`、`pending`、`defaultBranchId`、`delete` 和 `call`；线上的输入、查找、停止与空闲经 `call` 到达线自己的数据面，每个都映射到 Agents 现有的 Session 创建与准入（`AgentIndex`）和公共 Session 门面。`withdraw` 转交给 S1 已加入的 InputQueue 撤回服务，`delete` 转交给 S5c 的 `AgentIndex::delete`。
+Agents 提供进程服务 `sessions`，让任何语言的进程插件都能像 Collaboration 那样启动和驱动 Session。方法为 `launch`、`exists`、`history`、`defaultBranchId`、`delete` 和 `call`；线上的输入、查找、停止、空闲与撤回经 `call` 到达线自己的数据面，每个都映射到 Agents 现有的 Session 创建与准入（`AgentIndex`）和公共 Session 门面。`delete` 转交给 S5c 的 `AgentIndex::delete`，撤回是分支的 `inputQueue.withdraw`。
 
 - **形态。** 一个具名进程服务 `sessions`，没有实例 key。它是 `host_key("sessions")` 上的 `dyn HostDispatch`，像 `pluginFiles` 一样经服务目录跨语言共享。由 Agents 中从不重载的目录部分提供，每次调用时查找 Agents 索引，因此使用方从不随索引重载（#35）。
 - **启动。** `launch` 创建非交互 Session。它的权限策略是请求的策略，以启动方分支的当前策略为上限；当前策略即由 `permission/changed` 事实折叠出的 `PermissionState`。没有启动方时，上限是宿主的 Session 默认值。Agents 在创建前经 `SessionConfig.permission_policy` 施加上限。
 - **输入。** 输入是线自己的操作 `timelineContext.input`，经 `sessions.call` 调用（[#2027](https://github.com/arcships/dim/issues/2027)）。它提交 `input/message`，在提交时回复 `InputWrite {event, written}`，早于发布；接着要读历史的调用方先用 `timelineContext.waitPublished(event.sequence)` 等待。线对每个 `submissionId` 只接受一次：重复提交不写入，回复第一条输入并带 `written: false`。按 `submissionId` 的 `timelineContext.lookup` 读同一个索引，不写入。
 - **存在。** `exists` 回答某个 Session id 是否仍存在：`false` 表示已被删除，已关闭但可恢复的 Session 为 `true`。它从不取得或恢复 Session，因此对空闲卸载没有影响，也不写入任何东西。
 - **空闲。** `idle` 就是线的 `timelineContext.idle`，经 `sessions.call` 调用：Loop 没有未结束的 turn，没有等待发布的事件，分发已追到尾部。待处理的审批或提问会让 turn 保持未结束，因此调用方用 `stop` 给等待设上限。
-- **撤回。** `withdraw` 转交给 S1 的分支撤回服务，语义归 S1；删除成功时，与 `input` 一样等 `input/deleted` 发布后才回复。
+- **撤回。** `withdraw` 是线的 `inputQueue.withdraw`，经 `sessions.call` 到达；语义归 S1。删除成功时，与 `input` 一样等 `input/deleted` 发布后才回复。
 - **生命周期。** Agents 像拥有其他 Session 一样拥有启动的 Session；`sessions` 既不关闭也不卸载它们。已装载的 Session 曾会累积（§2 第 6 条），空闲卸载（[#126](https://github.com/arcships/dim/issues/126)）之后，Agents 卸载在宽限期内没有被任何租约持有的 Session，下一次调用恢复它（§8.6）。存储中的 Session 同样会累积，因此使用方在删掉一次运行的记录时删除该次运行的 Session，经由转交给 S5c 删除的 `sessions.delete`（§6.8、§8.7）。
 
 不新增插件、Timeline 事件，不改存储格式、运行时或门面，不向 rutis 提需求。
@@ -120,7 +120,8 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
 
 ```text
 // LaunchRequest
-{ "agent?": "string",                                  // Agent id；缺省：默认 Agent
+{ "launchId?": "string",                               // 稳定重试键；缺省：每次都创建
+  "agent?": "string",                                  // Agent id；缺省：默认 Agent
   "cwd": "string",                                     // 绝对路径
   "model?": { "providerId": "string", "modelId": "string" },
   "policy?": { /* PermissionPolicy */ },
@@ -176,7 +177,7 @@ spike 改变了三处设计：服务由谁提供（第 5 条）、生命周期�
 
 错误：`rejected`（结构、`cwd`、`policy` 中的空工具名、`automation` 以外的 `origin`、不是字符串的 `title`）、`agent_unknown`、`session_closed` 或 `branch_missing`（启动方）、`reloading`（启动方的 Permission 重载期间也是）、`failed`（模型解析、项目授权、存储、已存储但不可用的 Agent、无法恢复的启动方、Session 构建或托管 worktree 创建）。托管 worktree 错误的信息保留所有者的 `worktree_*` 代号；清理不替换原始错误。
 
-启动不是幂等的。回复丢失时，可能留下一个没有调用方知道的空 Session。它是非交互的，并像其他 Session 一样被列出：`session.summaries` 列出它，`session.catalog` 在它创建时所属类别的过滤器下也列出它。不为这种无害情况增加启动查找。
+**幂等。** 调用方提供 `launchId` 时，每个键只得到一个 Session。首次成功创建在 Session store 中持久化 `{launchId, fingerprint, sessionId, policy, worktree?}`；之后同键同指纹的调用直接回复该记录，不创建新 Session，跨进程重启仍有效。已发布且 Session 已删除的键回复 `session_closed`，且不会被复用；用户删除会在 Session 行消失前把映射标为 published，因此即使创建尚未完成发布，键也回答 `session_closed`；只有创建回滚才丢弃未发布映射。键被不同请求（`agent`、`cwd`、`model`、`policy`、`starter`、`origin`、`title` 或 `worktree`）复用时回复 `rejected`。创建从未提交的 reservation 由下一次同键调用回收后重试；仍在进行的 reservation 回复 `reloading`。不提供 `launchId` 时，launch 仍不幂等，回复丢失可能留下空 Session。
 
 ### 6.2 input
 
@@ -232,7 +233,7 @@ Agents 取得该分支的发布观察器，调用 `Session::input`；它像对�
 | Rpc `session.submit`，协议 v3（[connection/tree.rs](../../../../crates/dim-app-server/src/connection/tree.rs)） | 可选的 UUID | — |
 | 线的 `timelineContext.input`（§6.2） | 可选，给出时不能为空，按约定为 `<source>:<uuid>` | — |
 | 分支 Timeline（[core/timeline.rs](../../../../crates/dim-agent-runtime/src/core/timeline.rs)），经线的 `timelineContext.input` 与 `timelineContext.lookup`（以及 Rpc 的 `session.submit` 与 `session.input_lookup`） | — | 每个分支对每个标识只接受一次；查找回答 `accepted`、`unknown` 或 `ambiguous` |
-| Goal 的部件（[crates/dim-goal](../../../../crates/dim-goal)） | 经 `TreeCommands::input` 写 `goal:<uuid>` | 不读取 |
+| Goal 的部件（[crates/dim-goal](../../../../crates/dim-goal)） | 经 `timelineContext.input` 写 `goal:<uuid>` | 不读取 |
 | Workflow（[engine.ts](../../../../runtime/plugins/workflow/engine.ts)） | 每个阶段输入和报告写 `workflow:<uuid>`，写入前先存入运行文件 | 同一代或替换代重试时以同一标识重新提交，按回复结算 |
 | Scheduler([A.5](../plugins/Scheduler.md#a5-timeline-与-capability-机制)、[A.6](../plugins/Scheduler.md#a6-运行结果投递)；运行时在 draft [#317](https://github.com/arcships/dim/pull/317)) | `scheduler:<run_id>`，每个投递一个 | 不确定的回复由查询结算(A.6)；同一窗口绝不写两次 |
 | `dimcode` 与 Rust TUI（[#312](https://github.com/arcships/dim/pull/312)） | 每次提交新生成一个 UUID | 目前不读取：不确定的提交只报告给用户，不查找 |
@@ -298,11 +299,12 @@ AcpGateway、RemoteGateway、Attachments 与 Hooks 的设计在 `session.input_l
 
 ### 6.6 withdraw
 
-`{sessionId, branchId, inputId, reason?}` → `{status: "deleted", sequence}` 或 `{status: "notHeld"}`。
+`sessions.call({sessionId, lineId, service: "inputQueue", method: "withdraw", args: [{input_id, reason?}]})`
+→ `{status: "deleted", sequence}` 或 `{status: "notHeld"}`。
 
-Agents 在该分支上用 `Session::service::<InputQueue>` 取得 S1 的 InputQueue，调用 `withdraw(InputWithdrawData { input_id, reason, steer: None })`，并返回它的决定。S1 在写入 `input/deleted` 后就回复，此时该事件已提交但不一定已发布，因此对 `deleted`，Agents 与 `input` 一样等它发布后才回复（D8）；分支先关闭或失败时回复 `publication_unknown`。S2 不增加语义：不检查归属，因为调用方凭写入时拿到的 `input_id` 撤回（合同 §9.3）；不重试，也不写自己的事件。指令、决定、结果事实与格式决定都归 S1（[A.4](../contracts/session-access.md#a4-撤回)）；§14.1 记录了 S1 交付的内容。
+Agents 把调用路由到分支的 `inputQueue.withdraw` 数据面并返回它的决定，不抓取 InputQueue 对象。S1 在写入 `input/deleted` 后就回复，此时该事件已提交但不一定已发布，因此对 `deleted`，Agents 与 `input` 一样等它发布后才回复（D8）；发布未确认的 owner 失败以 `routed` 过桥，`owner_code` 为 `PublicationUnknown`。S2 不增加语义：不检查归属，因为调用方凭写入时拿到的 `input_id` 撤回（合同 §9.3）；不重试，也不写自己的事件。指令、决定、结果事实与格式决定都归 S1（[A.4](../contracts/session-access.md#a4-撤回)）；§14.1 记录了 S1 交付的内容。
 
-错误：`rejected`（S1 的校验：`inputId` 为空、`reason` 超过 2048 字节）、`session_closed`、`branch_missing`、`reloading`、`publication_unknown`。`reloading` 的来源见 §9。指令写入之后，只有调用期间索引卸载才回复它，结果仍归 InputQueue：索引卸载不会结束该分支的队列，因此在同一个 Session 里，分发越过这条指令时，由这个队列作出决定——`deleted` 并带删除的序号，或 `notHeld`，不需要装载 Session。指令写入后才开始的关闭既不回复 `reloading`，也不回复 `session_closed`：指令已提交，而关闭的分支 `stop/interrupt` 写在它之后，因此分发先越过这条指令，由 InputQueue 作出同样的决定。指令留在历史中，因此关闭之后再次装载的 Session 从历史读到它的结果。之后重试会以 `session_closed` 失败。分发越过该指令之后（之后任何 `idle` 截止点都已越过），历史中对调用方写入的输入恰好有 `input/applied` 与 `input/deleted` 之一。
+错误：路由调用走 A.1 的选择码：分支不存在为 `no_line`，Session 不存在或已关闭为 `no_session`，获取成功后在路由检查时开始关闭为 `session_closing`，索引被替换为 `session_reloading`，调用期间索引卸载为 `reloading`。`inputId` 为空或 `reason` 超过 2048 字节是 owner 的失败，`routed` 且 `owner_code` 为 `InvalidInput`；参数为 null 是桥的 `bad-argument`。`input/deleted` 的发布不确定时，调用为 `routed`，`owner_code` 为 `PublicationUnknown`，用 `history` 核对。指令写入之后，只有调用期间索引卸载才回复 `reloading`，结果仍归 InputQueue：索引卸载不会结束该分支的队列，因此在同一个 Session 里，分发越过这条指令时，由这个队列作出决定——`deleted` 并带删除的序号，或 `notHeld`，不需要装载 Session。指令写入后才开始的关闭既不回复 `reloading`，也不回复 `no_session`：指令已提交，而关闭的分支 `stop/interrupt` 写在它之后，因此分发先越过这条指令，由 InputQueue 作出同样的决定。指令留在历史中，因此关闭之后再次装载的 Session 从历史读到它的结果。之后重试会以 `no_session` 失败。分发越过该指令之后（之后任何 `idle` 截止点都已越过），历史中对调用方写入的输入恰好有 `input/applied` 与 `input/deleted` 之一。
 
 ### 6.7 history
 
@@ -311,7 +313,7 @@ Agents 在该分支上用 `Session::service::<InputQueue>` 取得 S1 的 InputQu
 | 项 | 规则 |
 | --- | --- |
 | `through` | 带 `atLeast` 时：已发布 head（`Session::sequence`）；低于 `atLeast` 时为 `future_sequence`。否则为请求的 `through`（不能超过 head，否则 `future_sequence`），或 head |
-| `events` | 该分支自己在 `(after, through]` 内的事件，由 `AgentIndex::history_page` 读取：已装载的线经该分支的 query 分页，并问存储该页最后一条是否结束一个批次；已结束的线在固定的头部经 `TreeCommands.page` 读取；调用前会 acquire 该 Session，本进程不持有的线会被装载而不是直接读存储。读取过程中线结束时会改由 tree 重读同一页。`after`（缺省为 0）必须是某批次的结尾。剩余事件足够时，一页先取 `limit` 条（1 到 256，缺省 256），再读到该批次结尾，因此可能超过 `limit`；它从不越过 `through`。以已发布 head 或 `idle` 截止点作为 `through` 时，每个批次都完整。调用方把 `after` 设为上一页最后的序号继续读，直到 `through` |
+| `events` | 该分支自己在 `(after, through]` 内的事件，由 `AgentIndex::history_page` 读取：已装载的线经该分支的 query 分页，并问存储该页最后一条是否结束一个批次；已结束的线在固定的头部经 `TimelineTree.page` 读取；调用前会 acquire 该 Session，本进程不持有的线会被装载而不是直接读存储。读取过程中线结束时会改由 tree 重读同一页。`after`（缺省为 0）必须是某批次的结尾。剩余事件足够时，一页先取 `limit` 条（1 到 256，缺省 256），再读到该批次结尾，因此可能超过 `limit`；它从不越过 `through`。以已发布 head 或 `idle` 截止点作为 `through` 时，每个批次都完整。调用方把 `after` 设为上一页最后的序号继续读，直到 `through` |
 | 形式 | 分支的每个事件都作为 `AgentEvent` 记录返回，序列化形式与 `session.history` 展示事件时相同。不做过滤，因此一页最后的序号总是某个批次的结尾 |
 | 祖先 | 不包含。启动的 Session 在 `main` 上读取，`main` 没有祖先。等有使用方需要时，再增加读取子分支前缀的方式 |
 | 错误 | `rejected`（`after` > `through`、`after` 位于批次中间、`limit` 不在 1 到 256 之间、同时给出 `atLeast` 与 `through`）、`future_sequence`、`session_closed`、`branch_missing`、`reloading` |
@@ -330,19 +332,11 @@ Agents 在该分支上用 `Session::service::<InputQueue>` 取得 S1 的 InputQu
 
 这次读取回答该 id 是否有所有者或 SessionStore 记录，这正是 `acquire` 在恢复任何东西之前读取的内容(`crates/dim-app-server/src/agents.rs:832-843`)：`false` 表示该 Session 已被删除，已关闭但可恢复的 Session 为 `true`。它不取得任何东西、不取租约、不恢复 Session、不写事件，所以对空闲卸载没有影响。它服务于必须把自己的记录与 Session 删除对账、又不能用轮询把一个关闭当成删除的使用方(EventHub §3.4)。Agents 重载时回答 `reloading`；调用方保留自己的记录，稍后再问。
 
-### 6.10 pending
-
-`{sessionId, branchId, inputId}` → `{pending}`；错误 `rejected`、`session_closed`、`branch_missing`、`branch_ended`、`reloading`、`failed`。
-
-该读取回答该输入在该分支上是否仍待处理，规则见 [session 访问 §2](../contracts/session-access.md#2-数据与状态)：从 `input/message` 起待处理，直到引用它的 `input/applied` 及随后的 `input/consumed`，或 `input/deleted` 出现为止。本次读取按 session 访问 §2，在捕获的已发布序号处等待分发，然后通过 `Session::service::<InputQueue>(branch)` 读取同一个 InputQueue——即 `withdraw` 使用的路径（§6.6）。它不读取历史，也不等待 turn 结束。分发故障返回 `failed`；分支关闭和索引重载以现有生命周期错误结束等待。它像除 `launch`、`delete` 与 `exists` 之外的每个方法一样取得 Session，因此未加载的分支会为这次回答而被恢复。
-
-分支不持有的 `inputId` 回答 `false`；这既覆盖已被消费或删除的 id，也覆盖重启丢失的 id。固定节奏的 loop 在投递下一个窗口之前读取它，因此仍排在运行中 turn 之后的一轮会推迟该窗口，而不是再排一轮。
-
-### 6.11 defaultBranchId
+### 6.10 defaultBranchId
 
 `{sessionId}` → `{defaultBranchId}`；错误 `rejected`、`session_closed`、`reloading`、`failed`。
 
-该读取回答该 Session 的对话所在的那条线：取得 Session 之后从其所有者读取 tree 当前的默认分支（`TreeCommands::default_branch`），因此与 §6.10 一样，为这次回答会恢复空闲卸载的 Session。它不读取历史页、不写事件。它服务于不命名任何线的请求侧默认值：管理端 `schedule.save` 为新任务记录默认分支（[Scheduler §2.1](plugins/Scheduler.md#21-两个目标)），以及 `loops`、`wakeups` 与 EventHub 数据面中省略分支的请求（[timeline branches §20](../timeline-branches.md#20-验收)）。调用方每个请求只解析一次。
+该读取回答该 Session 的对话所在的那条线：取得 Session 之后从其所有者读取 tree 当前的默认分支（`TimelineTree::default_branch`），因此空闲卸载的 Session 会为这次回答而恢复。它不读取历史页、不写事件。它服务于不命名任何线的请求侧默认值：管理端 `schedule.save` 为新任务记录默认分支（[Scheduler §2.1](../plugins/Scheduler.md#21-两种目标)），以及 `loops` 与 EventHub 数据面中省略分支的请求（[timeline branches §20](../timeline-branches.md#20-验收)）。调用方每个请求只解析一次。
 
 ## 7. 时序
 
@@ -358,7 +352,7 @@ Agents 在该分支上用 `Session::service::<InputQueue>` 取得 S1 的 InputQu
    |<- {A, a} ---------------|                            |                           |
    | input{S,main,queue,B} ->| ... ---------------------->| input/message B @b        | B 被持有（turn 未结束）
    |<- {B, b} ---------------|                            |                           |
-   | withdraw{S,main,B} ---->| S1 撤回服务 -------------->| input/withdraw B @w       |
+   | inputQueue.withdraw{S,main} ->| InputQueue ------------>| input/withdraw B @w       |
    |                         |                            | -- 分发 ----------------->| B 被持有：input/deleted @d
    |<- {deleted, d} ---------|                            |                           |
    | idle{S,main} ---------->| Session::idle（观察通道）  |                           | ... A 的 turn/end
@@ -421,13 +415,16 @@ S2 不需要为此改动。每次调用都持有租约，`sessions` 不在已装
 | --- | --- | --- | --- |
 | `rejected` | 全部 | 请求结构或边界规则不符；未写入 | false |
 | `agent_unknown` | `launch` | 没有已装载的 Agent 使用该 id | false |
-| `session_closed` | 除 `delete` 外全部（对 `launch` 指启动方） | Session 已关闭、已删除或未知；未写入 | false |
-| `branch_missing` | 除 `delete` 外全部（对 `launch` 指启动方） | 没有该分支；未写入 | false |
+| `session_closed` | 除 `delete` 外的直接方法（对 `launch` 指启动方；不含路由 `call`） | Session 已关闭、已删除或未知；未写入 | false |
+| `branch_missing` | 除 `delete` 外的直接方法（对 `launch` 指启动方；不含路由 `call`） | 没有该分支；未写入 | false |
 | `reloading` | 全部 | Agents 索引、模型选择宿主、启动方的 Permission 或 S1 的撤回服务未激活，或调用期间索引卸载。对 `input` 以同一 `submissionId` 重新提交；对 `withdraw` 结果不确定：先 `history`。`delete` 只在开始前以 `reloading` 失败（§6.8） | true |
 | `future_sequence` | `history` | `atLeast` 或 `through` 超过已发布 head | false |
 | `ambiguous` | `input`、`lookup` | 不止一条输入使用该 `submissionId`，写于分支只接受一次之前；未写入 | false |
-| `publication_unknown` | `input`、`withdraw` | 已提交，发布未确认；恢复后重新提交、`lookup` 或 `history` | true |
+| `publication_unknown` | `input` | 已提交，发布未确认；恢复后重新提交、`lookup` 或 `history` | true |
 | `failed` | 全部 | Session 故障、存储、模型解析、项目授权、Session 构建、[托管 worktree 创建](../../../design/worktree-management.md#3-创建)；对 `delete` 指 Session 的命令输出或行无法删除（§6.8） | false |
+
+`withdraw` 经 `sessions.call` 调 `inputQueue.withdraw`，不是 `sessions` 方法：它走 A.1 的选择码（`no_line`、`no_session`、`session_closing`、`session_reloading`、`reloading`），owner 的失败以 `routed` 过桥并带 `owner_code`（`InvalidInput`、`PublicationUnknown` 等）。上表 `reloading` 行中关于 `withdraw` 的句子适用于这条路由操作。
+
 
 ## 10. 时序与冲突
 
@@ -511,7 +508,7 @@ S1 的撤回合同（A.4）、输入约定（A.2）与 `interactive`（A.3）不
 
 | 项 | 内容 |
 | --- | --- |
-| 被什么挡住 | `sessions.withdraw` 必须转交给 InputQueue 的决定；A.4 与附录 E 指名了该服务，但它还不存在（InputQueue 目前没有公开服务） |
+| 被什么挡住 | 由 #2027-A 解决：进程调用方通过 `sessions.call` 调 `inputQueue.withdraw`；`sessions.withdraw` 转发已 retired（退役） |
 | 考虑过的现有机制 | 由 Agents 写入 `input/withdraw`：Agents 就得等待并解释 InputQueue 的结果（§4 第 1、7 条）。经 `sessionMethods` 的 `session.input.withdraw`：它是客户端方法，进程插件没有连接就用不到 |
 | 需要的通用能力 | 一个分支作用域的公开服务（名字注册在分支组中的 `PublicService`），可在分支外经 `Session::service` 取得，方法为 `withdraw(input_id, reason: Option<String>) -> Result<WithdrawOutcome, AgentError>`。它追加 `input/withdraw`，只以 InputQueue 对这条指令的决定作答：`input/deleted` 分发后为 `Deleted { sequence }`，或不写任何内容的 `NotHeld`。失败为 `Closed`、`UnknownBranch`、`Reloading`（追加后 InputQueue 重载；后继实例按历史决定）或 `InvalidInput`（它自己的检查，包括 `reason` 长度上限，与事件一起只定义一次）。在恢复的 Session 上，它按从历史重建的持有集合正确决定 |
 | 对序号、批次、中断、重载的影响 | 不超出 A.4：一条指令事件，按序号顺序决定 |
@@ -549,7 +546,7 @@ S1 的撤回合同（A.4）、输入约定（A.2）与 `interactive`（A.3）不
 - **策略读取。** `sessions` 没有读取策略的方法。启动会取上限并回复生效策略(D6)。保存时记录的上限或 Workflow 启动时的检查，需要从调用方 Session 自己的部分取得启动方策略，或在它们的评审中提出一个读取方法。Scheduler 不读策略：它的保存只存一个预设，启动时由 S2 收拢。
 - **历史。** `sessions.history` 用 `after` 与 `limit` 分页。
 - **重载。** `inject: ['sessions']` 不随 Agents 索引重载（D1），因此 Agents 重载时运行不必以 `interrupted` 结束；进行中的调用以 `reloading` 失败，已受理的 `launch` 与 `delete` 除外，它们回复自己的结果（§8.3）。
-- **已装载的 Session。** 运行用的 Session 在宽限期内没有被任何租约持有时，Agents 卸载它，下一次调用恢复它（§8.6，[#126](https://github.com/arcships/dim/issues/126)）。`launch` 不是幂等的（§6.1）。
+- **已装载的 Session。** 运行用的 Session 在宽限期内没有被任何租约持有时，Agents 卸载它，下一次调用恢复它（§8.6，[#126](https://github.com/arcships/dim/issues/126)）。提供 `launchId` 时 `launch` 幂等；不提供时回复丢失可能留下空 Session（§6.1）。
 - **删除运行用的 Session。** 这是对两份设计的需求（§8.7）：Scheduler 与 Workflow 在删掉最后一条指向某个自己启动的 Session 的记录时删除它（Scheduler：一条投递移出该任务最近 100 次，或任务被删除，且绝不早于 launch 目标的停止时刻；Workflow：一次运行移出最近 100 次），先删 Session 再删记录，经由 `sessions.delete`。用户通过 fork 保留某次运行，并用 CLI 的清理删除 `launch` 回复丢失时留下的 Session。
 - **再次等待。** “尚未消费，再等一次”不能在 `idle` 上循环：分支空闲时它立即返回。截止点时两种结果都没有的输入处于被持有状态（§6.4 第 2 项）。
 
@@ -665,12 +662,6 @@ pub struct HistoryRequest {
     pub at_least: Option<u64>, pub limit: Option<usize>,
 }
 pub struct HistoryPage { pub through: u64, pub events: Vec<Arc<AgentEvent>> }
-pub struct WithdrawRequest {
-    pub session_id: String, pub branch_id: String,
-    pub input_id: String, pub reason: Option<String>,
-}
-pub struct PendingRequest { pub session_id: String, pub branch_id: String, pub input_id: String }
-pub struct PendingReply { pub pending: bool }
 pub struct DefaultBranchReply { pub default_branch_id: String }
 pub enum SessionsError { /* 每个错误码一个变体；call 的选择错误码与 Routed */ }  // retryable() 由错误码决定
 
@@ -678,10 +669,7 @@ impl AgentIndex {
     pub async fn launch(self: &Arc<Self>, request: LaunchRequest) -> Result<LaunchReply, SessionsError>;
     pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError>;
     pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError>;
-    pub async fn withdraw(&self, request: WithdrawRequest) -> Result<Withdrawal, SessionsError>; // Withdrawal 来自 S1
-    /// 输入是否仍在该分支上待处理（§6.10）。
-    pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply, SessionsError>;
-    /// 该 Session 的对话所在的那条线（§6.11）。
+    /// 该 Session 的对话所在的那条线（§6.10）。
     pub async fn default_branch_id(&self, request: SessionRequest) -> Result<DefaultBranchReply, SessionsError>;
     /// `sessions.call`：调用期间装载并持有该 Session，按 id 选中目标，执行目标在
     /// catalog 中的操作；线上的输入、查找、停止与空闲就是经这里调用的 `timelineContext` 操作。

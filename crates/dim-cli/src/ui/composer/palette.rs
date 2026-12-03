@@ -200,6 +200,7 @@ pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
                 detail,
                 key: command.key.map(str::to_owned),
                 unavailable: !command.available(context),
+                active: false,
             }
         })
         .collect();
@@ -211,6 +212,7 @@ pub fn rows_for(query: &str, context: Context, skills: &[Skill]) -> Vec<Row> {
             detail: skill.detail(),
             key: None,
             unavailable: false,
+            active: false,
         })
         .collect();
     if skill_rows.is_empty() {

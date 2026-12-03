@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use dim_agent_capabilities::host_platform::{
-        EXEC_SHELL_UNAVAILABLE, HostPlatform, ProcessSpec, PtySize, ShellStatus,
+        EXEC_SHELL_UNAVAILABLE, HostPlatform, ProcessSpec, PtySize, ShellStatus, testing,
     };
     use serde_json::json;
     use std::{
@@ -145,7 +145,7 @@ mod linux {
     }
 
     async fn run(platform: &HostPlatform, spec: ProcessSpec) -> Result<Output> {
-        let mut tree = platform.spawn_tree(spec)?;
+        let mut tree = testing::spawn_tree(platform, spec)?;
         let (mut stdout, mut stderr) = (tree.stdout(), tree.stderr());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (status, _, _) = tokio::time::timeout(LIMIT, async {
@@ -214,7 +214,7 @@ mod linux {
             if mode == "new-session" {
                 spec.args.insert(0, "--new-session".into());
             }
-            let mut pty = platform.spawn_pty(spec, PtySize { cols: 80, rows: 24 })?;
+            let mut pty = testing::spawn_pty(&platform, spec, PtySize { cols: 80, rows: 24 })?;
             let mut reader = std::io::BufReader::new(pty.take_reader());
             let reading = tokio::task::spawn_blocking(move || {
                 let mut line = String::new();
@@ -315,11 +315,14 @@ mod linux {
                 spec
             };
             let script = "(while :; do printf x >> heartbeat; sleep 0.05; done) > background.log 2>&1 & echo $! > child.pid; echo ready; while test ! -f release; do sleep 0.01; done";
-            let mut tree = platform.spawn_tree(prepare(command(
-                &workspace,
-                Path::new("/bin/sh"),
-                vec!["-c".into(), script.into()],
-            )))?;
+            let mut tree = testing::spawn_tree(
+                &platform,
+                prepare(command(
+                    &workspace,
+                    Path::new("/bin/sh"),
+                    vec!["-c".into(), script.into()],
+                )),
+            )?;
             let mut line = String::new();
             tokio::time::timeout(LIMIT, BufReader::new(tree.stdout()).read_line(&mut line))
                 .await??;
@@ -518,8 +521,10 @@ mod linux {
         );
         checks.push("host UNIX socket outside grants is inaccessible");
 
-        let mut tree =
-            platform.spawn_tree(isolated(shell("sleep 60 & echo ready; wait"), &readonly))?;
+        let mut tree = testing::spawn_tree(
+            &platform,
+            isolated(shell("sleep 60 & echo ready; wait"), &readonly),
+        )?;
         let mut line = String::new();
         tokio::time::timeout(LIMIT, BufReader::new(tree.stdout()).read_line(&mut line)).await??;
         assert_eq!(line.trim(), "ready");
@@ -532,7 +537,8 @@ mod linux {
         );
         eprintln!("ProcessTree checks passed: {tree_pids:?}");
 
-        let mut pty = platform.spawn_pty(
+        let mut pty = testing::spawn_pty(
+            &platform,
             isolated(
                 shell("sleep 60 & printf 'ready\\n'; read line; stty size; wait"),
                 &readonly,
@@ -567,8 +573,11 @@ mod linux {
                 script.into(),
             ],
         );
-        let mut interactive =
-            platform.spawn_pty(isolated(spec, &readonly), PtySize { cols: 80, rows: 24 })?;
+        let mut interactive = testing::spawn_pty(
+            &platform,
+            isolated(spec, &readonly),
+            PtySize { cols: 80, rows: 24 },
+        )?;
         let reader = std::io::BufReader::new(interactive.take_reader());
         let (reader, mut transcript) = read_through_line(reader, "foreground-ready").await?;
         assert!(!transcript.contains("no job control"), "{transcript}");

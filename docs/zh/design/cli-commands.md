@@ -8,6 +8,74 @@ CLI 接口；当前可执行文件由[原生 CLI 合同](../../../crates/dim-cli
 多行/粘贴编辑器、无头 exec 的图片参数、剪贴板/文件插入、补全和拖入路径已实现。附件合同记录了
 各原生平台的验收证据和尚未完成的检查。
 
+## Transcript detail settings
+
+scrollback 与 fullscreen TUI 的 `/settings` 都有独立的 `Tool details` 和 `Thinking details` 设置，
+两者的默认值都是 collapsed，存档在 CLI home，互不影响。本节与英文版同一节互为镜像；完整的设置、
+手势和批次行为合同以英文版为准，此处收录思考块的显示合同。
+
+在 scrollback 里，展开的思考把完整正文流入终端原生回滚区，不设预览行数上限，也没有省略前缀的标记。
+正文是 Markdown：使用与助手正文相同的渲染器、样式和语法高亮，收在思考块的 gutter 里。
+在固定宽度下已写入的行只增不改。一行只有按流式语义闭合后才提交：段落、标题、引用、表格或列表
+在空行之后出现新块、把它留在身后时提交；未闭合的代码围栏每完成一行就提交该行，渲染形态与围栏
+闭合后该行一致。流结束时仍开放的块，其行保持在 live 区，随文本增长可以重排；已经写出的行不变。
+live 尾部按已写出的程度渲染 Markdown：未写完的围栏开始记号、或尚未闭合的 mermaid 图表围栏不渲染
+——图表在围栏闭合前只显示一个有界的 `drawing diagram` 提示——而孤立的 `-`、未写完的 `#` 标题或
+未闭合的强调记号按字面字符显示，因为 Markdown 渲染器就是这样渲染它们的。流结束时剩余文本一次渲染，
+思考结束时的行数与运行中一致：结束时仍未闭合的非图表围栏按已闭合渲染，保持它已提交行已有的形态；
+结束时仍未闭合的图表围栏保留有界提示；已结束的思考把用时加在正文下方，正文不再重印。终端 resize 时，保留的历史按新宽度从源文本重排，
+思考与其他块类型相同。已写入的行永不再改写，所以 resize 不从渲染器持有的副本重放它们：已提交源文本
+只存在保留的历史块里，resize 用与宽度无关的状态加上尚未提交的行重建渲染器状态。流式 planner 内部的每个位置都是滚动输入里的字节偏移：`base` 是缓冲起点，
+`committed_len` 是原生历史已持有的位置，`stable_len` 是扫描文本按换行完整的位置，`consumed` 是已喂入的位置；
+它们满足 `base <= 修剪下限 <= committed_len <= consumed`，`stable_len` 不落后于 `committed_len`，
+文本只增长时每个水位只前进。
+
+一个回合在它的思考写入 Timeline 之前结束——中断、失败——思考按已写入的文本定稿。领先于它的 progress
+只是 live 内容，从未写入；它的行被收回：已经在 scrollback 里的行保留（终端历史只增不改）并留在
+保留历史块里，resize 或明细重画按新宽度照样排出它们；收回的尾部不再写入 scrollback，任何地方都
+不为它保留第二份拷贝。footer 恰好打印一次。进入 fullscreen 或用 `/earlier` 翻页按已写入文本重建
+窗口：只到达过 scrollback 的 progress 行不随那次重画保留。ASCII 图与英文版同图。
+
+```text
+before interruption            after settlement
+
+scrollback                     scrollback
+ │ para one       committed     │ para one       committed (kept)
+live region                     │ para two       now committed
+ │ para two       unfinished    footer           exactly once
+ │ partial tail  live only
+```
+
+```text
+an open fence, mid-stream        scrollback     live region
+                                  │ line one    (committed, append-only)
+scrollback                        │ line two    (committed)
+ │ line one    committed          │ line three  (drained this frame)
+ │ line two    committed   ──▶
+live region                       live region
+ │ line three  draining            │ line four   (held back: youngest)
+ │ line four   youngest            │ partial…    (unfinished line)
+ │ partial…    unfinished
+```
+
+已知边界：引用定义晚于引用本身到达的引用链接，在 scrollback 里按字面文本渲染，不回补链接
+——整块重新渲染（resize、历史重建、fullscreen）时链接正常出现。两种渲染的行数和可见文本逐字相同，
+只有该引用的链接样式不同。
+
+折叠的思考仍是单行摘录。摘录只使用 provider 已允许展示的思考原文，保留原文语言，不是生成的摘要，
+即使正文按 Markdown 渲染，摘录仍是纯文本。新的完整句或非空硬行替换摘录；未完成的尾句保持上一完整单元。
+还没有任何完整单元时，显示带截断标记的有界开头，而不是滑动的尾部。内容刷新按 500ms 合并；
+完成和阶段变化立即生效。没有可见原文时不编造摘录。渲染按 terminal cells 和完整 grapheme，
+宁可先省略摘录也不挤占状态标签。摘录选择从到达的文本增量维护有界片段，不在动画帧上重扫
+整段思考文本。它不新增模型请求、RPC、Timeline 事实或持久化设置。选择机制和成本边界见
+[思考摘录设计](../../design/tui-thinking-excerpts.md)。
+
+fullscreen 和分支侧面板渲染同一份 Markdown 正文；标题行与 gutter 列与折叠态相同，正文竖线
+占在 gutter 里，不多出一层缩进。fullscreen 重画保留历史而不是追加，只增不改的规则不适用于它。
+Web 上思考正文用与助手正文相同的 Markdown 组件渲染，字号和间距限制在 thinking quote 内，
+内嵌 HTML 按转义处理；Web 是重画而不是追加，流式中的块可以随增长重排。折叠摘录在所有客户端
+都是纯文本。
+
 ## 命令菜单
 
 scrollback 与 fullscreen TUI 都按同一个固定的、经过整理的顺序列出 slash 命令，不按字母或最近使用顺序排列。
@@ -378,8 +446,8 @@ Goal cleared on main.
 | 形式 | 调用 |
 | --- | --- |
 | `/loop` | 无：先打印用法，随后显示所示线上的 loop，或说它没有 |
-| `/loop PROMPT` | `session.loop.start`，带 prompt |
-| `/loop INTERVAL PROMPT` | `session.loop.start`，带间隔与 prompt |
+| `/loop PROMPT` | `session.loop.start` 带 prompt。首轮立即到期，此后每十分钟一次，回执显示间隔。 |
+| `/loop INTERVAL PROMPT` | `session.loop.start` 带间隔与 prompt。首轮立即到期，此后按取整后的间隔重复。 |
 | `/loop stop` | `session.loop.stop`，作用于该线唯一存活的 loop |
 | `/loop stop ID` | `session.loop.stop`，作用于该 loop |
 
@@ -391,7 +459,7 @@ Goal cleared on main.
 
 ```text
 palette: loop + Enter -> /loop |          (completion only)
-/loop check the deploy + Enter -> 开始自定节奏 loop
+/loop check the deploy + Enter -> 首轮立即到期，此后每十分钟一次
 /loop stop + Enter             -> 停止该线唯一存活的 loop
 
 Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]
@@ -713,7 +781,10 @@ schema 默认值填充——与服务端自己的填充同一条规则——所�
 `settings.sources` 里检查源，然后在读取一个字节之前以命令生成的名字在私有的 `<home>/edit` 里打开
 草稿，字节按原样先落进草稿再做解码。这之前的拒绝——名字不合法的源、未声明的源、建不出来的
 草稿——一个字节都不读；这之后的一切——不是 UTF-8 或 JSON 的输入、`settings.read` 失败、写入
-被拒或冲突——都报出输入逐字节所在的文件。
+被拒或冲突——都报出输入逐字节所在的文件。有一种失败介于两者之间：为复制打开草稿，或把输入复制进草稿，
+都可能在草稿完整之前失败；不完整的草稿不是用户管道输入的文本，所以这种失败会删除草稿，而不是把它报成
+错误所保留的副本；删除被拒或者删后草稿仍在时，错误还会把留下的文件按其本来的样子报成部分写入的文件
+而不是可恢复的副本，并带上删除被拒时自己的错误。
 
 首次导入的死文件：native 用户范围导入只读取一次 `<home>/<source>.json`，之后再也不同步该文件
 （[settings 服务](appserver/settings-service.md)），所以导入之后文件说的东西存储里都有了。

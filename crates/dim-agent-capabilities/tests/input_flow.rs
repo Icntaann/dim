@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use dim_agent_capabilities::{defaults, timeline_tree::TreeCommands};
+use dim_agent_capabilities::{defaults, timeline_tree::TimelineTree};
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{MinimalHost, branch_events};
 use dim_agent_runtime::{
@@ -270,16 +270,14 @@ async fn a_subscriber_receives_the_batch_in_order_and_nothing_before_it_commits(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_second_input_writes_nothing() {
     let Fixture { host, session } = start(memory()).await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let _tree = session.session_service::<TimelineTree>().unwrap();
     let before = session.sequence("main").unwrap();
     let invalid = InputMessageData {
         submission_id: Some("test:invalid".into()),
         ..InputMessageData::text("", Some(InputMode::Queue))
     };
-    let error = tree
-        .get("main")
-        .unwrap()
-        .inputs(vec![input("test:valid", "valid"), invalid])
+    let error = session
+        .inputs(vec![input("test:valid", "valid"), invalid], "main")
         .await;
     assert!(
         matches!(error, Err(AgentError::InvalidInput(_))),
@@ -298,9 +296,9 @@ async fn an_invalid_second_input_writes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_empty_batch_is_refused() {
     let Fixture { host, session } = start(memory()).await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let _tree = session.session_service::<TimelineTree>().unwrap();
     let before = session.sequence("main").unwrap();
-    let error = tree.inputs("main".into(), Vec::new()).await;
+    let error = session.inputs(Vec::new(), "main").await;
     assert!(
         matches!(error, Err(AgentError::InvalidInput(_))),
         "an empty batch is invalid: {error:?}"
@@ -312,16 +310,22 @@ async fn an_empty_batch_is_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_conditional_input_replay_at_its_head_returns_the_committed_event() {
     let Fixture { host, session } = quiet().await;
-    let tree = session.session_service::<TreeCommands>().unwrap();
+    let _tree = session.session_service::<TimelineTree>().unwrap();
     let head = session.sequence("main").unwrap();
-    let written = tree
-        .input_if_head("main".into(), input("test:replay", "one"), head)
+    let written = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:replay", "one"), head)
         .await
         .unwrap()
         .expect("a standing head commits the input");
     assert_eq!(written.sequence, head + 1);
-    let replay = tree
-        .input_if_head("main".into(), input("test:replay", "one"), written.sequence)
+    let replay = session
+        .line_of("main")
+        .unwrap()
+        .context()
+        .input_if_head(input("test:replay", "one"), written.sequence)
         .await
         .unwrap()
         .expect("the committed input is returned");
@@ -355,8 +359,8 @@ async fn a_full_replay_returns_the_committed_events() {
     let batch = || vec![input("test:one", "one"), input("test:two", "two")];
     let first = session.inputs(batch(), "main").await.unwrap();
     session.idle("main").await.unwrap();
-    let tree = session.session_service::<TreeCommands>().unwrap();
-    let replay = tree.inputs("main".into(), batch()).await.unwrap();
+    let _tree = session.session_service::<TimelineTree>().unwrap();
+    let replay = session.inputs(batch(), "main").await.unwrap();
     assert_eq!(
         replay
             .iter()

@@ -855,6 +855,7 @@ async fn parse_output(
                         budget: None,
                         kind: HostErrorKind::Other,
                         model: Some(Box::new(ModelFailureFacts {
+                            http_rejection: false,
                             kind: ModelFailureKind::OutputLimit,
                             reason: Some(message.clone()),
                             status: None,
@@ -885,6 +886,7 @@ async fn parse_output(
                         budget: None,
                         kind: HostErrorKind::Other,
                         model: Some(Box::new(ModelFailureFacts {
+                            http_rejection: false,
                             kind: ModelFailureKind::MalformedResponse,
                             reason: Some(
                                 "the model output ended before its tool arguments were complete"
@@ -976,6 +978,7 @@ mod tests {
             budget: None,
             kind: HostErrorKind::Transport,
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind: ModelFailureKind::MalformedResponse,
                 reason: Some("the stream ended without a finish reason".into()),
                 status: None,

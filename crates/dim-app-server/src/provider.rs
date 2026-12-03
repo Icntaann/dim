@@ -44,7 +44,8 @@ use crate::{
     grok_oauth::GrokOAuthService,
     managed_oauth,
     managed_provider::{
-        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, reason_excludes_modality,
+        AccountSnapshot, CredentialLease, ManagedModel, ManagedProviders, SubscriptionExpiration,
+        reason_excludes_modality,
     },
     model_catalog::{
         BundledCatalog, CatalogCapabilities, CatalogProvider, ModelEdit, ModelEntry, ModelMetadata,
@@ -59,7 +60,7 @@ use dim_agent_capabilities::host::*;
 use dim_agent_runtime::{AgentError, Names};
 use dim_agent_types::{
     MessageContent, MessagePart, ModalityModelSnapshot, ModelCapabilitySnapshot, ModelConfig,
-    ModelId, ModelRequest, ModelSelection,
+    ModelId, ModelRequest, ModelSelection, in_word_family,
 };
 use futures_util::future::BoxFuture as SharedFuture;
 use reqwest::Client;
@@ -784,10 +785,33 @@ const KNOWN_IMAGE_MODELS: &[&str] = &[
 impl ProviderModel {
     /// The `<category>.<operation>` ids this entry serves for modality
     /// (Modality §9.2, provider management §3.6); `None` when it serves none.
-    /// An explicit `modalityCapabilities` list is the answer, an empty one
-    /// included. Without one, an image model is recognized from its id or its
-    /// kind and output: `image.generate`, and `image.edit` when it also reads
-    /// images; `imageGeneration: false` recognizes nothing.
+    /// An explicit `modalityCapabilities` list is the whole answer, an empty
+    /// one included; nothing below it is read. Without one, the entry's kind
+    /// is read as the catalog reads it — lowercased, `_` as `-`, `model` as
+    /// unspecified — and answers by its own rule alone: `video` or
+    /// `video-generation` declares `video.generate`, `speech`,
+    /// `speech-synthesis` or `tts` declares `speech.synthesize`,
+    /// `transcription`, `speech-transcription` or `stt` declares
+    /// `speech.transcribe`, `image` or `image-generation` with image or no
+    /// stated output declares the image operations, and `image-edit` declares
+    /// `image.edit` alone. `imageGeneration: false` opts the entry out of
+    /// image generation, and the opt-out wins over every inferred image
+    /// operation, a declared image kind included. The legacy flag says the
+    /// model is not an image model at all, so `image.edit` falls with the
+    /// generation it serves through; an edit-only model declares
+    /// `modalityCapabilities: ["image.edit"]` instead. Only a conversational or
+    /// unspecified kind (`chat`, `other` or no `type`) is neutral about
+    /// generation, so no output, id or `imageGeneration` marker adds a use a
+    /// declared kind contradicts: a transcription entry with a stale image
+    /// marker transcribes alone. On a neutral kind the output and the id
+    /// speak: a video-only output, or an id naming the `seedance` word
+    /// family — a whole word, so `seedancechat` names none — or both `minimax`
+    /// and `h3` words without `image` declares `video.generate`, an audio-only
+    /// output declares `speech.synthesize`, and the image inference reads the
+    /// known ids, the `seedream` family, a true `imageGeneration` flag and an
+    /// image-only output, always subject to the opt-out. Image operations are
+    /// `image.generate`, plus `image.edit` when the entry also reads images
+    /// or is a known or seedream id.
     fn modality_operations(&self) -> Option<Vec<String>> {
         let raw = self.metadata.as_ref().map(|metadata| &metadata.raw);
         let field = |name: &str| raw.and_then(|raw| raw.get(name));
@@ -798,9 +822,6 @@ impl ProviderModel {
                 .map(str::to_owned)
                 .collect();
             return (!operations.is_empty()).then_some(operations);
-        }
-        if field("imageGeneration") == Some(&serde_json::Value::Bool(false)) {
-            return None;
         }
         let modalities = |direction: &str| -> Vec<&str> {
             field("modalities")
@@ -815,30 +836,74 @@ impl ProviderModel {
                 .unwrap_or_default()
         };
         let (input, output) = (modalities("input"), modalities("output"));
-        let kind = field("type").and_then(serde_json::Value::as_str);
-        let operations: &[&str] = if KNOWN_IMAGE_MODELS.contains(&self.id.as_str())
-            || self
-                .id
-                .split(['.', '/', '_', '-'])
-                .any(|part| part == "seedream")
-        {
-            &["image.generate", "image.edit"]
-        } else if kind == Some("image-edit") {
-            &["image.edit"]
-        } else if field("imageGeneration") == Some(&serde_json::Value::Bool(true))
-            || (matches!(kind, Some("image" | "image-generation"))
-                && (output.is_empty() || output.contains(&"image")))
-            || (output == ["image"])
-        {
-            if input.contains(&"image") {
-                &["image.generate", "image.edit"]
-            } else {
-                &["image.generate"]
+        let kind = field("type")
+            .and_then(serde_json::Value::as_str)
+            .and_then(crate::model_catalog::kind_of);
+        let image_opt_out = field("imageGeneration") == Some(&serde_json::Value::Bool(false));
+        let image_operations = || -> Vec<&'static str> {
+            let mut operations = vec!["image.generate"];
+            if input.contains(&"image")
+                || KNOWN_IMAGE_MODELS.contains(&self.id.as_str())
+                || in_word_family(&self.id, "seedream")
+            {
+                operations.push("image.edit");
             }
-        } else {
-            return None;
+            operations
         };
-        Some(operations.iter().map(|id| (*id).to_owned()).collect())
+        match kind.as_deref() {
+            Some("video" | "video-generation") => Some(vec!["video.generate".to_owned()]),
+            Some("speech" | "speech-synthesis" | "tts") => {
+                Some(vec!["speech.synthesize".to_owned()])
+            }
+            Some("transcription" | "speech-transcription" | "stt") => {
+                Some(vec!["speech.transcribe".to_owned()])
+            }
+            Some("image" | "image-generation")
+                if output.is_empty() || output.contains(&"image") =>
+            {
+                (!image_opt_out)
+                    .then(|| image_operations().into_iter().map(str::to_owned).collect())
+            }
+            // The opt-out swallows this arm too: the legacy
+            // `imageGeneration: false` says the model is no image model at
+            // all, and an edit-only model declares
+            // `modalityCapabilities: ["image.edit"]` instead.
+            Some("image-edit") => (!image_opt_out).then_some(vec!["image.edit".to_owned()]),
+            // `chat`, `other` and an absent or `model` kind are neutral about
+            // generation: the output and the id speak here.
+            Some("chat" | "other") | None => {
+                let mut operations: Vec<&str> = Vec::new();
+                if !image_opt_out {
+                    let image = KNOWN_IMAGE_MODELS.contains(&self.id.as_str())
+                        || in_word_family(&self.id, "seedream")
+                        || field("imageGeneration") == Some(&serde_json::Value::Bool(true))
+                        || output == ["image"];
+                    if image {
+                        operations.extend(image_operations());
+                    }
+                }
+                // Recognition reads its own whole-word table: it shares no
+                // family table with the adapter routing, and the two layers
+                // can disagree — a recognized seedance video stays refused
+                // there. `minimax-h3max` names no h3 word, and the `image`
+                // variants are image models.
+                let minimax_h3 = in_word_family(&self.id, "minimax")
+                    && in_word_family(&self.id, "h3")
+                    && !in_word_family(&self.id, "image");
+                if output == ["video"] || in_word_family(&self.id, "seedance") || minimax_h3 {
+                    operations.push("video.generate");
+                }
+                if output == ["audio"] {
+                    operations.push("speech.synthesize");
+                }
+                (!operations.is_empty())
+                    .then_some(operations.iter().map(|id| (*id).to_owned()).collect())
+            }
+            // Any other declared kind answers by its own rule alone, and
+            // none of the kinds above infers another: a row whose kind
+            // contradicts the output and id guesses serves nothing.
+            Some(_) => None,
+        }
     }
 
     /// The realtime transport this entry's `metadata.raw.realtime` declares,
@@ -2008,6 +2073,44 @@ impl ProviderService {
         })
         .await
     }
+    /// The persisted route of a selection made before the protocol was recorded in its metadata.
+    pub(crate) async fn stored_protocol(
+        self: &Arc<Self>,
+        provider_id: &str,
+        model_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ModelProtocol>, HostError> {
+        self.adopt_provider(provider_id, cancel).await?;
+        let provider_id = provider_id.to_owned();
+        let model_id = model_id.to_owned();
+        let db = self.db.clone();
+        self.owned(cancel, move |_| {
+            Box::pin(async move {
+                db.run_read(move |connection| {
+                    let Some(record) = read_model_record(connection, &provider_id, &model_id)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(match record {
+                        PersistedProviderRecord::Static(record) => record
+                            .routes
+                            .get(&model_id)
+                            .copied()
+                            .or_else(|| drivers::protocol(&record.driver_kind, &model_id)),
+                        PersistedProviderRecord::Managed(record) => record
+                            .models
+                            .iter()
+                            .find(|source| source.entry.model_id == model_id)
+                            .map(|source| source.protocol),
+                    })
+                })
+                .await
+                .map_err(failure)
+            })
+        })
+        .await
+    }
+
     async fn catalog_target(
         self: &Arc<Self>,
         provider_id: String,
@@ -2236,12 +2339,17 @@ impl ProviderService {
                 let Some(operations) = model.modality_operations() else {
                     continue;
                 };
+                // A selectable model routes: a missing route already
+                // excludes the entry from a non-conversational use, so the
+                // endpoint of a selectable one is always present.
+                let protocol = model.endpoint.expect("a modality-selectable model routes");
                 models.push(ModalityModelSnapshot {
                     target: ModelId {
                         provider_id: provider_id.clone(),
                         model_id: model.id.clone(),
                     },
                     operations,
+                    protocol,
                 });
             }
         }
@@ -2380,6 +2488,47 @@ impl ProviderService {
         })
         .await
     }
+
+    pub(crate) async fn expired_subscription(
+        self: &Arc<Self>,
+        provider_id: String,
+        deadline: tokio::time::Instant,
+        cancel: &CancellationToken,
+    ) -> Option<SubscriptionExpiration> {
+        let account = self.oauth.status(&provider_id, cancel).await.ok()?;
+        account.account.as_ref()?;
+        let db = self.db.clone();
+        let catalog_account = self
+            .owned(cancel, move |_| {
+                Box::pin(async move {
+                    db.run_read(move |connection| {
+                        Ok(
+                            match persistence::read(
+                                connection,
+                                &provider_id,
+                                persistence::Models::Header,
+                            )? {
+                                Some(PersistedProviderRecord::Managed(catalog)) => {
+                                    Some(catalog.account)
+                                }
+                                _ => None,
+                            },
+                        )
+                    })
+                    .await
+                    .map_err(failure)
+                })
+            })
+            .await
+            .ok()??;
+        if !same_account(&catalog_account, &account) {
+            return None;
+        }
+        self.oauth
+            .expired_subscription(account, deadline, cancel)
+            .await
+    }
+
     pub async fn refresh(
         self: &Arc<Self>,
         provider_id: String,
@@ -2720,6 +2869,7 @@ impl ProviderService {
         let explicit_target = explicit.is_some();
         let mut candidates = std::collections::VecDeque::new();
         let mut providers = std::collections::VecDeque::new();
+        let mut selection_failed = false;
         let mut after = None;
         if let Some(id) = explicit {
             candidates.push_back(id);
@@ -2744,7 +2894,14 @@ impl ProviderService {
                         Err(HostError::Cancelled(message)) => {
                             return Err(HostError::Cancelled(message));
                         }
-                        Err(_) => self.check(cancel)?,
+                        Err(HostError::Failed {
+                            kind: HostErrorKind::NoAvailableModel,
+                            ..
+                        }) => {}
+                        Err(_) => {
+                            self.check(cancel)?;
+                            selection_failed = true;
+                        }
                     }
                 }
             }
@@ -2803,7 +2960,11 @@ impl ProviderService {
             let mut catalog = match read {
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
-                Err(_) if !explicit_target => continue,
+                Err(HostError::Cancelled(message)) => return Err(HostError::Cancelled(message)),
+                Err(_) if !explicit_target => {
+                    selection_failed = true;
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             catalog.apply_startup_limits(limits.0, limits.1);
@@ -2860,11 +3021,18 @@ impl ProviderService {
                 }),
             });
         }
-        Err(failure(if explicit_target {
-            "Explicit model is unavailable"
-        } else {
-            "No available model"
-        }))
+        Err(HostError::classified(
+            if selection_failed {
+                HostErrorKind::Other
+            } else {
+                HostErrorKind::NoAvailableModel
+            },
+            if explicit_target {
+                "Explicit model is unavailable"
+            } else {
+                "No available model"
+            },
+        ))
     }
 
     /// Applies a preference patch to the adopted model without reselecting
@@ -3770,6 +3938,23 @@ impl DynPlugin for ProviderPlugin {
             Ok(Effect::Done)
         })
     }
+}
+
+pub(crate) fn image_destination(
+    provider_id: &str,
+    metadata: Option<&dim_agent_types::RequestMetadata>,
+) -> dim_agent_capabilities::images::ImageDestination<'static> {
+    let provider_id = scoped_routes::logical_provider(metadata).unwrap_or(provider_id);
+    let preset = match provider_id {
+        "xai" | "grok-build" => Some("xai"),
+        _ => None,
+    };
+    let protocol = metadata
+        .and_then(|m| m.startup.as_ref()?.connection.as_ref())
+        .map(|source| source.api_format)
+        .or_else(|| provider_protocol(metadata))
+        .or_else(|| preset.map(|_| ModelProtocol::OpenaiCompatible));
+    dim_agent_capabilities::images::ImageDestination { protocol, preset }
 }
 
 /// The model protocol recorded on an adopted selection, when it carries a

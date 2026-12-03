@@ -19,7 +19,8 @@ Resource and state operations use these public services:
 
 | Face | Operations | Provided by | Issue |
 | --- | --- | --- | --- |
-| `hostPlatform` | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | the process owner | #1295 |
+| `execShellSettingsHost` | `read`, `update` | the process owner | #1295 |
+| `hostPlatform` | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput`, `stderrTail`, `closeStdin`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | the process owner | #1295 |
 | `fsHost` | tool family: `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions`; storage family: `stat`, `readBytes`, `openRead`, `readAt`, `closeRead`, `lock`, `unlock`, `backup`, `createDirectory`, `replace`, `list`, `remove` | the file-operations owner | #1297 |
 | `store` | Session-row repository operations (§5.2) | the process state owner | #1298 |
 | `timelineStore` | Timeline operations and completion notifications (§5.1) | the Session state owner | #1298 |
@@ -100,16 +101,18 @@ The process operations are split by their owners:
 
 | Service | Scope | Public operations | Owner document |
 | --- | --- | --- | --- |
-| `hostPlatform` | process | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | [HostPlatform](../architecture/rust-agent/plugins/HostPlatform.md) |
+| `execShellSettingsHost` | process | `read`, `update` | [HostPlatform](../architecture/rust-agent/plugins/HostPlatform.md) |
+| `hostPlatform` | process | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput`, `stderrTail`, `closeStdin`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | [HostPlatform](../architecture/rust-agent/plugins/HostPlatform.md) |
 | `toolHost` | session | `execute` | [tool contributions §2.1](../architecture/rust-agent/tool-contributions.md#21-宿主工具的-toolhost-数据面) |
 | `backgroundExec` | branch | `output`, `outputPage`, `wait`, `stop` | [WorkspaceTools data face](../architecture/rust-agent/plugins/WorkspaceTools.md#data-face) |
 | `sessionMethods.shell` / `ShellSession` | session, branch | the shell operations | [ShellInput](../architecture/rust-agent/plugins/ShellInput.md) |
 
 `hostPlatform`'s handle methods (`spawn_tree`, `spawn_with_stdin_process`, `spawn_pty`,
-`build_process_spec`, `child_path_process`) stay `#[service(skip)]`; they carry process handles and
-cannot cross. The service serves the command task operations on `hostPlatform`: `spawn` returns a task id and
-the process/output state stays with the owner; `wait`, `kill`, `settle`, `output`, `retainOutput`
-and `tail` work by that id. `WorkspaceTools` and `backgroundExec` use the task id; the branch keeps
+`build_process_spec`, `child_path_process`, `prepare_isolated_process`, `installed_toolchains`)
+are private execution mechanics: they carry process handles or build what the face starts. The
+service serves the command task operations on `hostPlatform`: `spawn` returns a task id and the
+process/output state stays with the owner; `wait`, `kill`, `settle`, `output`,
+`retainOutput`, `tail` and `closeStdin` work by that id. `WorkspaceTools` and `backgroundExec` use the task id; the branch keeps
 the task record and the facts. `shell`/`write`/`resize` are served by the same owner; the owner
 records the command capture and `ShellSession` keeps only queue, timeout and occupancy policy. `spawnWithStdin` and `spawnConfined` are the existing methods
 Hooks and OCR call, now with data requests and replies. `removeOutputDirectory` and `childPath`

@@ -2,6 +2,7 @@
 //! ([Prompt §3.3 and §3.4](../../../docs/design/plugins/Prompt.md#33-one-composition-two-paths)).
 
 use crate::local_support;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 
 use crate::compaction_support;
 
@@ -10,7 +11,7 @@ use dim_agent_capabilities::{
     defaults,
     history::HistoryRenderer,
     host::*,
-    host_platform::HostPlatform,
+    host_platform::{HostPlatform, testing},
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
     prompt_guide::{GuideEntries, GuideEntry, GuideScope},
@@ -92,7 +93,7 @@ fn mock_model_hosts(builder: &mut AgentBuilder) {
 /// read.
 async fn platform_host(builder: &AgentBuilder, dirs: &Dirs) -> MinimalHost {
     MinimalHost::start_with(builder, |root, _| {
-        root.provide_as::<HostPlatform>(Arc::new(platform(&dirs.home)))?;
+        root.provide_as::<HostPlatform>(Arc::new(testing::platform_with(platform(&dirs.home))))?;
         Ok(())
     })
     .await
@@ -1818,7 +1819,7 @@ struct BranchGuideProbeOwner {
     views: Arc<Mutex<Vec<(String, FiberView)>>>,
     tables: Arc<Mutex<Vec<Arc<GuideEntries>>>>,
     key: Key<GuideEntries>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl BranchGuideProbeOwner {
     fn new(
@@ -1852,7 +1853,7 @@ impl DynPlugin for BranchGuideProbeOwner {
             let identity = ctx.require_at(&self.identity)?;
             let table = ctx.require_at(&self.key)?;
             self.tables.lock().unwrap().push(table.clone());
-            let branch = identity.branch_id.clone();
+            let branch = identity.branch_id().clone();
             let view = mount_active(
                 ctx,
                 BranchGuideProbe {

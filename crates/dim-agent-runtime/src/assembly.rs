@@ -1176,15 +1176,24 @@ impl SessionAssembly {
     /// the tree, or when the Session's loaded scope is gone.
     ///
     /// [#2227]: https://github.com/arcships/dim/pull/2227
+    /// The line `id` as its holder selects it, keeping why a line the Session
+    /// knows is not selectable: an ended line and a line this Session does not
+    /// hold are different answers.
+    /// The published line `id` of this Session, closing or not.
     pub(crate) fn published_line(&self, id: &str) -> Option<Arc<BranchRuntime>> {
+        self.published_result(id).ok()
+    }
+
+    pub(crate) fn published_result(&self, id: &str) -> crate::Result<Arc<BranchRuntime>> {
         // The one tree lookup a selection makes, where a flow test holds it.
         #[cfg(feature = "testing")]
         crate::testing::lifecycle(&self.id, id);
-        let loaded = self.loaded().ok()?;
+        let loaded = self.loaded()?;
         let tree = loaded
             .ctx
-            .get_at::<dyn TimelineTreeControl>(&loaded.scope.key::<dyn TimelineTreeControl>())?;
-        Some(tree.published(id).ok()?.0)
+            .get_at::<dyn TimelineLifecycle>(&loaded.scope.key::<dyn TimelineLifecycle>())
+            .ok_or_else(|| crate::AgentError::Closed(self.id.clone()))?;
+        tree.published(id).map(|branch| branch.0)
     }
 
     /// What a route reads of this Session's assembly to decide whether it may
@@ -1218,19 +1227,6 @@ impl DynPlugin for SessionScopePlugin {
                     self.extension_groups.clone(),
                 )),
             )?;
-            ctx.provide_at(scope.key::<SessionConfig>(), Arc::new(owner.config.clone()))?;
-            ctx.provide_at(
-                scope.key::<AgentConfig>(),
-                Arc::new(owner.assembly.config.clone()),
-            )?;
-            ctx.provide_at(
-                scope.key::<SessionIdentity>(),
-                Arc::new(SessionIdentity {
-                    session_id: owner.id.clone(),
-                    restored: owner.restored,
-                    unloading: owner.unloading.clone(),
-                }),
-            )?;
             ctx.provide_at(
                 scope.key::<SessionLifecycle>(),
                 Arc::new(owner.lifecycle.clone()),
@@ -1250,10 +1246,9 @@ impl DynPlugin for SessionScopePlugin {
             for provide in &owner.assembly.values {
                 provide(ctx, &scope)?;
             }
-            ctx.provide_at(
-                scope.key::<crate::SessionScope>(),
-                Arc::new(crate::SessionScope::new(owner)),
-            )?;
+            let session_scope = Arc::new(crate::SessionScope::new(owner, scope.instance));
+            crate::SessionScope::register(&session_scope, scope.instance);
+            ctx.provide_at(scope.key::<crate::SessionScope>(), session_scope)?;
             {
                 let mut loaded = owner.loaded.lock().unwrap();
                 if loaded.is_some() {
@@ -1413,17 +1408,12 @@ impl DynPlugin for BranchScopePlugin {
             let dispatcher = Dispatcher::new(scope.instance, owner.sequence, timeline.clone());
             ctx.provide_at(scope.key::<Timeline>(), Arc::new(timeline.clone()))?;
             ctx.provide_at(scope.key::<Dispatcher>(), Arc::new(dispatcher.clone()))?;
-            let lifecycle = BranchLifecycle::new();
+            let ended = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let lifecycle =
+                BranchLifecycle::new(session.id.clone(), owner.id.clone(), ended.clone());
             ctx.provide_at(scope.key::<BranchLifecycle>(), Arc::new(lifecycle.clone()))?;
             let opening = BranchOpening::new(session.assembly.startup_timeout);
             ctx.provide_at(scope.key::<BranchOpening>(), Arc::new(opening.clone()))?;
-            ctx.provide_at(
-                scope.key::<TimelineIdentity>(),
-                Arc::new(TimelineIdentity {
-                    session_id: session.id.clone(),
-                    branch_id: owner.id.clone(),
-                }),
-            )?;
             *owner.loaded.lock().unwrap() = Some(Arc::new(LoadedBranch {
                 scope: Loaded {
                     ctx: ctx.clone(),
@@ -1567,6 +1557,7 @@ impl TimelineFactory {
                     scope,
                     branch.timeline.clone(),
                     branch.dispatcher.clone(),
+                    branch.lifecycle.ended_handle(),
                     branch.lifecycle.clone(),
                     branch.opening.clone(),
                     parent.lifecycle.faults.clone(),
@@ -1891,7 +1882,7 @@ pub(crate) fn loader_error(error: rutis_loader::LoaderError) -> AgentError {
 pub(crate) struct BuiltSession {
     pub owner: Arc<SessionAssembly>,
     pub view: FiberView,
-    pub tree: Arc<dyn TimelineTreeControl>,
+    pub tree: Arc<dyn TimelineLifecycle>,
 }
 
 pub(crate) enum SessionInitialization {
@@ -1929,6 +1920,7 @@ pub(crate) async fn build_session(
     }
     let startup_timeout = assembly.startup_timeout;
     let host = &placement.anchor;
+    let unloading = CancellationToken::new();
     let owner = Arc::new(SessionAssembly {
         assembly,
         extension: Mutex::new(extension),
@@ -1937,8 +1929,8 @@ pub(crate) async fn build_session(
         config,
         id,
         restored: matches!(initialization, SessionInitialization::Restore(_)),
-        unloading: CancellationToken::new(),
-        lifecycle: SessionLifecycle::new(closing.clone()),
+        unloading: unloading.clone(),
+        lifecycle: SessionLifecycle::new(closing.clone(), unloading),
         closing,
         loaded: Mutex::new(None),
         mounted: Arc::default(),
@@ -1987,9 +1979,9 @@ pub(crate) async fn build_session(
                 .collect(),
         });
         *owner.loaded.lock().unwrap() = Some(session.clone());
-        let tree = required::<dyn TimelineTreeControl>(
+        let tree = required::<dyn TimelineLifecycle>(
             &session.ctx,
-            session.scope.key::<dyn TimelineTreeControl>(),
+            session.scope.key::<dyn TimelineLifecycle>(),
         )?;
         let phase = match &initialization {
             SessionInitialization::Prepared(_) | SessionInitialization::Restore(_) => {
@@ -2001,7 +1993,7 @@ pub(crate) async fn build_session(
             match initialization {
                 SessionInitialization::Prepared(branches)
                 | SessionInitialization::Restore(branches) => tree.restore(branches).await,
-                SessionInitialization::New => tree.create_main().await.map(|_| ()),
+                SessionInitialization::New => tree.create_main().await,
             }
         };
         tokio::pin!(initialize);
@@ -2031,12 +2023,7 @@ pub(crate) async fn build_session(
         // (#1955).
         let failure = match (initialize, owner.lifecycle.faults.failure()) {
             (Ok(()), recorded) => recorded,
-            (Err(error), Some(fault))
-                if matches!(fault, AgentError::Storage(_))
-                    || !matches!(error, AgentError::Storage(_)) =>
-            {
-                Some(fault)
-            }
+            (Err(error), Some(fault)) if fault.is_storage() || !error.is_storage() => Some(fault),
             (Err(error), _) => Some(error),
         };
         if let Some(error) = failure {
@@ -2127,7 +2114,9 @@ pub async fn wait_active(
         .unwrap_or_else(|| Err(timed_out(ctx, views, None)))
 }
 
-async fn active_rows(views: &[FiberView], cancel: &CancellationToken) -> Result<()> {
+/// Waits for all rows to become active, or returns the first failure, disposal or cancellation.
+/// The caller owns the opening deadline.
+pub async fn active_rows(views: &[FiberView], cancel: &CancellationToken) -> Result<()> {
     let mut waiting: Vec<_> = views.iter().map(|view| (view, view.watch())).collect();
     loop {
         let mut index = 0;

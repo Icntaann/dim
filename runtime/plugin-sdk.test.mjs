@@ -174,7 +174,8 @@ void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'tim
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'lookup',
   args: ['notebook:unique'] });
 void sessions.history({ ...at, atLeast: 1, limit: 10 });
-void sessions.withdraw({ ...at, inputId: 'input' });
+void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'inputQueue', method: 'withdraw',
+  args: [{ input_id: 'input' }] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'stop',
   args: ['Stopped by automation'] });
 void sessions.call({ sessionId: at.sessionId, lineId: at.branchId, service: 'timelineContext', method: 'idle', args: [] });
@@ -287,10 +288,10 @@ const wireFailure: MethodReply = { code: -32602, appError: 'invalid_params', mes
 // @ts-expect-error an event record names its branch.
 const unscopedRecord: SessionBroadcast = { kind: 'event', event: record.event };
 declare const branch: Services;
-const session = await branch.sessionIdentity.get();
+const session = await branch.sessionScope.describe();
 const sessionId: string = session.sessionId;
 const restored: boolean = session.restored;
-const config: SessionConfig = await branch.sessionConfig.get();
+const config: SessionConfig = session.config;
 const published: boolean = await branch.sessionLifecycle.activated();
 const held = await branch.sessionLifecycle.hold();
 const released: boolean = held === null ? false : await branch.sessionLifecycle.release(held);
@@ -322,13 +323,13 @@ const referencedEntry = await branch.timeline.query({
   page: { limit: 1 },
 });
 void referencedEntry;
-void branch.treeCommands.input('main', { blocks: [{ type: 'raw', text: 'source marker' }], mode: 'queue' });
-void branch.treeCommands.create('main', cutoff, { prompt: 'child', source: { kind: 'host', operation_id: 'create-id' } }, cancelled);
-const info = await branch.treeCommands.info('main');
-const parentCut: number | bigint | null | undefined = info.branch_point;
+void branch.timelineContext.input({ blocks: [{ type: 'raw', text: 'source marker' }], mode: 'queue' });
+void branch.timelineTree.create({ parent: 'main', at: cutoff, options: { prompt: 'child', source: { kind: 'host', operation_id: 'create-id' } }, open: null }, cancelled);
+const directoryRecord = await branch.timelineTree.line('main');
+const parentCut: number | bigint | null | undefined = directoryRecord.info.branch_point;
 const active: boolean = await branch.branchLifecycle.activated();
 const closing: Promise<void> = branch.branchLifecycle.closing();
-const identity: { sessionId: string; branchId: string } = await branch.timelineIdentity.get();
+const identity: { sessionId: string; branchId: string } = await branch.timelineContext.identity();
 declare const failed: AgentErrorThrown;
 const code: string = failed.code;
 void own; void parentCut; void active; void closing; void identity; void code;
@@ -337,9 +338,9 @@ void branch.dispatcher.listen({}, 'counter', ['input/message'], () => {});
 // @ts-expect-error a handler returns void or a Promise of void.
 void branch.dispatcher.listen('counter', ['input/message'], () => 'ack');
 // @ts-expect-error native input uses blocks, not the sessions service's rawBlocks.
-void branch.treeCommands.input('main', { rawBlocks: [{ text: 'source marker' }] });
+void branch.timelineContext.input({ rawBlocks: [{ text: 'source marker' }] });
 // @ts-expect-error native source field spelling comes from Rust serde.
-void branch.treeCommands.create('main', 0, { prompt: 'child', source: { kind: 'host', operationId: 'id' } }, cancelled);
+void branch.timelineTree.create({ parent: 'main', at: 0, options: { prompt: 'child', source: { kind: 'host', operationId: 'id' } }, open: null }, cancelled);
 // @ts-expect-error sequence values must retain their number | bigint type.
 const lossyCut: number = cutoff;
 `);

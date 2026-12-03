@@ -29,6 +29,8 @@ pub enum HostError {
 }
 #[derive(Debug, Clone)]
 pub struct ModelFailureFacts {
+    /// A non-success HTTP response rejected this exchange before its stream opened.
+    pub http_rejection: bool,
     /// Decided where the provider error is read; retry reads it.
     pub kind: ModelFailureKind,
     /// One specific sentence: the provider's message, or the innermost
@@ -58,6 +60,7 @@ impl ModelFailureFacts {
     /// beyond the message it already carries.
     pub fn unknown(reason: Option<String>) -> Self {
         Self {
+            http_rejection: false,
             kind: dim_agent_types::ModelFailureKind::Unknown,
             reason: reason.as_deref().and_then(|text| {
                 dim_agent_types::one_line(text, dim_agent_types::FAILURE_REASON_CHARS)
@@ -83,7 +86,9 @@ pub enum HostErrorKind {
         code: Option<String>,
     },
     InvalidRequest,
+    RequestTooLarge,
     Unsupported,
+    NoAvailableModel,
     Transport,
     OwnerClosed,
 }
@@ -617,6 +622,17 @@ where
 {
     T::deserialize(deserializer).map(Some)
 }
+impl ModelConnection {
+    pub fn image_destination(&self) -> crate::images::ImageDestination<'_> {
+        let (protocol, preset) = match self {
+            Self::Http(connection) => (Some(connection.protocol), connection.preset.as_deref()),
+            Self::Bedrock(_) => (Some(ModelProtocol::Bedrock), None),
+            Self::Local => (None, None),
+        };
+        crate::images::ImageDestination { protocol, preset }
+    }
+}
+
 /// Request-local credentials stay with the caller, never with the transport.
 pub struct ResolvedModelConnection {
     pub connection: ModelConnection,
@@ -797,7 +813,7 @@ impl From<HostError> for ModelPortError {
                 ..
             } => Self::OwnerClosed { message },
             HostError::Failed {
-                kind: HostErrorKind::InvalidRequest,
+                kind: HostErrorKind::InvalidRequest | HostErrorKind::RequestTooLarge,
                 ..
             } => Self::InvalidRequest { message },
             HostError::Failed {
@@ -1507,6 +1523,27 @@ pub trait SessionFilesService: Send + Sync + 'static {
             })
         })
     }
+    /// Returns the byte length of an immutable file owned by the Session.
+    fn size(
+        &self,
+        session_id: String,
+        file_id: String,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<u64, SessionFileError>> + Send + '_>> {
+        Box::pin(async move {
+            let mut offset = 0;
+            loop {
+                let chunk = self
+                    .read(session_id.clone(), file_id.clone(), offset, cancel.clone())
+                    .await?;
+                if chunk.is_empty() {
+                    return Ok(offset);
+                }
+                offset += chunk.len() as u64;
+            }
+        })
+    }
+
     /// Reads at most 64 KiB from an immutable file owned by the Session.
     fn read(
         &self,

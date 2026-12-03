@@ -8,7 +8,7 @@ exposes loop state without itself executing model or tool effects.
 
 | Service | Purpose |
 | --- | --- |
-| `B:ContextPreparation` | Transfer the request-local projection without another history read. |
+| `B:ContextPreparationOwner` | Transfer the request-local projection without another history read. |
 | `S:HistoryRenderer` | Render supported context history for requests. |
 | `S:ContextModelHost` | Window facts; with the strategy, context recovery and manual compaction are available. |
 | `S:CompactionStrategyHost` | The compaction strategy its manual step calls through ContextPolicy. |
@@ -16,7 +16,7 @@ exposes loop state without itself executing model or tool effects.
 | `B:ToolBinding` | Pin and release request tool handlers. |
 | `B:Dispatcher` | Hand off restored state to live step outcomes, inputs and interrupts. |
 | `B:Timeline` | Commit turn/step transitions. |
-| `B:TimelineIdentity` | This branch's id selects the guide entries in force. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `S:GuideEntries` | Compose the System it places on a host-prepared request. |
 
 ## Events and lifetime

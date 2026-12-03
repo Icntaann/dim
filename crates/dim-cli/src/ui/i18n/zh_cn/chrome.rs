@@ -1,18 +1,70 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完成",
+        "Account sharing changed." => "账号共享状态已更改。",
+        "Dim account remote access" => "Dim 账号远程访问",
+        "Add device" => "添加设备",
+        "Authorized devices" => "已授权设备",
+        "Allow connections" => "允许连接",
+        "Revoke all local pairings" => "撤销所有本地配对",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "断开局域网和 Tailscale 终端并要求重新配对？"
+        }
+        "Account sharing is unavailable in this build." => "此版本未配置账号远程访问。",
+        "Authorize and enable" => "授权并开启",
+        "Enable a connection method first." => "请先开启一种连接方式。",
+        "No authorized devices" => "暂无已授权设备",
+        "Revoke access" => "撤销授权",
+        "Device authorization" => "设备授权",
+        "Revoke access?" => "撤销授权？",
+        "Show QR code" => "显示二维码",
+        "Account invitation" => "账号邀请",
+        "Generate a new code" => "重新生成",
+        "Device authorized" => "设备已授权",
+        "Enlarge the terminal to show the QR code." => "放大终端以显示二维码。",
+        "Space toggle · Enter open · Esc back" => "空格 开关 · Enter 详情 · Esc 返回",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 选择 · Enter 确定 · Esc 返回",
+        "Sharing helper stopped." => "共享进程已停止。",
         "Computers" => "电脑",
-        "Active sessions" => "活跃会话",
         "Reconnect {name}" => "重新连接 {name}",
         "Resume this view" => "恢复当前会话界面",
         "Current" => "当前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘记配对",
+        "Forget the saved pairing for {name}?" => "忘记与 {name} 的本机配对记录？",
         "Remembered" => "已记住",
-        "Token required" => "需要 Token",
+        "Pairing required" => "需要配对",
+        "New pairing code" => "生成配对码",
+        "Pairing code" => "配对码",
+        "Revoke all pairings" => "撤销所有配对",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "断开所有共享终端并要求重新配对？"
+        }
+        "Valid for five minutes and one computer." => "五分钟内有效，仅供一台电脑使用。",
+        "Pairing code expired." => "配对码已过期。",
+        "Enter the pairing code shown on the other computer" => "请输入另一台电脑上显示的配对码",
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "配对码无效或已过期，请在另一台电脑上生成新码。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "配对已重置，请在另一台电脑上生成新码。"
+        }
         "Add by address…" => "按地址添加…",
+        "Connection method" => "连接方式",
+        "Backend" => "后端",
+        "Allowed node or tag" => "允许的节点或标签",
+        "Backend (system or node hostname)" => "后端（system 或节点主机名）",
+        "Pairing" => "配对",
+        "Terminal" => "终端",
+        "Ready" => "可用",
+        "Starting…" => "正在启动…",
+        "Tailscale is not running" => "Tailscale 未运行",
+        "Sign in to Tailscale" => "请登录 Tailscale",
+        "Tailscale node key expired" => "Tailscale 节点密钥已过期",
+        "Choose an allowed node or tag" => "请选择允许的节点或标签",
         "LAN or Tailscale" => "局域网或 Tailscale",
         "Connecting…" => "正在连接…",
         "New session…" => "新建会话…",
         "Choose a directory" => "选择目录",
-        "Attached" => "已连接",
         "Drives" => "驱动器",
         "Parent" => "上一级",
         "Start a session here" => "在此目录新建会话",
@@ -29,11 +81,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "远程访问",
         "Allow connections to this computer" => "允许其他电脑连接本机",
         "Computer name" => "电脑名称",
-        "Sharing token" => "共享 Token",
-        "Reset sharing token" => "重置共享 Token",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "断开所有已连接的远程终端并生成新 Token？"
-        }
+        "Addresses" => "地址",
         "y confirm · Esc cancel" => "y 确认 · Esc 取消",
         "Enter save · Esc cancel" => "Enter 保存 · Esc 取消",
         "Beginning of conversation" => "已到对话开头",
@@ -424,11 +472,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Model · Generate locally" => "模型 · 本地生成",
         "Local generation makes zero model requests." => "本地生成不会调用模型。",
         "Default: current-session diagnostics only." => "默认只打包当前会话的诊断信息。",
+        "Email the ZIP to {email}" => "可将 ZIP 作为附件发送至 {email}",
         "Redact is off. The ZIP may contain sensitive text from recent messages." => {
             "脱敏已关闭。ZIP 可能包含近期对话中的敏感内容。"
         }
         "Turn Redact off to attach recent user/assistant text to ZIP; it may contain sensitive data." => {
             "只有主动关闭脱敏，才会将近期用户和助手正文附加到 ZIP；可能含敏感信息。"
+        }
+        "Diagnostics only; no conversation." => "仅包含诊断信息，不包含对话。",
+        "No conversation excerpts in this plan." => "此报告计划没有对话片段。",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "已包含对话片段；脱敏无法去除所有敏感内容。"
+        }
+        "Conversation included without redaction." => "已包含对话片段，未开启脱敏。",
+        "Conversation requested; check the updated preview." => {
+            "已选择包含对话，请检查更新后的预览。"
+        }
+        "Report plan included conversation without permission." => {
+            "报告计划未经允许包含了对话，已拒绝。"
+        }
+        "[ ] Include conversation" => "[ ] 包含对话",
+        "[x] Include conversation" => "[x] 包含对话",
+        "Check the preview for sensitive text before sharing." => {
+            "分享前请检查预览中是否仍有敏感内容。"
         }
         "Error diagnostics only; no session text is available." => {
             "仅打包错误诊断信息；没有可收集的会话正文。"
@@ -457,7 +523,46 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter apply · Esc back" => "Enter 应用 · Esc 返回",
         "Save ZIP" => "保存 ZIP",
         "Saved ZIP" => "ZIP 已保存至",
-        "Email the ZIP to {email}" => "可将 ZIP 作为附件发送至 {email}",
+        "Preview ZIP files" => "预览 ZIP 内的文件",
+        "Preview pending" => "正在准备预览",
+        "Preview unavailable" => "当前无法预览",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn 滚动 · Esc 返回",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn 详情 · ↑↓ 切换 · Enter 选择 · Esc 关闭"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "生成的文件与计划预览不一致，无法起草邮件。"
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "计划与 ZIP 的预览必须一致，才能起草邮件。"
+        }
+        "(o) Investigation only" => "(o) 仅排查问题",
+        "( ) Investigation only" => "( ) 仅排查问题",
+        "(o) Team-internal regression of this ZIP only" => "(o) 本附件仅限团队内部回归",
+        "( ) Team-internal regression of this ZIP only" => "( ) 本附件仅限团队内部回归",
+        "Local attachment preview" => "本机附件预览",
+        "Email is for investigating this report only, not evaluation." => {
+            "仅排查本报告所述问题，不授权评测。"
+        }
+        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
+            "仅限团队内部使用此 ZIP 做回归评测；不允许交给外部模型供应商、用于训练或公开。"
+        }
+        "Open email draft" => "打开邮件草稿",
+        "Email details" => "邮件信息",
+        "To: {email}" => "收件人：{email}",
+        "Subject: {subject}" => "主题：{subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "请手动附上已保存的 ZIP。若未打开草稿，请按下方信息手动撰写。未发送任何内容。"
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "未能打开邮件应用。请按下方信息撰写邮件并手动附上已保存的 ZIP。"
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "请手动撰写邮件并附上已保存的 ZIP。未发送任何内容。"
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "已保存的 ZIP 不存在、无法读取或已被修改。请重新保存一份。"
+        }
         "Draft a GitHub issue" => "在 GitHub 起草 Issue",
         "Give feedback on Discord" => "去 Discord 反馈",
         "Could not save ZIP" => "无法保存 ZIP",
@@ -474,6 +579,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         "Default for new sessions in {folder}: {model}" => "新会话在 {folder} 的默认模型：{model}",
         "Default for new sessions: {model}" => "新会话的默认模型：{model}",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "套餐已到期，Dim 托管模型暂不可用"
+        }
+        "Renew your Dim plan: {url}" => "续订 Dim 套餐：{url}",
         "Enter select · Esc clear/close" => "Enter 选择 · Esc 清除/关闭",
         "esc close" => "Esc 关闭",
         "Suggestions" => "建议",
@@ -523,6 +632,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Could not save the theme: {error}" => "无法保存主题：{error}",
 
         "Sessions" => "会话",
+        "Recent sessions unavailable: {error}" => "无法读取最近会话：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在准备中；请等待或取消后再切换电脑。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有两份草稿；请先清空一份再打开命令面板。"
+        }
         "Sessions · This workspace" => "会话 · 当前工作区",
         "Sessions · This repository" => "会话 · 当前仓库",
         "Sessions · All workspaces" => "会话 · 所有工作区",

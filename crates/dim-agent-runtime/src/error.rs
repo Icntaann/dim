@@ -10,6 +10,9 @@ pub enum AgentError {
     Closed(String),
     #[error("unknown branch: {0}")]
     UnknownBranch(String),
+    /// A submit check refused the input: the message is the caller's answer.
+    #[error("{0}")]
+    InputBlocked(String),
     /// The line has ended: it accepts no input and no new operation.
     #[error("branch has ended: {0}")]
     BranchEnded(String),
@@ -22,6 +25,9 @@ pub enum AgentError {
     },
     #[error("storage: {0}")]
     Storage(String),
+    /// The backend reported contention. Only the caller knows whether retrying is safe.
+    #[error("storage: {0}")]
+    StorageBusy(String),
     /// A write was accepted, but its publication or required outcome was not
     /// confirmed. Callers must reconcile committed state before retrying.
     #[error("{0}")]
@@ -54,6 +60,8 @@ pub enum AgentError {
 #[serde(rename_all = "camelCase")]
 pub enum SessionFault {
     InvalidInput(String),
+    /// A submit check refused the input.
+    InputBlocked(String),
     Closed(String),
     UnknownBranch(String),
     BranchEnded(String),
@@ -82,10 +90,11 @@ impl From<AgentError> for SessionFault {
             AgentError::Closed(value) => Self::Closed(value),
             AgentError::UnknownBranch(value) => Self::UnknownBranch(value),
             AgentError::BranchEnded(value) => Self::BranchEnded(value),
+            AgentError::InputBlocked(value) => Self::InputBlocked(value),
             AgentError::BranchRefused { refusal, message } => {
                 Self::BranchRefused { refusal, message }
             }
-            AgentError::Storage(value) => Self::Storage(value),
+            AgentError::Storage(value) | AgentError::StorageBusy(value) => Self::Storage(value),
             AgentError::PublicationUnknown(value) => Self::PublicationUnknown(value),
             AgentError::Build(value) => Self::Build(value),
             AgentError::Cancelled(value) => Self::Cancelled(value),
@@ -107,6 +116,7 @@ impl From<SessionFault> for AgentError {
             SessionFault::Closed(value) => Self::Closed(value),
             SessionFault::UnknownBranch(value) => Self::UnknownBranch(value),
             SessionFault::BranchEnded(value) => Self::BranchEnded(value),
+            SessionFault::InputBlocked(value) => Self::InputBlocked(value),
             SessionFault::BranchRefused { refusal, message } => {
                 Self::BranchRefused { refusal, message }
             }
@@ -171,6 +181,10 @@ impl BranchRefusal {
 }
 
 impl AgentError {
+    pub(crate) fn is_storage(&self) -> bool {
+        matches!(self, Self::Storage(_) | Self::StorageBusy(_))
+    }
+
     /// The tree's refusal of an operation on a line.
     pub fn refused(refusal: BranchRefusal, message: impl Into<String>) -> Self {
         Self::BranchRefused {

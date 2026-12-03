@@ -1,14 +1,14 @@
 import { definePlugin } from '@arcships/rutis'
 import { partRow } from './part-row.ts'
 import type { PromptRegistry, PromptEntry } from '../../npm/plugin.js'
-import type { SessionIdentity } from '../../npm/branch-services.js'
+import type { SessionScope } from '../../npm/branch-services.js'
 
 const part = definePlugin<{ gate: string }>({
   name: 'PromptSourceFixture',
   provides: {},
-  inject: ['promptRegistry', 'sessionIdentity'],
+  inject: ['promptRegistry', 'sessionScope'],
   async apply(ctx, config) {
-    const identity = await ctx.use<SessionIdentity>('sessionIdentity').get()
+    const identity = await ctx.use<SessionScope>('sessionScope').describe()
     await ctx.use<PromptRegistry>('promptRegistry').register('fixture', async (target, cancelled) => {
       if (target.scope.kind === 'turn') {
         const id = target.scope.id

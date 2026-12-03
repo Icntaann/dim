@@ -80,7 +80,10 @@ fn effective_override_and_reset_use_the_same_bundled_projection() {
     };
     let defaults = vec![
         catalog
-            .project(&provider, &json!({ "id": "gpt-5-nano" }))
+            .project(
+                &provider,
+                &json!({ "id": "gpt-5-nano", "capabilities": {"inputLimits": {"maxImages": 12}} }),
+            )
             .unwrap(),
     ];
     let base = catalog.effective_models(&provider, &defaults, &[]);
@@ -89,6 +92,10 @@ fn effective_override_and_reset_use_the_same_bundled_projection() {
         &base[0],
         ModelEdit {
             display_name: Some("Mine".into()),
+            input_limits: Some(dim_agent_types::ModelInputLimits {
+                max_images: std::num::NonZeroU32::new(2),
+                ..Default::default()
+            }),
             ..Default::default()
         },
     );
@@ -98,6 +105,30 @@ fn effective_override_and_reset_use_the_same_bundled_projection() {
     assert_eq!(overridden[0].display_name, "Mine");
     assert_eq!(reset[0].display_name, row.display_name);
     assert_eq!(numbers(&reset[0]), numbers(&row));
+    assert_eq!(
+        overridden[0]
+            .capabilities
+            .declared()
+            .unwrap()
+            .input_limits
+            .unwrap()
+            .max_images
+            .unwrap()
+            .get(),
+        2
+    );
+    assert_eq!(
+        reset[0]
+            .capabilities
+            .declared()
+            .unwrap()
+            .input_limits
+            .unwrap()
+            .max_images
+            .unwrap()
+            .get(),
+        12
+    );
     let mut emptied = defaults[0].clone();
     emptied.capabilities = Default::default();
     let effective = catalog.effective_models(&provider, &[emptied], &[]);

@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
     agent_loop::AgentLoop,
     defaults,
     history::summary_message,
-    host_platform::{HostPlatform, ShellStatus},
+    host_platform::{HostFacts, HostPlatform, ShellStatus, testing},
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::testing::chain_events;
@@ -173,12 +173,14 @@ impl Files {
         let dir = std::env::temp_dir().join(format!("dim-compacted-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let mut platform = HostPlatform::current(ShellStatus::Unavailable {
-            code: "COMPACTED_BINDINGS_TEST",
-            reason: "The file tools run no command here.".into(),
-        })
-        .unwrap();
-        platform.home = dir.clone();
+        let platform = testing::platform_with(
+            HostFacts::from_process(ShellStatus::Unavailable {
+                code: "COMPACTED_BINDINGS_TEST",
+                reason: "The file tools run no command here.".into(),
+            })
+            .unwrap()
+            .with_home(dir.clone()),
+        );
         let model = Arc::new(Script::default());
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder
@@ -252,11 +254,10 @@ impl Files {
     }
     /// A manual compaction, waited for, returning its `retain_from`.
     async fn compact(&self, session: &Session) -> String {
-        let command = session
-            .service::<AgentLoop>("main")
-            .unwrap()
-            .compact()
-            .unwrap();
+        let command = dim_agent_capabilities::agent_loop::compact(
+            &session.service::<AgentLoop>("main").unwrap(),
+        )
+        .unwrap();
         let events = until(session, |events| {
             events.iter().any(|event| {
                 matches!(&event.kind,

@@ -167,6 +167,7 @@ fn malformed_call() -> HostError {
         budget: None,
         kind: HostErrorKind::Other,
         model: Some(Box::new(ModelFailureFacts {
+            http_rejection: false,
             kind: ModelFailureKind::MalformedResponse,
             reason: Some("invalid arguments for tool 'echo'".into()),
             status: None,
@@ -558,6 +559,7 @@ impl ModelDriver for AnnouncingFailure {
             budget: None,
             kind: HostErrorKind::Other,
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind: self.failure,
                 reason: Some("fixture rejection".into()),
                 status: None,
@@ -747,6 +749,7 @@ impl QuietThenAnnounced {
                 code: None,
             },
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind: ModelFailureKind::ServerError,
                 reason: Some("fixture rejection".into()),
                 status: Some(503),
@@ -921,11 +924,9 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
         .await
         .unwrap();
     entered.notified().await;
-    let command = session
-        .service::<AgentLoop>("main")
-        .unwrap()
-        .compact()
-        .unwrap();
+    let command =
+        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
+            .unwrap();
     release.notify_one();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1198,12 +1199,12 @@ impl ToolDriver for BoundaryTools {
         vec![definition(
             "boundary",
             "Hold the tool-result boundary",
-            serde_json::json!({"type":"object"}),
+            serde_json::json!({"type":"object","properties":{"image":{"type":"boolean"}}}),
         )]
     }
     fn execute(
         &self,
-        _: ToolCall,
+        call: ToolCall,
         _: ToolExecutionContext,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
@@ -1211,7 +1212,13 @@ impl ToolDriver for BoundaryTools {
             self.entered.notify_one();
             tokio::select! {
                 _ = cancel.cancelled() => Err(HostError::Cancelled("boundary cancelled".into())),
-                _ = self.release.notified() => Ok(ToolResult::text("boundary completed")),
+                _ = self.release.notified() => {
+                    let mut result = ToolResult::text("boundary completed");
+                    if call.input.get("image") == Some(&serde_json::Value::Bool(true)) {
+                        result.content = ToolContent::Blocks(vec![image("image/png", Some(TOOL_IMAGE), None)]);
+                    }
+                    Ok(result)
+                },
             }
         })
     }
@@ -1584,7 +1591,7 @@ impl RecoveryProbe {
             402 => ModelFailureKind::QuotaExhausted,
             404 => ModelFailureKind::NotFound,
             408 | 500..=599 => ModelFailureKind::ServerError,
-            413 => ModelFailureKind::ContextTooLong,
+            413 => ModelFailureKind::InvalidRequest,
             429 => ModelFailureKind::RateLimited,
             400..=499 => ModelFailureKind::InvalidRequest,
             _ => ModelFailureKind::Unknown,
@@ -1608,6 +1615,7 @@ impl RecoveryProbe {
                 None => HostErrorKind::Transport,
             },
             model: Some(Box::new(ModelFailureFacts {
+                http_rejection: false,
                 kind,
                 reason: Some("fixture rejection".into()),
                 status,
@@ -3670,17 +3678,26 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             steer: None,
         };
 
-        let (answer, replacement) = queue.withdraw_checked(withdraw(&first.id)).await.unwrap();
-        let Withdrawal::Deleted { sequence } = answer else {
-            panic!("held input not deleted: {answer:?}")
+        let outcome = queue.withdraw(withdraw(&first.id)).await.unwrap();
+        let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
+            panic!("held input not deleted: {outcome:?}")
         };
+        let replacement = outcome.replacement;
         assert!(replacement.is_none());
         assert_eq!(
-            queue.withdraw_checked(withdraw(&first.id)).await.unwrap().0,
+            queue
+                .withdraw(withdraw(&first.id))
+                .await
+                .unwrap()
+                .withdrawal,
             Withdrawal::NotHeld
         );
         assert_eq!(
-            queue.withdraw_checked(withdraw("unknown")).await.unwrap().0,
+            queue
+                .withdraw(withdraw("unknown"))
+                .await
+                .unwrap()
+                .withdrawal,
             Withdrawal::NotHeld
         );
         let mut dispatch = session.dispatch_watch("main").unwrap();
@@ -3697,10 +3714,10 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
         }
         assert_eq!(
             queue
-                .withdraw_checked(withdraw(&steered.id))
+                .withdraw(withdraw(&steered.id))
                 .await
                 .unwrap()
-                .0,
+                .withdrawal,
             Withdrawal::NotHeld
         );
         let user = UserInput {
@@ -3708,8 +3725,8 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
                 text: "second, now as steer".into(),
             }],
         };
-        let (answer, replacement) = queue
-            .withdraw_checked(InputWithdrawData {
+        let outcome = queue
+            .withdraw(InputWithdrawData {
                 steer: Some(InputMessageData {
                     user: Some(user),
                     mode: Some(InputMode::Steer),
@@ -3719,11 +3736,11 @@ async fn a_held_input_is_withdrawn_once_and_an_applied_one_is_not() {
             })
             .await
             .unwrap();
-        assert!(matches!(answer, Withdrawal::Deleted { .. }));
-        let replacement = replacement.unwrap();
+        assert!(matches!(outcome.withdrawal, Withdrawal::Deleted { .. }));
+        let replacement = outcome.replacement.unwrap();
         assert!(
             queue
-                .withdraw_checked(InputWithdrawData {
+                .withdraw(InputWithdrawData {
                     steer: Some(InputMessageData::text("x", Some(InputMode::Queue))),
                     ..withdraw(&second.id)
                 })
@@ -4266,18 +4283,18 @@ async fn a_withdrawn_handover_input_is_deleted_once() {
             .unwrap();
         queue_consumed_through(&session, handover.sequence).await;
         let queue = session.service::<InputQueue>("main").unwrap();
-        let (answer, replacement) = queue
-            .withdraw_checked(InputWithdrawData {
+        let outcome = queue
+            .withdraw(InputWithdrawData {
                 input_id: handover.id.clone(),
                 reason: Some("user removed it".into()),
                 steer: None,
             })
             .await
             .unwrap();
-        let Withdrawal::Deleted { sequence } = answer else {
-            panic!("held handover input not deleted: {answer:?}")
+        let Withdrawal::Deleted { sequence } = outcome.withdrawal else {
+            panic!("held handover input not deleted: {outcome:?}")
         };
-        assert!(replacement.is_none());
+        assert!(outcome.replacement.is_none());
         let events = deleted(&session, &handover.id).await;
         let first = events
             .iter()
@@ -4316,6 +4333,7 @@ fn model_with_vision(model_id: &str, vision: bool) -> ModelSelection {
                 model_id: model_id.into(),
             },
             capabilities: ModelCapabilities {
+                input_limits: None,
                 modalities: vec!["text".into()],
                 tool_calling: true,
                 streaming: true,
@@ -4655,11 +4673,48 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         .await
         .unwrap();
     session.idle("main").await.unwrap();
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the over-budget vision request is refused before the model host"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let failure = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelOutputEnd(data) => match &data.outcome {
+                ModelOutputOutcome::Failed {
+                    failure: Some(failure),
+                    ..
+                } => Some(failure.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("the refused request settles with a failure");
+    assert!(
+        failure
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Model request images exceed")),
+        "{:?}",
+        failure.reason
+    );
     for (model_id, vision) in [("vision", true), ("text", false)] {
+        let mut selected = model(model_id, vision);
+        selected
+            .capability_snapshot
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .input_limits = Some(ModelInputLimits {
+            max_images: std::num::NonZeroU32::new(2),
+            ..Default::default()
+        });
         session
             .configure(
                 ConfigureUpdate {
-                    model: Some(model(model_id, vision)),
+                    model: Some(selected),
                     ..Default::default()
                 },
                 "main",
@@ -4672,32 +4727,23 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
             .unwrap();
         session.idle("main").await.unwrap();
         if vision {
+            let sent = requests
+                .lock()
+                .unwrap()
+                .last()
+                .expect("text after an oversized image turn reaches the model")
+                .clone();
+            let pixels = sent_image_sources(&sent);
+            assert_eq!(pixels.len(), 2);
             assert!(
-                requests.lock().unwrap().is_empty(),
-                "the over-budget vision request is refused before the model host"
+                pixels
+                    .iter()
+                    .any(|image| image.data.as_deref() == Some(TOOL_IMAGE))
             );
-            let events = chain_events(&session, "main", ..).await.unwrap();
-            let failure = events
-                .iter()
-                .rev()
-                .find_map(|event| match &event.kind {
-                    EventKind::ModelOutputEnd(data) => match &data.outcome {
-                        ModelOutputOutcome::Failed {
-                            failure: Some(failure),
-                            ..
-                        } => Some(failure.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .expect("the refused request settles with a failure");
             assert!(
-                failure
-                    .reason
-                    .as_deref()
-                    .is_some_and(|reason| reason.contains("Model request images exceed 32 MiB")),
-                "{:?}",
-                failure.reason
+                sent_texts(&sent)
+                    .iter()
+                    .any(|text| text == "img:4739787cfd409e67")
             );
             continue;
         }
@@ -4717,8 +4763,8 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
                 .iter()
                 .filter(|text| *text == TOOL_IMAGE_REFERENCE)
                 .count(),
-            2,
-            "the attachment and this turn's tool image share one reference"
+            3,
+            "the attachment and both tool results share one reference"
         );
     }
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -5167,6 +5213,276 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     agent.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_updates_preserve_the_operator_image_on_a_tool_follow_up_and_retry() {
+    struct LimitedFollowUp(Arc<Mutex<Vec<Arc<ModelRequest>>>>);
+    impl ModelDriver for LimitedFollowUp {
+        fn invoke(
+            &self,
+            request: Arc<ModelRequest>,
+            connection: ModelConnection,
+            cancel: CancellationToken,
+        ) -> HostFuture<'_, ModelStream> {
+            self.0.lock().unwrap().push(request.clone());
+            if request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::ToolResult)
+                && sent_image_sources(&request).len() > 1
+            {
+                return Box::pin(async {
+                    Err(HostError::classified(
+                        HostErrorKind::RequestTooLarge,
+                        "fixture payload limit",
+                    ))
+                });
+            }
+            EchoModel.invoke(request, connection, cancel)
+        }
+    }
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let slot = Arc::new(Mutex::new(None));
+    let mut host = builder(
+        Arc::new(LimitedFollowUp(requests.clone())),
+        Arc::new(BoundaryTools {
+            entered: entered.clone(),
+            release: release.clone(),
+        }),
+    );
+    let handle = slot.clone();
+    host.require_feature(Feature::new("test.timeline-handle").branch(
+        "test.timeline-handle",
+        move |names| {
+            Ok(Box::new(TimelineHandle {
+                timeline: names.key()?,
+                slot: handle.clone(),
+            }))
+        },
+    ));
+    let agent = MinimalHost::start(&host).await.unwrap();
+    let mut model = model_with_vision("vision", true);
+    model
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
+    let session = agent
+        .create_session(
+            SessionConfig {
+                model,
+                tools: Some(vec!["boundary".into()]),
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    for (text, pixels) in [
+        ("earlier", "b2xk"),
+        (r#"tool:boundary {"image":true}"#, "bmV3"),
+    ] {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![
+                            ContentBlock::Text { text: text.into() },
+                            image("image/png", Some(pixels), None),
+                        ],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        if text == "earlier" {
+            session.idle("main").await.unwrap();
+        }
+    }
+    tokio::time::timeout(FLOW_GUARD, entered.notified())
+        .await
+        .unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let pin = requests.lock().unwrap().last().unwrap().clone();
+    let operator = pin.messages[pin.operator_message().unwrap()]
+        .as_ref()
+        .clone();
+    let turn = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let input = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::InputConsumed(data) => Some(data.input_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let cut = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.kind, EventKind::ModelStart(_)))
+        .unwrap();
+    let timeline: Timeline = slot.lock().unwrap().clone().unwrap();
+    timeline
+        .append(
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id: Some(turn),
+                request_id: None,
+                command: None,
+                start: None,
+                through: cut.sequence,
+                outcome: ContextCompactionResult::Completed {
+                    retain_from: cut.id.clone(),
+                    replacement: vec![operator],
+                    strategy: "test".into(),
+                    diagnostics: crate::context_flow::checkpoint_projection::diagnostics(),
+                    context_baseline: vec![],
+                    replacement_parts: Some(ReplacementParts {
+                        strategy: 0,
+                        digest: 0,
+                    }),
+                    pinned_inputs: Some(vec![input]),
+                    digest_entries: None,
+                },
+            })
+            .into(),
+        )
+        .unwrap();
+    let state = r#"<dim-state source="environment">changed</dim-state>"#;
+    let branch =
+        r#"<dim-branch-parent branch="main" head="8" after="7">changed</dim-branch-parent>"#;
+    let appended = session
+        .input(
+            InputMessageData {
+                mode: Some(InputMode::Append),
+                blocks: [state, branch]
+                    .into_iter()
+                    .map(|text| dim_agent_capabilities::context_block::raw(text.into(), None))
+                    .collect(),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    let mut dispatch = session.dispatch_watch("main").unwrap();
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            if events.iter().any(|event| {
+                matches!(&event.kind, EventKind::InputApplied(data) if data.input_id == appended.id)
+                    && dispatch.borrow().sequence >= event.sequence
+            }) {
+                break;
+            }
+            dispatch.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the runtime input is applied before the tool finishes");
+    release.notify_one();
+    session.idle("main").await.unwrap();
+    let attempts: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            request
+                .messages
+                .iter()
+                .any(|message| message.role == Role::ToolResult)
+        })
+        .cloned()
+        .collect();
+    let [first, follow_up] = attempts.as_slice() else {
+        panic!("expected two attempts, got {}", attempts.len())
+    };
+    let images = sent_image_sources(first);
+    assert_eq!(images.len(), 2);
+    assert!(
+        images
+            .iter()
+            .any(|source| source.data.as_deref() == Some("bmV3"))
+    );
+    assert!(sent_parts(follow_up).iter().any(|text| text == branch));
+    assert!(
+        sent_parts(follow_up).iter().any(|text| text == state),
+        "{:?}",
+        sent_parts(follow_up)
+    );
+    assert!(
+        follow_up
+            .messages
+            .iter()
+            .any(|m| m.role == Role::ToolResult)
+    );
+    assert!(
+        sent_texts(follow_up)
+            .iter()
+            .any(|text| text == TOOL_IMAGE_REFERENCE),
+        "{:?}",
+        sent_texts(follow_up)
+    );
+    let images = sent_image_sources(follow_up);
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].data.as_deref(), Some("bmV3"));
+    session
+        .input(
+            InputMessageData {
+                mode: Some(InputMode::Queue),
+                blocks: vec![dim_agent_capabilities::context_block::raw(
+                    "background completion".into(),
+                    None,
+                )],
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let background = requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(
+        background.metadata.as_ref().unwrap().turn_input,
+        Some(TurnInput::Background)
+    );
+    assert!(
+        sent_image_sources(&background).is_empty(),
+        "ended-turn pins can be reduced"
+    );
+    session
+        .input(InputMessageData::text(state, None), "main")
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    let quoted = requests.lock().unwrap().last().unwrap().clone();
+    let current = quoted.operator_message().unwrap();
+    assert_eq!(
+        quoted.messages[current].as_ref(),
+        &Message::text(Role::User, state)
+    );
+    assert_eq!(quoted.messages.len() - 1, current);
+    assert!(sent_image_sources(&quoted).is_empty());
+    agent.close().await.unwrap();
+}
+
 /// A vision model within the encoded-image budget receives a stored
 /// attachment and a stored tool image as their pixels.
 #[tokio::test]
@@ -5217,6 +5533,15 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
             .unwrap();
     }
     let mut model = model_with_vision("vision", true);
+    model
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
     model.metadata = Some(RequestMetadata {
         session_id: Some(session.id().into()),
         ..Default::default()
@@ -5235,7 +5560,7 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         .input(
             InputMessageData {
                 user: Some(UserInput {
-                    content: vec![attachment],
+                    content: vec![attachment.clone()],
                 }),
                 mode: Some(InputMode::Queue),
                 ..Default::default()
@@ -5299,6 +5624,31 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
             .any(|text| text.starts_with("img:") || text.starts_with("[Image omitted")),
         "no reference or placeholder replaces a pixel: {texts:?}"
     );
+    for _ in 0..3 {
+        session
+            .input(
+                InputMessageData {
+                    user: Some(UserInput {
+                        content: vec![attachment.clone()],
+                    }),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        let sent = requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(sent_image_sources(&sent).len(), 2);
+        assert!(
+            matches!(&sent.messages.last().unwrap().content, MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, MessagePart::Image { .. })))
+        );
+        assert!(
+            sent_texts(&sent)
+                .iter()
+                .any(|text| text == TOOL_IMAGE_REFERENCE)
+        );
+    }
     agent.close().await.unwrap();
 }
 

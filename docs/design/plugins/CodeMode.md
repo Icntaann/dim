@@ -357,7 +357,7 @@ The outer approval (when the outer call asks) has no `parent_call_id`.
 | `CodeModeRuns` | Process | `CodeModeSession`, `CodeModeBranch` | Resolve the calling Session and branch's runner; the process plugin provides it. |
 | `toolRegistry` | Session | `CodeModeSession` | Register the `codemode` tool. |
 | `ToolExecutor` | branch | `CodeModeBranch` | Read the pinned declarations, submit child `step/tool-call` batches, run child calls and join the parent gate. |
-| `TimelineIdentity` | branch | `CodeModeBranch` | The calling Session id and branch id. |
+| `B:BranchLifecycle` | branch | `CodeModeBranch` | The calling Session id and branch id, read Rust-only from the lifecycle. |
 | `rquickjs` | library | `CodeModeBranch` | The QuickJS runtime and the `tools` bridge. |
 
 The plugin does not depend on `ToolHost`, a handler registry, a second event bus, direct Session
@@ -452,7 +452,7 @@ CodeMode::apply(ctx):
   partRegistry.register(Branch,  "CodeModeBranch",  |names| CodeModeBranch::new(names, config))
 
 CodeModeSession::apply(ctx):
-  session_id = sessionIdentity.session_id
+  session_id = sessionScope.session_id
   tools.register(declaration = {
     name: "codemode",
     risk: "session",

@@ -1,5 +1,5 @@
 use super::*;
-use dim_agent_runtime::{Branch, QueryComparison, QueryPick, QueryRow, QueryValue};
+use dim_agent_runtime::{QueryComparison, QueryPick, QueryRow, QueryValue};
 use std::{collections::HashSet, num::NonZeroU64};
 
 const ORIGINS: &[&str] = &[
@@ -56,14 +56,38 @@ fn position(row: &QueryRow, index: usize) -> TimelinePosition {
 }
 
 struct Search<'a> {
-    branch: &'a Branch,
+    /// The line the candidates come from, its read bound to this line's id.
+    branch: Line<'a>,
     head: u64,
     chain: Vec<String>,
     cancel: &'a CancellationToken,
     person: Person,
     reader: &'static str,
 }
+/// One line's history read through the tree: the shape `Branch::query` had,
+/// now that a line is reached by id.
+struct Line<'a> {
+    tree: &'a TimelineTree,
+    id: String,
+}
+impl Line<'_> {
+    async fn query(
+        &self,
+        query: TimelineQuery,
+    ) -> Result<dim_agent_runtime::TimelineQueryReply, HostError> {
+        self.tree
+            .read(self.id.clone(), query)
+            .await
+            .map_err(HostError::from_agent)
+    }
+}
 impl Search<'_> {
+    async fn read(
+        &self,
+        query: TimelineQuery,
+    ) -> Result<dim_agent_runtime::TimelineQueryReply, HostError> {
+        self.branch.query(query).await
+    }
     fn request(&self, filter: QueryFilter, select: QuerySelect) -> TimelineQuery {
         TimelineQuery {
             scope: TimelineQueryScope::Chain,
@@ -101,7 +125,7 @@ impl Search<'_> {
         loop {
             let reply = tokio::select! {
                 _ = self.cancel.cancelled() => return Err(HostError::Cancelled(self.reader.into())),
-                reply = self.branch.query(query.clone()) => reply.map_err(HostError::from_agent)?,
+                reply = self.read(query.clone()) => reply?,
             };
             let QueryOutput::Events { events } = reply.result else {
                 unreachable!("Recall joins select events")
@@ -123,11 +147,7 @@ impl Search<'_> {
             },
         );
         query.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-        let reply = self
-            .branch
-            .query(query.clone())
-            .await
-            .map_err(HostError::from_agent)?;
+        let reply = self.read(query.clone()).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("anchor properties")
         };
@@ -140,11 +160,7 @@ impl Search<'_> {
                     kinds(&["input/consumed"]),
                     one_of("data.input_id", [json!(id)]),
                 ]));
-                let reply = self
-                    .branch
-                    .query(query)
-                    .await
-                    .map_err(HostError::from_agent)?;
+                let reply = self.branch.query(query).await?;
                 let QueryOutput::Rows { rows } = reply.result else {
                     unreachable!("consumption anchor")
                 };
@@ -209,11 +225,7 @@ impl Search<'_> {
         let mut current = HashMap::new();
         loop {
             check_cancel(self.cancel)?;
-            let reply = self
-                .branch
-                .query(query.clone())
-                .await
-                .map_err(HostError::from_agent)?;
+            let reply = self.branch.query(query.clone()).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("key consumption identities")
             };
@@ -225,11 +237,7 @@ impl Search<'_> {
                         fields: vec!["id".into(), "data.blocks[].key".into()],
                     },
                 );
-                let reply = self
-                    .branch
-                    .query(origins)
-                    .await
-                    .map_err(HostError::from_agent)?;
+                let reply = self.branch.query(origins).await?;
                 let QueryOutput::Rows { rows } = reply.result else {
                     unreachable!("key fields")
                 };
@@ -280,11 +288,7 @@ impl Search<'_> {
         );
         end_query.query.pick = Some(QueryPick::First);
         end_query.query.order_by.clear();
-        let reply = self
-            .branch
-            .query(end_query)
-            .await
-            .map_err(HostError::from_agent)?;
+        let reply = self.branch.query(end_query).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("turn end")
         };
@@ -325,11 +329,7 @@ impl Search<'_> {
         let mut lines = Vec::new();
         loop {
             check_cancel(self.cancel)?;
-            let reply = self
-                .branch
-                .query(query.clone())
-                .await
-                .map_err(HostError::from_agent)?;
+            let reply = self.branch.query(query.clone()).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("turn candidates")
             };
@@ -441,11 +441,7 @@ impl Search<'_> {
         compaction.query.pick = Some(QueryPick::Last);
         compaction.query.order_by.clear();
         compaction.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-        let reply = self
-            .branch
-            .query(compaction)
-            .await
-            .map_err(HostError::from_agent)?;
+        let reply = self.branch.query(compaction).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("compaction identity")
         };
@@ -579,11 +575,7 @@ impl Search<'_> {
             boundary.query.pick = Some(QueryPick::Last);
             boundary.query.order_by.clear();
             boundary.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-            let reply = self
-                .branch
-                .query(boundary)
-                .await
-                .map_err(HostError::from_agent)?;
+            let reply = self.branch.query(boundary).await?;
             let QueryOutput::Rows { rows } = reply.result else {
                 unreachable!("turn boundary")
             };
@@ -679,25 +671,29 @@ fn text_candidates(words: &[String]) -> Option<QueryFilter> {
 }
 
 pub(super) async fn run(
-    tree: &TreeCommands,
-    branch: &Branch,
+    tree: &TimelineTree,
     branch_id: &str,
+    head: u64,
     person: Person,
     arguments: &Query,
     cancel: &CancellationToken,
 ) -> Result<ToolResult, HostError> {
     let mut chain = vec![branch_id.to_owned()];
     while let Some(parent) = tree
-        .info(chain.last().unwrap().clone())
+        .line(chain.last().unwrap().clone())
         .map_err(HostError::from_agent)?
+        .info
         .parent
     {
         chain.push(parent);
     }
     chain.reverse();
     let search = Search {
-        branch,
-        head: branch.sequence(),
+        branch: Line {
+            tree,
+            id: branch_id.to_owned(),
+        },
+        head,
         chain,
         cancel,
         person,
@@ -756,10 +752,7 @@ pub(super) async fn run(
     let mut hits: Vec<(u64, String, String)> = Vec::new();
     loop {
         check_cancel(cancel)?;
-        let reply = branch
-            .query(query.clone())
-            .await
-            .map_err(HostError::from_agent)?;
+        let reply = search.read(query.clone()).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("Recall candidates")
         };
@@ -877,9 +870,9 @@ fn mark_current(
 }
 
 pub(super) async fn open(
-    tree: &TreeCommands,
-    branch: &Branch,
+    tree: &TimelineTree,
     branch_id: &str,
+    head: u64,
     person: Person,
     arguments: &Query,
     cancel: &CancellationToken,
@@ -887,16 +880,20 @@ pub(super) async fn open(
     let id = arguments.open.as_ref().expect("open argument");
     let mut chain = vec![branch_id.to_owned()];
     while let Some(parent) = tree
-        .info(chain.last().unwrap().clone())
+        .line(chain.last().unwrap().clone())
         .map_err(HostError::from_agent)?
+        .info
         .parent
     {
         chain.push(parent);
     }
     chain.reverse();
     let search = Search {
-        branch,
-        head: branch.sequence(),
+        branch: Line {
+            tree,
+            id: branch_id.to_owned(),
+        },
+        head,
         chain,
         cancel,
         person,
@@ -918,10 +915,7 @@ pub(super) async fn open(
             .to_vec(),
         },
     );
-    let reply = branch
-        .query(query.clone())
-        .await
-        .map_err(HostError::from_agent)?;
+    let reply = search.read(query.clone()).await?;
     let QueryOutput::Rows { mut rows } = reply.result else {
         unreachable!("Recall origin fields")
     };
@@ -936,7 +930,7 @@ pub(super) async fn open(
                 kinds(&["input/consumed"]),
                 one_of("data.input_id", [json!(id)]),
             ]));
-            let reply = branch.query(query).await.map_err(HostError::from_agent)?;
+            let reply = search.read(query).await?;
             let QueryOutput::Rows { rows: consumed } = reply.result else {
                 unreachable!("Recall consumption")
             };
@@ -1042,11 +1036,7 @@ impl Search<'_> {
                 fields: vec!["data".into()],
             },
         );
-        let reply = self
-            .branch
-            .query(query)
-            .await
-            .map_err(HostError::from_agent)?;
+        let reply = self.branch.query(query).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("input properties")
         };
@@ -1101,9 +1091,9 @@ impl Search<'_> {
 }
 
 pub(super) async fn index(
-    tree: &TreeCommands,
-    branch: &Branch,
+    tree: &TimelineTree,
     branch_id: &str,
+    head: u64,
     calling_turn: &str,
     person: Person,
     arguments: &Query,
@@ -1111,16 +1101,20 @@ pub(super) async fn index(
 ) -> Result<ToolResult, HostError> {
     let mut chain = vec![branch_id.to_owned()];
     while let Some(parent) = tree
-        .info(chain.last().unwrap().clone())
+        .line(chain.last().unwrap().clone())
         .map_err(HostError::from_agent)?
+        .info
         .parent
     {
         chain.push(parent);
     }
     chain.reverse();
     let search = Search {
-        branch,
-        head: branch.sequence(),
+        branch: Line {
+            tree,
+            id: branch_id.to_owned(),
+        },
+        head,
         chain,
         cancel,
         person,
@@ -1146,7 +1140,7 @@ pub(super) async fn index(
     );
     turns.query.order_by[0].direction = TimelineQueryDirection::Descending;
     turns.page.as_mut().unwrap().limit = NonZeroU64::new((PAGE_ENTRIES + 1) as u64).unwrap();
-    let reply = branch.query(turns).await.map_err(HostError::from_agent)?;
+    let reply = search.read(turns).await?;
     let QueryOutput::Rows { rows } = reply.result else {
         unreachable!("turn positions")
     };
@@ -1182,10 +1176,7 @@ pub(super) async fn index(
         boundary.query.pick = Some(QueryPick::First);
         boundary.query.order_by.clear();
         boundary.page.as_mut().unwrap().limit = NonZeroU64::MIN;
-        let reply = branch
-            .query(boundary)
-            .await
-            .map_err(HostError::from_agent)?;
+        let reply = search.read(boundary).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("turn boundary")
         };
@@ -1234,10 +1225,7 @@ pub(super) async fn index(
     let compaction = search.current_compaction().await?;
     loop {
         check_cancel(cancel)?;
-        let reply = branch
-            .query(query.clone())
-            .await
-            .map_err(HostError::from_agent)?;
+        let reply = search.read(query.clone()).await?;
         let QueryOutput::Rows { rows } = reply.result else {
             unreachable!("index properties")
         };

@@ -5,6 +5,7 @@
     reason = "shared integration test fixture keeps unused helper hooks"
 )]
 
+pub use dim_agent_capabilities::timeline_tree::{SessionTreeExt, TimelineTree, TreeTestExt};
 use dim_agent_capabilities::{
     defaults,
     environment_clients::{SessionClientsHost, SessionPresences},
@@ -12,14 +13,14 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+        ExecShellRuntime, HostFacts, HostPlatform, Os, OutputEncoding, ShellEdition, ShellSource,
+        ShellStatus,
     },
     model_provider::ModelProviderPlugin,
     permission::{CommandRules, NoCommandRules},
     prompt_sources,
     skill_settings::{SkillSettings, SkillSettingsHost},
     skills::{self, MemorySkillSettings, SkillsCatalog, SkillsCatalogPlugin},
-    timeline_tree::TreeCommands,
 };
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::testing::chain_events;
@@ -106,21 +107,21 @@ pub fn skill_file(name: &str, description: &str, body: &str) -> String {
     format!("---\nname: {name}\ndescription: {description}\n---\n{body}\n")
 }
 
-pub fn platform(home: &Path) -> HostPlatform {
-    let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+pub fn platform(home: &Path) -> HostFacts {
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/zsh".into(),
         edition: ShellEdition::Zsh,
         source: ShellSource::Login,
         output_encoding: OutputEncoding::Utf8,
     }))
-    .unwrap()
-    .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.home = home.to_owned();
-    platform.os = Os::Linux;
-    platform.arch = "x64".into();
-    platform.timezone = Some("Asia/Shanghai".into());
-    platform.env.clear();
-    platform
+    .unwrap();
+    facts.home = home.to_owned();
+    facts.os = Os::Linux;
+    facts.arch = "x64".into();
+    facts.timezone = Some("Asia/Shanghai".into());
+    facts.env.clear();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts
 }
 
 pub enum Step {
@@ -337,7 +338,7 @@ pub struct LifecycleProbe {
     pub events: Mutex<Vec<(String, &'static str)>>,
     pub recorded: Notify,
     lifecycles: Mutex<std::collections::HashMap<String, Arc<SessionLifecycle>>>,
-    trees: Mutex<std::collections::HashMap<String, Arc<TreeCommands>>>,
+    trees: Mutex<std::collections::HashMap<String, Arc<TimelineTree>>>,
     hold_close: std::sync::atomic::AtomicBool,
     pub close_held: Notify,
     pub release_close: Notify,
@@ -353,7 +354,7 @@ impl LifecycleProbe {
     }
     /// The branch tree commands a part of `session` injects, which reach each
     /// published branch's own operations.
-    pub fn tree(&self, session: &str) -> Arc<TreeCommands> {
+    pub fn tree(&self, session: &str) -> Arc<TimelineTree> {
         self.trees.lock().unwrap()[session].clone()
     }
     pub fn count(&self, event: &str) -> usize {
@@ -385,8 +386,8 @@ impl LifecycleProbe {
 struct LifecycleProbePlugin {
     probe: Arc<LifecycleProbe>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
-    tree: Key<TreeCommands>,
+    identity: Key<SessionScope>,
+    tree: Key<TimelineTree>,
 }
 impl LifecycleProbePlugin {
     fn new(names: &Names<'_>, probe: Arc<LifecycleProbe>) -> rutis::Result<Self> {
@@ -415,7 +416,7 @@ impl DynPlugin for LifecycleProbePlugin {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             let probe = self.probe.clone();
-            let id = identity.session_id.clone();
+            let id = identity.session_id();
             probe
                 .lifecycles
                 .lock()
@@ -519,7 +520,7 @@ impl FaultKind {
 struct StartupFaultPlugin {
     fault: Arc<StartupFault>,
     lifecycle: Key<SessionLifecycle>,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl StartupFaultPlugin {
     fn new(names: &Names<'_>, fault: Arc<StartupFault>) -> rutis::Result<Self> {
@@ -540,7 +541,7 @@ impl DynPlugin for StartupFaultPlugin {
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
-            let id = ctx.require_at(&self.identity)?.session_id.clone();
+            let id = ctx.require_at(&self.identity)?.session_id();
             *self.fault.session.lock().unwrap() = Some(id);
             *self.fault.lifecycle.lock().unwrap() = Some(lifecycle.clone());
             if self.fault.after_publication {
@@ -699,11 +700,12 @@ impl DynPlugin for EnvironmentPartsPlugin {
 }
 
 pub async fn env(dirs: &Dirs, options: Options) -> Env {
-    let mut host = platform(&dirs.home);
-    host.timezone = Some(options.timezone.into());
+    let mut facts = platform(&dirs.home);
+    facts.timezone = Some(options.timezone.into());
     if let Some(execution) = options.execution.clone() {
-        host = host.with_execution_settings((*execution).clone());
+        facts.execution = Some((*execution).clone());
     }
+    let host = HostPlatform::from_facts(facts).unwrap();
     let settings = options.settings.clone();
     let model = Arc::new(ScriptedModel::default());
     let gate = Arc::new(Gate::default());

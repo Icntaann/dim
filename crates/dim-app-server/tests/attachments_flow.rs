@@ -14,7 +14,7 @@ use dim_agent_capabilities::{
     workspace_tools::{self, WorkspaceToolsConfig},
 };
 use dim_agent_runtime::{AgentBuilder, AgentConfig, SessionConfig, testing::MinimalHost};
-use dim_agent_runtime::{TimelineStore, testing::chain_events};
+use dim_agent_runtime::{SessionLines, TimelineStore, testing::chain_events};
 use dim_agent_types::EventKind;
 use dim_app_server::{
     RunningServer, ServerConfig, serve,
@@ -100,10 +100,14 @@ async fn launch(home: &Home, native: bool) -> RunningServer {
                 output_root: home.0.join("command-output"),
             },
         );
+        let model = json!({"id":"scripted","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":64}});
         let models = AimuxModels::from_config(
             serde_json::from_value::<ModelConfigFile>(json!({
                 "defaultModel": {"providerId": "local", "modelId": "scripted"},
-                "providers": [{"id": "local", "kind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "models": [{"id": "scripted", "contextWindow": 128000, "maxOutputTokens": 4096, "config": {"maxTokens": 64}}]}]
+                "providers": [
+                    {"id": "local", "kind": "openai-compatible", "baseUrl": "http://127.0.0.1:1/v1", "models": [model]},
+                    {"id": "restricted", "kind": "openai-compatible", "apiKeyEnv": "DIM_TEST_MISSING_IMAGE_CREDENTIAL", "compatible": {"preset": "xai"}, "baseUrl": "http://127.0.0.1:1/v1", "models": [model]}
+                ]
             }))
             .unwrap(),
         )
@@ -588,5 +592,357 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
             .get("error")
             .is_some()
     );
+    let active = server.agent().unwrap().get_session(&session).unwrap();
+    let mut selected = active.config().model.clone();
+    let mut capabilities = dim_agent_types::ModelCapabilities::with_limits(128000, 4096);
+    capabilities.vision = true;
+    capabilities.input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(1),
+        ..Default::default()
+    });
+    selected.capability_snapshot = Some(dim_agent_types::ModelCapabilitySnapshot {
+        target: dim_agent_types::ModelId {
+            provider_id: selected.provider_id.clone(),
+            model_id: selected.model_id.clone(),
+        },
+        capabilities,
+        reasoning: None,
+        service_tier: None,
+    });
+    active
+        .configure(
+            dim_agent_runtime::ConfigureUpdate {
+                model: Some(selected.clone()),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    active.idle("main").await.unwrap();
+    let gif_path = home.0.join("input.gif");
+    let gif_bytes = STANDARD
+        .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+        .unwrap();
+    std::fs::write(&gif_path, gif_bytes).unwrap();
+    let gif_import = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId":session,"path":gif_path,"image":true}),
+        )
+        .await;
+    let gif = &gif_import["result"]["image"];
+    assert_eq!(gif["mediaType"], "image/gif", "{gif_import}");
+    let gif_block = json!({"type":"image","source":gif});
+    for provider in ["local", "restricted"] {
+        selected.provider_id = provider.into();
+        selected.model_id = "scripted".into();
+        let target = &mut selected.capability_snapshot.as_mut().unwrap().target;
+        target.provider_id = provider.into();
+        target.model_id = "scripted".into();
+        active
+            .configure(
+                dim_agent_runtime::ConfigureUpdate {
+                    model: Some(selected.clone()),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        active.idle("main").await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let reply = client.rpc("session.submit",json!({"sessionId":session,"submissionId":id,"user":{"content":[gif_block,gif_block]}})).await;
+        if provider == "local" {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("at most 1")),
+                "{reply}"
+            );
+            assert!(!chain_events(&active, "main", ..).await.unwrap().iter().any(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_ref()==Some(&id))));
+        } else {
+            assert!(reply["result"]["event"].is_object(), "{reply}");
+            active.idle("main").await.unwrap();
+        }
+    }
+    let batch_id = uuid::Uuid::new_v4().to_string();
+    let next_id = uuid::Uuid::new_v4().to_string();
+    let block = json!({"type":"image","source":image});
+    let rejected = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":batch_id,"user":{"content":[block,block]}}),
+        )
+        .await;
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("at most 1")),
+        "{rejected}"
+    );
+    assert!(!chain_events(&active, "main", ..).await.unwrap().iter().any(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_deref() == Some(batch_id.as_str()))));
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":batch_id,"user":{"content":[block]}}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    active.idle("main").await.unwrap();
+    selected
+        .capability_snapshot
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_request_bytes: std::num::NonZeroU32::new(64),
+        ..Default::default()
+    });
+    active
+        .configure(
+            dim_agent_runtime::ConfigureUpdate {
+                model: Some(selected),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    active.idle("main").await.unwrap();
+    let retry = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":batch_id,"user":{"content":[block]}}),
+        )
+        .await;
+    assert_eq!(retry["result"], submitted["result"]);
+    let rejected = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":next_id,"user":{"content":[block]}}),
+        )
+        .await;
+    assert!(
+        rejected["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("64-byte")),
+        "{rejected}"
+    );
+    let text = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId":session,"submissionId":next_id,"text":"continue"}),
+        )
+        .await;
+    assert!(text.get("error").is_none(), "{text}");
+    active.idle("main").await.unwrap();
+    retry_during_publication(&server, &mut client, &session, json!({"content":[block]})).await;
     server.shutdown();
+}
+
+async fn retry_during_publication(
+    server: &RunningServer,
+    client: &mut Client,
+    session: &str,
+    user: Value,
+) {
+    let held_id = uuid::Uuid::new_v4().to_string();
+    let mut publication = dim_app_server::storage::timeline_testing::hold_publication(
+        session,
+        "main",
+        "input/message",
+    );
+    let context = server
+        .agent()
+        .unwrap()
+        .routed_session(session)
+        .unwrap()
+        .line("main")
+        .unwrap()
+        .context();
+    let accepted = context
+        .input(dim_agent_types::InputMessageData {
+            submission_id: Some(held_id.clone()),
+            user: Some(serde_json::from_value(user.clone()).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), publication.arrived())
+        .await
+        .unwrap();
+    let duplicate = json!({"sessionId":session,"submissionId":held_id,"user":user});
+    {
+        let retry = client.rpc("session.submit", duplicate.clone());
+        tokio::pin!(retry);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut retry)
+                .await
+                .is_err()
+        );
+        let (reply, reload) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(&mut retry, server.restart("Rpc"))
+        })
+        .await
+        .expect("Rpc unload releases the duplicate before publication");
+        reload.unwrap();
+        assert_eq!(failure(&reply).1, "submission_unknown", "{reply}");
+    }
+    publication.release();
+    let recovered = client.rpc("session.submit", duplicate).await;
+    assert_eq!(
+        recovered["result"]["event"]["sequence"], accepted.event.sequence,
+        "{recovered}"
+    );
+    let active = server.agent().unwrap().get_session(session).unwrap();
+    let events = chain_events(&active, "main", ..).await.unwrap();
+    let matching = events.iter().filter(|event| {
+        matches!(&event.kind, EventKind::InputMessage(input)
+            if input.submission_id.as_deref() == Some(&held_id))
+    });
+    assert_eq!(
+        matching.count(),
+        1,
+        "a retry returns the one committed input"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_selections_use_the_stored_protocol_for_image_admission() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    async fn product(home: &Home) -> RunningServer {
+        let mut builder = AgentBuilder::new(AgentConfig::default());
+        defaults::install_local_execution(
+            &mut builder,
+            dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+            WorkspaceToolsConfig {
+                boundary: None,
+                output_root: home.0.join("outputs"),
+            },
+            Default::default(),
+        );
+        dim_app_server::permission_rules::install(&mut builder);
+        defaults::mock_model_hosts(&mut builder);
+        dim_modality::install(&mut builder);
+        serve(
+            builder,
+            ServerConfig {
+                product_home: Some(home.0.clone()),
+                target_home: Some(home.0.clone()),
+                unix_path: Some(home.0.join("server.sock")),
+                websocket_address: None,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+    let home = Home::new();
+    let gif = home.0.join("work/input.gif");
+    std::fs::write(
+        &gif,
+        STANDARD
+            .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+            .unwrap(),
+    )
+    .unwrap();
+    let server = product(&home).await;
+    let mut client = Client::connect(&server).await;
+    let mut cases = Vec::new();
+    for driver in ["gemini", "openai-compatible"] {
+        let provider = uuid::Uuid::new_v4().to_string();
+        let cwd = home.0.join("work").join(driver);
+        std::fs::create_dir(&cwd).unwrap();
+        let input_path = cwd.join("input.gif");
+        std::fs::copy(&gif, &input_path).unwrap();
+        let mut caps = dim_agent_types::CatalogCapabilities::with_limits(16000, 200);
+        caps.vision = true;
+        caps.input_limits = Some(dim_agent_types::ModelInputLimits {
+            max_images: std::num::NonZeroU32::new(1),
+            ..Default::default()
+        });
+        let created = client.rpc("provider.create",json!({"providerId":provider,"displayName":driver,"connection":{"driverKind":driver,"baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"bearer"},"credential":{"action":"set","value":"fixture-token"}},"models":[{"modelId":"image-model","displayName":"image model","status":"active","capabilities":caps}],"enabled":true})).await;
+        assert!(created.get("error").is_none(), "{created}");
+        let selected = client
+            .rpc(
+                "provider.select",
+                json!({"providerId":provider,"modelId":"image-model","cwd":cwd}),
+            )
+            .await;
+        assert!(selected.get("error").is_none(), "{selected}");
+        let session = client.create(&cwd).await;
+        let active = server.agent().unwrap().get_session(&session).unwrap();
+        let mut model = active.config().model.clone();
+        assert_eq!(model.provider_id, provider);
+        model.metadata = None;
+        active
+            .configure(
+                dim_agent_runtime::ConfigureUpdate {
+                    model: Some(model),
+                    ..Default::default()
+                },
+                "main",
+            )
+            .await
+            .unwrap();
+        active.idle("main").await.unwrap();
+        let imported = client
+            .rpc(
+                "attachment.import",
+                json!({"sessionId":session,"path":input_path,"image":true}),
+            )
+            .await;
+        assert_eq!(
+            imported["result"]["image"]["mediaType"], "image/gif",
+            "{imported}"
+        );
+        let disconnected = client.rpc("provider.update",json!({"providerId":provider, "expectedVersion":created["result"]["version"],"patch":{"credential":{"action":"clear"},"enabled":false}})).await;
+        assert!(
+            disconnected.get("error").is_none(),
+            "{disconnected} {created}"
+        );
+        cases.push((
+            driver,
+            session,
+            json!({"type":"image","source":imported["result"]["image"]}),
+        ));
+    }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    let server = product(&home).await;
+    let mut client = Client::connect(&server).await;
+    for (driver, session, image) in cases {
+        let attached = client
+            .rpc("session.attach", json!({"sessionId":session}))
+            .await;
+        assert!(attached.get("error").is_none(), "{attached}");
+        let active = server.agent().unwrap().get_session(&session).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let user = json!({"content":[image,image]});
+        let reply = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"submissionId":id,"user":user}),
+            )
+            .await;
+        if driver == "gemini" {
+            assert!(reply["result"]["event"].is_object(), "{reply}");
+            active.idle("main").await.unwrap();
+            retry_during_publication(&server, &mut client, &session, user).await;
+        } else {
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("at most 1")),
+                "{reply}"
+            );
+        }
+        let recorded = chain_events(&active, "main", ..).await.unwrap();
+        assert_eq!(recorded.iter().any(|event| matches!(&event.kind, EventKind::InputMessage(data) if data.submission_id.as_ref()==Some(&id))), driver=="gemini");
+    }
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
 }

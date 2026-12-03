@@ -136,12 +136,80 @@ a hook context's or a `Stop` follow-up's body closed, only expanded opens it,
 and a click on the row toggles that row alone.
 
 In scrollback, expanded thinking streams its complete body into native terminal
-history, without a preview line limit or an omitted-prefix marker. Only the
-unfinished wrapping tail remains live. A streamed thought has a fixed `Thought`
-heading and appends its duration below the body on completion; it never prints
-the body again to replace the heading. Collapsed thinking remains a single-row
-excerpt. It uses only visible provider reasoning in its original language,
-not a generated summary. New complete sentences or nonempty hard lines replace
+history, without a preview line limit or an omitted-prefix marker. The body is
+Markdown: it renders with the same renderer, styles and syntax highlighting as
+assistant text, inside the thought's gutter. Committed rows are append-only at
+a fixed width. A row commits only when its block is closed in the streaming
+sense: a paragraph, heading, quote, table or list commits once a blank line
+followed by a new block leaves it behind; an open code fence commits each
+completed line as it arrives, rendered as the line will read once the fence
+closes. Rows of a block still open at the end of the stream stay live and may
+rewrap as the block grows; nothing already written changes. The live tail
+renders the Markdown as far as it is written: an unfinished fence-opening
+marker, or a mermaid diagram fence that has not closed yet, is not rendered —
+a diagram shows only a bounded `drawing diagram` notice until its fence closes —
+while a lone `-`, an unfinished `#` heading or an unclosed emphasis span reads
+as its literal characters because that is how the Markdown renderer renders it.
+When the stream ends, the remainder renders once and the thought ends exactly
+as tall as it ran: a non-diagram fence still open at the end renders as closed,
+so it keeps the shape its committed lines already had, a diagram fence still
+open at the end keeps its bounded notice, and the settled thought appends its
+duration below the body without ever printing the body again. A
+terminal resize re-lays retained history from source text at the new width,
+thoughts the same as for every other block. Lines already written are never
+rewritten, so a resize never replays them from a copy held for the renderer:
+committed source lives in the retained history block, and a resize rebuilds
+the renderer state from width-independent state plus the lines not yet
+committed. Inside the streaming planner every position is a byte offset
+into the rolling input: `base` is where its buffer starts, `committed_len`
+how far native history already holds, `stable_len` how far the scanned text
+is newline-complete and `consumed` how far it has been fed; they satisfy
+`base <= trim floor <= committed_len <= consumed`, with `stable_len` never
+behind `committed_len`, and each watermark only moves forward while the text
+it indexes only grows.
+
+A turn that ends before its thinking is written to the Timeline — an interrupt,
+a failure — settles the thought with the written text only. Progress ahead of
+it was live content, never written; its rows are retracted: rows already in
+scrollback stay (terminal history is append-only) and remain in the retained
+history block, so a resize or detail redraw re-lays them at the new width;
+the tail never reaches scrollback, so no second copy of it is kept anywhere
+in anticipation. The footer prints exactly once. Entering fullscreen or
+paging `/earlier` rebuilds the window from the written text instead: progress
+rows that only ever reached scrollback do not carry into that redraw.
+
+```text
+before interruption            after settlement
+
+scrollback                     scrollback
+ │ para one       committed     │ para one       committed (kept)
+live region                     │ para two       now committed
+ │ para two       unfinished    footer           exactly once
+ │ partial tail  live only
+```
+
+```text
+an open fence, mid-stream        scrollback     live region
+                                  │ line one    (committed, append-only)
+scrollback                        │ line two    (committed)
+ │ line one    committed          │ line three  (drained this frame)
+ │ line two    committed   ──▶
+live region                       live region
+ │ line three  draining            │ line four   (held back: youngest)
+ │ line four   youngest            │ partial…    (unfinished line)
+ │ partial…    unfinished
+```
+
+Known boundary: a reference link whose definition arrives after the reference
+itself renders as literal text in scrollback, and nothing retroactively links
+it — re-rendering a block whole (resize, history reconstruction, fullscreen)
+renders the link. Rows and visible text are identical either way; only the
+link styling of that reference differs.
+
+Collapsed thinking remains a single-row excerpt. It uses only visible provider
+reasoning in its original language,
+not a generated summary, and stays plain text even where the body is Markdown.
+New complete sentences or nonempty hard lines replace
 the excerpt; an unfinished suffix keeps the previous complete unit. Before any
 complete unit exists, show a marked, bounded prefix instead of a sliding tail.
 Content refreshes coalesce over 500ms; completion and phase changes are immediate.
@@ -152,9 +220,15 @@ not by rescanning the full thinking text on animation frames. It adds no model
 request, RPC, Timeline fact or persisted setting. See the
 [thinking display design](tui-thinking-excerpts.md) for selection and cost bounds.
 
-Fullscreen and the line side panel retain their existing expanded previews.
-Their expanded and collapsed thought titles share the same gutter and label
+Fullscreen and the line side panel render the same Markdown body. Their
+expanded and collapsed thought titles share the same gutter and label
 column; the body bar occupies that gutter, not an extra indentation layer.
+Fullscreen redraws retained history rather than appending, so the append-only
+rule does not apply there. On the web, the thought body renders with the same
+Markdown component as assistant text, scoped inside the thinking quote in its
+font size and spacing, with embedded HTML escaped; the web redraws rather than
+appends, so streaming blocks may rewrap as they grow. The collapsed excerpt is
+plain text on every client.
 Fullscreen mouse gestures, including thought- and tool-body collapse and selection
 priority, follow the [CLI interaction contract](../../crates/dim-cli/README.md).
 
@@ -174,8 +248,10 @@ order, not alphabetically or by recent use. The menu draws no category column:
 ```
 
 `/devices` opens the computer picker from Home or a conversation in either
-layout. Selecting a remote computer opens its active Sessions. The new Session
-entry browses that computer's filesystem. The command palette also opens while
+layout. Selecting a remote computer opens its Sessions: one list ordered by last
+activity, with a green dot on Sessions that are running or have an attached
+client, followed by `New session…`. The new Session entry browses that
+computer's filesystem. The command palette also opens while
 a permission request awaits a decision. Leaving the computer keeps that request
 pending. Returning to a Session restores the draft on its original line. A
 draft opened from the Timeline retains its parent line and cut point.
@@ -448,7 +524,7 @@ in both modes: one task per row, not a horizontal list of labels.
 
 Queue is the operator's message-management surface, not the branch's internal
 input queue. It includes only held inputs with user content and no source raw
-blocks. Automation inputs, including scheduled jobs, wakeups and loop rounds,
+blocks. Automation inputs, including scheduled jobs and loop rounds,
 remain internally pending but are absent from the strip, `/queue`, their counts
 and their empty-state decisions. User text is never parsed to classify its source;
 pasting a scheduler marker remains a user message. Hook and Skill context appended
@@ -530,11 +606,11 @@ The strip shows at most five messages and keeps the height it reached while the
 user queue drains. Hidden automation inputs reserve no rows and add no count.
 
 ```text
-Internal pending: [scheduled delivery, user message, wakeup]
+Internal pending: [scheduled delivery, user message, loop round]
 ┌─ Queue (1) ────────────────────────────────┐
 │ › Held · user message                     │
 └───────────────────────────────────────────┘
-Internal pending: [scheduled delivery, wakeup]
+Internal pending: [scheduled delivery, loop round]
                   (no Queue strip)
 ```
 
@@ -704,8 +780,8 @@ clients do with them. The command is listed in the palette beside `/goal`.
 | Form | Call |
 | --- | --- |
 | `/loop` | none: usage, then the loops of the shown line, or that it has none |
-| `/loop PROMPT` | `session.loop.start` with the prompt |
-| `/loop INTERVAL PROMPT` | `session.loop.start` with the interval and the prompt |
+| `/loop PROMPT` | `session.loop.start` with the prompt. First round due now, then every ten minutes. The receipt shows the interval. |
+| `/loop INTERVAL PROMPT` | `session.loop.start` with the interval and the prompt. First round due now, then at the rounded interval. |
 | `/loop stop` | `session.loop.stop` for the line's only live loop |
 | `/loop stop ID` | `session.loop.stop` for that loop |
 
@@ -719,7 +795,7 @@ prompt and, when one is armed, its next due time:
 
 ```text
 palette: loop + Enter -> /loop |          (completion only)
-/loop check the deploy + Enter -> start a self-paced loop
+/loop check the deploy + Enter -> first round now, then every 10 minutes
 /loop stop + Enter             -> stop the line's only live loop
 
 Usage: /loop [PROMPT | INTERVAL PROMPT | stop [ID]]
@@ -1200,7 +1276,12 @@ with a name the command makes before a byte is read, and the bytes land in it as
 any decoding. A refusal before that point — the malformed source, the undeclared source or a
 draft that cannot be created — reads no input at all; everything after it — input that is not
 UTF-8 or JSON, `settings.read` failing, the write's refusal or conflict — reports the file the
-input is in, byte for byte.
+input is in, byte for byte. One failure is in between: opening the draft for the copy or copying
+the input into it can fail before the draft is complete, and a partial draft is not the text the
+user piped, so the failure removes it instead of reporting it as the copy the error keeps;
+when the removal is refused or the draft outlives it, the error also names the remaining file
+as the partial write it is rather than a recovery copy and carries a refused removal's own
+error.
 
 The dead file of a first import: a native user-scope import reads `<home>/<source>.json` once
 and never syncs the file again ([settings
@@ -1537,11 +1618,24 @@ automatically while it has a continuation cursor. Cursor navigation is never
 shown as a row. Until the first selectable models arrive the picker shows
 loading; an empty result is shown only once traversal ends. Diagnostics describe
 the batches loaded so far. Typing searches on the server and starts a new list;
-closing the picker releases its results. Clearing saved preferences rereads the
-loaded batches before allowing another clear: a write changes the provider
-version shared by all its model rows. Capability reads for the adopted model pass
-its provider and model ID. Catalog refresh is the explicit management action in
-the provider/account panel.
+closing the picker releases its results. In fullscreen, the conversation and
+fixed subagent model searches keep the same border and search field rows while
+loading or showing results, including no matches. The row budget follows the
+available terminal height, not the number of matches. When the footer is
+clipped, the focused action takes priority over trailing diagnostics.
+
+```text
++-- Models ----------+    +-- Models ----------+    +-- Models ----------+
+| > alpha            |    | > alpha            |    | > alphaz           |
+| alpha-1            |    | Loading models...  |    | No matching models.|
+| alpha-2            |    |                    |    |                    |
++--------------------+    +--------------------+    +--------------------+
+```
+
+Clearing saved preferences rereads the loaded batches before allowing another
+clear: a write changes the provider version shared by all its model rows.
+Capability reads for the adopted model pass its provider and model ID. Catalog
+refresh is the explicit management action in the provider/account panel.
 
 ```text
 /models    -> first selectable rows (or an empty result)
@@ -3971,7 +4065,9 @@ the oldest message. Running `/earlier` from the composer does not ask for confir
 even when the hint is offscreen. At the beginning there is no redraw. Paging does not open another
 window or switch screens. Fullscreen `/earlier` reads a bounded
 older window at the original cutoff and reveals it at the join; scrolling up or pressing
-PageUp at the drawn top does the same.
+PageUp at the drawn top does the same while earlier history remains. At the actual
+conversation start, ordinary fullscreen PageUp and upward wheel scrolling stop silently;
+explicit `/earlier` keeps its beginning-of-conversation feedback.
 Line mode prints a labelled older segment. None changes
 live event/state cutoffs or resubmits an input. Opening uses the separate read-stop
 and whole-page retention budgets in the [client window contract](clients.md#opening-a-conversation-with-a-bounded-window);

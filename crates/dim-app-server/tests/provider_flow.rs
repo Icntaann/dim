@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
     http::HeaderMap,
     response::sse::{Event, Sse},
@@ -3332,6 +3332,289 @@ async fn selectable_modality_models_carry_declared_operations_without_chat_rules
     std::fs::remove_dir_all(home).unwrap();
 }
 
+/// Entries without an explicit `modalityCapabilities` list are recognized for
+/// video, speech and transcription by their kind — normalized as the catalog
+/// normalizes it, so `video_generation` is `video-generation` and `model` is
+/// unspecified — or, when the kind is conversational or absent, by a
+/// video-only or audio-only output or a whole-word `seedance`/`minimax-h3`
+/// id. An explicit generation kind wins over the output and id guesses and
+/// answers by its own rule alone: a malformed row like the zenmux video
+/// entries declares `image-generation` with a video output and serves
+/// nothing, a stale image marker adds no image operation to a transcription
+/// entry, and `imageGeneration: false` wins over every inferred image
+/// operation, an `image-edit` kind's included.
+#[tokio::test]
+async fn selectable_modality_models_recognize_video_speech_and_transcription() {
+    let home =
+        std::env::temp_dir().join(format!("provider-modality-video-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
+    let root = Ctx::root().unwrap();
+    root.plugin(
+        dim_app_server::methods::ManagementMethodsPlugin::typed(&dim_app_server::catalog())
+            .unwrap(),
+    );
+    root.plugin(FileStoragePlugin::new(vec![home.clone()]));
+    root.plugin(SqliteStoragePlugin::new(home.join("native.sqlite")));
+    root.plugin(ManagedProvidersPlugin::new(None));
+    root.plugin(dim_app_server::codex_oauth::OpenAICodexOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_app_server::grok_oauth::GrokOAuthPlugin::new(&names(), 0).unwrap());
+    root.plugin(dim_agent_aimux::AimuxPlugin::default());
+    let view = root.plugin(provider_part(ProviderPlugin::new));
+    tokio::time::timeout(std::time::Duration::from_secs(30), active(&view))
+        .await
+        .unwrap();
+    let provider = root.get::<ProviderService>().unwrap();
+    let selectable = root.get::<SelectableModelsHost>().unwrap();
+    let cancel = CancellationToken::new();
+    const MINE: &str = "00000000-0000-4000-8000-000000000045";
+    let undeclared = |id: &str, raw: Value| -> ModelEntry {
+        serde_json::from_value(json!({
+            "modelId": id, "displayName": id, "status": "active",
+            "capabilities":{"modalities":["image"],"toolCalling":false,"streaming":true,
+                "structuredOutput":false,"vision":false,"audio":false,"reasoning":false},
+            "metadata":{"raw": raw}
+        }))
+        .unwrap()
+    };
+    let mut mine = input(
+        MINE,
+        "http://127.0.0.1:1/v1",
+        StaticAuth::Bearer,
+        Some("modality-video-key"),
+        "modality-video",
+        1000,
+    );
+    // One row per recognition rule; the `modalities` object is the
+    // entry's declared inputs and outputs, not a capability of its own.
+    mine.models = vec![
+        // Kind rules, each in every spelling dim's catalogs carry.
+        undeclared(
+            "video-kind",
+            json!({"type":"video","modalities":{"input":["text","image"],"output":["video"]}}),
+        ),
+        undeclared(
+            "video-generation-kind",
+            json!({"type":"video-generation","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared("speech-kind", json!({"type":"speech"})),
+        undeclared("speech-synthesis-kind", json!({"type":"speech-synthesis"})),
+        undeclared("tts-kind", json!({"type":"tts"})),
+        undeclared("transcription-kind", json!({"type":"transcription"})),
+        undeclared(
+            "speech-transcription-kind",
+            json!({"type":"speech-transcription"}),
+        ),
+        undeclared("stt-kind", json!({"type":"stt"})),
+        // A kind alone answers, whatever the output says.
+        undeclared(
+            "video-kind-text-output",
+            json!({"type":"video-generation","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        // Neutral rows: no kind or a conversational kind leaves the output
+        // and the id to speak.
+        undeclared(
+            "video-output-only",
+            json!({"modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "chat-video-output",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "audio-output-only",
+            json!({"modalities":{"input":["text"],"output":["audio"]}}),
+        ),
+        undeclared(
+            "minimax-h3-max",
+            json!({"type":"chat","modalities":{"input":["text","image"]}}),
+        ),
+        undeclared(
+            "doubao-seedance-1-0-pro-250528",
+            json!({"type":"chat","modalities":{"input":["text","image"],"output":["text"]}}),
+        ),
+        undeclared(
+            "bytedance/seedance-2.0",
+            json!({"type":"chat","modalities":{"input":["text","image"]}}),
+        ),
+        // `imageGeneration: false` negates the image operations alone,
+        // never the video, speech or transcription ones.
+        undeclared(
+            "video-with-image-off",
+            json!({"type":"video-generation","imageGeneration":false,
+                "modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        // The id rule stops at the image variants, which the output rule
+        // recognizes as image models instead.
+        undeclared(
+            "minimax-h3-image",
+            json!({"modalities":{"input":["text","image"],"output":["image"]}}),
+        ),
+        // An explicit declaration is the whole answer even when it is empty.
+        undeclared(
+            "declared-empty-video-kind",
+            json!({"type":"video-generation","modalityCapabilities":[],
+                "modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        // A declared generation kind wins over the output and the id: the
+        // zenmux video rows state `image-generation` with a video output,
+        // and no rule infers a use that contradicts the row's own kind.
+        undeclared(
+            "zenmux-malformed",
+            json!({"type":"image-generation","modalities":{"input":["text","image","audio","video"],"output":["video"]}}),
+        ),
+        undeclared(
+            "speech-kind-video-output",
+            json!({"type":"speech","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "audio-kind",
+            json!({"type":"audio","modalities":{"input":["audio"],"output":["audio"]}}),
+        ),
+        undeclared(
+            "plain-chat",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        // The catalog's kind normalization (`_` as `-`, `model` as
+        // unspecified) answers for the recognizer too.
+        undeclared(
+            "video-underscore-kind",
+            json!({"type":"video_generation","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        undeclared(
+            "speech-underscore-kind",
+            json!({"type":"speech_synthesis","modalities":{"input":["text"],"output":["audio"]}}),
+        ),
+        undeclared(
+            "model-kind-image-output",
+            json!({"type":"model","modalities":{"input":["text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "model-kind-video-output",
+            json!({"type":"model","modalities":{"input":["text"],"output":["video"]}}),
+        ),
+        // `imageGeneration: false` opts the entry out of image generation:
+        // it wins over the inferred image operations of a declared image
+        // kind, an `image-edit` one included.
+        undeclared(
+            "image-edit-kind",
+            json!({"type":"image-edit","modalities":{"input":["image","text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "image-edit-optout",
+            json!({"type":"image-edit","imageGeneration":false,
+                "modalities":{"input":["image","text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "image-edit-underscore-optout",
+            json!({"type":"image_edit","imageGeneration":false,
+                "modalities":{"input":["image","text"],"output":["image"]}}),
+        ),
+        undeclared(
+            "image-kind-optout",
+            json!({"type":"image-generation","imageGeneration":false,
+                "modalities":{"input":["text","image"],"output":["image"]}}),
+        ),
+        // A declared non-image kind answers by its own rule alone: a stale
+        // image marker adds no image operation to it.
+        undeclared(
+            "stt-stale-image-flag",
+            json!({"type":"stt","imageGeneration":true,
+                "modalities":{"input":["audio"],"output":["text"]}}),
+        ),
+        undeclared(
+            "doubao-seedream-transcriber",
+            json!({"type":"stt","modalities":{"input":["audio"],"output":["text"]}}),
+        ),
+        undeclared(
+            "stt-with-image-off",
+            json!({"type":"stt","imageGeneration":false,
+                "modalities":{"input":["audio"],"output":["text"]}}),
+        ),
+        // The id rules read whole words: `seedancechat` and `minimax-h3max`
+        // name no family, while the catalog's alias spellings do.
+        undeclared(
+            "seedancechat",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        undeclared(
+            "minimax-h3max",
+            json!({"type":"chat","modalities":{"input":["text"],"output":["text"]}}),
+        ),
+        // An explicit non-empty declaration is the whole answer too.
+        undeclared(
+            "video-kind-declares-transcribe",
+            json!({"type":"video-generation","modalityCapabilities":["speech.transcribe"],
+                "modalities":{"input":["text"],"output":["video"]}}),
+        ),
+    ];
+    provider.create(mine, &cancel).await.unwrap();
+
+    let modality = selectable
+        .selectable_for_modality(cancel.clone())
+        .await
+        .unwrap()
+        .models;
+    let operations_of = |id: &str| -> Option<Vec<String>> {
+        modality
+            .iter()
+            .find(|model| model.target.provider_id == MINE && model.target.model_id == id)
+            .map(|model| model.operations.clone())
+    };
+    let cases: &[(&str, Option<&[&str]>)] = &[
+        ("video-kind", Some(&["video.generate"])),
+        ("video-generation-kind", Some(&["video.generate"])),
+        ("video-kind-text-output", Some(&["video.generate"])),
+        ("video-output-only", Some(&["video.generate"])),
+        ("chat-video-output", Some(&["video.generate"])),
+        ("minimax-h3-max", Some(&["video.generate"])),
+        ("doubao-seedance-1-0-pro-250528", Some(&["video.generate"])),
+        ("bytedance/seedance-2.0", Some(&["video.generate"])),
+        ("video-with-image-off", Some(&["video.generate"])),
+        ("speech-kind", Some(&["speech.synthesize"])),
+        ("speech-synthesis-kind", Some(&["speech.synthesize"])),
+        ("tts-kind", Some(&["speech.synthesize"])),
+        ("audio-output-only", Some(&["speech.synthesize"])),
+        ("transcription-kind", Some(&["speech.transcribe"])),
+        ("speech-transcription-kind", Some(&["speech.transcribe"])),
+        ("stt-kind", Some(&["speech.transcribe"])),
+        ("speech-kind-video-output", Some(&["speech.synthesize"])),
+        ("minimax-h3-image", Some(&["image.generate", "image.edit"])),
+        ("declared-empty-video-kind", None),
+        ("zenmux-malformed", None),
+        ("audio-kind", None),
+        ("plain-chat", None),
+        ("video-underscore-kind", Some(&["video.generate"])),
+        ("speech-underscore-kind", Some(&["speech.synthesize"])),
+        ("model-kind-image-output", Some(&["image.generate"])),
+        ("model-kind-video-output", Some(&["video.generate"])),
+        ("image-edit-kind", Some(&["image.edit"])),
+        ("image-edit-optout", None),
+        ("image-edit-underscore-optout", None),
+        ("image-kind-optout", None),
+        ("stt-stale-image-flag", Some(&["speech.transcribe"])),
+        ("doubao-seedream-transcriber", Some(&["speech.transcribe"])),
+        ("stt-with-image-off", Some(&["speech.transcribe"])),
+        ("seedancechat", None),
+        ("minimax-h3max", None),
+        (
+            "video-kind-declares-transcribe",
+            Some(&["speech.transcribe"]),
+        ),
+    ];
+    for (id, expected) in cases {
+        let expected: Option<Vec<String>> = expected.map(|operations| {
+            operations
+                .iter()
+                .map(|operation| (*operation).to_owned())
+                .collect()
+        });
+        assert_eq!(operations_of(id), expected, "{id} declares {expected:?}");
+    }
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 /// A process adapter resolves one modality model's connection and reaches the
 /// stub with the resolved base URL and credential; a model the modality read
 /// would not serve fails before any request.
@@ -6543,6 +6826,8 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 json!({"supportedEndpointTypes":["future-kind"]}),
                 None,
             ),
+            ("combined-endpoint", json!({"supportedEndpointTypes":["openai","openai-response"]}), Some("/v1/responses")),
+            ("combined-alias", json!({"endpointType":"openai"}), Some("/v1/chat/completions")),
             ("video", json!({"endpointType":"video-generation"}), None),
             (
                 "compact",
@@ -6564,7 +6849,18 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
                 );
                 input.connection.driver_kind = "new-api-router".into();
                 input.models = vec![entry];
-                provider.create(input, &cancel).await.unwrap();
+                let saved = provider.create(input, &cancel).await.unwrap();
+                let edit = match model_id {
+                    "combined-endpoint" => Some(json!({"endpoint":{"action":"set","value":"openai-response"},"inputLimits":{"maxImages":3}})),
+                    "combined-alias" => Some(json!({"alias":{"action":"set","value":"openai/gpt-5-nano"},"inputLimits":{"maxImages":3}})),
+                    _ => None,
+                };
+                if let Some(edit) = edit {
+                    provider.update_model_config(
+                        id.clone(), saved.info.version.unwrap(), model_id.into(),
+                        Some(serde_json::from_value(edit).unwrap()), &cancel,
+                    ).await.unwrap();
+                }
             }
             let target = ModelId {
                 provider_id: id.clone(),
@@ -6588,6 +6884,20 @@ async fn new_api_metadata_routes_and_builtin_routes_survive_restart() {
             };
             assert!(catalog.models[0].unavailable_reason.is_none(), "{model_id}");
             let selection = selection.unwrap();
+            if model_id.starts_with("combined-") {
+                let capabilities = &selection.capability_snapshot.as_ref().unwrap().capabilities;
+                let limits = capabilities.input_limits.unwrap();
+                assert_eq!(limits.max_images.unwrap().get(), 3);
+                assert_eq!(catalog.models[0].capabilities.input_limits, Some(limits));
+                if model_id == "combined-alias" {
+                    let mut management = provider.management(id.clone(), None, &cancel)
+                        .await.unwrap();
+                    let row = management.providers.remove(0);
+                    assert_eq!(
+                        row.models.as_ref().unwrap()[0].alias.as_deref(), Some("openai/gpt-5-nano")
+                    );
+                }
+            }
             let stored = stored.unwrap();
             assert_eq!(
                 Some(&stored.snapshot),
@@ -8685,8 +8995,14 @@ async fn legacy_import_declares_only_the_limits_the_source_does() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// Never answers, so a call stays in flight until it is cancelled.
-async fn hang() -> &'static str {
+/// Never answers, so a call stays in flight until it is cancelled. Each
+/// request it receives is announced on the router's extension channel, so a
+/// test waits for the request to enter instead of for a fixed sleep.
+async fn hang(
+    Extension(entered): Extension<tokio::sync::mpsc::UnboundedSender<Value>>,
+    Json(body): Json<Value>,
+) -> &'static str {
+    let _ = entered.send(body);
     std::future::pending().await
 }
 
@@ -9346,12 +9662,26 @@ fn legacy_credentials_keep_their_native_shapes() {
 #[tokio::test]
 async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() {
     let seen = Arc::new(Mutex::new(Vec::new()));
+    let (hang_entered, mut hang_requests) = tokio::sync::mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new()
         .route("/hang/{*path}", post(hang))
-        .route("/{*path}", post(completion))
-        .with_state(seen.clone());
+        .route(
+            "/{*path}",
+            post(|state, uri, headers, Json(body): Json<Value>| async move {
+                use axum::response::IntoResponse;
+                let limited = body["messages"][0]["content"] == "reject this batch";
+                let response = completion(state, uri, headers, Json(body)).await;
+                if limited {
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
+                } else {
+                    response.into_response()
+                }
+            }),
+        )
+        .with_state(seen.clone())
+        .layer(Extension(hang_entered));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let base = format!("http://{address}");
     let home = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -9375,20 +9705,20 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let provider = root.get::<ProviderService>().unwrap();
     let auxiliary = root.get::<AuxiliaryModel>().unwrap();
     let cancel = CancellationToken::new();
-    let saved = provider
-        .create(
-            input(
-                AUX,
-                &base,
-                StaticAuth::Bearer,
-                Some("aux-secret"),
-                AUX,
-                4096,
-            ),
-            &cancel,
-        )
-        .await
-        .unwrap();
+    let mut spec = input(
+        AUX,
+        &base,
+        StaticAuth::Bearer,
+        Some("aux-secret"),
+        AUX,
+        4096,
+    );
+    spec.models[0].capabilities.vision = true;
+    spec.models[0].capabilities.input_limits = Some(dim_agent_types::ModelInputLimits {
+        max_images: std::num::NonZeroU32::new(2),
+        ..Default::default()
+    });
+    let saved = provider.create(spec, &cancel).await.unwrap();
     provider
         .create(
             input(
@@ -9403,11 +9733,27 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         )
         .await
         .unwrap();
-    let request = |max_output_tokens| AuxiliaryRequest {
+    // Every call names its own user text, so the request that reached the
+    // hanging route is identified by content, not by arrival order.
+    let request = |text: &str, max_output_tokens| AuxiliaryRequest {
         system: Some("Title this conversation".into()),
-        messages: vec![Message::text(Role::User, "hello")],
+        messages: vec![Message::text(Role::User, text)],
         max_output_tokens,
     };
+    /// Waits until the request whose body carries `text` reached the hanging
+    /// route, skipping the ones another step sent.
+    async fn entered(requests: &mut tokio::sync::mpsc::UnboundedReceiver<Value>, text: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let body = requests.recv().await.expect("the fixture records requests");
+                if body.to_string().contains(text) {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the request {text:?} reaches the provider"));
+    }
     let max_tokens = |body: &Value| {
         body.get("max_tokens")
             .or_else(|| body.get("max_completion_tokens"))
@@ -9416,7 +9762,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
 
     let reply = auxiliary
         .0
-        .complete(target(AUX), request(Some(32)), cancel.clone())
+        .complete(target(AUX), request("hello", Some(32)), cancel.clone())
         .await
         .unwrap();
     assert_eq!(reply.text, "ok");
@@ -9456,7 +9802,11 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     assert_eq!(seen.lock().unwrap().pop().unwrap().body, sent.body);
     auxiliary
         .0
-        .complete(target(AUX), request(Some(1_000_000)), cancel.clone())
+        .complete(
+            target(AUX),
+            request("hello", Some(1_000_000)),
+            cancel.clone(),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -9464,9 +9814,46 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         Some(4096)
     );
 
-    let mut empty = request(None);
+    let mut explicit = request("images", None);
+    let image_message: Message = serde_json::from_value(json!({"role":"user","content":[{"type":"image","source":{"type":"base64","mediaType":"image/png","data":"aW1hZ2U="}}]})).unwrap();
+    explicit.messages = vec![image_message.clone(), image_message.clone()];
+    auxiliary
+        .0
+        .complete(target(AUX), explicit.clone(), cancel.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .body
+            .to_string()
+            .matches("aW1hZ2U=")
+            .count(),
+        2
+    );
+    let mut limited = explicit.clone();
+    limited.system = Some("reject this batch".into());
+    auxiliary
+        .0
+        .complete(target(AUX), limited, cancel.clone())
+        .await
+        .unwrap_err();
+    let refused = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(refused.len(), 1);
+    assert_eq!(refused[0].body.to_string().matches("aW1hZ2U=").count(), 2);
+    explicit.messages.push(image_message);
+    let refused = auxiliary
+        .0
+        .complete(target(AUX), explicit, cancel.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, AuxiliaryErrorCode::InvalidRequest);
+    assert!(refused.message.contains("at most 2"));
+    let mut empty = request("hello", None);
     empty.messages.clear();
-    for invalid in [empty, request(Some(0))] {
+    for invalid in [empty, request("hello", Some(0))] {
         let error = auxiliary
             .0
             .complete(target(AUX), invalid, cancel.clone())
@@ -9479,11 +9866,11 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
     let call_cancel = CancellationToken::new();
     let call = auxiliary
         .0
-        .complete(target(HANG), request(None), call_cancel.clone());
+        .complete(target(HANG), request("first", None), call_cancel.clone());
     tokio::pin!(call);
     tokio::select! {
         result = &mut call => panic!("unexpected {result:?}"),
-        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        _ = entered(&mut hang_requests, "first") => {}
     }
     call_cancel.cancel();
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), call)
@@ -9492,12 +9879,14 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::Cancelled);
     assert!(!error.message.contains("secret"));
+    // No reply within 100 ms is the assertion: a hanging provider has no
+    // completion to await, and this window is its own bound.
     assert!(
         tokio::time::timeout(
             std::time::Duration::from_millis(100),
             auxiliary
                 .0
-                .complete(target(HANG), request(None), cancel.clone()),
+                .complete(target(HANG), request("second", None), cancel.clone()),
         )
         .await
         .is_err()
@@ -9509,7 +9898,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap();
     let error = auxiliary
         .0
-        .complete(target(AUX), request(None), cancel.clone())
+        .complete(target(AUX), request("hello", None), cancel.clone())
         .await
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
@@ -9520,7 +9909,7 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         .unwrap();
     let error = auxiliary
         .0
-        .complete(target(AUX), request(None), cancel.clone())
+        .complete(target(AUX), request("hello", None), cancel.clone())
         .await
         .unwrap_err();
     assert_eq!(error.code, AuxiliaryErrorCode::ModelUnavailable);
@@ -9531,11 +9920,15 @@ async fn auxiliary_model_calls_the_given_model_once_without_tools_or_fallback() 
         async move {
             auxiliary
                 .0
-                .complete(target(HANG), request(None), CancellationToken::new())
+                .complete(
+                    target(HANG),
+                    request("third", None),
+                    CancellationToken::new(),
+                )
                 .await
         }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    entered(&mut hang_requests, "third").await;
     view.dispose().await.unwrap();
     let error = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
         .await
@@ -10793,7 +11186,7 @@ async fn a_v25_seed_upgrades_to_the_fresh_bundle_record() {
                  DROP TABLE events_rows;
                  CREATE INDEX timeline_events_by_id ON timeline_events(session_id, event_id) WHERE event_id IS NOT NULL;
                  CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
-                 DROP TABLE agent_store_format;
+                 DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
                  CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 25));
                  INSERT INTO agent_store_format VALUES (25);",
             )

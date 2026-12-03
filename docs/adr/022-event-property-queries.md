@@ -38,10 +38,10 @@ Decision status: Proposed.
 Timeline.query(request) -> reply
 Branch.query(request) -> reply
 Session.query(branch_id, request) -> reply
-TreeCommands.query(branch_id, request) -> reply
+TimelineTree.query(branch_id, request) -> reply
 ```
 
-业务部件使用分支的 Timeline 服务；普通调用方使用 Branch、Session 门面；结束分支的本分支查询由 TreeCommands 转给 TimelineTree。门面只转发并限制可见范围，不增加查询逻辑。入口归属沿用 [ADR 021](021-reads-follow-the-state-owner.md)。
+业务部件使用分支的 Timeline 服务；普通调用方使用 Branch、Session 门面；结束分支的本分支查询由 TimelineTree 转给 TimelineTree。门面只转发并限制可见范围，不增加查询逻辑。入口归属沿用 [ADR 021](021-reads-follow-the-state-owner.md)。
 
 请求的组成如下。运算表达式的具体字段语法由公开查询契约定义。
 

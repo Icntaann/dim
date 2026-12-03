@@ -11,7 +11,7 @@ use dim_agent_capabilities::execution_settings::prompt::{
 use dim_agent_capabilities::execution_settings::{
     ExecutionSettings, ExecutionSettingsHost, prompt::SNAPSHOT_SOURCE,
 };
-use dim_agent_capabilities::host_platform::HostPlatform;
+use dim_agent_capabilities::host_platform::{HostPlatform, testing};
 use dim_agent_runtime::Session;
 use dim_agent_runtime::SessionConfig;
 use dim_agent_runtime::SessionLines;
@@ -536,7 +536,9 @@ async fn env_with_store(
     presence: SessionPresences,
     execution: Arc<ExecutionSettingsHost>,
 ) -> MinimalHost {
-    let platform = platform(&dirs.home).with_execution_settings((*execution).clone());
+    let mut facts = platform(&dirs.home);
+    facts.execution = Some((*execution).clone());
+    let platform = testing::platform_with(facts);
     let mut builder = AgentBuilder::new(AgentConfig::default());
     dim_agent_capabilities::defaults::mock_hosts(&mut builder);
     dim_agent_capabilities::defaults::install(&mut builder);

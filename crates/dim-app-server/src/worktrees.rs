@@ -1650,7 +1650,7 @@ fn valid_task_id(task_id: &str) -> bool {
 
 /// The managed-worktree reply of `session.create` and `sessions.launch`: the
 /// task id, the management root, and the directory the Session starts in.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedWorktreeReply {
     pub task_id: String,

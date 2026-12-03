@@ -3086,7 +3086,7 @@ fn fullscreen_login_releases_mouse_for_the_link_and_restores_the_preference_on_c
             wire.reply(&providers, json!([{"providerId":"dimcode-api-oauth","displayName":"DimAgent","loginMethods":["browser"]}]));
             let status = wire.read("account.status");
             assert_eq!(status["params"], json!({"providerId":"dimcode-api-oauth"}));
-            wire.reply(&status, json!({"account":null}));
+            wire.reply(&status, json!({"account":null,"credentialEpoch":"fixture-epoch","generation":0}));
             let begin = wire.read("account.login.browser.begin");
             assert_eq!(begin["params"]["providerId"], "dimcode-api-oauth");
             wire.reply(&begin, json!({"attemptId":"attempt","authorizationUrl":URL,"expiresAt":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() + 60_000}));

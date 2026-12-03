@@ -906,7 +906,7 @@ fn declared(
 }
 
 #[path = "context_flow/checkpoint_projection.rs"]
-mod checkpoint_projection;
+pub(crate) mod checkpoint_projection;
 #[path = "context_flow/compacted_bindings.rs"]
 mod compacted_bindings;
 #[path = "context_flow/compaction_events.rs"]
@@ -1061,21 +1061,21 @@ async fn a_final_request_transform_does_not_calibrate_the_canonical_context() {
         .create_session(SessionConfig::default(), Default::default())
         .await
         .unwrap();
-    session
-        .service::<dim_agent_capabilities::prompt::Prompt>("main")
-        .unwrap()
-        .configure_loaded(
-            Some(ModelSelection {
-                provider_id: "test".into(),
-                model_id: "test".into(),
-                capability_snapshot: None,
-                config: None,
-                metadata: None,
-            }),
-            vec![],
-        )
-        .await
-        .unwrap();
+    dim_agent_capabilities::prompt::configure_loaded(
+        session
+            .service::<dim_agent_capabilities::prompt::Prompt>("main")
+            .unwrap(),
+        Some(ModelSelection {
+            provider_id: "test".into(),
+            model_id: "test".into(),
+            capability_snapshot: None,
+            config: None,
+            metadata: None,
+        }),
+        vec![],
+    )
+    .await
+    .unwrap();
     session
         .submit("first".into(), InputMode::Queue, "main")
         .await

@@ -22,7 +22,7 @@ and is served by `Connection::history`
    ([agents.rs](../../../crates/dim-app-server/src/agents.rs)): the call acquires
    the Session first, so a Session that unloaded is loaded again before the
    read; a live line pages through the branch's query and the store's
-   `batch_end`, and a line that has ended goes through `TreeCommands.page` at
+   `batch_end`, and a line that has ended goes through `TimelineTree.page` at
    its fixed head. The client protocol has no page read of stored facts for a
    Session the process does not hold (ADR 021 D3).
    `after` and `through` must end a batch. `limit` is required and must be positive; the v3
@@ -248,7 +248,7 @@ the existing `-32602 invalid_params`.
 | 6 | `latestTurn` or `before` is present and the host has no native Session store | `invalid`: the window requires the store; the feature is advertised only with one (§7) |
 | 7 | Session or branch resolution | `session_closed` for a missing or closed Session; `session_invalid_input` for a branch the line does not have (both unchanged) |
 | 8 | `through` is above the dispatched position | `invalid` (unchanged); otherwise the call waits for dispatch up to `through` |
-| 9 | `through` is inside a batch | storage error (unchanged) |
+| 9 | `through` is inside a batch | `invalid`: choose a batch boundary |
 | 10 | `after` is above `through`, or `after` is inside a batch | `invalid` (unchanged) |
 | 11 | `before` is above `through` | `invalid` |
 | 12 | the first batch of a history page — the newest of a window, the oldest of a forward read — encodes to more than the transport frame minus 64 KiB | `-32000 history_too_large`: the reply cannot be framed |
@@ -269,7 +269,9 @@ The method's error contract, including the new `history_too_large`:
 | `service_reloading` | -32000 | the Agents index, or a capability the restore needs, is reloading | retry |
 | `session_invalid_input` | -32000 | the branch does not exist | correct the branch |
 | `history_too_large` | -32000 | the first batch of a history page alone encodes to more than the transport frame minus 64 KiB, so the reply cannot be framed | read the batch's own resource (for terminal output, `session.exec.output.page`) or the export; a forward walk cannot get past the batch, and every retry from the same `after` answers `history_too_large` again — but the connection stays open, unlike an over-frame reply |
-| none | -32603 | a storage failure or a reply encoding failure; opaque, with a server message | retry, and report if it repeats |
+| `session_busy` | -32000 | the history read itself was cancelled or SQLite returned `BUSY` or `LOCKED` while reading | retry the same read with its original branch and cursors |
+| `session_read_failed` | -32000 | a storage or runtime fault prevented the read, including damaged records, an unavailable store or a failed dispatcher | report the fault and wait for its cause to be resolved |
+| none | -32603 | the reply could not be encoded | report the encoding failure |
 
 `session.history` returns no other `appError`. The existing `session.submit`
 guarantee set and the `sessions` service error table
@@ -343,8 +345,8 @@ line is open, the branch's Timeline, which `Connection::history` already has the
 loaded Session for — each anchor is a kind selection and the page is a range
 selection, both through `Session::query`, with `Session::batch_end` for the
 page's ends. An ended line's Timeline is gone, so its anchors and its page are
-the tree's read at the fixed head it owns: `TreeCommands::query` for both
-directions and `TreeCommands::batch_end` for the page's ends
+the tree's read at the fixed head it owns: `TimelineTree::read` for both
+directions and `TimelineTree::batch_end` for the page's ends
 ([ADR 021](../../adr/021-reads-follow-the-state-owner.md) D2,
 [timeline read ownership §2](../timeline-read-ownership.md#2-owners-and-their-reads)).
 A line that ends while its window is read is served by the tree: the owner is

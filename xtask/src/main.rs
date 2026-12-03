@@ -4,6 +4,7 @@ mod catalog;
 mod plugin_docs;
 mod plugins;
 mod prompt_eval;
+mod retired;
 mod rule;
 mod scenario_eval;
 mod summary_eval;
@@ -65,6 +66,7 @@ async fn run() -> std::result::Result<(), Box<dyn std::error::Error>> {
             xtask_check::check_all(&root())?;
             catalog::collect().await?;
             plugin_docs::check(&root(), &plugins::local_graph().await?)?;
+            retired::check(&root())?;
         }
         Some("types") => xtask_check::types::write(&root())?,
         _ => {
@@ -333,15 +335,20 @@ async fn graph() -> std::result::Result<(), Box<dyn std::error::Error>> {
     )?;
     if !native {
         let branch = session
-            .branch(
-                "main".into(),
-                0,
-                BranchOptions {
-                    prompt: "diagram".into(),
-                    source: dim_agent_types::BranchSource::Host {
-                        operation_id: "diagram".into(),
+            .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+            .create(
+                dim_agent_capabilities::timeline_tree::CreateLine {
+                    parent: "main".into(),
+                    at: 0,
+                    options: BranchOptions {
+                        prompt: "diagram".into(),
+                        source: dim_agent_types::BranchSource::Host {
+                            operation_id: "diagram".into(),
+                        },
                     },
+                    open: None,
                 },
+                dim_agent_capabilities::timeline_tree::never_cancelled(),
             )
             .await?;
         session.idle(&branch).await?;
@@ -396,15 +403,20 @@ async fn measure() -> std::result::Result<(), Box<dyn std::error::Error>> {
         for index in 1..count {
             branches.push(
                 session
-                    .branch(
-                        "main".into(),
-                        0,
-                        BranchOptions {
-                            prompt: "warmup".into(),
-                            source: dim_agent_types::BranchSource::Host {
-                                operation_id: format!("measure-{index}"),
+                    .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+                    .create(
+                        dim_agent_capabilities::timeline_tree::CreateLine {
+                            parent: "main".into(),
+                            at: 0,
+                            options: BranchOptions {
+                                prompt: "warmup".into(),
+                                source: dim_agent_types::BranchSource::Host {
+                                    operation_id: format!("measure-{index}"),
+                                },
                             },
+                            open: None,
                         },
+                        dim_agent_capabilities::timeline_tree::never_cancelled(),
                     )
                     .await?,
             );
@@ -800,7 +812,13 @@ fn instances(
     session: &Session,
     out: &std::path::Path,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let mut branches = session.branches();
+    let mut branches: Vec<_> = session
+        .session_service::<dim_agent_capabilities::timeline_tree::TimelineTree>()?
+        .directory()
+        .lines
+        .into_iter()
+        .map(|entry| entry.info)
+        .collect();
     branches.sort_by_key(|branch| (branch.parent.is_some(), branch.id.clone()));
     let aliases: BTreeMap<_, _> = branches
         .iter()

@@ -1,18 +1,82 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Listo",
+        "Account sharing changed." => "Ha cambiado el acceso compartido de la cuenta.",
+        "Dim account remote access" => "Acceso remoto con cuenta Dim",
+        "Add device" => "Añadir dispositivo",
+        "Authorized devices" => "Dispositivos autorizados",
+        "Allow connections" => "Permitir conexiones",
+        "Revoke all local pairings" => "Revocar todos los emparejamientos locales",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "¿Desconectar los terminales LAN y Tailscale y volver a emparejarlos?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "El acceso remoto con cuenta no está disponible en esta versión."
+        }
+        "Authorize and enable" => "Autorizar y activar",
+        "Enable a connection method first." => "Activa primero un método de conexión.",
+        "No authorized devices" => "No hay dispositivos autorizados",
+        "Revoke access" => "Revocar acceso",
+        "Device authorization" => "Autorización del dispositivo",
+        "Revoke access?" => "¿Revocar el acceso?",
+        "Show QR code" => "Mostrar código QR",
+        "Account invitation" => "Invitación de cuenta",
+        "Generate a new code" => "Generar otro código",
+        "Device authorized" => "Dispositivo autorizado",
+        "Enlarge the terminal to show the QR code." => "Amplía el terminal para ver el código QR.",
+        "Space toggle · Enter open · Esc back" => {
+            "Espacio activar/desactivar · Enter abrir · Esc volver"
+        }
+        "↑↓ move · Enter select · Esc back" => "↑↓ mover · Enter seleccionar · Esc volver",
+        "Sharing helper stopped." => "El proceso de acceso remoto se ha detenido.",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Tu plan de Dim ha caducado. Los modelos alojados por Dim no están disponibles."
+        }
+        "Renew your Dim plan: {url}" => "Renueva tu plan de Dim: {url}",
         "Computers" => "Equipos",
-        "Active sessions" => "Sesiones activas",
         "Reconnect {name}" => "Volver a conectar con {name}",
         "Resume this view" => "Recuperar esta vista",
         "Current" => "Actual",
+        "Ctrl+X forget pairing" => "Ctrl+X olvidar vinculación",
+        "Forget the saved pairing for {name}?" => "¿Olvidar la vinculación guardada con {name}?",
         "Remembered" => "Guardado",
-        "Token required" => "Se necesita un token",
+        "Pairing required" => "Se requiere emparejamiento",
+        "New pairing code" => "Nuevo código de emparejamiento",
+        "Pairing code" => "Código de emparejamiento",
+        "Revoke all pairings" => "Revocar todos los emparejamientos",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "¿Desconectar todos los terminales compartidos y volver a emparejar los equipos?"
+        }
+        "Valid for five minutes and one computer." => {
+            "Válido durante cinco minutos para un solo equipo."
+        }
+        "Pairing code expired." => "El código de emparejamiento ha caducado.",
+        "Enter the pairing code shown on the other computer" => {
+            "Introduce el código de emparejamiento que aparece en el otro equipo"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "El código no es válido o ha caducado. Genera uno nuevo en el otro equipo."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Se ha restablecido el emparejamiento. Genera un código nuevo en el otro equipo."
+        }
         "Add by address…" => "Añadir por dirección…",
+        "Connection method" => "Método de conexión",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Nodo o etiqueta permitidos",
+        "Backend (system or node hostname)" => "Backend (system o nombre del nodo)",
+        "Pairing" => "Vinculación",
+        "Terminal" => "Terminal",
+        "Ready" => "Disponible",
+        "Starting…" => "Iniciando…",
+        "Tailscale is not running" => "Tailscale no se está ejecutando",
+        "Sign in to Tailscale" => "Inicia sesión en Tailscale",
+        "Tailscale node key expired" => "La clave del nodo de Tailscale ha caducado",
+        "Choose an allowed node or tag" => "Elige un nodo o una etiqueta permitidos",
         "LAN or Tailscale" => "LAN o Tailscale",
         "Connecting…" => "Conectando…",
         "New session…" => "Nueva sesión…",
         "Choose a directory" => "Elegir un directorio",
-        "Attached" => "Conectada",
         "Drives" => "Unidades",
         "Parent" => "Directorio superior",
         "Start a session here" => "Iniciar una sesión aquí",
@@ -28,11 +92,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Acceso remoto",
         "Allow connections to this computer" => "Permitir conexiones a este equipo",
         "Computer name" => "Nombre del equipo",
-        "Sharing token" => "Token de acceso",
-        "Reset sharing token" => "Restablecer token de acceso",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "¿Desconectar todos los terminales remotos y generar un nuevo token?"
-        }
+        "Addresses" => "Direcciones",
         "y confirm · Esc cancel" => "y confirmar · Esc cancelar",
         "Enter save · Esc cancel" => "Enter guardar · Esc cancelar",
         "Loading…" => "Cargando…",
@@ -531,6 +591,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesiones",
+        "Recent sessions unavailable: {error}" => "Sesiones recientes no disponibles: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Todavía se está preparando un archivo adjunto; espera o cancela antes de cambiar de equipo."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Todavía hay dos borradores; borra uno antes de abrir la paleta de comandos."
+        }
         "Sessions · This workspace" => "Sesiones · Este espacio de trabajo",
         "Sessions · This repository" => "Sesiones · Este repositorio",
         "Sessions · All workspaces" => "Sesiones · Todos los espacios de trabajo",
@@ -868,6 +935,69 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "En curso…",
         "Save ZIP" => "Guardar ZIP",
         "Saved ZIP" => "ZIP guardado",
+        "Diagnostics only; no conversation." => "Solo diagnóstico; sin conversación.",
+        "No conversation excerpts in this plan." => {
+            "Este plan no incluye fragmentos de conversación."
+        }
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "Conversación incluida; Ocultar no elimina todo el texto sensible."
+        }
+        "Conversation included without redaction." => "Conversación incluida sin Ocultar.",
+        "Conversation requested; check the updated preview." => {
+            "Conversación solicitada; revisa la vista previa actualizada."
+        }
+        "Report plan included conversation without permission." => {
+            "El plan del informe incluyó conversación sin permiso."
+        }
+        "[ ] Include conversation" => "[ ] Incluir conversación",
+        "[x] Include conversation" => "[x] Incluir conversación",
+        "Check the preview for sensitive text before sharing." => {
+            "Revisa la vista previa en busca de texto sensible antes de compartir."
+        }
+        "Preview ZIP files" => "Previsualizar archivos del ZIP",
+        "Preview pending" => "Vista previa pendiente",
+        "Preview unavailable" => "Vista previa no disponible",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn desplazar · Esc volver",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn detalles · ↑↓ mover · Enter seleccionar · Esc cerrar"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "Los archivos generados difieren de la vista previa del plan. El correo no está disponible."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "El correo no está disponible sin vistas previas coincidentes del plan y del ZIP."
+        }
+        "(o) Investigation only" => "(o) Solo investigación",
+        "( ) Investigation only" => "( ) Solo investigación",
+        "(o) Team-internal regression of this ZIP only" => {
+            "(o) Solo regresión interna del equipo de este ZIP"
+        }
+        "( ) Team-internal regression of this ZIP only" => {
+            "( ) Solo regresión interna del equipo de este ZIP"
+        }
+        "Local attachment preview" => "Vista previa del archivo adjunto local",
+        "Email is for investigating this report only, not evaluation." => {
+            "El correo es solo para investigar este informe, no para evaluación."
+        }
+        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
+            "Solo regresión interna del equipo de este ZIP. Sin proveedores externos, entrenamiento ni publicación."
+        }
+        "Open email draft" => "Abrir borrador de correo",
+        "Email details" => "Datos del correo",
+        "To: {email}" => "Para: {email}",
+        "Subject: {subject}" => "Asunto: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "Adjunta el ZIP guardado manualmente. Si no se abre un borrador, usa estos datos. No se envió nada."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "No se pudo abrir el correo. Redacta el mensaje manualmente y adjunta el ZIP guardado."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "Redacta el mensaje manualmente y adjunta el ZIP guardado. No se envió nada."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "El ZIP guardado falta, no se puede leer o ha cambiado. Guarda una copia nueva."
+        }
         "Session model" => "Modelo de la sesión",
         "Skills instructions" => "Instrucciones de skills",
         "Some options were unsupported." => "Algunas opciones no son compatibles.",

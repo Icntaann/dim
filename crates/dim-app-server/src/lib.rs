@@ -33,6 +33,7 @@ pub mod runtime_manager;
 pub mod session_grants;
 pub mod session_language;
 mod session_tool_mode;
+mod session_tree;
 pub mod session_typescript;
 pub mod settings;
 pub mod settings_methods;
@@ -1715,13 +1716,12 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
     for (name, reason) in [
         ("promptSourcesBranch", "hot-path"),
         ("agentIndex", "owner-api"),
-        ("agentLoop", "hot-path"),
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
         ("configureControl", "hot-path"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
-        ("contextPreparation", "hot-path"),
+        ("contextPreparationOwner", "owner-api"),
         ("contextUsage", "hot-path"),
         ("fileReads", "hot-path"),
         ("fileStorage", "object"),
@@ -1736,16 +1736,12 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("openAICodexOAuthService", "secret"),
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
-        ("prompt", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
         ("providerService", "secret"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("settingsService", "owner-api"),
-        ("shellSession", "control"),
         ("timelineFactory", "control"),
-        ("timelineTree", "owner-api"),
-        ("timelineTreeControl", "owner-api"),
         ("toolBinding", "hot-path"),
         ("toolExecutor", "hot-path"),
         ("uiExtensions", "control"),

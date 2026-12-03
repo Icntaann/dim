@@ -9,6 +9,8 @@ This index is navigation. Delivery status lives in issues, not here.
 - [已知 Capability 与 Timeline 事件表](architecture/rust-agent/capability-event-inventory.md)（中文）：候选部件与事件导航，含作用域、职责、事件 key 和已知读写路径
 - [CLI feature list](feature-list.md)
 - [在两台电脑之间切换 Dim Alpha](design/research/native-terminal-targets.md)（中文，#2269）
+- [远程共享：连接方式、身份与凭据](design/remote-sharing.md)（中文，提案）：连接方式由 rutis 链路插件拥有、两层职责与连接安全、首次连接与凭据、迁移与分期
+- [手机会话与 App Server v4 的读写转换](design/research/mobile-appserver-protocol.md) · [手机远控的生命周期与网络恢复](design/research/mobile-remote-lifecycle.md)（中文，协议与接入需求）
 - [Model preferences and Agent configuration](design/model-configuration.md)
 - [Model startup](design/model-startup.md): temporary model, effort and multi-protocol connections with branch/member/compaction inheritance
 - [Agent tool modes](design/agent-tool-modes.md) (#2135): normal, codemode and shell as one choice per Session, the visible and delegated tool surfaces, and the shell tool's place in the product assembly
@@ -18,6 +20,7 @@ This index is navigation. Delivery status lives in issues, not here.
 - [插件远程化：可行性与落地路径](design/research/remote-plugins.md)（中文，研究稿）：rutis 链路能跨什么、HostPlatform/exec/基础工具/存储各自能不能远程化、推荐拓扑与分阶段
 - [HostPlatform 任务所有者重构](design/research/1295-host-platform-task-owner.md)（English research draft）：#1295 的单一 task record、状态机、输出/错误契约、事件流删除与迁移步骤
 - [Resource and store services](design/resource-faces.md) (Draft): `hostPlatform`, `fsHost` and `store` service methods as the public contracts for processes, files and Session state (#1295, #1296, #1297, #1298); no separate face object
+- [Execution endpoints: a server kernel with multiple execution environments](design/execution-environments.md): the endpoint object, context representation, module ownership and multi-endpoint rules; the kernel runs on a server while execution happens on the user's computer, VPSes and sandboxes (#2366)
 - [Watch：任务观察与 side branch](design/research/side-eval.md)（中文，设计提案）：Watch 与 Pursuit 的用户边界、分支切点、订阅与 prompt 的组合、管理与关注、采样开销
 - [Overall design for undesigned features](design/overview.md)（[中文](zh/design/overview.md)）
 - [Plugin designs index](design/plugins/README.md)（[中文](zh/design/plugins/README.md)）
@@ -137,6 +140,8 @@ This index is navigation. Delivery status lives in issues, not here.
 - [Idle Session unload](design/appserver/idle-unload.md) (#126, #331)（[中文](zh/design/appserver/idle-unload.md)）
 - [Request delta storage](design/appserver/request-delta-storage.md) (#193)（[中文](zh/design/appserver/request-delta-storage.md)）
 - [Timeline export](design/appserver/timeline-export.md) (ADR 005 D3, #275)（[中文](zh/design/appserver/timeline-export.md)）
+- [Badcase 评测流水线](eval/usercases-pipeline.md)（中文，#1701）：用户提交、dogfood 与公开 issue 三个来源的证据包与授权、分诊去向、区分度证明、按根案例读结果、闭环与撤回
+- [证据包打包](eval/evidence-pack.md)（中文，#1701）：Timeline 进证据包之前在本机的分级披露、标识替换与输出校验
 - [Release packaging and self-hosted workflows](release/README.md)
 - [Container image release](release/docker-image.md) (Draft): the proposed ghcr.io image for the Linux executable, its volumes, clients, build from original release archives and security boundary
 - [Tool origin read](design/tool-origin-read.md) — point lookup for tool arguments outside a transcript window.

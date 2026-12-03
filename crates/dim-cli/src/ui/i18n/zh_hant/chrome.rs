@@ -1,18 +1,74 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "完成",
+        "Account sharing changed." => "帳號共享狀態已變更。",
+        "Dim account remote access" => "Dim 帳號遠端存取",
+        "Add device" => "新增裝置",
+        "Authorized devices" => "已授權裝置",
+        "Allow connections" => "允許連線",
+        "Revoke all local pairings" => "撤銷所有本機配對",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "中斷區域網路及 Tailscale 終端機並要求重新配對？"
+        }
+        "Account sharing is unavailable in this build." => "此版本尚未設定帳號遠端存取。",
+        "Authorize and enable" => "授權並開啟",
+        "Enable a connection method first." => "請先開啟一種連線方式。",
+        "No authorized devices" => "尚無已授權裝置",
+        "Revoke access" => "撤銷授權",
+        "Device authorization" => "裝置授權",
+        "Revoke access?" => "撤銷授權？",
+        "Show QR code" => "顯示 QR 碼",
+        "Account invitation" => "帳號邀請",
+        "Generate a new code" => "重新產生",
+        "Device authorized" => "裝置已獲授權",
+        "Enlarge the terminal to show the QR code." => "放大終端機以顯示 QR 碼。",
+        "Space toggle · Enter open · Esc back" => "空白鍵 切換 · Enter 詳情 · Esc 返回",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 選擇 · Enter 確定 · Esc 返回",
+        "Sharing helper stopped." => "共享程序已停止。",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "你的 Dim 方案已到期，無法使用 Dim 託管的模型。"
+        }
+        "Renew your Dim plan: {url}" => "續訂 Dim 方案：{url}",
         "Computers" => "電腦",
-        "Active sessions" => "活躍工作階段",
         "Reconnect {name}" => "重新連線至 {name}",
         "Resume this view" => "恢復目前畫面",
         "Current" => "目前",
+        "Ctrl+X forget pairing" => "Ctrl+X 忘記配對",
+        "Forget the saved pairing for {name}?" => "忘記與 {name} 的本機配對記錄？",
         "Remembered" => "已記住",
-        "Token required" => "需要權杖",
+        "Pairing required" => "需要配對",
+        "New pairing code" => "產生配對碼",
+        "Pairing code" => "配對碼",
+        "Revoke all pairings" => "撤銷所有配對",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "中斷所有共享終端機並要求重新配對？"
+        }
+        "Valid for five minutes and one computer." => "五分鐘內有效，僅供一台電腦使用。",
+        "Pairing code expired." => "配對碼已過期。",
+        "Enter the pairing code shown on the other computer" => "請輸入另一台電腦上顯示的配對碼",
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "配對碼無效或已過期，請在另一台電腦上產生新碼。"
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "配對已重設，請在另一台電腦上產生新碼。"
+        }
         "Add by address…" => "依位址新增…",
+        "Connection method" => "連線方式",
+        "Backend" => "後端",
+        "Allowed node or tag" => "允許的節點或標籤",
+        "Backend (system or node hostname)" => "後端（system 或節點主機名稱）",
+        "Pairing" => "配對",
+        "Terminal" => "終端機",
+        "Ready" => "可用",
+        "Starting…" => "正在啟動…",
+        "Tailscale is not running" => "Tailscale 未執行",
+        "Sign in to Tailscale" => "請登入 Tailscale",
+        "Tailscale node key expired" => "Tailscale 節點金鑰已過期",
+        "Choose an allowed node or tag" => "請選擇允許的節點或標籤",
         "LAN or Tailscale" => "區域網路或 Tailscale",
         "Connecting…" => "連線中…",
         "New session…" => "新增工作階段…",
         "Choose a directory" => "選擇目錄",
-        "Attached" => "已連線",
         "Drives" => "磁碟機",
         "Parent" => "上一層",
         "Start a session here" => "在此目錄新增工作階段",
@@ -28,11 +84,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "遠端存取",
         "Allow connections to this computer" => "允許其他電腦連線到本機",
         "Computer name" => "電腦名稱",
-        "Sharing token" => "共享 Token",
-        "Reset sharing token" => "重設共享 Token",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "中斷所有遠端終端的連線並產生新 Token？"
-        }
+        "Addresses" => "位址",
         "y confirm · Esc cancel" => "y 確認 · Esc 取消",
         "Enter save · Esc cancel" => "Enter 儲存 · Esc 取消",
         "Loading…" => "載入中…",
@@ -463,6 +515,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "工作階段",
+        "Recent sessions unavailable: {error}" => "無法讀取最近工作階段：{error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "附件仍在準備中；請等待或取消後再切換電腦。"
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "仍有兩份草稿；請先清空一份再開啟命令面板。"
+        }
         "Sessions · This workspace" => "工作階段 · 目前工作區",
         "Sessions · This repository" => "工作階段 · 目前儲存庫",
         "Sessions · All workspaces" => "工作階段 · 所有工作區",
@@ -766,6 +825,63 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "執行中…",
         "Save ZIP" => "儲存 ZIP",
         "Saved ZIP" => "ZIP 已儲存至",
+        "Diagnostics only; no conversation." => "僅包含診斷資訊，不包含對話。",
+        "No conversation excerpts in this plan." => "此報告計畫沒有對話片段。",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "已包含對話片段；遮蔽無法去除所有敏感內容。"
+        }
+        "Conversation included without redaction." => "已包含對話片段，未開啟遮蔽。",
+        "Conversation requested; check the updated preview." => {
+            "已選擇包含對話，請檢查更新後的預覽。"
+        }
+        "Report plan included conversation without permission." => {
+            "報告計畫未經允許包含了對話，已拒絕。"
+        }
+        "[ ] Include conversation" => "[ ] 包含對話",
+        "[x] Include conversation" => "[x] 包含對話",
+        "Check the preview for sensitive text before sharing." => {
+            "分享前請檢查預覽中是否仍有敏感內容。"
+        }
+        "Preview ZIP files" => "預覽 ZIP 內的檔案",
+        "Preview pending" => "正在準備預覽",
+        "Preview unavailable" => "目前無法預覽",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn 捲動 · Esc 返回",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn 詳情 · ↑↓ 切換 · Enter 選擇 · Esc 關閉"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "產生的檔案與計畫預覽不一致，無法起草郵件。"
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "計畫與 ZIP 的預覽必須一致，才能起草郵件。"
+        }
+        "(o) Investigation only" => "(o) 僅排查問題",
+        "( ) Investigation only" => "( ) 僅排查問題",
+        "(o) Team-internal regression of this ZIP only" => "(o) 本附件僅限團隊內部回歸",
+        "( ) Team-internal regression of this ZIP only" => "( ) 本附件僅限團隊內部回歸",
+        "Local attachment preview" => "本機附件預覽",
+        "Email is for investigating this report only, not evaluation." => {
+            "僅排查本報告所述問題，不授權評測。"
+        }
+        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
+            "僅限團隊內部使用此 ZIP 做回歸評測；不允許交給外部模型供應商、用於訓練或公開。"
+        }
+        "Open email draft" => "開啟郵件草稿",
+        "Email details" => "郵件資訊",
+        "To: {email}" => "收件者：{email}",
+        "Subject: {subject}" => "主旨：{subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "請手動附上已儲存的 ZIP。若未開啟草稿，請按下方資訊手動撰寫。未傳送任何內容。"
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "未能開啟郵件應用程式。請按下方資訊撰寫郵件並手動附上已儲存的 ZIP。"
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "請手動撰寫郵件並附上已儲存的 ZIP。未傳送任何內容。"
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "已儲存的 ZIP 不存在、無法讀取或已被修改。請重新儲存一份。"
+        }
         "Session model" => "工作階段模型",
         "Skills instructions" => "技能說明",
         "Some options were unsupported." => "部分選項不受支援。",

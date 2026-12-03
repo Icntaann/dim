@@ -2,8 +2,7 @@
 //! a Modality host task relies on.
 #![cfg(target_os = "macos")]
 use dim_agent_capabilities::host_platform::{
-    ConfinedError, ConfinedOutput, ConfinedSpec, Confinement, HostPlatform, ShellStatus,
-    SystemServices,
+    ConfinedError, ConfinedOutput, ConfinedSpec, Confinement, ShellStatus, SystemServices,
 };
 use serde_json::Value;
 use std::ffi::OsString;
@@ -38,11 +37,11 @@ async fn run(
     for path in [&work, &tmp, &cache] {
         std::fs::create_dir_all(path).unwrap();
     }
-    let platform = HostPlatform::current(ShellStatus::Unavailable {
-        code: "test",
-        reason: String::new(),
-    })
-    .unwrap();
+    let platform =
+        dim_agent_capabilities::host_platform::testing::current(ShellStatus::Unavailable {
+            code: "test",
+            reason: String::new(),
+        });
     let mut args = vec![
         "ocr-helper".into(),
         "--input".into(),

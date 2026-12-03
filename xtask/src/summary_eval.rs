@@ -32,7 +32,7 @@ use dim_agent_capabilities::{
         HostError, ModelChunk, ModelHost, ModelStopReason, ModelStream, ProviderConnectionResolver,
         ResolveContextModel, StrategyOutcome,
     },
-    model_provider::invoke_with_recovery,
+    model_provider::{RecoveryContext, invoke_with_recovery},
     summary_strategy::{
         LengthSentence, ProductSummaryStrategyConfig, SummaryReasoning, SummaryStrategy, TargetRule,
     },
@@ -764,6 +764,7 @@ impl PreparedStep {
             .iter()
             .enumerate()
             .map(|(index, message)| HistoryEntry {
+                operator: message.role == Role::User,
                 id: format!("m{index}"),
                 message: Arc::new(message.clone()),
                 tool_context: message.role == Role::ToolResult,
@@ -1307,7 +1308,7 @@ pub(crate) async fn complete_detailed(
     let reply = invoke_with_recovery(
         host,
         request,
-        None,
+        RecoveryContext::Standalone,
         resolved,
         cancel,
         &mut (),

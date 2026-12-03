@@ -58,9 +58,8 @@ rules are unchanged. A client updating the preset sends the tool lists it read, 
 
 | Service | Purpose |
 | --- | --- |
-| `S:SessionConfig` | Seed the initial permission policy. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent. |
 | `S:CommandRules` | Read the user's command rules when deciding a command call. |
-| `S:SessionIdentity` | Name the Session in the facts query. |
 | `B:Dispatcher` | Replay local policies, apply committed policy changes and settle update waiters. |
 | `B:Timeline` | Write changes and read ancestor policies. |
 
@@ -324,7 +323,7 @@ re-evaluate every waiting call on that branch, without a new client response.
 | `B:StateCell<PermissionState>` | Observe the policy after Permission dispatches a change. |
 | `B:Dispatcher` | Recover abandoned requests, then receive approval responses. |
 | `B:Timeline` | Commit requests/cancellations. |
-| `B:TimelineIdentity` | Identify the Session whose live approval count changed. |
+| `B:BranchLifecycle` | Identify the Session whose live approval count changed. |
 
 ### Approval data face
 

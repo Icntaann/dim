@@ -197,7 +197,7 @@ Dim 在此之上增加发布与关闭两个阶段（[插件契约 §7](plugin-co
 
 Dim 的部件如何消费总线事件，以及 Dim 定义了哪些公开总线事件，见[插件契约 §5.3](plugin-contract.md#53-总线事件)。
 
-*现状：*Dim 已在 rutis 0.23.0 上，本节成立。总线跨越每个 rutis session：两端各自宣告自己的监听名，事件到达任一端
+*现状：*Dim 已在 rutis 0.25.0 上，本节成立。总线跨越每个 rutis session：两端各自宣告自己的监听名，事件到达任一端
 该名称的监听器，语言运行时的每次 emit 都经过宿主。
 
 ## 6. 向机制所有者提出的需求
@@ -252,8 +252,7 @@ Dim 的部件如何消费总线事件，以及 Dim 定义了哪些公开总线�
     （[#364](https://github.com/arcships/dim/issues/364)）；有挂载列表的 Session 声明其中列出的工具。创建 Session
     时不拒绝列出但没有任何部件登记的工具；ToolRegistry 在读取工具时报告它。
   - 预先注册、`toolContribution:*`、`sessionMethods:*` 和 `managementMethods:*` 这些名字、sidecar 令牌，以及
-    App Server 对外来行 `provides` 的翻译都去掉。ExternalAgent 设计中的 `collaborationMembers:<kind>` 在实现时
-    也同样向 Collaboration 登记。
+    App Server 对外来行 `provides` 的翻译都去掉。[外部成员提供方提案](plugins/ExternalAgent.md#92-collaboration-成员提供方)也按这一规则向 Collaboration 登记。
 - **影响：**对 Timeline 没有影响。工具采样保持 ToolBinding 现有的逐 turn 规则。
 - **所有者：**Dim 运行时（ToolRegistry、PromptRegistry）和 App Server（Rpc），[#382](https://github.com/arcships/dim/issues/382)。
   已实现：工具、工具来源和提示词来源向 ToolRegistry 和 PromptRegistry 登记，方法命名空间向 Rpc 每次调用时读取的两张
@@ -283,7 +282,7 @@ P3 删除了旧形式（[#375](https://github.com/arcships/dim/issues/375)）；
 | 旧形式 | 替代 |
 | --- | --- |
 | `impl Capability for P { fn keys(&self) }` | 没有 Dim trait。部件是 rutis `Plugin`；依赖名字时是 `host::DynPlugin` |
-| 传给工厂的 `SessionScope`、`BranchScope` | 工厂需要实例时用 `Names::instance(group)`；标识来自 `sessionIdentity` 或 `timelineIdentity` |
+| 传给工厂的 `SessionScope`、`BranchScope` | 工厂需要实例时用 `Names::instance(group)`；标识来自 `sessionScope` 或 `timelineContext` |
 | `InSession<T>`、`InBranch<T>` | 部件保存的 key `names.key::<T>()`，列在 `injects` 中并用 `require_at` 读取：对 `T` 的名字的依赖，key 用这个副本实例链中该名字所属组的实例限定（§3.5） |
 | `SessionGate<T>`、`BranchGate<T>` | 该名字的 key 列在 `injects` 中，但不读取 |
 | 提供服务时的 `scope.key::<T>()` | `names.key::<T>()`，与该名字的消费方拿到的 key 相同 |
@@ -463,10 +462,10 @@ from rutis import define_plugin
 
 async def apply_branch(ctx, config):
     dispatcher = ctx.use("dispatcher")
-    identity = await ctx.use("timelineIdentity").get()
+    identity = await ctx.use("timelineContext").identity()
     ...
 
-branch = define_plugin(apply_branch, inject=["dispatcher", "timelineIdentity", "treeCommands"])
+branch = define_plugin(apply_branch, inject=["dispatcher", "timelineContext", "timelineTree"])
 
 inject = ["partRegistry"]
 provides = {}

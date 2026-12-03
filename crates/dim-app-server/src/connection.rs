@@ -1,3 +1,4 @@
+use crate::session_tree::{default_line, ended_head, lines};
 use crate::{
     ServerConfig,
     agents::{AgentIndex, DeleteOutcome, SessionUse},
@@ -7,7 +8,7 @@ use crate::{
     skills_management::skills_error,
 };
 use dim_agent_capabilities::{
-    host::{ModelPortError, ModelSelectionRequest},
+    host::{HostError, HostErrorKind, ModelPortError, ModelSelectionRequest},
     methods::{Accepted, CallSite, CallerConnection, Callers, NotifyError, RpcError},
     permission::{Permission, PermissionState, PermissionUpdateError},
     skills::SkillsBranch,
@@ -69,7 +70,7 @@ fn summary_record(
     host: &crate::agents::AgentHost,
     session: &Session,
 ) -> dim_agent_runtime::Result<(SessionInfo, crate::agents::SummaryCutoff)> {
-    let default = session.default_branch()?;
+    let default = default_line(session)?;
     let line = crate::agents::AgentIndex::host_line(host, session.id(), &default)?;
     let status = line.context().state()?;
     let cutoff = crate::agents::SummaryCutoff {
@@ -349,7 +350,12 @@ impl Connection {
         if session.is_closing() || !usage.is_exclusive(self.is_attached(session.id())) {
             return Err(conflict());
         }
-        for branch in session.branches() {
+        // A line that ended keeps no work: its history must not block a
+        // temporary route.
+        for branch in lines(session)?
+            .into_iter()
+            .filter(|line| !ended_head(session, &line.id).unwrap_or(None).is_some())
+        {
             let line = rpc_line(rpc.index.as_ref(), session.id(), &branch.id)?;
             let dispatched = line.dispatch_watch().borrow().clone();
             let publication = line.publication();
@@ -715,7 +721,7 @@ impl Connection {
         if self.projection_carries_the_root_alone() {
             Ok(ROOT_BRANCH_ID.to_owned())
         } else {
-            session.default_branch()
+            default_line(session)
         }
     }
     /// Whether this connection's negotiated protocol projects only the root's
@@ -797,6 +803,7 @@ impl Connection {
                     | Call::WorkspaceSummaries(_)
                     | Call::SessionMethods(_)
                     | Call::ModelPreview(_)
+                    | Call::AccountExpiration(_)
                     | Call::Delete(_)
                     | Call::Fork(_)
                     | Call::BranchEnd(_)
@@ -880,6 +887,13 @@ impl Connection {
                     ));
                 }
                 (None, None)
+            }
+            Call::AccountExpiration(_) if self.entry != Entry::Local => {
+                return Err(RpcError::app(
+                    -32000,
+                    "local_transport_required",
+                    "Account expiration requires a protected local connection",
+                ));
             }
             Call::BranchEnd(p) => {
                 if p.branch_id.is_empty() {
@@ -1054,8 +1068,18 @@ impl Connection {
         id: RequestId,
         call: Call,
     ) -> Option<Result<Reply, RpcError>> {
+        // A cold acquisition can restore the Session. Only the subsequent
+        // read can promise a retry, even when restoration encountered a lock.
+        let admission_error = |error: RpcError| match &call {
+            Call::Attach(_)
+            | Call::SessionMethods(_)
+            | Call::History(_)
+            | Call::HistoryDisplay(..)
+            | Call::HistoryDetail(_) => error.for_failed_read(),
+            _ => error,
+        };
         if let Err(error) = self.validate_call(rpc, &call) {
-            return Some(Err(error));
+            return Some(Err(admission_error(error)));
         }
         if call.is_web_entry() {
             return Some(self.web(call).await);
@@ -1108,7 +1132,7 @@ impl Connection {
                 .await
             {
                 Ok(usage) => Some(usage),
-                Err(error) => return Some(Err(RpcError::from(error))),
+                Err(error) => return Some(Err(admission_error(error.into()))),
             }
         } else {
             None
@@ -1203,6 +1227,30 @@ impl Connection {
             }
             Call::Create(params) => self.create(rpc, *params).await,
             Call::ModelPreview(params) => rpc.preview_model(params).await,
+            Call::AccountExpiration(params) => {
+                use std::time::{Duration, SystemTime, UNIX_EPOCH};
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                let remaining = Duration::from_millis(params.deadline_unix_ms)
+                    .saturating_sub(now)
+                    .min(Duration::from_secs(5));
+                let provider = rpc.ctx.get::<crate::provider::ProviderService>();
+                let expiration = if let Some(provider) = provider
+                    && !remaining.is_zero()
+                {
+                    let deadline = tokio::time::Instant::now() + remaining;
+                    let lookup =
+                        provider.expired_subscription(params.provider_id, deadline, &rpc.unloading);
+                    tokio::select! {
+                        biased;
+                        _ = self.closed.cancelled() => None,
+                        _ = tokio::time::sleep_until(deadline) => None,
+                        result = lookup => result,
+                    }
+                } else {
+                    None
+                };
+                Ok(Reply::AccountExpiration(AccountExpiration { expiration }))
+            }
             Call::CatalogCancel(params) => {
                 if let Some(Some(cancel)) = self
                     .ids
@@ -1478,7 +1526,7 @@ impl Connection {
                         result = async {
                             // A line the user ended has no idle to wait for:
                             // the answer is the end itself ([#2227]).
-                            if session.ended_head(&branch).is_some() {
+                            if ended_head(&session, &branch).unwrap_or(None).is_some() {
                                 return Err(RpcError::from(
                                     dim_agent_runtime::AgentError::BranchEnded(branch.clone()),
                                 ));
@@ -1647,7 +1695,7 @@ impl Connection {
                 {
                     continue;
                 }
-                let running = session.branches().iter().any(|branch| {
+                let running = lines(&session).unwrap_or_default().iter().any(|branch| {
                     AgentIndex::host_line(&host, session.id(), &branch.id)
                         .and_then(|line| line.context().state())
                         .is_ok_and(|state| state.running)
@@ -1670,11 +1718,23 @@ impl Connection {
                 ) {
                     continue;
                 }
+                let updated_at = match rpc.index.catalog_updated_at(session.id()).await {
+                    Ok(value) => value,
+                    Err(error) => {
+                        tracing::warn!(
+                            session_id = session.id(),
+                            %error,
+                            "Session activity was not read for the active list"
+                        );
+                        None
+                    }
+                };
                 active.push(ActiveSession {
                     session_id: record.session_id,
                     cwd: record.cwd,
                     title: record.title.and_then(|row| row.title),
                     running,
+                    updated_at,
                 });
             }
         }
@@ -2226,6 +2286,7 @@ impl Connection {
                 origin,
                 params.worktree,
                 &self.closed,
+                None,
             )
             .await?;
         if startup_admission.is_some() || source.is_some() {
@@ -2332,6 +2393,23 @@ pub(crate) fn provider_error(error: dim_agent_capabilities::host::HostError) -> 
         _ => "provider_failed",
     };
     RpcError::app(-32000, kind, error.to_string())
+}
+
+fn model_selection_error(error: HostError, default_preview: bool) -> RpcError {
+    let exhausted = default_preview
+        && matches!(
+            error,
+            HostError::Failed {
+                kind: HostErrorKind::NoAvailableModel,
+                ..
+            }
+        );
+    let mut error = provider_error(error);
+    if exhausted && let Some(data) = &mut error.data {
+        data.details
+            .insert("defaultCandidatesExhausted".into(), true.into());
+    }
+    error
 }
 
 /// A model port's failure as the client reads it: only a cancelled call is
@@ -2816,6 +2894,10 @@ impl RpcService {
                     })
                     .unwrap_or_default()
             });
+            let default_preview = scope.is_none()
+                && target.provider.is_none()
+                && target.model_id.is_none()
+                && startup.connection.is_none();
             let admission = provider
                 .startup_configuration(
                     target,
@@ -2827,7 +2909,7 @@ impl RpcService {
                     &self.unloading,
                 )
                 .await
-                .map_err(provider_error)?;
+                .map_err(|error| model_selection_error(error, default_preview))?;
             config.model = admission.model.clone();
             return Ok(Some(admission));
         }
@@ -2887,6 +2969,7 @@ impl RpcService {
                 .ctx
                 .get::<crate::provider::ProviderService>()
                 .ok_or_else(RpcError::reloading)?;
+            let default_preview = scope.is_none() && explicit.is_none();
             return provider
                 .configuration_with_preference_update(
                     explicit,
@@ -2896,7 +2979,7 @@ impl RpcService {
                     &self.unloading,
                 )
                 .await
-                .map_err(provider_error);
+                .map_err(|error| model_selection_error(error, default_preview));
         }
         if !preferences.is_empty() {
             return Err(provider_error(

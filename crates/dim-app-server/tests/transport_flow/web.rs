@@ -41,6 +41,7 @@ fn account(signed_in: bool) -> AccountSnapshot {
         account: signed_in.then(|| dim_app_server::managed_provider::AccountView {
             issuer: "https://accounts.example".into(),
             subject: "subject".into(),
+            uid: None,
             email: None,
             name: None,
             granted_scopes: vec![],

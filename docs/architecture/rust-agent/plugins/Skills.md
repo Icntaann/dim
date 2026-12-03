@@ -89,14 +89,18 @@ never reads the id's spelling, which names an absolute path for a project.
 A Skill installation records a source the user chose, the Skills taken from it and the files it
 owns under the user root ([design](../../../design/plugins/Skills.md)). It is a member of the same
 Skills document (`installations`), read and written through the same port; its files live under
-`<user root>/<installation id>/<source-relative path>`.
+`<user root>/<installation id>/<source-relative path>`. Each record carries an opaque
+`instanceId`. Creation and explicit overwrite allocate it, and updates retain it. The storage
+adapter persists missing identities on legacy records before publishing its snapshot.
 
 | Operation | Behavior |
 | --- | --- |
 | `preview(root, id, cwd)` | Scans an acquired source tree, digests each Skill directory, and reports the user-root Skills a selection would conflict with and the plugin Skills, and the `cwd` project's Skills, it would hide. Writes nothing. |
-| `install(id, source, root, operation_dir, selection, replace)` | Digests the selected Skills and refuses a changed one (`StalePreview`), then replaces only what `replace` names: `Create` refuses a recorded id, `Recorded` replaces it, `Expected(record)` replaces exactly that record and refuses a changed one. A directory no record owns is reported as `UnmanagedDirectory` and never replaced. It copies the selection into `<operation_dir>/place`, swaps it into place, commits the record, then rescans the user root and advances the version. |
-| `uninstall(id)` | Deletes `<user root>/<id>` after a directory and link check, then the record, then rescans. A failed deletion keeps the record, the only proof of what the installation owns. |
+| `install(id, source, root, operation_dir, selection, replace)` | Digests the selected Skills and refuses a changed one (`StalePreview`), then replaces only what `replace` names: `Create` refuses a recorded id, `Recorded` replaces it, `Expected(record)` and `Conditional(record)` update exactly the captured record. A conditional instance mismatch returns `StaleInstallation` under the placement lock. A directory no record owns is reported as `UnmanagedDirectory` and never replaced. It copies the selection into `<operation_dir>/place`, swaps it into place, commits the record, then rescans the user root and advances the version. |
+| `uninstall(id)`, `uninstall_if(id, expected_instance_id)` | Checks any supplied identity under the operating lock. Deletes `<user root>/<id>` after a directory and link check, then the record, then rescans. A failed deletion keeps the record, the only proof of what the installation owns. |
+| `set_enabled_if(id, enabled, cwd, expected_instance_id)` | When an identity is supplied, checks it against the installation that selected this catalog Skill and commits per-Skill enablement under the operating lock. A missing or mismatched owner returns `StaleInstallation`. |
 | `installation(id)`, `installations()` | The record, after a query. |
+| `matching_installation(id, expected_instance_id)` | Captures a fresh record and checks any supplied identity before update acquires a source or remove touches the directory. |
 
 A Skill's revision is a digest over its regular files, by relative path and bytes, with `.git`
 skipped and symbolic links refused; files are read in chunks, and one larger than 8 MiB is
@@ -173,7 +177,7 @@ protocol, and the loaded body is the skill author's own text.
 | Service | Purpose |
 | --- | --- |
 | `P:SkillsCatalog#dim/skills/catalog-owner` | Query user/project skills; its `skills.catalog_changed` events drive replacement. |
-| `S:SessionConfig` | Select the Session working directory. |
+| `S:SessionScope` | The Session's own scope: `describe()` gives its id, restoration, configuration and owning Agent.
 | `S:SessionLoader` | Lock-free creation of Session-owned content instances. |
 | `S:SessionLifecycle` | Start catalog-driven replacement only after the Session is published. |
 | `S:SkillsConfig` | The factory configuration of this plugin, registered and provided by `skills::install_with_config`; its `instructions` text replaces the built-in skill instructions when set, `skillsConfig.get` exposes it as data, and a profile that registers the parts without the install declares and reads none. |
@@ -283,7 +287,7 @@ dispatched face is not an entry in the generated `Services` map.
 | Service | Purpose |
 | --- | --- |
 | `S:SessionSkills` | Private typed key for the current view and change watch within the Skills owner. |
-| `B:BranchLifecycle` | Wait for activation; stop on closing. |
+| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
 | `B:dyn ConfigureControl` | Adopt the changed list as prompt configuration. |
 
 ### Events and lifetime

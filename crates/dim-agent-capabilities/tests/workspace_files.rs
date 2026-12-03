@@ -3737,7 +3737,8 @@ mod toolhost {
         defaults,
         execution_settings::ExecutionSettingsHost,
         host_platform::{
-            ExecShellRuntime, HostPlatform, OutputEncoding, ShellEdition, ShellSource, ShellStatus,
+            ExecShellRuntime, HostFacts, HostPlatform, OutputEncoding, ShellEdition, ShellSource,
+            ShellStatus, testing,
         },
         workspace_tools::{self, FileToolBoundary, WorkspaceToolsConfig},
     };
@@ -3752,15 +3753,16 @@ mod toolhost {
         std::fs::create_dir_all(root.join("home")).unwrap();
         let root = root.canonicalize().unwrap();
         let workspace = root.join("workspace");
-        let mut platform = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+        let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
             executable_path: "/bin/sh".into(),
             edition: ShellEdition::Sh,
             source: ShellSource::Fallback,
             output_encoding: OutputEncoding::Utf8,
         }))
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(Default::default()));
-        platform.home = workspace.clone();
+        .unwrap();
+        facts.home = workspace.clone();
+        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        let platform = testing::platform_with(facts);
         let mut builder = AgentBuilder::new(AgentConfig::default());
         defaults::mock_model_hosts(&mut builder);
         defaults::install(&mut builder);

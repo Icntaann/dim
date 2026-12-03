@@ -28,7 +28,7 @@ The Session entry extends Agents' public entry surface. Its factory captures onl
 configuration and instance identity; services come from `Deps`. Provider remains a
 per-call lookup. Rpc's generic Session-method dispatch does not implement modes.
 
-`AgentsSession` injects process `AgentIndex` and Session `TreeCommands` and
+`AgentsSession` injects process `AgentIndex` and Session `TimelineTree` and
 `sessionMethods`, registers the namespace `session.agent` with `sessionMethods`
 from its `apply`, and reads the addressed branch's public Prompt service and
 published `PromptSnapshot` per call. The Session's method table owns admission,
@@ -78,6 +78,24 @@ selection or preference, and releases any temporary connection admission before
 returning. Credentials and connection details are not returned. A direct
 connection's preview identity is temporary, not an identity to reuse for creation.
 Errors use the ordinary model-resolution errors and leave creation available.
+
+When a product preview cleanly exhausts its default candidates, the ordinary
+`provider_failed` reply includes `data.defaultCandidatesExhausted: true`.
+Startup preferences alone do not change this; explicit models and direct
+connections are not default candidates.
+Home can then send `account.plan.expiration` without waiting for it if the
+protected-local method appears in `hello.features`. The method takes
+`{providerId, deadlineUnixMs}` and returns an optional `expiration` containing
+`subscriptionUrl`, `credentialEpoch`, and `generation` for confirmed expiry.
+Preview and diagnosis share the original five-second startup budget. When it
+runs out, Home shows the ordinary preview error and ignores late results; the
+daemon does not start a lookup for a request whose deadline has passed.
+The diagnostic requires an already-published model directory for the same login;
+it does not fetch or refresh that directory to check expiry.
+The [account owner](../../crates/dim-oauth/docs/runtime-contract.md#account-billing-and-referrals)
+owns the decision and request budget. Successful default or fallback previews,
+explicit launches, creation and model updates do not request the diagnostic.
+A signed-out account or a missing current directory makes no upstream usage request.
 
 The initial TUI Home displays this preview without adopting it as a model choice.
 Submission still resolves the original launch inputs against the current defaults;

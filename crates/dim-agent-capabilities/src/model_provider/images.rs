@@ -4,10 +4,10 @@
 //! when the destination takes its format. The adopted input and the history
 //! are never changed.
 use crate::host::{HostError, SessionFiles};
+use crate::images::{ImageDestination, RequestImageBudget};
 use crate::images::{
     REQUEST_IMAGE_FORMATS, image_reference, image_reference_or_placeholder, takes_image_format,
 };
-use crate::session_files::check_image_budget;
 use base64::Engine;
 use dim_agent_types::*;
 use std::sync::Arc;
@@ -25,132 +25,205 @@ enum Routed {
     Text(String),
 }
 
-/// The destination a request's images are judged by: the protocol it serves,
-/// and the vendor package a compatible destination builds by name.
-#[derive(Clone, Copy, Default)]
-pub(super) struct ImageDestination<'a> {
-    pub(super) protocol: Option<ModelProtocol>,
-    pub(super) preset: Option<&'a str>,
-}
-
-/// Returns the request to send: the same request when every image is sent as
-/// is, otherwise a copy whose images a model cannot take become references or
-/// placeholders. Messages without images stay shared. `destination` is the
-/// resolved destination, whose fields are `None` when it is not a provider
-/// protocol. Each image the copy sends as pixels joins the encoded-image
-/// budget, so a request over it fails before the rest of the images are read.
+/// Fits the newest user input first, followed by newer history, within the destination's limits.
 pub(super) async fn adapt(
     request: &Arc<ModelRequest>,
     files: Option<&SessionFiles>,
     destination: ImageDestination<'_>,
     cancel: &CancellationToken,
 ) -> Result<Arc<ModelRequest>, HostError> {
-    // Unknown capability: the image is sent and the provider decides (A4).
-    let vision = request
-        .capability_snapshot
-        .as_ref()
-        .is_none_or(|snapshot| snapshot.capabilities.vision);
-    let mut encoded = 0;
-    let mut replacements = Vec::new();
-    for (index, message) in request.messages.iter().enumerate() {
-        if let Some(message) = replace_images(
-            message,
-            request,
-            files,
-            vision,
-            destination,
-            cancel,
-            &mut encoded,
-        )
-        .await?
-        {
-            replacements.push((index, Arc::new(message)));
-        }
-    }
-    if replacements.is_empty() {
-        return Ok(request.clone());
-    }
-    Ok(Arc::new(ModelRequest {
-        provider_id: request.provider_id.clone(),
-        model_id: request.model_id.clone(),
-        capability_snapshot: request.capability_snapshot.clone(),
-        messages: replace_selected(&request.messages, replacements),
-        tools: request.tools.clone(),
-        system: request.system.clone(),
-        config: request.config.clone(),
-        metadata: request.metadata.clone(),
-    }))
+    let mut budget = RequestImageBudget::new(
+        request
+            .capability_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.capabilities.input_limits),
+    );
+    let route = ImageRoute {
+        request,
+        files,
+        destination,
+        cancel,
+    };
+    route.messages(Some(&mut budget)).await
 }
 
-/// The message with its images routed, or `None` if every image is sent as it
-/// is.
-async fn replace_images(
-    message: &Message,
-    request: &ModelRequest,
-    files: Option<&SessionFiles>,
-    vision: bool,
-    destination: ImageDestination<'_>,
+/// Reduces only materialized historical pixels after a transport rejects the whole payload.
+pub(super) async fn without_history_pixels(
+    request: &Arc<ModelRequest>,
     cancel: &CancellationToken,
-    encoded: &mut usize,
-) -> Result<Option<Message>, HostError> {
-    let MessageContent::Parts(parts) = &message.content else {
-        return Ok(None);
-    };
-    let mut replacements = Vec::new();
-    for (index, part) in parts.iter().enumerate() {
-        let replacement = match part {
-            MessagePart::Image { source } => {
-                match route(source, request, files, vision, destination, cancel, encoded).await? {
-                    Routed::Keep => None,
-                    Routed::Resolved(source) => Some(MessagePart::Image { source }),
-                    Routed::Text(text) => Some(MessagePart::Text {
-                        provider_metadata: None,
-                        text,
-                        start_time: None,
-                        end_time: None,
-                    }),
-                }
+) -> Result<Arc<ModelRequest>, HostError> {
+    ImageRoute {
+        request,
+        files: None,
+        destination: ImageDestination::default(),
+        cancel,
+    }
+    .messages(None)
+    .await
+}
+
+struct ImageRoute<'a> {
+    request: &'a Arc<ModelRequest>,
+    files: Option<&'a SessionFiles>,
+    destination: ImageDestination<'a>,
+    cancel: &'a CancellationToken,
+}
+
+impl ImageRoute<'_> {
+    async fn messages(
+        &self,
+        mut budget: Option<&mut RequestImageBudget>,
+    ) -> Result<Arc<ModelRequest>, HostError> {
+        let messages = &self.request.messages;
+        let latest = self.request.operator_message().filter(|&index| {
+            messages
+                .get(index)
+                .is_some_and(|message| message.role == Role::User)
+        });
+        let order = latest.filter(|_| budget.is_some()).into_iter().chain(
+            (0..messages.len())
+                .rev()
+                .filter(|index| Some(*index) != latest),
+        );
+        let mut changed = None;
+        for index in order {
+            if let Some(message) = self
+                .replace_images(
+                    &messages[index],
+                    budget.as_deref_mut(),
+                    Some(index) == latest,
+                )
+                .await?
+            {
+                changed.get_or_insert_with(|| messages.clone())[index] = Arc::new(message);
             }
-            MessagePart::ToolResult {
-                tool_use_id,
-                content: ToolContent::Blocks(blocks),
-                structured_content,
-                is_error,
-            } => {
-                let mut replacements = Vec::new();
-                for (index, block) in blocks.iter().enumerate() {
-                    let ContentBlock::Image { source } = block else {
-                        continue;
-                    };
-                    match route(source, request, files, vision, destination, cancel, encoded)
-                        .await?
-                    {
-                        Routed::Keep => {}
-                        Routed::Resolved(source) => {
-                            replacements.push((index, ContentBlock::Image { source }));
-                        }
-                        Routed::Text(text) => {
-                            replacements.push((index, ContentBlock::Text { text }));
-                        }
+        }
+        Ok(match changed {
+            Some(messages) => Arc::new(ModelRequest {
+                messages,
+                ..(**self.request).clone()
+            }),
+            None => self.request.clone(),
+        })
+    }
+
+    async fn replace_images(
+        &self,
+        message: &Message,
+        mut budget: Option<&mut RequestImageBudget>,
+        required: bool,
+    ) -> Result<Option<Message>, HostError> {
+        let MessageContent::Parts(parts) = &message.content else {
+            return Ok(None);
+        };
+        let mut replacements = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let replacement = match part {
+                MessagePart::Image { source } => {
+                    match self.route(source, budget.as_deref_mut(), required).await? {
+                        Routed::Keep => None,
+                        Routed::Resolved(source) => Some(MessagePart::Image { source }),
+                        Routed::Text(text) => Some(MessagePart::Text {
+                            provider_metadata: None,
+                            text,
+                            start_time: None,
+                            end_time: None,
+                        }),
                     }
                 }
-                (!replacements.is_empty()).then(|| MessagePart::ToolResult {
-                    tool_use_id: tool_use_id.clone(),
-                    content: ToolContent::Blocks(replace_selected(blocks, replacements)),
-                    structured_content: structured_content.clone(),
-                    is_error: *is_error,
-                })
+                MessagePart::ToolResult {
+                    tool_use_id,
+                    content: ToolContent::Blocks(blocks),
+                    structured_content,
+                    is_error,
+                } => {
+                    let mut replacements = Vec::new();
+                    for (index, block) in blocks.iter().enumerate() {
+                        let ContentBlock::Image { source } = block else {
+                            continue;
+                        };
+                        match self.route(source, budget.as_deref_mut(), required).await? {
+                            Routed::Keep => {}
+                            Routed::Resolved(source) => {
+                                replacements.push((index, ContentBlock::Image { source }));
+                            }
+                            Routed::Text(text) => {
+                                replacements.push((index, ContentBlock::Text { text }));
+                            }
+                        }
+                    }
+                    (!replacements.is_empty()).then(|| MessagePart::ToolResult {
+                        tool_use_id: tool_use_id.clone(),
+                        content: ToolContent::Blocks(replace_selected(blocks, replacements)),
+                        structured_content: structured_content.clone(),
+                        is_error: *is_error,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(part) = replacement {
+                replacements.push((index, part));
             }
-            _ => None,
-        };
-        if let Some(part) = replacement {
-            replacements.push((index, part));
         }
+        Ok((!replacements.is_empty()).then(|| Message {
+            role: message.role,
+            content: MessageContent::Parts(replace_selected(parts, replacements)),
+        }))
     }
-    Ok((!replacements.is_empty()).then(|| Message {
-        role: message.role,
-        content: MessageContent::Parts(replace_selected(parts, replacements)),
-    }))
+
+    /// The form one image takes for this model: sent as it is when the model
+    /// takes images, the image is sendable and the destination takes its format;
+    /// else its reference or placeholder. A file-backed source is validated after
+    /// it is resolved too: an empty owned file is not an image even though it has
+    /// an id and a supported format.
+    async fn route(
+        &self,
+        source: &ImageSource,
+        budget: Option<&mut RequestImageBudget>,
+        required: bool,
+    ) -> Result<Routed, HostError> {
+        crate::context_policy::check_cancel(self.cancel)?;
+        let Some(budget) = budget else {
+            return Ok(if source.source_type == ImageSourceType::Base64 {
+                Routed::Text(image_reference_or_placeholder(source))
+            } else {
+                Routed::Keep
+            });
+        };
+        let vision = self
+            .request
+            .capability_snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.capabilities.vision);
+        let resolved = if source.source_type == ImageSourceType::File && sendable(source) {
+            Some(
+                crate::session_files::resolve(self.request, self.files, source, self.cancel)
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let source = resolved.as_ref().unwrap_or(source);
+        if vision
+            && sendable(source)
+            && takes_image_format(
+                self.destination.protocol,
+                self.destination.preset,
+                &source.media_type,
+            )
+        {
+            match budget.include(source.data.as_ref().map_or(0, String::len)) {
+                Ok(()) => return Ok(resolved.map_or(Routed::Keep, Routed::Resolved)),
+                Err(error) if required => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(Routed::Text(if vision {
+            image_reference_or_placeholder(source)
+        } else {
+            image_reference(source).unwrap_or_else(|| NO_IMAGE_INPUT.into())
+        }))
+    }
 }
 
 fn replace_selected<T: Clone>(values: &[T], replacements: Vec<(usize, T)>) -> Vec<T> {
@@ -166,61 +239,6 @@ fn replace_selected<T: Clone>(values: &[T], replacements: Vec<(usize, T)>) -> Ve
             }
         })
         .collect()
-}
-
-/// The form one image takes for this model: sent as it is when the model
-/// takes images, the image is sendable and the destination takes its format;
-/// else its reference or placeholder. A file-backed source is validated after
-/// it is resolved too: an empty owned file is not an image even though it has
-/// an id and a supported format.
-async fn route(
-    source: &ImageSource,
-    request: &ModelRequest,
-    files: Option<&SessionFiles>,
-    vision: bool,
-    destination: ImageDestination<'_>,
-    cancel: &CancellationToken,
-    encoded: &mut usize,
-) -> Result<Routed, HostError> {
-    crate::context_policy::check_cancel(cancel)?;
-    if source.source_type == ImageSourceType::File && sendable(source) {
-        let resolved = crate::session_files::resolve(request, files, source, cancel).await?;
-        if vision
-            && sendable(&resolved)
-            && takes_image_format(
-                destination.protocol,
-                destination.preset,
-                &resolved.media_type,
-            )
-        {
-            add_encoded_image(encoded, &resolved)?;
-            return Ok(Routed::Resolved(resolved));
-        }
-        return Ok(Routed::Text(if vision {
-            image_reference_or_placeholder(&resolved)
-        } else {
-            image_reference(&resolved).unwrap_or_else(|| NO_IMAGE_INPUT.into())
-        }));
-    }
-    if vision
-        && sendable(source)
-        && takes_image_format(destination.protocol, destination.preset, &source.media_type)
-    {
-        add_encoded_image(encoded, source)?;
-        return Ok(Routed::Keep);
-    }
-    Ok(Routed::Text(if vision {
-        image_reference_or_placeholder(source)
-    } else {
-        image_reference(source).unwrap_or_else(|| NO_IMAGE_INPUT.into())
-    }))
-}
-
-/// Adds one image the request sends as pixels to the encoded-image budget and
-/// fails when the request would exceed it.
-fn add_encoded_image(encoded: &mut usize, source: &ImageSource) -> Result<(), HostError> {
-    *encoded += source.data.as_ref().map_or(0, String::len);
-    check_image_budget(*encoded)
 }
 
 /// A URL source, a file without an id, undecodable data or a format adapters
@@ -247,8 +265,6 @@ mod tests {
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Serves one 100-byte chunk per file, more than the test target's whole
-    /// budget, and counts the files it opened.
     struct Files {
         opened: AtomicUsize,
     }
@@ -319,8 +335,6 @@ mod tests {
         }
     }
 
-    /// The test target carries a small cap so the assertion reaches it without
-    /// allocating a production-sized request.
     #[tokio::test]
     async fn the_encoded_image_budget_stops_adaptation_before_the_remaining_images() {
         let opened = Arc::new(Files {
@@ -342,8 +356,25 @@ mod tests {
                 ]),
             }],
         );
+        request.capability_snapshot = Some(ModelCapabilitySnapshot {
+            target: ModelId {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+            },
+            capabilities: ModelCapabilities {
+                vision: true,
+                input_limits: Some(ModelInputLimits {
+                    max_request_bytes: std::num::NonZeroU32::new(128),
+                    ..Default::default()
+                }),
+                ..ModelCapabilities::with_limits(32_000, 4096)
+            },
+            reasoning: None,
+            service_tier: None,
+        });
         request.metadata = Some(RequestMetadata {
             session_id: Some("owner".into()),
+            turn_input: Some(TurnInput::Operator(0)),
             ..Default::default()
         });
         let error = adapt(

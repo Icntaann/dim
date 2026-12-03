@@ -599,7 +599,7 @@ impl Projection {
                 let excerpt = thought.excerpt.text();
                 let text = thought.written.clone();
                 let row = self.row(index);
-                row.text = text;
+                Self::write_text(row, text);
                 row.display = Some(excerpt);
                 if first {
                     row.provisional_id = Some(std::mem::replace(
@@ -2190,6 +2190,7 @@ impl Projection {
             provisional_id: None,
             kind,
             text,
+            text_revision: 0,
             display: None,
             streaming: false,
             elapsed_ms: None,
@@ -2220,6 +2221,16 @@ impl Projection {
         self.rows
             .push(Arc::new(Self::blank_row(row_id, kind, text)));
         self.rows.len() - 1
+    }
+
+    /// Writes a row's streaming text: appends keep the revision stable, any
+    /// other change bumps it, so a consumer feeding the text incrementally
+    /// can tell a retraction or replacement from growth (#2301).
+    fn write_text(row: &mut ViewRow, text: String) {
+        if !text.starts_with(&row.text) {
+            row.text_revision += 1;
+        }
+        row.text = text;
     }
 
     /// Insert a row before the row at `index`, shifting every index the
@@ -2413,7 +2424,7 @@ impl Projection {
         let mut excerpt = thought.excerpt.clone();
         excerpt.push(&progress.thinking);
         let row = self.row(index);
-        row.text = text;
+        Self::write_text(row, text);
         row.display = Some(excerpt.text());
     }
 
@@ -2507,7 +2518,7 @@ impl Projection {
             thought.excerpt.finish();
             let row = self.row(thought.index);
             row.streaming = false;
-            row.text = thought.written;
+            Self::write_text(row, thought.written);
             row.display = Some(thought.excerpt.text());
             row.elapsed_ms = thought
                 .started_at

@@ -1,15 +1,15 @@
 import { definePlugin } from '@arcships/rutis'
 import { partRow } from './part-row.ts'
 import type { CommandRules, MethodReply, SessionMethods } from '../../npm/plugin.js'
-import type { SessionIdentity } from '../../npm/branch-services.js'
+import type { SessionScope } from '../../npm/branch-services.js'
 
 export const part = definePlugin({
   name: 'CommandRulesFixture',
   provides: {},
-  inject: ['commandRules', 'sessionMethods', 'sessionIdentity'],
+  inject: ['commandRules', 'sessionMethods', 'sessionScope'],
   async apply(ctx) {
     const rules = ctx.use<CommandRules>('commandRules')
-    const identity = await ctx.use<SessionIdentity>('sessionIdentity').get()
+    const identity = await ctx.use<SessionScope>('sessionScope').describe()
     await ctx.use<SessionMethods>('sessionMethods').register(
       'session.commandrules',
       [{ name: 'session.commandrules.read', mutating: false, interruption: 'report', progress: false }],

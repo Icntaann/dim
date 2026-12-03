@@ -3,7 +3,7 @@
 #[cfg(target_os = "macos")]
 mod macos {
     use dim_agent_capabilities::host_platform::{
-        EXEC_SHELL_UNAVAILABLE, HostPlatform, ProcessSpec, PtySize, ShellStatus,
+        EXEC_SHELL_UNAVAILABLE, HostPlatform, ProcessSpec, PtySize, ShellStatus, testing,
     };
     use serde_json::json;
     use std::{
@@ -70,7 +70,7 @@ mod macos {
     }
 
     async fn run(platform: &HostPlatform, spec: ProcessSpec) -> Result<Output> {
-        let mut tree = platform.spawn_tree(spec)?;
+        let mut tree = testing::spawn_tree(platform, spec)?;
         let (mut stdout, mut stderr) = (tree.stdout(), tree.stderr());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (status, _, _) = tokio::time::timeout(LIMIT, async {
@@ -253,14 +253,17 @@ mod macos {
         assert!(!marker.exists());
         checks.push("invalid policy never executes payload");
 
-        let mut tree = platform.spawn_tree(isolated(
-            command(
-                &workspace,
-                "/bin/sh",
-                vec!["-c".into(), "sleep 60 & echo $!; wait".into()],
+        let mut tree = testing::spawn_tree(
+            &platform,
+            isolated(
+                command(
+                    &workspace,
+                    "/bin/sh",
+                    vec!["-c".into(), "sleep 60 & echo $!; wait".into()],
+                ),
+                PROFILE,
             ),
-            PROFILE,
-        ))?;
+        )?;
         let mut line = String::new();
         tokio::time::timeout(LIMIT, BufReader::new(tree.stdout()).read_line(&mut line)).await??;
         let pid: i32 = line.trim().parse()?;
@@ -277,7 +280,8 @@ mod macos {
         );
         checks.push("existing ProcessTree termination removes grandchild");
 
-        let mut pty = platform.spawn_pty(
+        let mut pty = testing::spawn_pty(
+            &platform,
             isolated(
                 command(
                     &workspace,

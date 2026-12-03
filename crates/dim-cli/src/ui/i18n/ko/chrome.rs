@@ -1,18 +1,80 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "완료",
+        "Account sharing changed." => "계정 공유 상태가 변경되었습니다.",
+        "Dim account remote access" => "Dim 계정 원격 액세스",
+        "Add device" => "기기 추가",
+        "Authorized devices" => "승인된 기기",
+        "Allow connections" => "연결 허용",
+        "Revoke all local pairings" => "모든 로컬 페어링 해제",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "LAN 및 Tailscale 터미널 연결을 끊고 다시 페어링할까요?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "이 빌드에서는 계정 공유를 사용할 수 없습니다."
+        }
+        "Authorize and enable" => "승인하고 켜기",
+        "Enable a connection method first." => "먼저 연결 방식을 켜세요.",
+        "No authorized devices" => "승인된 기기 없음",
+        "Revoke access" => "접근 권한 취소",
+        "Device authorization" => "기기 승인",
+        "Revoke access?" => "접근 권한을 취소할까요?",
+        "Show QR code" => "QR 코드 표시",
+        "Account invitation" => "계정 초대",
+        "Generate a new code" => "새 코드 생성",
+        "Device authorized" => "기기 승인됨",
+        "Enlarge the terminal to show the QR code." => "QR 코드를 보려면 터미널을 확대하세요.",
+        "Space toggle · Enter open · Esc back" => "Space 전환 · Enter 열기 · Esc 뒤로",
+        "↑↓ move · Enter select · Esc back" => "↑↓ 이동 · Enter 선택 · Esc 뒤로",
+        "Sharing helper stopped." => "공유 프로세스가 중지되었습니다.",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Dim 요금제가 만료되어 Dim에서 호스팅하는 모델을 사용할 수 없습니다."
+        }
+        "Renew your Dim plan: {url}" => "Dim 요금제 갱신: {url}",
         "Computers" => "컴퓨터",
-        "Active sessions" => "활성 세션",
         "Reconnect {name}" => "{name}에 다시 연결",
         "Resume this view" => "이 화면 복원",
         "Current" => "현재",
+        "Ctrl+X forget pairing" => "Ctrl+X 페어링 삭제",
+        "Forget the saved pairing for {name}?" => "{name}의 저장된 페어링을 삭제할까요?",
         "Remembered" => "저장됨",
-        "Token required" => "토큰 필요",
+        "Pairing required" => "페어링 필요",
+        "New pairing code" => "새 페어링 코드",
+        "Pairing code" => "페어링 코드",
+        "Revoke all pairings" => "모든 페어링 해제",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "공유 터미널을 모두 연결 해제하고 다시 페어링할까요?"
+        }
+        "Valid for five minutes and one computer." => {
+            "5분 동안 컴퓨터 한 대에서 사용할 수 있습니다."
+        }
+        "Pairing code expired." => "페어링 코드가 만료되었습니다.",
+        "Enter the pairing code shown on the other computer" => {
+            "다른 컴퓨터에 표시된 페어링 코드를 입력하세요"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "코드가 잘못되었거나 만료되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "페어링이 초기화되었습니다. 다른 컴퓨터에서 새 코드를 발급하세요."
+        }
         "Add by address…" => "주소로 추가…",
+        "Connection method" => "연결 방식",
+        "Backend" => "백엔드",
+        "Allowed node or tag" => "허용할 노드 또는 태그",
+        "Backend (system or node hostname)" => "백엔드(system 또는 노드 호스트 이름)",
+        "Pairing" => "페어링",
+        "Terminal" => "터미널",
+        "Ready" => "사용 가능",
+        "Starting…" => "시작 중…",
+        "Tailscale is not running" => "Tailscale이 실행 중이지 않습니다",
+        "Sign in to Tailscale" => "Tailscale에 로그인하세요",
+        "Tailscale node key expired" => "Tailscale 노드 키가 만료되었습니다",
+        "Choose an allowed node or tag" => "허용할 노드 또는 태그를 선택하세요",
         "LAN or Tailscale" => "LAN 또는 Tailscale",
         "Connecting…" => "연결 중…",
         "New session…" => "새 세션…",
         "Choose a directory" => "디렉터리 선택",
-        "Attached" => "연결됨",
         "Drives" => "드라이브",
         "Parent" => "상위 디렉터리",
         "Start a session here" => "여기서 세션 시작",
@@ -28,11 +90,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "원격 접근",
         "Allow connections to this computer" => "이 컴퓨터에 연결 허용",
         "Computer name" => "컴퓨터 이름",
-        "Sharing token" => "공유 토큰",
-        "Reset sharing token" => "공유 토큰 재설정",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "모든 원격 터미널의 연결을 끊고 새 토큰을 발급할까요?"
-        }
+        "Addresses" => "주소",
         "y confirm · Esc cancel" => "y 확인 · Esc 취소",
         "Enter save · Esc cancel" => "Enter 저장 · Esc 취소",
         "Loading…" => "불러오는 중…",
@@ -467,6 +525,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "세션",
+        "Recent sessions unavailable: {error}" => "최근 세션을 불러올 수 없습니다: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "첨부 파일을 준비하는 중입니다. 컴퓨터를 전환하기 전에 기다리거나 취소하세요."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "아직 초안이 두 개 있습니다. 명령 팔레트를 열기 전에 하나를 지우세요."
+        }
         "Sessions · This workspace" => "세션 · 이 워크스페이스",
         "Sessions · This repository" => "세션 · 이 저장소",
         "Sessions · All workspaces" => "세션 · 모든 워크스페이스",
@@ -798,6 +863,63 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "실행 중…",
         "Save ZIP" => "ZIP 저장",
         "Saved ZIP" => "ZIP 저장됨",
+        "Diagnostics only; no conversation." => "진단 정보만 포함되며 대화는 없습니다.",
+        "No conversation excerpts in this plan." => "이 보고서 계획에는 대화 발췌가 없습니다.",
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "대화가 포함되었습니다. 가리기를 해도 모든 민감한 텍스트가 제거되지는 않습니다."
+        }
+        "Conversation included without redaction." => "대화가 가리기 없이 포함되었습니다.",
+        "Conversation requested; check the updated preview." => {
+            "대화가 요청되었습니다. 업데이트된 미리보기를 확인하세요."
+        }
+        "Report plan included conversation without permission." => {
+            "보고서 계획에 권한 없이 대화가 포함되었습니다."
+        }
+        "[ ] Include conversation" => "[ ] 대화 포함",
+        "[x] Include conversation" => "[x] 대화 포함",
+        "Check the preview for sensitive text before sharing." => {
+            "공유하기 전에 미리보기에서 민감한 텍스트를 확인하세요."
+        }
+        "Preview ZIP files" => "ZIP 파일 미리보기",
+        "Preview pending" => "미리보기 대기 중",
+        "Preview unavailable" => "미리보기를 사용할 수 없음",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn 스크롤 · Esc 뒤로",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn 세부 정보 · ↑↓ 이동 · Enter 선택 · Esc 닫기"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "생성된 파일이 보고서 계획 미리보기와 다릅니다. 이메일을 사용할 수 없습니다."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "보고서 계획과 ZIP 미리보기가 일치해야 이메일을 사용할 수 있습니다."
+        }
+        "(o) Investigation only" => "(o) 조사 전용",
+        "( ) Investigation only" => "( ) 조사 전용",
+        "(o) Team-internal regression of this ZIP only" => "(o) 이 ZIP의 팀 내부 회귀 전용",
+        "( ) Team-internal regression of this ZIP only" => "( ) 이 ZIP의 팀 내부 회귀 전용",
+        "Local attachment preview" => "로컬 첨부 파일 미리보기",
+        "Email is for investigating this report only, not evaluation." => {
+            "이메일은 이 보고서 조사용이며 평가용이 아닙니다."
+        }
+        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
+            "이 ZIP의 팀 내부 회귀 전용입니다. 외부 제공자, 학습, 공개에 사용하지 마세요."
+        }
+        "Open email draft" => "이메일 초안 열기",
+        "Email details" => "이메일 세부 정보",
+        "To: {email}" => "받는 사람: {email}",
+        "Subject: {subject}" => "제목: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "저장한 ZIP을 직접 첨부하세요. 초안이 열리지 않으면 이 세부 정보를 사용하세요. 아무것도 전송되지 않았습니다."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "이메일을 열지 못했습니다. 직접 작성하고 저장한 ZIP을 첨부하세요."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "직접 작성하고 저장한 ZIP을 첨부하세요. 아무것도 전송되지 않았습니다."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "저장한 ZIP이 없거나, 읽을 수 없거나, 변경되었습니다. 새 복사본을 저장하세요."
+        }
         "Session model" => "세션 모델",
         "Skills instructions" => "스킬 지침",
         "Some options were unsupported." => "일부 옵션은 지원되지 않습니다.",

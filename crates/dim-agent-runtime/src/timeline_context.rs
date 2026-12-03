@@ -51,7 +51,7 @@ pub struct BranchRuntime {
     stop: CancellationToken,
     tasks: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
     /// The sequence of the line's committed `branch/end`, 0 before it.
-    ended: AtomicU64,
+    ended: Arc<AtomicU64>,
     /// Serializes stop and close.
     control: AsyncMutex<()>,
     close: CloseOnce,
@@ -145,6 +145,7 @@ impl BranchRuntime {
         scope: BranchScope,
         timeline: Timeline,
         dispatcher: Dispatcher,
+        ended: Arc<AtomicU64>,
         lifecycle: BranchLifecycle,
         opening: BranchOpening,
         faults: FaultReporter,
@@ -168,7 +169,7 @@ impl BranchRuntime {
             opening,
             changed: watch::channel(()).0,
             failure: Mutex::new(None),
-            ended: AtomicU64::new(0),
+            ended,
             stop: CancellationToken::new(),
             tasks: Mutex::new(None),
             control: AsyncMutex::new(()),
@@ -979,6 +980,21 @@ pub struct InputWrite {
 // (arcships/rutis#463).
 #[rutis::service]
 impl TimelineContext {
+    /// This line's identity as data, for parts in other languages.
+    pub fn identity(&self) -> TimelineIdentity {
+        TimelineIdentity {
+            session_id: self.session_id(),
+            branch_id: self.branch_id(),
+        }
+    }
+    /// The Session this line belongs to.
+    pub fn session_id(&self) -> String {
+        self.line.timeline.key().session_id.clone()
+    }
+    /// This line's id, which is its branch id.
+    pub fn branch_id(&self) -> String {
+        self.line.id.clone()
+    }
     /// Commits validated input ([`Timeline::input_checked`]), and says whether
     /// this call wrote it. Whether it starts a turn is Loop's decision when
     /// the input is dispatched.

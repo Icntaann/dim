@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel},
     history::HistoryRenderer,
@@ -306,7 +307,7 @@ fn observers(lifecycle_file: &std::path::Path) -> SessionTypeScriptConfig {
 /// sampling assertion does not depend on scheduler timing.
 struct DrainLoadingBroadcast {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
-    identity: rutis::host::Key<dim_agent_runtime::TimelineIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
     lifecycle: rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
 }
 impl DrainLoadingBroadcast {
@@ -339,7 +340,7 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let emitter = ctx.clone();
             let channel =
-                dim_agent_capabilities::session_broadcast::session_channel(&identity.session_id);
+                dim_agent_capabilities::session_broadcast::session_channel(&identity.session_id());
             let drained = Arc::new(tokio::sync::Notify::new());
             let fence = drained.clone();
             ctx.listen::<dim_agent_capabilities::session_broadcast::SessionBroadcast>()
@@ -351,7 +352,7 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
                     }
                     async { Ok(None) }
                 })?;
-            let session_id = identity.session_id.clone();
+            let session_id = identity.session_id().clone();
             dispatcher.subscribe_all(ctx, self.name(), move |_| {
                 let emitter = emitter.clone();
                 let session_id = session_id.clone();
@@ -1429,22 +1430,44 @@ pub(super) async fn session_part_active(server: &RunningServer, part: &str) {
     .unwrap_or_else(|_| panic!("the Session mounts an active copy of {part}"));
 }
 
-/// The one copy of `part` in the Session `session`, once it is mounted.
+/// The one copy of `part` in the Session `session`, once it is mounted, in
+/// whatever state it reached: callers read copies that stay `Pending` behind a
+/// closed dependency gate or turn `Failed`, so this waits for the copy to
+/// appear, not to start.
+///
+/// A fiber mounted directly into `Pending` need not emit `FiberStatusChanged`,
+/// so the loop re-reads on a short tick besides waking on any status event; the
+/// event keeps the common case immediate and the tick closes the silent mount.
 pub(super) async fn session_copy(
     ctx: &rutis::Ctx,
     session: InstanceId,
     part: &str,
 ) -> rutis::host::FiberView {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    let (changed, mut observed) = tokio::sync::watch::channel(0u64);
+    let listener = ctx
+        .on_sync::<rutis::host::FiberStatusChanged>(move |_, _| {
+            changed.send_modify(|seen| *seen += 1);
+            Ok(None)
+        })
+        .expect("the Session context observes fiber status");
+    let found = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(view) = session_copies(ctx, session, part).pop() {
                 return view;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::select! {
+                changed = observed.changed() => {
+                    if changed.is_err() {
+                        panic!("the Session context stopped observing fiber status");
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("the Session mounts a copy of {part}"))
+    .await;
+    drop(listener);
+    found.unwrap_or_else(|_| panic!("the Session mounts a copy of {part}"))
 }
 
 pub(super) async fn new_session(client: &mut Client, tools: Value) -> String {

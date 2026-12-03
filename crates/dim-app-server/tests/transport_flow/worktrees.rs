@@ -1,6 +1,7 @@
 use super::*;
 #[cfg(target_os = "macos")]
-use dim_agent_capabilities::shell_session::{CallContext, ShellSession};
+use dim_agent_capabilities::shell_session::{CallContext, ShellCommandRequest, ShellSession};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::{
     file_access::WorktreeDirectory,
     model_provider::ModelProviderPlugin,
@@ -526,17 +527,16 @@ async fn shell(session: &Session, command: String) -> ToolResult {
     session
         .service::<ShellSession>("main")
         .unwrap()
-        .run(
+        .run_command(ShellCommandRequest {
             command,
-            CallContext {
+            context: CallContext {
                 turn_id: identity.clone(),
                 request_id: identity.clone(),
                 call_id: identity,
             },
-            10_000,
-            false,
-            CancellationToken::new(),
-        )
+            timeout_ms: 10_000,
+            run_in_background: false,
+        })
         .await
         .unwrap()
 }
@@ -1707,17 +1707,16 @@ async fn committed_shell_completion_recovers_after_notice_failure_and_host_loss(
         session
             .service::<ShellSession>("main")
             .unwrap()
-            .run(
-                "echo executed >> execution-count".into(),
-                CallContext {
+            .run_command(ShellCommandRequest {
+                command: "echo executed >> execution-count".into(),
+                context: CallContext {
                     turn_id: "fixture-turn".into(),
                     request_id: "fixture-request".into(),
                     call_id: "fixture-call".into(),
                 },
-                10_000,
-                true,
-                CancellationToken::new(),
-            )
+                timeout_ms: 10_000,
+                run_in_background: true,
+            })
             .await
             .unwrap();
         let error = tokio::time::timeout(Duration::from_secs(30), session.closed())

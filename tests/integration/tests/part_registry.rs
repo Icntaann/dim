@@ -3,10 +3,11 @@
 //! the plugin's unload takes them out of every instance. A minimal host has
 //! a registry of its own; a plugin of the host hands it to the test, which
 //! mounts producers that register there.
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::testing::MinimalHost;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, BranchOptions, Names, PartRegistry, PartScope, Session,
-    SessionConfig, SessionIdentity, TimelineIdentity,
+    AgentBuilder, AgentConfig, BranchLifecycle, BranchOptions, Names, PartRegistry, PartScope,
+    Session, SessionConfig, SessionScope,
 };
 use dim_agent_types::BranchSource;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberView, Key, TypeKey};
@@ -116,7 +117,7 @@ async fn produce(
 /// Records where it is mounted and when it unloads.
 struct Recorder {
     log: Log,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl Recorder {
     fn new(names: &Names<'_>, log: Log) -> rutis::Result<Self> {
@@ -136,7 +137,7 @@ impl DynPlugin for Recorder {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
-            let (log, id) = (self.log.clone(), identity.session_id.clone());
+            let (log, id) = (self.log.clone(), identity.session_id().clone());
             log.lock().unwrap().push(format!("mounted {id}"));
             ctx.effect(move || async move {
                 log.lock().unwrap().push(format!("unmounted {id}"));
@@ -158,7 +159,7 @@ fn recorder(log: &Log) -> dim_agent_runtime::Generator {
 /// A branch part that records its branch.
 struct BranchRecorder {
     log: Log,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl BranchRecorder {
     fn new(names: &Names<'_>, log: Log) -> rutis::Result<Self> {
@@ -180,7 +181,8 @@ impl DynPlugin for BranchRecorder {
             let identity = ctx.require_at(&self.identity)?;
             self.log.lock().unwrap().push(format!(
                 "branch {}/{}",
-                identity.session_id, identity.branch_id
+                identity.session_id(),
+                identity.branch_id()
             ));
             Ok(Effect::Done)
         })

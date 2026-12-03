@@ -49,7 +49,7 @@ pub(super) fn install(
 }
 
 async fn read(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     value: Value,
     cancel: &CancellationToken,
 ) -> std::result::Result<Value, RpcError> {
@@ -125,7 +125,7 @@ async fn read(
     };
     let selected = tokio::select! {
         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-        result = tree.query(p.branch_id.clone(), query.clone()) => result?,
+        result = tree.read(p.branch_id.clone(), query.clone()) => result?,
     };
     let QueryOutput::Rows { rows } = selected.result else {
         unreachable!("delegation fields")
@@ -177,7 +177,7 @@ async fn read(
         loop {
             let deliveries = tokio::select! {
                 _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                result = tree.query(p.branch_id.clone(), query.clone()) => result?,
+                result = tree.read(p.branch_id.clone(), query.clone()) => result?,
             };
             let QueryOutput::Rows { rows } = deliveries.result else {
                 unreachable!("delivery fields")
@@ -231,7 +231,7 @@ const FINISHED_LIMIT: u64 = 50;
 /// `collaboration/result` or a failed `collaboration/delivered` — each with
 /// its request and that request's latest delivery, newest end first.
 async fn finished(
-    tree: &TreeCommands,
+    tree: &TimelineTree,
     value: Value,
     cancel: &CancellationToken,
 ) -> std::result::Result<Value, RpcError> {
@@ -303,7 +303,7 @@ async fn finished(
     };
     let ends = tokio::select! {
         _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-        result = tree.query(p.branch_id.clone(), query.clone()) => result?,
+        result = tree.read(p.branch_id.clone(), query.clone()) => result?,
     };
     let through = ends.through;
     let QueryOutput::Rows { rows } = ends.result else {
@@ -353,7 +353,7 @@ async fn finished(
         query.query.order_by = vec![];
         let selected = tokio::select! {
             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-            result = tree.query(p.branch_id.clone(), query.clone()) => result?,
+            result = tree.read(p.branch_id.clone(), query.clone()) => result?,
         };
         let QueryOutput::Rows { rows } = selected.result else {
             unreachable!("delegation fields")
@@ -403,7 +403,7 @@ async fn finished(
         loop {
             let deliveries = tokio::select! {
                 _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                result = tree.query(p.branch_id.clone(), query.clone()) => result?,
+                result = tree.read(p.branch_id.clone(), query.clone()) => result?,
             };
             let QueryOutput::Rows { rows } = deliveries.result else {
                 unreachable!("delivery fields")

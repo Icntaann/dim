@@ -31,11 +31,10 @@ for the old writer.
 ## 1. Summary
 
 Agents exposes the process service `sessions`, so a process plugin in any language can start and drive Sessions as
-Collaboration does. Its methods are `launch`, `exists`, `history`, `withdraw`, `pending`, `defaultBranchId`,
-`delete` and `call`; a line's input, lookup, stop and idle are that line's own operations, reached through
-`call`.
+Collaboration does. Its methods are `launch`, `exists`, `history`, `defaultBranchId`, `delete` and `call`; a line's input, lookup,
+stop, idle and withdrawal are that line's own operations, reached through `call`.
 Each one maps onto Agents' existing Session creation and admission (`AgentIndex`) and the public Session facade.
-`withdraw` forwards to the InputQueue withdrawal service that S1 added, and `delete` to S5c's `AgentIndex::delete`.
+`delete` uses S5c's `AgentIndex::delete`; withdrawal is the branch's `inputQueue.withdraw`.
 
 - **Shape.** One named process service, `sessions`, with no instance key. It is a `dyn HostDispatch` at
   `host_key("sessions")`, shared across languages through the service catalog like `pluginFiles`. Agents' directory
@@ -57,8 +56,8 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
 - **Idle.** `idle` is the line's `timelineContext.idle`, reached through `sessions.call`: Loop has no open turn, nothing waits for publication, and
   dispatch has reached the tail. A pending approval or question keeps a turn open, so a caller bounds its wait with
   `stop`.
-- **Withdraw.** `withdraw` forwards to S1's branch withdrawal service. S1 owns the semantics; a deletion replies once
-  `input/deleted` is published, as `input` does.
+- **Withdraw.** `withdraw` is the line's `inputQueue.withdraw`, reached through `sessions.call`; S1 owns the
+  semantics. A deletion replies once `input/deleted` is published, as `input` does.
 - **Lifecycle.** Agents owns launched Sessions like any other Session; `sessions` neither closes nor unloads them.
   Loaded Sessions accumulated (§2, finding 6) until idle unload ([#126](https://github.com/arcships/dim/issues/126)):
   Agents now unloads a Session that no lease has held for the grace period, and the next call restores it (§8.6).
@@ -129,7 +128,7 @@ The call path from a consumer to a Session (a call path, not an assembly graph):
  +----------------------------+------------------------------------+
                               v
  Session facade: input, publication, idle, stop, sequence, query,
-                 get::<PermissionState>(branch), service::<withdrawal>(branch) (S1)
+                 get::<PermissionState>(branch), call/lineCall to inputQueue.withdraw (S1)
 ```
 
 | Part | Scope | Change |
@@ -139,7 +138,7 @@ The call path from a consumer to a Session (a call path, not an assembly graph):
 | Service catalog (App Server [lib.rs](../../../crates/dim-app-server/src/lib.rs)) | Process | `register_shared("sessions")` beside `pluginFiles`; one line in the assembly lane |
 | Rpc ([connection.rs](../../../crates/dim-app-server/src/connection.rs), [connection/tree.rs](../../../crates/dim-app-server/src/connection/tree.rs)) | Process | `session.create` shares the cwd rule with `launch`; `session.input_lookup` calls the Agents lookup |
 | Session facade, Permission, Loop | Session, branch | Unchanged; read through public calls |
-| InputQueue withdrawal service | Branch | Added by S1 |
+| InputQueue `withdraw` data face | Branch | Added by S1 |
 
 `AgentDirectory` is private owner state shared by the Agents directory, index and Agent scope through a typed key. It has no public catalog name; public Session operations use `sessions`. The private dependency still controls assembly and cleanup ordering.
 
@@ -172,7 +171,8 @@ are the contract's ([A.1](../contracts/session-access.md#a1-the-sessions-service
 
 ```text
 // LaunchRequest
-{ "agent?": "string",                                  // Agent id; absent: the default Agent
+{ "launchId?": "string",                               // stable retry key; absent: create every time
+  "agent?": "string",                                  // Agent id; absent: the default Agent
   "cwd": "string",                                     // absolute
   "model?": { "providerId": "string", "modelId": "string" },
   "policy?": { /* PermissionPolicy */ },
@@ -238,9 +238,13 @@ is not a string), `agent_unknown`, `session_closed` or `branch_missing` (the sta
 starter's Permission reloads), `failed` (model resolution, project authorization, storage, an unavailable stored
 Agent, a starter that cannot be restored, Session build, or managed-worktree creation). A managed-worktree failure includes the owner's `worktree_*` code in its message; cleanup never replaces the original failure.
 
-A launch is not idempotent. If the reply is lost, the result can be an empty Session that no caller knows about. It
-is non-interactive and listed like any other Session — by `session.summaries`, and by `session.catalog` under the
-filter of the class it was created in. No launch lookup is added for this harmless case.
+**Idempotency.** A caller that supplies `launchId` gets one Session per key. The first successful creation
+persists `{launchId, fingerprint, sessionId, policy, worktree?}` in the Session store; a later call with the same
+key and fingerprint replies that record without creating another Session, across process restarts. A published key whose Session was deleted replies `session_closed` and is never reused. A user delete marks the mapping published before the Session rows go, so the key answers `session_closed` even if creation had not finished publication; only a creation rollback discards an unpublished mapping. A key reused with a different request
+(`agent`, `cwd`, `model`, `policy`, `starter`, `origin`, `title` or `worktree`) replies `rejected`. A reservation
+whose creation never committed is recovered by the next call with the same key: it removes the stale reservation
+and retries creation; a live reservation replies `reloading`. Without `launchId`, launch is non-idempotent as before
+and a lost reply can leave an empty Session.
 
 ### 6.2 input
 
@@ -334,7 +338,7 @@ recovery from it:
 | Rpc `session.submit`, protocol v3 ([connection/tree.rs](../../../crates/dim-app-server/src/connection/tree.rs)) | An optional UUID | — |
 | A line's `timelineContext.input` (§6.2) | An optional id, non-empty when present, `<source>:<uuid>` by convention | — |
 | The branch Timeline ([core/timeline.rs](../../../crates/dim-agent-runtime/src/core/timeline.rs)), through the line's `timelineContext.input` and `timelineContext.lookup` (also Rpc's `session.submit` and `session.input_lookup`) | — | Accepts each id once per branch; `accepted`, `unknown` or `ambiguous` for lookup |
-| Goal parts ([crates/dim-goal](../../../crates/dim-goal)) | `goal:<uuid>`, through `TreeCommands::input` | Nothing |
+| Goal parts ([crates/dim-goal](../../../crates/dim-goal)) | `goal:<uuid>`, through `timelineContext.input` | Nothing |
 | Workflow ([engine.ts](../../../runtime/plugins/workflow/engine.ts)) | `workflow:<uuid>` for each stage input and report, stored in its run file before the write | A retry, by the same or a replacement generation, resubmits the same id and settles from the reply |
 | Scheduler ([A.5](../plugins/Scheduler.md#a5-timeline-and-capability-mechanics), [A.6](../plugins/Scheduler.md#a6-run-outcome-delivery); runtime in draft [#317](https://github.com/arcships/dim/pull/317)) | `scheduler:<run_id>`, one per delivery | An uncertain reply is settled by lookup (A.6); a window is never written twice |
 | `dimcode` and the Rust TUI ([#312](https://github.com/arcships/dim/pull/312)) | A new UUID for each submit | Nothing yet: an uncertain submit is reported to the user, not looked up |
@@ -444,24 +448,28 @@ the same turn. Errors: `session_closed`, `branch_missing`, `reloading`, and `fai
 
 ### 6.6 withdraw
 
-`{sessionId, branchId, inputId, reason?}` → `{status: "deleted", sequence}` or `{status: "notHeld"}`.
+`sessions.call({sessionId, lineId, service: "inputQueue", method: "withdraw", args: [{input_id, reason?}]})`
+→ `{status: "deleted", sequence}` or `{status: "notHeld"}`.
 
-Agents gets S1's InputQueue with `Session::service::<InputQueue>` on that branch, calls
-`withdraw(InputWithdrawData { input_id, reason, steer: None })` and returns its decision. S1 replies once it has written
+Agents routes the call to the branch's `inputQueue.withdraw` data face and returns its decision; it does not take
+the InputQueue object. S1 replies once it has written
 `input/deleted`, which is then committed but not necessarily published, so for `deleted` Agents waits for that
-publication before replying, as `input` does (D8); a branch that closes or fails first replies `publication_unknown`.
+publication before replying, as `input` does (D8); an owner failure that leaves publication unconfirmed crosses the call as `routed` with `owner_code: "PublicationUnknown"`.
 S2 adds no semantics: no ownership check, since a caller withdraws by the `input_id` it received (contract §9.3), no
 retry and no event of its own. S1 owns the command, the decision, the result fact and the format decision
 ([A.4](../contracts/session-access.md#a4-withdrawal)); §14.1 records what it delivered.
 
-Errors: `rejected` (S1's validation: an empty `inputId`, a `reason` over 2048 bytes), `session_closed`,
-`branch_missing`, `reloading`, `publication_unknown`. §9 lists where `reloading` comes from. After the command was
-written, only an index unload during the call replies it, and the outcome is InputQueue's: an index unload does not end
+Errors: the routed call follows A.1's selection codes: `no_line` for a missing branch, `no_session` for an absent or already-closed Session, `session_closing` once
+acquisition succeeded and the Session starts closing at the routing check, `session_reloading` for an index being
+replaced, and `reloading` for an index unload during the call. An empty `inputId` or a `reason` over 2048 bytes is the owner's failure, `routed` with
+`owner_code: "InvalidInput"`; a null argument is the bridge's `bad-argument`. If publication of `input/deleted` is
+uncertain, the call is `routed` with `owner_code: "PublicationUnknown"`; reconcile with `history`. After the command
+was written, only an index unload during the call replies `reloading`, and the outcome is InputQueue's: an index unload does not end
 the branch's queue, so in the same Session, once dispatch reaches the command, that queue decides it `deleted` with
 the deletion's sequence or `notHeld`, with no Session load. A close that starts after the command was written replies
-neither `reloading` nor `session_closed`: the command is committed, and the close's branch `stop/interrupt` is written
+neither `reloading` nor `no_session`: the command is committed, and the close's branch `stop/interrupt` is written
 after it, so dispatch reaches the command first and InputQueue decides it the same way. The command stays in history,
-so a Session loaded again after the close reads its outcome from there. A retry after the close fails `session_closed`.
+so a Session loaded again after the close reads its outcome from there. A retry after the close fails `no_session`.
 Once dispatch has passed the command, which every later `idle` cutoff has, history holds exactly one of `input/applied`
 and `input/deleted` for an input the caller wrote.
 
@@ -472,7 +480,7 @@ and `input/deleted` for an input the caller wrote.
 | Item | Rule |
 | --- | --- |
 | `through` | With `atLeast`: the published head (`Session::sequence`); below `atLeast`, `future_sequence`. Otherwise the requested `through`, which must not exceed the head (else `future_sequence`), or the head |
-| `events` | The branch's own events in `(after, through]`, read by `AgentIndex::history_page`: a loaded line pages through the branch's query and asks the store whether the page's last event ends a batch, a line that has ended reads through `TreeCommands.page` at its fixed head, and the call acquires the Session before any of this, so a Session this process does not hold is loaded rather than read from storage. A line that ends while the page is read is re-read through the tree. `after` (default 0) must end a batch. A page takes `limit` events (1 to 256, default 256) when that many remain, then runs to the end of that batch, so it can exceed `limit`; it never passes `through`. With a published head or an `idle` cutoff as `through`, every batch is whole. The caller pages with `after` set to the last returned sequence until it reaches `through` |
+| `events` | The branch's own events in `(after, through]`, read by `AgentIndex::history_page`: a loaded line pages through the branch's query and asks the store whether the page's last event ends a batch, a line that has ended reads through `TimelineTree.page` at its fixed head, and the call acquires the Session before any of this, so a Session this process does not hold is loaded rather than read from storage. A line that ends while the page is read is re-read through the tree. `after` (default 0) must end a batch. A page takes `limit` events (1 to 256, default 256) when that many remain, then runs to the end of that batch, so it can exceed `limit`; it never passes `through`. With a published head or an `idle` cutoff as `through`, every batch is whole. The caller pages with `after` set to the last returned sequence until it reaches `through` |
 | Form | Every event of the branch as an `AgentEvent` record, in the serde form `session.history` uses for the events it shows. Nothing is filtered, so the last sequence of a page always ends a batch |
 | Ancestors | Not included. Launched Sessions are read on `main`, which has none. A way to read a child branch's prefix is added when a consumer needs one |
 | Errors | `rejected` (`after` > `through`, `after` inside a batch, `limit` outside 1 to 256, `atLeast` together with `through`), `future_sequence`, `session_closed`, `branch_missing`, `reloading` |
@@ -509,19 +517,11 @@ no effect on idle unload. It exists for consumers that must reconcile their own 
 without polling a close that must not look like a deletion (EventHub §3.4). An Agents reload answers `reloading`;
 a caller keeps its records and asks again later.
 
-### 6.10 pending
-
-`{sessionId, branchId, inputId}` → `{pending}`; errors `rejected`, `session_closed`, `branch_missing`, `branch_ended`, `reloading`, `failed`.
-
-The read answers whether the input is still pending on that branch under the rule of [session access §2](../contracts/session-access.md#2-data-and-state): pending from its `input/message` until `input/applied` followed by `input/consumed`, or `input/deleted`, references it. The read synchronizes with dispatch at the captured published head as defined in session access §2, then reads the same InputQueue through `Session::service::<InputQueue>(branch)` — the path `withdraw` uses (§6.6). It reads no history and does not wait for turn completion. Dispatch failures return `failed`; branch closure and index reload end the wait with the existing lifecycle errors. It acquires the Session like every method except `launch`, `delete` and `exists`, so an unloaded branch is restored for the answer.
-
-An `inputId` the branch does not hold answers `false`; that covers both an id that was consumed or deleted and one a restart lost. A fixed loop reads this before it delivers its next window, so a round still held behind a running turn defers that window instead of queueing a second one.
-
-### 6.11 defaultBranchId
+### 6.10 defaultBranchId
 
 `{sessionId}` → `{defaultBranchId}`; errors `rejected`, `session_closed`, `reloading`, `failed`.
 
-The read answers the line the Session's conversation is on: the tree's current default, read from its owner (`TreeCommands::default_branch`) after the Session is acquired, so an idle-unloaded Session is restored for the answer as for §6.10. It reads no history page and writes no event. It exists for the request-side defaults that name no line: a management `schedule.save` that records the default branch for a new job ([Scheduler §2.1](plugins/Scheduler.md#21-the-two-targets)), and the `loops`, `wakeups` and EventHub faces when a request omits a branch ([timeline branches §20.22](../timeline-branches.md#20-acceptance)). A caller resolves it once per request.
+The read answers the line the Session's conversation is on: the tree's current default, read from its owner (`TimelineTree::default_branch`) after the Session is acquired, so an idle-unloaded Session is restored for the answer. It reads no history page and writes no event. It exists for the request-side defaults that name no line: a management `schedule.save` that records the default branch for a new job ([Scheduler §2.1](../plugins/Scheduler.md#21-the-two-targets)), and the `loops` and EventHub faces when a request omits a branch ([timeline branches §20.22](../timeline-branches.md#20-acceptance)). A caller resolves it once per request.
 
 ## 7. Sequence
 
@@ -645,13 +645,15 @@ job every five minutes adds about 288 a day. So the consumers delete them (D14):
 | --- | --- | --- | --- |
 | `rejected` | All | Request shape or a boundary rule; nothing written | false |
 | `agent_unknown` | `launch` | No loaded Agent has that id | false |
-| `session_closed` | All but `delete` (for `launch`, the starter) | The Session is closed, deleted or unknown; nothing written | false |
-| `branch_missing` | All but `delete` (for `launch`, the starter) | No such branch; nothing written | false |
+| `session_closed` | Direct methods except `delete` (for `launch`, the starter; not the routed `call`) | The Session is closed, deleted or unknown; nothing written | false |
+| `branch_missing` | Direct methods except `delete` (for `launch`, the starter; not the routed `call`) | No such branch; nothing written | false |
 | `reloading` | All | The Agents index, the model-selection host, the starter's Permission or S1's withdrawal service is not active, or the index unloaded during the call. For `input`, resubmit with the same `submissionId`; for `withdraw` the outcome is uncertain: `history` first. A `delete` fails `reloading` only before it starts (§6.8) | true |
 | `future_sequence` | `history` | `atLeast` or `through` beyond the published head | false |
 | `ambiguous` | `input`, `lookup` | More than one input has that `submissionId`, written before branches accepted each id once; nothing written | false |
-| `publication_unknown` | `input`, `withdraw` | Committed, publication not confirmed; resubmit, `lookup` or `history` after recovery | true |
+| `publication_unknown` | `input` | Committed, publication not confirmed; resubmit, `lookup` or `history` after recovery | true |
 | `failed` | All | Session fault, storage, model resolution, project authorization, Session build, [managed-worktree creation](../worktree-management.md#3-创建); for `delete`, the Session's command output or rows could not be removed (§6.8) | false |
+
+`withdraw` is reached through `sessions.call` to `inputQueue.withdraw`, not as a `sessions` method: it uses A.1's selection codes (`no_line`, `no_session`, `session_closing`, `session_reloading`, `reloading`) and reports the owner's failure as `routed` with its `owner_code` (`InvalidInput`, `PublicationUnknown`, and so on). The `reloading` row's withdrawal sentence applies to that routed operation.
 
 ## 10. Timing and conflicts
 
@@ -758,7 +760,7 @@ it was raised; §17 lists what S2 adapted.
 
 | Item | Content |
 | --- | --- |
-| Blocked by | `sessions.withdraw` must forward to InputQueue's decision; A.4 and Appendix E name the service but it does not exist (InputQueue has no public service today) |
+| Blocked by | Resolved by #2027-A: process callers use `sessions.call` to `inputQueue.withdraw`; the `sessions.withdraw` forwarder is retired |
 | Existing mechanisms considered | Writing `input/withdraw` from Agents: Agents would have to wait for and interpret InputQueue's result (§4 rules 1 and 7). `session.input.withdraw` through `sessionMethods`: a client method, not reachable from a process plugin without a connection |
 | Generic capability | A branch-scoped public service (a `PublicService` whose name is registered in the branch group) reachable from outside the branch through `Session::service`, with `withdraw(input_id, reason: Option<String>) -> Result<WithdrawOutcome, AgentError>`. It appends `input/withdraw` and resolves with InputQueue's decision for that command only: `Deleted { sequence }` once `input/deleted` is dispatched, or `NotHeld` with nothing written. It fails with `Closed`, `UnknownBranch`, `Reloading` (InputQueue reloading after the append; the successor decides from history) or `InvalidInput` (its own checks, including the `reason` limit, defined once with the event). It decides correctly on a restored Session, from the held set rebuilt from history |
 | Effect on sequence, batch, interrupt, reload | None beyond A.4: one command event, decided in sequence order |
@@ -800,7 +802,8 @@ For the Scheduler and Workflow design reviews (zerob13); S2 does not edit those 
   `interrupted` on an Agents reload; an in-flight call fails `reloading`, except an admitted `launch` and a `delete`,
   which reply their own outcome (§8.3).
 - **Loaded Sessions.** Agents unloads a run Session that no lease has held for the grace period, and the next call
-  restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is not idempotent (§6.1).
+  restores it (§8.6, [#126](https://github.com/arcships/dim/issues/126)). `launch` is idempotent when the caller supplies
+  `launchId`; without it, a lost reply can leave an empty Session (§6.1).
 - **Deleting run Sessions.** A requirement on both designs (§8.7): Scheduler and Workflow delete each Session they launched when they drop the last record that names it (Scheduler: a delivery leaving the last 100 of its job, or the job deleted, and never before the launch target's stop time; Workflow: a run leaving the last 100), Session first and record after, through `sessions.delete`. Users keep a run by forking it, and remove the Sessions of lost `launch` replies with the CLI's cleanup.
 - **Waiting again.** "Not consumed yet, wait again" must not loop on `idle`: on an idle branch it returns at once.
   An input with neither result at the cutoff is held (§6.4, item 2).
@@ -928,9 +931,11 @@ During `serve` and `RunningServer::restart`, process assembly follows the scoped
 inactivity policy in [How Dim uses rutis](../rutis-usage.md#appendix-a-rust-binding).
 Continuous row activation can keep initialization alive beyond one interval.
 A stalled process opening fails and cleans up; no partially initialized index
-is published. An individual stored Agent retains its existing creation timeout:
-when it expires while process initialization can still proceed, the Agent is
-recorded unavailable and other owners continue loading. Dependency-driven Agents
+is published. Agent creation waits for the instance and its required rows to
+become active within one deadline. The directory publishes the Agent after its
+scope registers. When that deadline expires for a stored Agent while process
+initialization can still proceed, the Agent is recorded unavailable and other
+owners continue loading. Dependency-driven Agents
 reload uses the same per-Agent policy. Returned initialization errors remain
 errors. No fixed total startup or restart budget is added.
 
@@ -975,12 +980,6 @@ pub struct HistoryRequest {
     pub at_least: Option<u64>, pub limit: Option<usize>,
 }
 pub struct HistoryPage { pub through: u64, pub events: Vec<Arc<AgentEvent>> }
-pub struct WithdrawRequest {
-    pub session_id: String, pub branch_id: String,
-    pub input_id: String, pub reason: Option<String>,
-}
-pub struct PendingRequest { pub session_id: String, pub branch_id: String, pub input_id: String }
-pub struct PendingReply { pub pending: bool }
 pub struct DefaultBranchReply { pub default_branch_id: String }
 pub enum SessionsError { /* one variant per code; selection codes and Routed for call */ }  // retryable() follows the code
 
@@ -988,10 +987,7 @@ impl AgentIndex {
     pub async fn launch(self: &Arc<Self>, request: LaunchRequest) -> Result<LaunchReply, SessionsError>;
     pub async fn exists(&self, request: SessionRequest) -> Result<ExistsReply, SessionsError>;
     pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError>;
-    pub async fn withdraw(&self, request: WithdrawRequest) -> Result<Withdrawal, SessionsError>; // Withdrawal from S1
-    /// Whether the input is still pending on the branch (§6.10).
-    pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply, SessionsError>;
-    /// The line the Session's conversation is on (§6.11).
+    /// The line the Session's conversation is on (§6.10).
     pub async fn default_branch_id(&self, request: SessionRequest) -> Result<DefaultBranchReply, SessionsError>;
     /// `sessions.call`: loads and holds the Session for the call, selects the
     /// target by id, and runs the target's catalog operation; input, lookup,

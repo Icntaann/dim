@@ -6,14 +6,14 @@ state the rules in any language; this guide shows how to write them today. Dim i
 shapes change with the phase that needs them, together with this guide.
 
 Dim loads trusted JavaScript/TypeScript plugins through rutis. Match `@arcships/rutis`
-to the host's pinned runtime: main uses 0.23.0.
+to the host's pinned runtime: main uses 0.25.0.
 Use type-only imports from `dimcode/plugin` for Dim's implemented named services.
 These declarations add no runtime wrapper or service.
 The source declaration is [npm/plugin.d.ts](../npm/plugin.d.ts). The types of the services Dim's
 Rust types serve to other languages are generated into
 [npm/branch-services.d.ts](../npm/branch-services.d.ts) and re-exported through the same entry
 point as `Services`.
-The pinned rutis 0.23.0 declarations pass `tsc --strict` without `skipLibCheck`.
+The pinned rutis 0.25.0 declarations pass `tsc --strict` without `skipLibCheck`.
 This does not disable checking a plugin's calls against the service interfaces.
 
 `BridgeJsonValue` and `BridgeJsonObject` describe JSON-compatible data carried by the
@@ -53,7 +53,7 @@ declare const id: string;
 await sessionScope.lineCall({ lineId: 'main', service: 'inputQueue', method: 'withdraw', args: [{ input_id: id }] })
 // a process part
 await sessions.call({ sessionId, lineId: 'main', service: 'inputQueue', method: 'withdraw', args: [{ input_id: id }] })
-await sessions.call({ sessionId, service: 'sessionConfig', method: 'get', args: [] })
+await sessions.call({ sessionId, service: 'sessionLoader', method: 'remove', args: [{ instanceId: 0 }] })
 ```
 
 The request types are generated, so `service`, `method` and `args` are the target's own and
@@ -106,9 +106,9 @@ type and reads the reply as that operation's reply type.
 | Offer host management methods | `managementMethods`, process | A process row registers each namespace with `register`; protected-local v3 Rpc serves it ([management methods](#process-owners-and-management-methods)). |
 | Send notifications to the connection that called | `callChannel`, process | A method provider declares `notifications` and calls `notify` and `closed` ([Connection-bound notifications](#connection-bound-notifications)). |
 | Register Session and branch parts | `partRegistry`, process | `registerDefinition(scope, name, definition)` ([One row per plugin](#one-row-per-plugin)). |
-| Know this Session and its phases | `sessionIdentity`, `sessionConfig`, `sessionLifecycle`, Session | `get()` returns `{sessionId, restored}` or the creation-time configuration; `activated()`, `closing()`, `hold()` and `release(id)` ([Session observation](#session-observation)). |
+| Know this Session and its phases | `sessionScope`, `sessionLifecycle`, Session | `describe()` returns `{sessionId, restored, config, agent}`; `activated()`, `closing()`, `hold()` and `release(id)` ([Session observation](#session-observation)). |
 | Observe this Session | the `session/{sessionId}` channel | Listen with `ctx.on` ([Session observation](#session-observation)). |
-| Consume branch events in order or act on branches | `dispatcher`, `branchLifecycle`, `timelineIdentity`, branch; `treeCommands`, Session | Use `Services` from the SDK. |
+| Consume branch events in order or act on branches | `dispatcher`, `branchLifecycle`, `timelineContext`, branch; `timelineTree`, Session | Use `Services` from the SDK. |
 | Write events of your own domain | `timeline`, branch | Implemented ([extension events](#extension-events)); subscribe and read them through `dispatcher` like any event. |
 
 See [Session TypeScript bindings](design/session-typescript.md) and
@@ -133,9 +133,9 @@ import type { BranchEvent, Services } from 'dimcode/plugin'
 // A Session part: one copy per Session. It closes over the row's config.
 const greeter = (greeting: string) => definePlugin({
   name: 'ExampleGreeter',
-  inject: ['sessionIdentity'],
+  inject: ['sessionScope'],
   async apply(ctx) {
-    const { sessionId } = await ctx.use<Services['sessionIdentity']>('sessionIdentity').get()
+    const { sessionId } = await ctx.use<Services['sessionScope']>('sessionScope').describe()
     console.warn(`${greeting} ${sessionId}`)
   },
 })
@@ -197,7 +197,7 @@ configuration turns off still gets a copy there, which reads that configuration 
 
 Each copy reads plain names, and the framework resolves every name to the nearest enclosing
 instance of the name's group ([How Dim uses rutis §3.5](design/rutis-usage.md#35-how-each-runtime-resolves-a-name)):
-`timelineIdentity` in a branch part is that branch's, `sessionIdentity` in a Session or branch part
+`timelineContext` in a branch part is that branch's, `sessionScope` in a Session or branch part
 is the enclosing Session's, and `settings` is the process's. A part that names a service of a group
 it is not registered inside cannot be built there: the instance mounts no copy of it, and the
 host's log names the reason, such as
@@ -505,7 +505,7 @@ The caller does not own or close the Session by dropping a handle.
 | `input` | Write marked model-facing blocks and optional user content; reply confirms publication. The branch accepts each `submissionId` once: a resubmission writes nothing and replies the first receipt. |
 | `lookup` | Read the input with a `submissionId` without writing. |
 | `history` | Page local events through a fixed published prefix; carry `through` across pages. |
-| `withdraw` | Withdraw a held input; `notHeld` means nothing was deleted. |
+| `withdraw` (line operation) | Call `sessions.call` with `service: "inputQueue"`, `method: "withdraw"`, `args: [{input_id, reason?}]`; `notHeld` means nothing was deleted. |
 | `stop` | Interrupt the branch and wait for settlement. |
 | `idle` | Wait for the first idle point; pending approval can keep it waiting. |
 | `delete` | Close and delete the Session through its existing owner. |
@@ -724,7 +724,7 @@ Return `{kind: 'value', value}`, return a failure as data, `{code, message}`, or
 rethrow the service error you received. An omitted value becomes JSON null. Rpc maps a failure to
 the wire error: `code` becomes `appError`, with JSON-RPC code -32602 for `invalid_params` and
 -32000 for the others, and a rethrown native error (such as an `AgentErrorThrown` from
-`treeCommands.input`) maps as it does for built-in methods. Do not choose JSON-RPC codes yourself; a
+`timelineContext.input`) maps as it does for built-in methods. Do not choose JSON-RPC codes yourself; a
 throw without a `code` is a binding failure. Handoff is not provided by this
 binding; connection-bound notifications are
 ([Connection-bound notifications](#connection-bound-notifications)). On unload, C1 stops
@@ -840,8 +840,7 @@ A Session part learns about its Session from three Session services, read by nam
 
 | Service | Contract |
 | --- | --- |
-| `sessionIdentity` | `get()` returns `{sessionId, restored}`; `restored` is true when the Session was loaded from storage rather than created. |
-| `sessionConfig` | `get()` returns the creation-time configuration, the same snapshot a `ToolCall` carries as `config`. |
+| `sessionScope` | `describe()` returns `{sessionId, restored, config, agent}`: `restored` is true when the Session was loaded from storage rather than created, and `config` is the creation-time configuration, the same snapshot a `ToolCall` carries as `config`. |
 | `sessionLifecycle` | `activated()` resolves when the Session is published (`false` if it never is); `closing()` resolves when its close starts. `hold()` keeps an idle unload from ending accepted work: it returns the id of a hold the calling part owns, or `null` once the Session is closing or its release is decided. `release(id)` ends that hold and returns whether it was still held; the part's unload ends the holds it still has. `reportFault` reports a fault, `failure` reads it and `observeFault` subscribes. The calling row releases its subscription with `release(id)` or on unload. |
 
 A part needs no tool or client method to observe. This one listens to its Session's channel from
@@ -854,10 +853,11 @@ import type { SessionBroadcast, Services } from 'dimcode/plugin';
 export const observer = definePlugin({
   name: 'SessionObserver',
   provides: {},
-  inject: ['sessionIdentity', 'sessionConfig', 'sessionLifecycle'],
+  inject: ['sessionScope', 'sessionLifecycle'],
   async apply(ctx) {
-    const { sessionId } = await ctx.use<Services['sessionIdentity']>('sessionIdentity').get();
-    const config = await ctx.use<Services['sessionConfig']>('sessionConfig').get();
+    const description = await ctx.use<Services['sessionScope']>('sessionScope').describe();
+    const { sessionId } = description;
+    const config = description.config;
     const lifecycle = ctx.use<Services['sessionLifecycle']>('sessionLifecycle');
     let closed = false;
     void lifecycle.closing().then(() => { closed = true; });
@@ -913,15 +913,15 @@ it to a compatible owner.
 Dim serves its Rust branch services to other languages by name. Import their generated types from
 `dimcode/plugin`; no per-service adapter or branch setup call is needed. A part registered for
 `branch` runs in each branch of its Session and reads that branch's `dispatcher`, `branchLifecycle`,
-`timeline` and `timelineIdentity`. Keep Session tools, client methods and observers in Session
+`timeline` and `timelineContext`. Keep Session tools, client methods and observers in Session
 parts.
 
 | Service | Contract |
 | --- | --- |
 | `dispatcher` | `consume(name, keys, rebuild, handler)` registers an ordered consumer on the calling part's context. It subscribes first and holds the matching facts, calls `rebuild` once — the part reads the facts it folds through `timeline.query` including its publishing facts and returns the cutoff that read took — then delivers the held facts above the cutoff and each later matching fact, in sequence order, and none twice. `listen(name, keys, handler)` registers a live consumer only, for a part that does not rebuild. A handler's throw/rejection follows the native branch failure path. `committed()` returns the committed cutoff; read facts and properties through `timeline.query`. `notify/sequence/changed` expose native dispatch progress and wakeups, not an ordered event subscription. |
-| `treeCommands` | Session directory `list/info`, validated `input` by branch id and `create`. These are the Rust data methods, not the process `sessions` request envelopes. |
+| `timelineTree` | The Session's lines: `directory()`, `line(id)`, and one bounded `read(line, query)` of a line's own facts or its inherited chain. These are the Rust data methods, not the process `sessions` request envelopes. A line's own input is `timelineContext.input`. |
 | `branchLifecycle` | Background work waits for `activated()` and releases its resources when `closing()` resolves. Never wait for activation inside a Dispatcher callback. `activated()` resolves after the branch is published, so it cannot delay or refuse the opening; pre-publication opening receipts are Rust-only. |
-| `timelineIdentity` | `get()` returns the original Session and branch ids. |
+| `timelineContext` | `identity()` returns the original Session and branch ids. |
 
 This part reconstructs its own input count, then follows live input. The native subscription
 belongs to the part, so no second event channel or manual unsubscription is needed.
@@ -982,8 +982,8 @@ nothing may use `listen` instead, which delivers live facts only. The [real Node
 
 Callbacks can run on opening facts before publication. Register long work in the part's owned
 tasks and return; do not wait for dispatch, activation or a child creation whose progress depends
-on this callback returning. `treeCommands.input` commits validated input to the Timeline tail;
-its reply does not prove dispatch or adoption. `treeCommands.create(parent, at, options, cancelled)` takes a by-reference callback whose
+on this callback returning. `timelineContext.input` commits validated input to this line's Timeline tail;
+its reply does not prove dispatch or adoption. `timelineTree.create(line, cancelled)` takes the parent, the cut and the opening options plus a by-reference callback whose
 Promise completes when the caller cancels. Complete it during the part's cleanup; the native call owns
 and ends the wait when creation completes. Cancellation before acceptance stops admission;
 after the creation anchor commits, TimelineTree finishes the branch or records `branch/create-failed`,
@@ -1019,7 +1019,7 @@ it.
 The core's domains (`input`, `turn`, `step`, `context` and the others its events use) decode only
 through their typed contracts, so a malformed event there is rejected. Which events a part writes
 is otherwise the events' contract, as for native capabilities: core facts belong to their owners,
-so ask them through their commands, such as input through `treeCommands.input`, rather than
+so ask them through their commands, such as input through `timelineContext.input`, rather than
 appending their events. The branch's Timeline is closed by the branch itself, so `timeline` has no
 `close`.
 

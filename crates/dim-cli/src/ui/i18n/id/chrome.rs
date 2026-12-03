@@ -1,18 +1,80 @@
 pub fn lookup(english: &str) -> Option<&'static str> {
     Some(match english {
+        "Done" => "Selesai",
+        "Account sharing changed." => "Status berbagi akun berubah.",
+        "Dim account remote access" => "Akses jarak jauh akun Dim",
+        "Add device" => "Tambah perangkat",
+        "Authorized devices" => "Perangkat yang diizinkan",
+        "Allow connections" => "Izinkan koneksi",
+        "Revoke all local pairings" => "Cabut semua pemasangan lokal",
+        "Disconnect LAN and Tailscale terminals and require pairing again?" => {
+            "Putuskan terminal LAN dan Tailscale dan wajibkan pemasangan ulang?"
+        }
+        "Account sharing is unavailable in this build." => {
+            "Akses jarak jauh akun tidak tersedia dalam versi ini."
+        }
+        "Authorize and enable" => "Izinkan dan aktifkan",
+        "Enable a connection method first." => "Aktifkan metode koneksi terlebih dahulu.",
+        "No authorized devices" => "Belum ada perangkat yang diizinkan",
+        "Revoke access" => "Cabut akses",
+        "Device authorization" => "Izin perangkat",
+        "Revoke access?" => "Cabut akses?",
+        "Show QR code" => "Tampilkan kode QR",
+        "Account invitation" => "Undangan akun",
+        "Generate a new code" => "Buat kode baru",
+        "Device authorized" => "Perangkat diizinkan",
+        "Enlarge the terminal to show the QR code." => {
+            "Perbesar terminal untuk menampilkan kode QR."
+        }
+        "Space toggle · Enter open · Esc back" => "Spasi alihkan · Enter buka · Esc kembali",
+        "↑↓ move · Enter select · Esc back" => "↑↓ pindah · Enter pilih · Esc kembali",
+        "Sharing helper stopped." => "Proses berbagi berhenti.",
+        "Your Dim plan has expired; Dim-hosted models are unavailable" => {
+            "Paket Dim Anda telah kedaluwarsa. Model yang dihosting Dim tidak tersedia."
+        }
+        "Renew your Dim plan: {url}" => "Perpanjang paket Dim Anda: {url}",
         "Computers" => "Komputer",
-        "Active sessions" => "Sesi aktif",
         "Reconnect {name}" => "Sambungkan kembali ke {name}",
         "Resume this view" => "Lanjutkan tampilan ini",
         "Current" => "Saat ini",
+        "Ctrl+X forget pairing" => "Ctrl+X lupakan pemasangan",
+        "Forget the saved pairing for {name}?" => "Lupakan pemasangan yang tersimpan untuk {name}?",
         "Remembered" => "Tersimpan",
-        "Token required" => "Token diperlukan",
+        "Pairing required" => "Perlu pemasangan",
+        "New pairing code" => "Kode pemasangan baru",
+        "Pairing code" => "Kode pemasangan",
+        "Revoke all pairings" => "Cabut semua pemasangan",
+        "Disconnect all shared terminals and require pairing again?" => {
+            "Putuskan semua terminal bersama dan wajibkan pemasangan ulang?"
+        }
+        "Valid for five minutes and one computer." => "Berlaku lima menit untuk satu komputer.",
+        "Pairing code expired." => "Kode pemasangan kedaluwarsa.",
+        "Enter the pairing code shown on the other computer" => {
+            "Masukkan kode pemasangan yang ditampilkan di komputer lain"
+        }
+        "Pairing code is invalid or expired. Generate a new code on the other computer." => {
+            "Kode tidak valid atau kedaluwarsa. Buat kode baru di komputer lain."
+        }
+        "Pairing was reset. Generate a new code on the other computer." => {
+            "Pemasangan telah direset. Buat kode baru di komputer lain."
+        }
         "Add by address…" => "Tambahkan lewat alamat…",
+        "Connection method" => "Metode koneksi",
+        "Backend" => "Backend",
+        "Allowed node or tag" => "Node atau tag yang diizinkan",
+        "Backend (system or node hostname)" => "Backend (system atau nama host node)",
+        "Pairing" => "Pemasangan",
+        "Terminal" => "Terminal",
+        "Ready" => "Siap",
+        "Starting…" => "Memulai…",
+        "Tailscale is not running" => "Tailscale tidak berjalan",
+        "Sign in to Tailscale" => "Masuk ke Tailscale",
+        "Tailscale node key expired" => "Kunci node Tailscale kedaluwarsa",
+        "Choose an allowed node or tag" => "Pilih node atau tag yang diizinkan",
         "LAN or Tailscale" => "LAN atau Tailscale",
         "Connecting…" => "Menyambungkan…",
         "New session…" => "Sesi baru…",
         "Choose a directory" => "Pilih direktori",
-        "Attached" => "Terhubung",
         "Drives" => "Drive",
         "Parent" => "Direktori induk",
         "Start a session here" => "Mulai sesi di sini",
@@ -28,11 +90,7 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Remote access" => "Akses jarak jauh",
         "Allow connections to this computer" => "Izinkan koneksi ke komputer ini",
         "Computer name" => "Nama komputer",
-        "Sharing token" => "Token berbagi",
-        "Reset sharing token" => "Atur ulang token berbagi",
-        "Disconnect all shared terminals and issue a new token?" => {
-            "Putuskan semua terminal jarak jauh dan buat token baru?"
-        }
+        "Addresses" => "Alamat",
         "y confirm · Esc cancel" => "y konfirmasi · Esc batal",
         "Enter save · Esc cancel" => "Enter simpan · Esc batal",
         "Loading…" => "Memuat…",
@@ -509,6 +567,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
 
         // sessions_panel.rs
         "Sessions" => "Sesi",
+        "Recent sessions unavailable: {error}" => "Sesi terbaru tidak tersedia: {error}",
+        "An attachment is still being prepared; wait or cancel it before switching computers." => {
+            "Lampiran masih disiapkan; tunggu atau batalkan sebelum berganti komputer."
+        }
+        "Two drafts are still here; clear one before opening the command palette." => {
+            "Masih ada dua draf; hapus salah satunya sebelum membuka palet perintah."
+        }
         "Sessions · This workspace" => "Sesi · Workspace ini",
         "Sessions · This repository" => "Sesi · Repositori ini",
         "Sessions · All workspaces" => "Sesi · Semua workspace",
@@ -842,6 +907,69 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Running…" => "Berjalan…",
         "Save ZIP" => "Simpan ZIP",
         "Saved ZIP" => "ZIP tersimpan",
+        "Diagnostics only; no conversation." => "Hanya diagnostik; tanpa percakapan.",
+        "No conversation excerpts in this plan." => {
+            "Tidak ada kutipan percakapan dalam rencana ini."
+        }
+        "Conversation included; redaction does not remove all sensitive text." => {
+            "Percakapan disertakan; penyamaran tidak menghapus semua teks sensitif."
+        }
+        "Conversation included without redaction." => "Percakapan disertakan tanpa penyamaran.",
+        "Conversation requested; check the updated preview." => {
+            "Percakapan diminta; periksa pratinjau yang diperbarui."
+        }
+        "Report plan included conversation without permission." => {
+            "Rencana laporan menyertakan percakapan tanpa izin."
+        }
+        "[ ] Include conversation" => "[ ] Sertakan percakapan",
+        "[x] Include conversation" => "[x] Sertakan percakapan",
+        "Check the preview for sensitive text before sharing." => {
+            "Periksa pratinjau untuk teks sensitif sebelum membagikan."
+        }
+        "Preview ZIP files" => "Pratinjau file ZIP",
+        "Preview pending" => "Pratinjau tertunda",
+        "Preview unavailable" => "Pratinjau tidak tersedia",
+        "↑↓/PgUp/PgDn scroll · Esc back" => "↑↓/PgUp/PgDn gulir · Esc kembali",
+        "PgUp/PgDn details · ↑↓ move · Enter select · Esc close" => {
+            "PgUp/PgDn detail · ↑↓ pindah · Enter pilih · Esc tutup"
+        }
+        "Generated files differ from the plan preview. Email is unavailable." => {
+            "File yang dihasilkan berbeda dari pratinjau rencana. Email tidak tersedia."
+        }
+        "Email unavailable without matching plan and ZIP previews." => {
+            "Email tidak tersedia tanpa pratinjau rencana dan ZIP yang cocok."
+        }
+        "(o) Investigation only" => "(o) Hanya investigasi",
+        "( ) Investigation only" => "( ) Hanya investigasi",
+        "(o) Team-internal regression of this ZIP only" => {
+            "(o) Hanya regresi internal tim untuk ZIP ini"
+        }
+        "( ) Team-internal regression of this ZIP only" => {
+            "( ) Hanya regresi internal tim untuk ZIP ini"
+        }
+        "Local attachment preview" => "Pratinjau lampiran lokal",
+        "Email is for investigating this report only, not evaluation." => {
+            "Email hanya untuk menyelidiki laporan ini, bukan untuk evaluasi."
+        }
+        "Team-internal regression of this ZIP only. No external providers, training, or publication." => {
+            "Hanya regresi internal tim untuk ZIP ini. Tanpa penyedia eksternal, pelatihan, atau publikasi."
+        }
+        "Open email draft" => "Buka draf email",
+        "Email details" => "Detail email",
+        "To: {email}" => "Kepada: {email}",
+        "Subject: {subject}" => "Subjek: {subject}",
+        "Attach the saved ZIP manually. If no draft opens, use these details. Nothing was sent." => {
+            "Lampirkan ZIP yang tersimpan secara manual. Jika draf tidak terbuka, gunakan detail ini. Tidak ada yang dikirim."
+        }
+        "Could not launch email. Compose manually and attach the saved ZIP." => {
+            "Tidak dapat membuka email. Tulis pesan secara manual dan lampirkan ZIP yang tersimpan."
+        }
+        "Compose manually and attach the saved ZIP. Nothing was sent." => {
+            "Tulis pesan secara manual dan lampirkan ZIP yang tersimpan. Tidak ada yang dikirim."
+        }
+        "Saved ZIP missing, unreadable, or changed. Save a new copy." => {
+            "ZIP yang tersimpan hilang, tidak dapat dibaca, atau berubah. Simpan salinan baru."
+        }
         "Session model" => "Model sesi",
         "Skills instructions" => "Instruksi skill",
         "Some options were unsupported." => "Sebagian opsi tidak didukung.",

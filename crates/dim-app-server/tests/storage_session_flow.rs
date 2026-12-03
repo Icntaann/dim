@@ -1,10 +1,11 @@
-use dim_agent_capabilities::{defaults, timeline_tree::TreeCommands};
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
+use dim_agent_capabilities::{defaults, timeline_tree::TimelineTree};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::branch_events;
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BranchOptions, Dispatcher, Feature, SessionConfig,
-    Timeline, TimelineIdentity, TimelineKey, TimelineStore, testing::MinimalHost,
+    AgentBuilder, AgentConfig, AgentError, BranchLifecycle, BranchOptions, Dispatcher, Feature,
+    SessionConfig, Timeline, TimelineKey, TimelineStore, testing::MinimalHost,
 };
 use dim_agent_types::*;
 use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
@@ -20,7 +21,7 @@ use std::{
 struct CaptureTimeline {
     timelines: Arc<Mutex<BTreeMap<String, Timeline>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
 }
 impl CaptureTimeline {
     fn new(
@@ -49,21 +50,21 @@ impl DynPlugin for CaptureTimeline {
             self.timelines
                 .lock()
                 .unwrap()
-                .insert(identity.branch_id.clone(), timeline.as_ref().clone());
+                .insert(identity.branch_id().clone(), timeline.as_ref().clone());
             Ok(Effect::Done)
         })
     }
 }
 
 struct GenericCleanupFault {
-    tree: Arc<Mutex<Option<Arc<TreeCommands>>>>,
+    tree: Arc<Mutex<Option<Arc<TimelineTree>>>>,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
+    identity: Key<BranchLifecycle>,
     dispatcher: Key<Dispatcher>,
-    commands: Key<TreeCommands>,
+    commands: Key<TimelineTree>,
 }
 impl GenericCleanupFault {
-    fn new(names: &Names<'_>, tree: Arc<Mutex<Option<Arc<TreeCommands>>>>) -> rutis::Result<Self> {
+    fn new(names: &Names<'_>, tree: Arc<Mutex<Option<Arc<TimelineTree>>>>) -> rutis::Result<Self> {
         Ok(Self {
             tree,
             timeline: names.key()?,
@@ -91,7 +92,7 @@ impl DynPlugin for GenericCleanupFault {
             let identity = ctx.require_at(&self.identity)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let tree = ctx.require_at(&self.commands)?;
-            if identity.branch_id != "main" {
+            if identity.branch_id() != "main" {
                 return Ok(Effect::Done);
             }
             *self.tree.lock().unwrap() = Some(tree);
@@ -160,9 +161,10 @@ async fn storage_failure_during_generic_cleanup_supersedes_the_session_fault() {
             prompt: "idle sibling".into(), source: BranchSource::Host { operation_id: "idle sibling".into() },
         }).await.unwrap();
         session.idle(&idle).await.unwrap();
-        let idle_handle = tree.lock().unwrap().as_ref().unwrap().get(&idle).unwrap();
-        idle_handle.close().await.unwrap();
-        assert!(idle_handle.state().unwrap().closed);
+        // The holder closes the idle sibling without ending it, which is the
+        // close this test exercises.
+        session.line_of(&idle).unwrap().close().await.unwrap();
+        assert!(session.line_of(&idle).unwrap().is_closing());
         session.idle("main").await.unwrap();
         let connection = Connection::open(&path).unwrap();
         connection.execute_batch("CREATE TRIGGER fail_cleanup BEFORE INSERT ON timeline_events WHEN NEW.kind = 'permission/changed' BEGIN SELECT RAISE(ABORT, 'cleanup storage failure'); END").unwrap();

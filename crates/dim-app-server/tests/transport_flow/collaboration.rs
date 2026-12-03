@@ -1,10 +1,11 @@
 use super::deletion::Store;
 use super::*;
 use dim_agent_capabilities::prompt_state::PromptSnapshot;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{branch_events, chain_events, timeline_events};
 use dim_agent_runtime::{
-    Agent, CollaborationRole, Names, Session, SessionIdentity, TimelineQueryScope, TimelineStore,
+    Agent, CollaborationRole, Names, Session, SessionScope, TimelineQueryScope, TimelineStore,
 };
 use dim_agent_types::{
     AgentEvent, CollaborationDelivery, CollaborationOutcome, CollaborationTarget, ContentBlock,
@@ -549,7 +550,7 @@ async fn launch_held_team(
 struct CaptureMemberConfig {
     configs: Arc<std::sync::Mutex<Vec<Arc<dim_agent_runtime::SessionConfig>>>>,
 
-    config: rutis::host::Key<dim_agent_runtime::SessionConfig>,
+    config: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl CaptureMemberConfig {
     fn new(
@@ -574,8 +575,14 @@ impl rutis::host::DynPlugin for CaptureMemberConfig {
         ctx: &'a rutis::Ctx,
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
-            let config = ctx.require_at(&self.config)?;
-            self.configs.lock().unwrap().push(config);
+            let config = ctx
+                .require_at(&self.config)?
+                .describe()
+                .map_err(|error| {
+                    rutis::Error::msg(format!("Session description unavailable: {error}"))
+                })?
+                .config;
+            self.configs.lock().unwrap().push(Arc::new(config));
             Ok(rutis::host::Effect::Done)
         })
     }
@@ -732,8 +739,9 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         metadata.run_id = Some("old-run".into());
         metadata.trace_id = Some("old-trace".into());
         metadata.turn_id = Some("old-turn".into());
-        lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap()
-            .configure_loaded(Some(startup.clone()), Vec::new()).await.unwrap();
+        dim_agent_capabilities::prompt::configure_loaded(
+            lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
+            Some(startup.clone()), Vec::new()).await.unwrap();
         let cut = lead_session.sequence("main").unwrap();
         let child = lead_session.branch("main".into(), cut, dim_agent_runtime::BranchOptions {
             prompt: "Startup inheritance child".into(),
@@ -753,8 +761,9 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
             if branch == "main" {
                 let revision = client.rpc("collaboration.model_policy", json!({})).await["result"]["revision"].as_str().unwrap().to_owned();
                 set(&mut client, &revision, policy.clone()).await;
-                lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap()
-                    .configure_loaded(Some(startup.clone()), Vec::new()).await.unwrap();
+                dim_agent_capabilities::prompt::configure_loaded(
+            lead_session.service::<dim_agent_capabilities::prompt::Prompt>("main").unwrap(),
+            Some(startup.clone()), Vec::new()).await.unwrap();
             }
             let before = configs.lock().unwrap().len();
             let through = lead_session.sequence(branch).unwrap();
@@ -3019,7 +3028,7 @@ impl HeldRestore {
 }
 struct HeldRestorePart {
     held: HeldRestore,
-    identity: Key<SessionIdentity>,
+    identity: Key<SessionScope>,
 }
 impl HeldRestorePart {
     fn new(names: &Names<'_>, held: HeldRestore) -> rutis::Result<Self> {
@@ -3040,12 +3049,12 @@ impl DynPlugin for HeldRestorePart {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
             let state = &self.held.0;
-            let held = identity.restored
+            let held = identity.describe().expect("the Session is live").restored
                 && state
                     .held
                     .lock()
                     .unwrap()
-                    .take_if(|id| *id == identity.session_id)
+                    .take_if(|id| *id == identity.session_id())
                     .is_some();
             if held {
                 state.entered.notify_one();
@@ -6696,7 +6705,7 @@ struct DispatchGatePlugin {
 
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
     timeline: rutis::host::Key<dim_agent_runtime::Timeline>,
-    identity: rutis::host::Key<dim_agent_runtime::SessionIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl DispatchGatePlugin {
     fn new(names: &dim_agent_runtime::Names<'_>, gate: Arc<DispatchGate>) -> rutis::Result<Self> {
@@ -6727,7 +6736,7 @@ impl rutis::host::DynPlugin for DispatchGatePlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let timeline = ctx.require_at(&self.timeline)?;
             let identity = ctx.require_at(&self.identity)?;
-            let session = identity.session_id.clone();
+            let session = identity.session_id();
             let gate = self.gate.clone();
             gate.contexts
                 .lock()
@@ -6777,7 +6786,7 @@ struct MemberHold {
 struct MemberHoldPlugin {
     hold: Arc<MemberHold>,
 
-    identity: rutis::host::Key<dim_agent_runtime::SessionIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl MemberHoldPlugin {
     fn new(names: &dim_agent_runtime::Names<'_>, hold: Arc<MemberHold>) -> rutis::Result<Self> {
@@ -6800,7 +6809,7 @@ impl rutis::host::DynPlugin for MemberHoldPlugin {
     ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
         Box::pin(async move {
             let identity = ctx.require_at(&self.identity)?;
-            let session = identity.session_id.clone();
+            let session = identity.session_id();
             if self
                 .hold
                 .leader

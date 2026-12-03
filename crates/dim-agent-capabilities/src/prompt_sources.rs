@@ -7,7 +7,7 @@ use crate::{
     context_block,
     host::{HostError, HostFuture, LoadPrompt, PromptHost},
     host_platform::{
-        ExecShellRuntime, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
+        ExecShellRuntime, HostInfo, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
     },
     prompt::Prompt,
     prompt_registry::{PromptRegistry, PromptRegistryPlugin, targets},
@@ -16,7 +16,7 @@ use crate::{
 };
 use dim_agent_runtime::{
     AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, Names, PromptSourceTarget,
-    ReplyLanguage, SessionConfig, StateCell,
+    ReplyLanguage, SessionConfig, SessionScope, StateCell,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -144,6 +144,21 @@ pub fn language_body(language: ReplyLanguage) -> String {
     )
 }
 
+/// The `dim/language` entry the operator's selection contributes to `scope`, or
+/// `None` when the language was cleared. A caller that adopts the language
+/// source by name builds it here, so the body stays the owner's.
+pub fn language_entry(language: Option<ReplyLanguage>, scope: PromptScope) -> Option<PromptEntry> {
+    let body = language.map(language_body)?;
+    Some(PromptEntry {
+        source: LANGUAGE.into(),
+        version: sha256_version(&body),
+        body,
+        scope,
+        delivery: PromptDelivery::State,
+        order: 220,
+    })
+}
+
 /// The Session System entry used by both creation and explicit profile adoption.
 pub fn session_entry(body: String, scope: PromptScope) -> Option<PromptEntry> {
     (!body.trim().is_empty()).then(|| PromptEntry {
@@ -251,8 +266,7 @@ fn xml_tag(name: &str, value: &str) -> String {
 /// The runtime environment (TS `renderRuntimeEnvironment`): one tag per
 /// line, values escaped; the date is its own source.
 fn environment(
-    platform: &HostPlatform,
-    shell: &ShellStatus,
+    platform: &HostInfo,
     cwd: &str,
     policy: &PromptSourcesConfig,
     shell_mode: bool,
@@ -262,11 +276,8 @@ fn environment(
         Os::Linux => "linux",
         Os::Windows => "win32",
     };
-    let mut entries = vec![
-        xml_tag("cwd", cwd),
-        xml_tag("home", &platform.home.to_string_lossy()),
-    ];
-    match shell {
+    let mut entries = vec![xml_tag("cwd", cwd), xml_tag("home", &platform.home)];
+    match &platform.exec_shell {
         ShellStatus::Available(ExecShellRuntime {
             executable_path,
             edition,
@@ -510,9 +521,14 @@ impl LoadPrompt for Sources {
                     0,
                 ),
                 PROJECT_INSTRUCTIONS | USER_INSTRUCTIONS => {
+                    let info = self
+                        .platform
+                        .info()
+                        .await
+                        .map_err(|error| HostError::failed(error.to_string()))?;
                     let body = load_instructions(
                         &self.config.cwd,
-                        &self.platform.home,
+                        Path::new(&info.home),
                         target.source == PROJECT_INSTRUCTIONS,
                     )
                     .await?;
@@ -523,17 +539,24 @@ impl LoadPrompt for Sources {
                     };
                     (body, PromptDelivery::Context, order)
                 }
-                ENVIRONMENT => (
-                    Some(environment(
-                        &self.platform,
-                        &self.platform.exec_shell().await,
-                        &self.config.cwd,
-                        &self.policy,
-                        self.tools.effective_tool_mode_now() == dim_agent_types::ToolMode::Shell,
-                    )),
-                    PromptDelivery::State,
-                    200,
-                ),
+                ENVIRONMENT => {
+                    let info = self
+                        .platform
+                        .info()
+                        .await
+                        .map_err(|error| HostError::failed(error.to_string()))?;
+                    (
+                        Some(environment(
+                            &info,
+                            &self.config.cwd,
+                            &self.policy,
+                            self.tools.effective_tool_mode_now()
+                                == dim_agent_types::ToolMode::Shell,
+                        )),
+                        PromptDelivery::State,
+                        200,
+                    )
+                }
                 DATE => (
                     Some(context_block::text(&(self.today)())),
                     PromptDelivery::State,
@@ -569,7 +592,7 @@ impl LoadPrompt for Sources {
 /// Session part: registers each of its sources with the prompt registry.
 pub struct PromptSourcesPlugin {
     platform: Key<HostPlatform>,
-    config: Key<SessionConfig>,
+    config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
     registry: Key<PromptRegistry>,
     language: Key<SessionLanguage>,
@@ -618,7 +641,14 @@ impl DynPlugin for PromptSourcesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let platform = ctx.require_at(&self.platform)?;
-            let config = ctx.require_at(&self.config)?;
+            let config = Arc::new(
+                ctx.require_at(&self.config)?
+                    .describe()
+                    .map_err(|error| {
+                        rutis::Error::msg(format!("Session description unavailable: {error}"))
+                    })?
+                    .config,
+            );
             let tools = ctx.require_at(&self.tools)?;
             let registry = ctx.require_at(&self.registry)?;
             // Apply runs once per Session instance: builder rows cannot
@@ -763,7 +793,11 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     if !changed.is_empty() {
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            result = configure.clone().configure_loaded(None, changed) => {
+                            result = crate::prompt::configure_loaded(
+                                configure.clone(),
+                                None,
+                                changed,
+                            ) => {
                                 if let Err(error) = result {
                                     tracing::warn!(%error, "changed prompt sources were not adopted");
                                 }

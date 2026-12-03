@@ -216,6 +216,8 @@ export interface WorktreeReply {
   branch: string;
 }
 export interface LaunchRequest {
+  /** Stable retry key; absent: create every time. */
+  launchId?: string | null;
   agent?: string | null;
   cwd: string;
   model?: ModelId | null;
@@ -250,8 +252,8 @@ export type BranchEvent = Omit<AgentEvent, 'sequence' | 'data'> & {
 /** The services Dim's Rust types serve to other languages, by name:
  * `ctx.use<Services['name']>('name')`. */
 export type {
-  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionFault, SessionIdentity, SessionLifecycle,
-  TimelineIdentity, TreeCommands, PermissionState, SessionPermissions, SessionsErrorThrown,
+  AgentErrorThrown, BranchLifecycle, Dispatcher, PartRegistry, PartScope, ProcessActivity, Services, SessionDescription, SessionFault, SessionLifecycle,
+  TimelineTree, PermissionState, SessionPermissions, SessionsErrorThrown,
   HostPlatform, HostInfo, ShellStatus, SandboxBackend, ExecShellRuntime, Os, ShellEdition,
   ShellSource, OutputEncoding, OutputPage, OutputTail, OutputPathReply,
   SpawnRequest, SpawnReply, WaitRequest, WaitReply, TaskRequest, OutputRequest, HostPlatformError,
@@ -262,12 +264,6 @@ export type {
   UiResources, PublishFile, ResourceRef, ResourceErrorThrown,
 } from './branch-services.js';
 export interface HistoryPage { through: number; events: AgentEvent[] }
-export interface WithdrawRequest extends SessionRef { inputId: string; reason?: string | null }
-/** Whether an input is still pending on the branch (session access §2): from
- * its write until consumption or deletion. An id the branch does not hold is
- * not pending. */
-export interface PendingRequest extends SessionRef { inputId: string }
-export type WithdrawReply = { status: 'deleted'; sequence: number } | { status: 'notHeld' };
 export type SessionsErrorCode = import('./branch-services.js').SessionsErrorThrown['code'];
 /** The failure a `sessions` call reports: the generated union, so each code carries
  * the details the server sends (`reason`, `line`, `service`, `name`, `data`), plus
@@ -286,8 +282,6 @@ export interface Sessions {
    * default and no history page. */
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
   history(request: HistoryRequest): Promise<SessionsResult<HistoryPage>>;
-  withdraw(request: WithdrawRequest): Promise<SessionsResult<WithdrawReply>>;
-  pending(request: PendingRequest): Promise<SessionsResult<{ pending: boolean }>>;
   delete(request: { sessionId: string }): Promise<SessionsResult<Record<string, never>>>;
   /** Calls a data face of a live Session, or of one of its lines, by id
    * (#2127). Agents loads and holds the Session for the call. A target that
@@ -625,6 +619,7 @@ export interface SessionFiles {
   put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
+  size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
   register(request: { sessionId: string; path: string }): Promise<Record<string, never>>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
   owned_paths(request: { sessionId: string }): Promise<{ paths: string[] }>;

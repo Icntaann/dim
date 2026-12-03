@@ -507,6 +507,16 @@ impl OauthView {
             }
             (None, false) => return rows,
         };
+        if usage.plan_expired == Some(true) {
+            rows.extend(
+                wrap_cells(
+                    t("Your Dim plan has expired; Dim-hosted models are unavailable"),
+                    width.max(1),
+                )
+                .into_iter()
+                .map(|line| (Row::Styled, fg(&line, &p.warning))),
+            );
+        }
         rows.extend(
             Self::render_usage(usage, width, p)
                 .into_iter()
@@ -1561,6 +1571,8 @@ mod tests {
         let mut view = OauthView::dim(DIM_OAUTH_ID, "DimAgent", 0);
         view.set_account(Ok(Some(signed_in())));
         view.set_usage(Ok(Usage {
+            plan_expired: None,
+            subscription_url: None,
             plan: Some(UsagePlan {
                 name: Some("Internal".into()),
                 status: Some("active".into()),
@@ -1620,6 +1632,16 @@ mod tests {
         ));
         assert!(labels(&view)[3].starts_with("Credits"));
         assert_eq!(labels(&view)[12], "Images      unlimited");
+        view.set_usage(Ok(Usage {
+            plan_expired: Some(true),
+            ..Default::default()
+        }));
+        let rows = labels(&view);
+        assert_eq!(
+            rows[1],
+            "Your Dim plan has expired; Dim-hosted models are unavailable"
+        );
+        assert!(rows.iter().any(|row| row == "View plan"));
         view.set_usage(Err("This account plugin does not report usage".into()));
         assert_eq!(
             labels(&view)[1],

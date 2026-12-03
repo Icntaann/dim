@@ -1,6 +1,7 @@
 //! The `goal.test.mjs` cases that decide over a branch's own facts: the
 //! no-Loop part harness supplies the facts the Loop, InputQueue and
 //! TimelineTree write, and every expectation is the input Goal writes.
+
 use crate::support;
 
 use dim_agent_types::{
@@ -953,7 +954,7 @@ async fn pursuit_13_deleting_an_input_does_not_end_an_evaluator_again() {
     let evaluator = create.branch.clone();
     let commands = env.probe.commands("main");
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        while commands.get(&evaluator).is_err() {
+        while commands.line(evaluator.clone()).is_err() {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })

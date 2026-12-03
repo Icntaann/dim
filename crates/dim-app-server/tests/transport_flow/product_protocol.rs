@@ -2936,7 +2936,7 @@ async fn the_creation_replies_name_the_adopted_model_preferences() {
 struct ProgressCapture {
     cells: ProgressCells,
     cell: rutis::host::Key<dim_agent_runtime::StateCell<dim_agent_runtime::ModelProgress>>,
-    identity: rutis::host::Key<dim_agent_runtime::SessionIdentity>,
+    identity: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl ProgressCapture {
     /// The branch's progress cell is a state cell, keyed by type there.
@@ -2970,7 +2970,7 @@ impl rutis::host::DynPlugin for ProgressCapture {
         Box::pin(async move {
             let cell = ctx.require_at(&self.cell)?;
             let identity = ctx.require_at(&self.identity)?;
-            let session = identity.session_id.clone();
+            let session = identity.session_id();
             self.cells.lock().unwrap().insert(session, cell);
             Ok(rutis::host::Effect::Done)
         })

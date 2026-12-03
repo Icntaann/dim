@@ -3,7 +3,7 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use dim_agent_capabilities::host_platform::{
-        EXEC_SHELL_UNAVAILABLE, HostPlatform, ProcessSpec, PtySize, ShellStatus,
+        EXEC_SHELL_UNAVAILABLE, HostPlatform, ProcessSpec, PtySize, ShellStatus, testing,
     };
     use serde_json::json;
     use std::{
@@ -158,7 +158,7 @@ mod linux {
         Ok(spec)
     }
     async fn run(platform: &HostPlatform, spec: ProcessSpec) -> Result<Output> {
-        let mut tree = platform.spawn_tree(spec)?;
+        let mut tree = testing::spawn_tree(platform, spec)?;
         let (mut stdout, mut stderr) = (tree.stdout(), tree.stderr());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let (status, _, _) = tokio::time::timeout(LIMIT, async {
@@ -277,13 +277,16 @@ mod linux {
         assert!(!marker.exists());
         checks.push("invalid policy does not execute payload");
 
-        let mut tree = platform.spawn_tree(isolated(
-            shell(
-                "sleep 60 & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"",
-                vec![],
-            ),
-            &workspace,
-        )?)?;
+        let mut tree = testing::spawn_tree(
+            &platform,
+            isolated(
+                shell(
+                    "sleep 60 & child=$!; printf '%s\\n' \"$child\"; wait \"$child\"",
+                    vec![],
+                ),
+                &workspace,
+            )?,
+        )?;
         let mut lines = BufReader::new(tree.stdout()).lines();
         let child = tokio::time::timeout(LIMIT, lines.next_line())
             .await??
@@ -300,7 +303,8 @@ mod linux {
         .await?;
         let terminate_ms = start.elapsed().as_secs_f64() * 1000.0;
         checks.push("grandchild terminates through the existing tree handle");
-        let mut pty = platform.spawn_pty(
+        let mut pty = testing::spawn_pty(
+            &platform,
             isolated(shell("printf ready; sleep 60", vec![]), &workspace)?,
             PtySize { rows: 24, cols: 80 },
         )?;

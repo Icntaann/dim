@@ -18,7 +18,10 @@ use futures_util::{Stream, StreamExt};
 use std::{
     collections::HashMap,
     pin::Pin,
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -58,7 +61,6 @@ fn is_redirect(status: reqwest::StatusCode) -> bool {
 struct DimFetch {
     transport: ReqwestFetch,
     timeout: Option<Duration>,
-    max_request_body_bytes: usize,
     /// The connection base URL's query, applied to every request URL. The
     /// models build an endpoint URL by appending the path to the base URL, so
     /// the query travels here instead of on the base URL itself.
@@ -77,16 +79,6 @@ impl std::fmt::Debug for DimFetch {
 #[async_trait::async_trait]
 impl Fetch for DimFetch {
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
-        let body_bytes = request.body.len();
-        if body_bytes > self.max_request_body_bytes {
-            return Err(FetchError::Other(
-                format!(
-                    "HTTP request body is {body_bytes} bytes; the limit is {} bytes. Shorten the prompt or use a smaller image",
-                    self.max_request_body_bytes
-                )
-                .into(),
-            ));
-        }
         let mut request = with_connection_query(request, &self.query);
         // The transport's request timeout covers the response body, as the
         // connection's timeout did before the upgrade; a wrapper future here
@@ -212,8 +204,51 @@ fn name_redirect_target(mut error: AiMuxError) -> AiMuxError {
     error
 }
 
-/// A transport carrying one connection's proxy, timeout, body limit and query.
-///
+struct BodyLimitedFetch {
+    inner: FetchFunction,
+    max_request_body_bytes: usize,
+    body_limit_hit: AtomicBool,
+}
+
+impl BodyLimitedFetch {
+    fn new(
+        inner: FetchFunction,
+        network: &ModelNetwork,
+        model_limit: Option<std::num::NonZeroU32>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            max_request_body_bytes: MAX_REQUEST_BODY_BYTES
+                .min(
+                    network
+                        .max_request_body_bytes
+                        .map_or(usize::MAX, |n| n.get()),
+                )
+                .min(model_limit.map_or(usize::MAX, |n| n.get() as usize)),
+            body_limit_hit: AtomicBool::new(false),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl Fetch for BodyLimitedFetch {
+    async fn fetch(&self, request: FetchRequest) -> Result<FetchResponse, FetchError> {
+        let body_bytes = request.body.len();
+        if body_bytes > self.max_request_body_bytes {
+            self.body_limit_hit.store(true, Ordering::Relaxed);
+            return Err(FetchError::Other(
+                format!(
+                    "HTTP request body is {body_bytes} bytes; the limit is {} bytes. Shorten the prompt or use a smaller image",
+                    self.max_request_body_bytes
+                )
+                .into(),
+            ));
+        }
+        self.inner.fetch(request).await
+    }
+}
+
+/// A transport carrying one connection's proxy, timeout and query.
 /// Without a proxy it shares the driver's connection pool.
 fn fetch(
     shared: &ReqwestFetch,
@@ -230,11 +265,6 @@ fn fetch(
     Arc::new(DimFetch {
         transport,
         timeout: network.timeout_ms.map(Duration::from_millis),
-        max_request_body_bytes: network
-            .max_request_body_bytes
-            .map_or(MAX_REQUEST_BODY_BYTES, |limit| {
-                limit.get().min(MAX_REQUEST_BODY_BYTES)
-            }),
         query,
     })
 }
@@ -330,7 +360,10 @@ impl MediaTransport {
     /// the connection's proxy, timeout and body limit.
     pub fn resolve(&self, network: &ModelNetwork, base_url: &str) -> (String, FetchFunction) {
         let (base, query) = split_query(base_url);
-        (base, fetch(&self.transport, network, query))
+        (
+            base,
+            BodyLimitedFetch::new(fetch(&self.transport, network, query), network, None),
+        )
     }
     /// The client a media download streams through: the connection's proxy
     /// and the redirect rule its credential allows.
@@ -614,12 +647,7 @@ impl AimuxDriver {
         Ok(Arc::new(Self {
             files,
             identity,
-            fetch: Arc::new(DimFetch {
-                transport: transport.clone(),
-                timeout: None,
-                max_request_body_bytes: MAX_REQUEST_BODY_BYTES,
-                query: Vec::new(),
-            }),
+            fetch: fetch(&transport, &ModelNetwork::default(), Vec::new()),
             transport,
             generation,
             tasks: TaskTracker::new(),
@@ -699,18 +727,21 @@ impl ModelDriver for AimuxDriver {
                 ModelConnection::Bedrock(connection) => split_query(&connection.base_url),
                 ModelConnection::Local => unreachable!("the connection was checked above"),
             };
-            let fetch = if network.proxy.is_none()
-                && network.timeout_ms.is_none()
-                && network.max_request_body_bytes.is_none()
-                && query.is_empty()
-            {
-                self.fetch.clone()
-            } else {
-                fetch(&self.transport, network, query)
-            };
+            let model_limit = request
+                .capability_snapshot
+                .as_ref()
+                .and_then(|s| s.capabilities.input_limits)
+                .and_then(|limits| limits.max_request_bytes);
+            let inner =
+                if network.proxy.is_none() && network.timeout_ms.is_none() && query.is_empty() {
+                    self.fetch.clone()
+                } else {
+                    fetch(&self.transport, network, query)
+                };
+            let transport = BodyLimitedFetch::new(inner, network, model_limit);
             let (report, mut response) = tokio::sync::oneshot::channel();
             let fetch: FetchFunction = Arc::new(ResponseWatch {
-                inner: fetch,
+                inner: transport.clone(),
                 status: Mutex::new(Some(report)),
             });
             if preset == Some(OPENAI_CODEX_PRESET) && protocol != ModelProtocol::OpenaiResponses {
@@ -916,7 +947,14 @@ impl ModelDriver for AimuxDriver {
                                 return Err(error);
                             }
                             match result.map_err(|error| {
-                                stream::error(name_redirect_target(error), &cancel)
+                                let error = name_redirect_target(error);
+                                let mut error = stream::error(error, &cancel);
+                                if transport.body_limit_hit.load(Ordering::Relaxed)
+                                    && let HostError::Failed { kind, .. } = &mut error
+                                {
+                                    *kind = HostErrorKind::RequestTooLarge;
+                                }
+                                error
                             }) {
                                 Ok(result) => break result,
                                 Err(error) => {

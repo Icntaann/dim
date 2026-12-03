@@ -3,6 +3,7 @@
 use crate::compaction_support;
 use crate::process_support;
 use crate::task_store;
+use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_capabilities::toolchain::ToolchainSourceHost;
 use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
@@ -11,16 +12,16 @@ use dim_agent_capabilities::{
     history::HistoryRenderer,
     host::*,
     host_platform::{
-        EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostPlatform,
-        HostPlatformConfig, HostPlatformPlugin, OutputEncoding, ShellEdition, ShellSource,
-        ShellStatus, resolve_shell,
+        Decoder, EXEC_SHELL_CONFIG_INVALID, EXEC_SHELL_UNAVAILABLE, ExecShellRuntime, HostFacts,
+        HostPlatform, HostPlatformConfig, HostPlatformPlugin, OutputEncoding, OutputPageError,
+        ShellEdition, ShellSource, ShellStatus, resolve_shell, testing as platform_testing,
+        truncate_preview,
     },
-    timeline_tree::TreeCommands,
+    timeline_tree::TimelineTree,
     wait,
     workspace_tools::{
         self, WorkspaceToolsConfig,
         background::{BackgroundExec, WAKE_RESULT_TAG, WAKE_TASK_TAG, testing},
-        exec::{Decoder, truncate_preview},
     },
 };
 use dim_agent_runtime::testing::MinimalHost;
@@ -186,7 +187,7 @@ type Probed = Vec<(String, Arc<Timeline>, Ctx)>;
 #[derive(Clone, Default)]
 struct Seen {
     timelines: Arc<Mutex<Probed>>,
-    tree: Arc<Mutex<Option<Arc<TreeCommands>>>>,
+    tree: Arc<Mutex<Option<Arc<TimelineTree>>>>,
 }
 impl Seen {
     fn timeline(&self, branch: &str) -> Arc<Timeline> {
@@ -203,12 +204,9 @@ impl Seen {
     fn restart_background(
         &self,
         branch: &str,
+        diagnostics: rutis::host::diagnostics::RuntimeDiagnostics,
     ) -> BoxFuture<'static, std::result::Result<(), Arc<ErrorKind>>> {
-        let id = self
-            .tree()
-            .get(branch)
-            .unwrap()
-            .diagnostics()
+        let id = diagnostics
             .plugins
             .into_iter()
             .find(|plugin| plugin.name == "BackgroundExec")
@@ -218,7 +216,11 @@ impl Seen {
         let (.., ctx) = timelines.iter().rfind(|(id, ..)| id == branch).unwrap();
         ctx.view(id).unwrap().restart()
     }
-    fn tree(&self) -> Arc<TreeCommands> {
+    #[allow(
+        dead_code,
+        reason = "the probe keeps its tree for the flows that read it"
+    )]
+    fn tree(&self) -> Arc<TimelineTree> {
         self.tree.lock().unwrap().clone().expect("probed tree")
     }
     /// The probed branch's own context, which reads the services of its
@@ -237,8 +239,8 @@ struct Probe {
     hook: Hook,
     seen: Seen,
     timeline: Key<Timeline>,
-    identity: Key<TimelineIdentity>,
-    tree: Key<TreeCommands>,
+    identity: Key<BranchLifecycle>,
+    tree: Key<TimelineTree>,
 }
 impl Probe {
     fn new(names: &Names<'_>, hook: Hook, seen: Seen) -> rutis::Result<Self> {
@@ -268,7 +270,7 @@ impl DynPlugin for Probe {
             let identity = ctx.require_at(&self.identity)?;
             let tree = ctx.require_at(&self.tree)?;
             self.seen.timelines.lock().unwrap().push((
-                identity.branch_id.clone(),
+                identity.branch_id().clone(),
                 timeline.clone(),
                 ctx.clone(),
             ));
@@ -303,36 +305,41 @@ fn scratch(name: &str) -> PathBuf {
     std::fs::canonicalize(path).unwrap()
 }
 
-async fn platform(extra: &[(&str, &str)]) -> HostPlatform {
+async fn platform(extra: &[(&str, &str)]) -> HostFacts {
     let mut env: Vec<_> = std::env::vars_os().collect();
     env.retain(|(key, _)| key != "SHELL");
     env.push(("SHELL".into(), "/bin/bash".into()));
-    let mut platform = HostPlatform::current(resolve_shell(Ok(None), &env).await)
-        .unwrap()
-        .with_execution_settings(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
-    platform.env.extend(
+    let mut facts = HostFacts::from_process(resolve_shell(Ok(None), &env).await).unwrap();
+    facts.execution = Some(ExecutionSettingsHost::fixed(ExecutionSettings::default()));
+    facts.env.extend(
         extra
             .iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value))),
     );
-    platform
+    facts
 }
 
 impl Harness {
-    async fn new(platform: HostPlatform, hook: Hook) -> Self {
-        Self::with_context(platform, hook, false).await
+    async fn new(facts: HostFacts, hook: Hook) -> Self {
+        Self::with_context(facts, hook, false).await
     }
     /// The same assembly with a context model and a strategy bound, so a flow
     /// test can compact (`local_support/compaction.rs`).
-    async fn new_compacting(platform: HostPlatform, hook: Hook) -> Self {
-        Self::with_context(platform, hook, true).await
+    async fn new_compacting(facts: HostFacts, hook: Hook) -> Self {
+        Self::with_context(facts, hook, true).await
     }
-    async fn with_context(mut platform: HostPlatform, hook: Hook, compacting: bool) -> Self {
+    async fn with_context(mut facts: HostFacts, hook: Hook, compacting: bool) -> Self {
         let cwd = scratch("cwd");
-        platform.home = cwd.clone();
-        platform.env.retain(|(name, _)| name != "HOME");
-        platform.env.push(("HOME".into(), cwd.as_os_str().into()));
-        Self::with_platform_context(test_platform(platform), hook, cwd, compacting).await
+        facts.home = cwd.clone();
+        facts.env.retain(|(name, _)| name != "HOME");
+        facts.env.push(("HOME".into(), cwd.as_os_str().into()));
+        Self::with_platform_context(
+            test_platform(platform_testing::platform_with(facts)),
+            hook,
+            cwd,
+            compacting,
+        )
+        .await
     }
     async fn with_platform(
         platform: impl FnOnce(&mut AgentBuilder),
@@ -469,26 +476,37 @@ async fn local_events(session: &Session) -> Vec<Arc<AgentEvent>> {
     branch_events(session, "main", ..).await.unwrap()
 }
 
+/// Waits until `done` holds over the facts `main` published, waking on the
+/// branch's next publication instead of polling. The subscription is taken
+/// before the first read, so a publication between the read and the await is
+/// not lost.
 async fn until(
     session: &Session,
     what: &str,
     done: impl Fn(&[Arc<AgentEvent>]) -> bool,
 ) -> Vec<Arc<AgentEvent>> {
+    let mut published = session
+        .publication("main")
+        .expect("main is a published line")
+        .watch();
     tokio::time::timeout(FLOW_GUARD, async {
-        for _ in 0..1500 {
+        loop {
             let events = local_events(session).await;
             if done(&events) {
                 return events;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            if published.changed().await.is_err() {
+                panic!("the branch closed while waiting for {what}: {events:#?}");
+            }
         }
-        panic!(
-            "timed out waiting for {what}: {:#?}",
-            local_events(session).await
-        );
     })
     .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}: the timeline query did not answer"))
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for {what}: no publication at sequence {} for {FLOW_GUARD:?}",
+            published.borrow().0
+        )
+    })
 }
 
 fn results(events: &[Arc<AgentEvent>]) -> Vec<ToolResult> {
@@ -593,8 +611,7 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
     let platform = harness.root.get::<HostPlatform>().unwrap();
     let session = harness.session().await;
 
-    let refusal = platform
-        .build_process_spec("true", &harness.cwd)
+    let refusal = platform_testing::build_process_spec(&platform, "true", &harness.cwd)
         .await
         .err()
         .unwrap();
@@ -608,13 +625,12 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
         )
         .unwrap();
         let command = "printf '%s' \"$0\"";
-        let (spec, shell) = platform
-            .build_process_spec(command, &harness.cwd)
+        let (spec, shell) = platform_testing::build_process_spec(&platform, command, &harness.cwd)
             .await
             .unwrap();
         assert_eq!(spec.executable, PathBuf::from(executable));
         assert_eq!(shell.executable_path, spec.executable);
-        let mut process = platform.spawn_tree(spec).unwrap();
+        let mut process = platform_testing::spawn_tree(&platform, spec).unwrap();
         let mut output = Vec::new();
         process.stdout().read_to_end(&mut output).await.unwrap();
         assert!(process.wait().await.unwrap().success());
@@ -638,8 +654,7 @@ async fn exec_and_external_shell_callers_use_live_shell_preferences() {
     std::fs::write(&config, r#"{"version":1,"executablePath":"/missing/sh"}"#).unwrap();
     let marker = harness.cwd.join("must-not-run");
     let command = "touch must-not-run";
-    let refusal = platform
-        .build_process_spec(command, &harness.cwd)
+    let refusal = platform_testing::build_process_spec(&platform, command, &harness.cwd)
         .await
         .err()
         .unwrap();
@@ -736,16 +751,49 @@ async fn foreground_output_is_canonical_and_offloaded_like_ts() {
 #[test]
 fn exit_drains_output_even_when_offload_is_slow() {
     use std::sync::Condvar;
+    // Longer than any poll below, so an expired hold fails the phase instead of
+    // quietly releasing the pool before the observation.
+    const HOLD: Duration = Duration::from_secs(30);
+    // Two blocking threads: one phase holds both (the offload stalls), the
+    // other holds one and leaves one to the offload so its progress is visible.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(1)
+        .max_blocking_threads(2)
         .enable_all()
         .build()
         .unwrap();
+
+    fn capture_names(root: &std::path::Path) -> std::collections::BTreeSet<std::ffi::OsString> {
+        std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect()
+    }
+
+    fn capture_size(
+        root: &std::path::Path,
+        before: &std::collections::BTreeSet<std::ffi::OsString>,
+    ) -> Option<u64> {
+        for entry in std::fs::read_dir(root).ok()?.flatten() {
+            if before.contains(&entry.file_name()) {
+                continue;
+            }
+            return entry.metadata().ok().map(|meta| meta.len());
+        }
+        None
+    }
+
     runtime.block_on(async {
         let harness = Harness::new(platform(&[]).await, Hook::None).await;
         let session = harness.session().await;
+        let output = harness.output_root.join(session.id());
         let mut sizes = Vec::new();
+
+        // Phase 1: both blocking threads are held, so the offload is fully
+        // stalled while the command runs and exits. The output must survive the
+        // release even though the pipe still held part of it at exit.
         for attempt in 0..8 {
             harness.run(&session, &[("exec", json!({"command": format!(
                 "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
@@ -760,27 +808,39 @@ fn exit_drains_output_even_when_offload_is_slow() {
             .await
             .unwrap();
             let released = Arc::new((Mutex::new(false), Condvar::new()));
-            let blocker = released.clone();
-            let (entered, ready) = tokio::sync::oneshot::channel();
-            let occupied = tokio::task::spawn_blocking(move || {
-                entered.send(()).unwrap();
-                let (done, wait) = &*blocker;
-                let _ = wait
-                    .wait_timeout_while(done.lock().unwrap(), Duration::from_secs(5), |done| !*done)
-                    .unwrap();
-            });
-            ready.await.unwrap();
+            let (entered, mut ready) = tokio::sync::mpsc::channel(2);
+            let mut occupied = Vec::new();
+            for _ in 0..2 {
+                let blocker = released.clone();
+                let entered = entered.clone();
+                occupied.push(tokio::task::spawn_blocking(move || {
+                    entered.blocking_send(()).unwrap();
+                    let (done, wait) = &*blocker;
+                    wait.wait_timeout_while(done.lock().unwrap(), HOLD, |done| !*done)
+                        .unwrap()
+                        .1
+                        .timed_out()
+                }));
+            }
+            drop(entered);
+            ready.recv().await.unwrap();
+            ready.recv().await.unwrap();
             std::fs::write(harness.cwd.join(format!("go-{attempt}")), "go").unwrap();
-            let produced = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(Duration::from_secs(3), async {
                 while !harness.cwd.join(format!("done-{attempt}")).exists() {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
-            }).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            })
+            .await
+            .expect("the command finishes while the offload is blocked");
             *released.0.lock().unwrap() = true;
-            released.1.notify_one();
-            occupied.await.unwrap();
-            produced.expect("all output must reach the pipe before releasing offload");
+            released.1.notify_all();
+            for task in occupied {
+                assert!(
+                    !task.await.unwrap(),
+                    "the offload hold expired before the release"
+                );
+            }
             tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
             let results = results(&local_events(&session).await);
             let result = results.last().unwrap();
@@ -788,14 +848,87 @@ fn exit_drains_output_even_when_offload_is_slow() {
             let path = result.structured_content.as_ref().unwrap()["outputPath"].as_str().unwrap();
             let bytes = std::fs::read(path).unwrap();
             assert!(bytes.iter().all(|byte| *byte == b'x'));
+            assert_eq!(
+                bytes.len(),
+                DRAIN_BYTES,
+                "the whole output survives the release"
+            );
             sizes.push(bytes.len());
         }
+        assert_eq!(sizes, vec![DRAIN_BYTES; 8]);
+
+        // Phase 2: one blocking thread is held, so the offload is slower but
+        // runs. Before the release the capture file itself must reach the whole
+        // payload: that is the read side having drained the pipe while a pool
+        // thread was occupied. The result then keeps every byte.
+        for attempt in 8..10 {
+            let before = capture_names(&output);
+            harness.run(&session, &[("exec", json!({"command": format!(
+                "printf start > started-{attempt}; while [ ! -f go-{attempt} ]; do sleep 0.01; done; awk 'BEGIN {{ for (i=0; i<40000; i++) printf \"x\" }}'; printf done > done-{attempt}"
+            )}))]).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !harness.cwd.join(format!("started-{attempt}")).exists() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let released = Arc::new((Mutex::new(false), Condvar::new()));
+            let blocker = released.clone();
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let occupied = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let (done, wait) = &*blocker;
+                wait.wait_timeout_while(done.lock().unwrap(), HOLD, |done| !*done)
+                    .unwrap()
+                    .1
+                    .timed_out()
+            });
+            ready.await.unwrap();
+            std::fs::write(harness.cwd.join(format!("go-{attempt}")), "go").unwrap();
+            let observed = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(size) = capture_size(&output, &before)
+                        && size == DRAIN_BYTES as u64
+                    {
+                        return size;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the capture file reaches the whole output while the pool is occupied");
+            assert_eq!(
+                observed,
+                DRAIN_BYTES as u64,
+                "the capture file grew before the release"
+            );
+            *released.0.lock().unwrap() = true;
+            released.1.notify_one();
+            assert!(
+                !occupied.await.unwrap(),
+                "the capture must reach its length while the worker is still held"
+            );
+            tokio::time::timeout(FLOW_GUARD, session.idle("main")).await.unwrap().unwrap();
+            let results = results(&local_events(&session).await);
+            let result = results.last().unwrap();
+            assert_eq!(result.is_error, None);
+            let path = result.structured_content.as_ref().unwrap()["outputPath"].as_str().unwrap();
+            let bytes = std::fs::read(path).unwrap();
+            assert!(bytes.iter().all(|byte| *byte == b'x'));
+            assert_eq!(
+                bytes.len(),
+                DRAIN_BYTES,
+                "the whole output survives the release"
+            );
+        }
+
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'sleep 30 & printf inherited'"}))]).await;
         // The result must arrive well before the 30 s descendant exits, so
         // waiting for the pipe to close cannot pass this case.
         let events = tokio::time::timeout(
             Duration::from_secs(5),
-            until(&session, "inherited pipe", |events| tool_results(events) == 9),
+            until(&session, "inherited pipe", |events| tool_results(events) == 11),
         )
         .await
         .expect("the tool result must arrive while the descendant still holds the pipe");
@@ -803,15 +936,14 @@ fn exit_drains_output_even_when_offload_is_slow() {
         assert!(text(results.last().unwrap()).contains("inherited"), "{}", text(results.last().unwrap()));
         session.idle("main").await.unwrap();
         harness.run(&session, &[("exec", json!({"command": "/bin/sh -c 'yes x & printf inherited'"}))]).await;
-        until(&session, "writing descendant", |events| tool_results(events) == 10).await;
+        until(&session, "writing descendant", |events| tool_results(events) == 12).await;
         harness.shutdown().await;
-        assert_eq!(sizes, vec![40_000; 8]);
     });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unavailable_shell_or_a_missing_execution_port_refuses_the_payload() {
-    let unavailable = HostPlatform::current(ShellStatus::Unavailable {
+    let unavailable = HostFacts::from_process(ShellStatus::Unavailable {
         code: EXEC_SHELL_UNAVAILABLE,
         reason: "Selected command shell is unavailable: /opt/zsh".into(),
     })
@@ -837,7 +969,7 @@ async fn an_unavailable_shell_or_a_missing_execution_port_refuses_the_payload() 
     session.close().await.unwrap();
     harness.shutdown().await;
 
-    let without_port = HostPlatform::current(ShellStatus::Available(ExecShellRuntime {
+    let without_port = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
         executable_path: "/bin/sh".into(),
         edition: ShellEdition::Sh,
         source: ShellSource::Fallback,
@@ -1153,6 +1285,10 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
     session.close().await.unwrap();
     harness.shutdown().await;
 }
+
+/// The drain fixture's payload: past the inline limit, so the offload runs and
+/// the runtime must drain what the pipe still holds after the child exits.
+const DRAIN_BYTES: usize = 40_000;
 
 /// A command cancelled after it started is declared with no exit status, and
 /// the digest of a later compaction lists it (ContextCompaction §5.10,
@@ -1723,14 +1859,8 @@ async fn closing_a_branch_cancels_only_its_tasks_without_a_wake() {
     let pid = pid_in(&child_pid).await;
     session.idle(&child).await.unwrap();
     let timeline = harness.seen.timeline(&child);
-    harness
-        .seen
-        .tree()
-        .get(&child)
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
+    // The holder closes the line: this case is the close, not an end.
+    session.line_of(&child).unwrap().close().await.unwrap();
     assert!(!alive(&pid));
     let child_events = timeline_events(&timeline, TimelineQueryScope::Branch, ..)
         .await
@@ -1958,7 +2088,7 @@ async fn idle_unload_waits_for_tasks_and_a_restart_wakes_for_every_unreported_en
             .unwrap()
             .output_page("exec-lost".into(), 0, 64)
             .await,
-        Err(workspace_tools::background::OutputPageError::Unavailable)
+        Err(OutputPageError::Unavailable)
     ));
     restored.idle("main").await.unwrap();
     let mut woken: Vec<_> = notifications(&local_events(&restored).await)
@@ -2152,7 +2282,11 @@ async fn a_reload_or_a_closing_session_refuses_a_start_and_leaves_no_hold() {
         .await;
     held.arrived().await;
     let late = pid_in(&late_file).await;
-    harness.seen.restart_background("main").await.unwrap();
+    harness
+        .seen
+        .restart_background("main", session.line_of("main").unwrap().diagnostics())
+        .await
+        .unwrap();
     assert!(!alive(&running));
     drop(held);
     let events = until(&session, "refused start", |events| {
@@ -2472,6 +2606,10 @@ async fn wait_ends_on_the_matching_completion_not_on_the_input_that_started_the_
 async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
+    let mut waiter = session
+        .service::<wait::Wait>("main")
+        .unwrap()
+        .subscription();
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 20000}))])
         .await;
@@ -2479,7 +2617,9 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
         count(events, "step/tool-call") == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(FLOW_GUARD, waiter.subscribed())
+        .await
+        .unwrap_or_else(|_| panic!("the wait tool never registered its subscription"));
     session
         .submit("steer".into(), InputMode::Steer, "main")
         .await
@@ -2488,6 +2628,10 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
     assert_eq!(wait_texts(&events)[0], "wait ended: steer");
     session.idle("main").await.unwrap();
 
+    let mut waiter = session
+        .service::<wait::Wait>("main")
+        .unwrap()
+        .subscription();
     harness
         .run(
             &session,
@@ -2501,7 +2645,9 @@ async fn wait_ends_on_a_steer_or_a_stop_and_refuses_a_second_wait() {
         count(events, "step/tool-call") == 2
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(FLOW_GUARD, waiter.subscribed())
+        .await
+        .unwrap_or_else(|_| panic!("the wait tool never registered its second subscription"));
     session.stop("main", "user stop".into()).await.unwrap();
     let events = until(&session, "stop", |events| wait_texts(events).len() == 3).await;
     let mut texts = wait_texts(&events)[1..].to_vec();
@@ -2683,6 +2829,8 @@ async fn wait_reports_a_task_whose_notice_the_model_already_read() {
 async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
+    let old = session.service::<wait::Wait>("main").unwrap();
+    let mut waiter = old.subscription();
     harness
         .run(&session, &[("wait", json!({"timeoutMs": 60000}))])
         .await;
@@ -2690,8 +2838,9 @@ async fn wait_reload_settles_the_tool_call_without_a_user_stop() {
         count(events, "step/tool-call") == 1
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let old = session.service::<wait::Wait>("main").unwrap();
+    tokio::time::timeout(FLOW_GUARD, waiter.subscribed())
+        .await
+        .unwrap_or_else(|_| panic!("the wait tool never registered before the reload"));
     assert_eq!(
         old.wait(None, 0, Arc::new(|| Box::pin(std::future::pending())))
             .await,
@@ -2968,7 +3117,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
 
     assert!(matches!(
         background.output_page(task.clone(), 0, 0).await,
-        Err(workspace_tools::background::OutputPageError::InvalidLimit)
+        Err(OutputPageError::InvalidLimit)
     ));
     let error = face_error(
         &ctx,
@@ -3067,7 +3216,7 @@ async fn background_exec_face_answers_as_the_typed_service() {
 
     assert!(matches!(
         background.output_page("no-such-task".into(), 0, 64).await,
-        Err(workspace_tools::background::OutputPageError::Unknown)
+        Err(OutputPageError::Unknown)
     ));
     let error = face_error(
         &ctx,

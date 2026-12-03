@@ -6,6 +6,7 @@ use axum::{
     routing::post,
 };
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
+use dim_agent_capabilities::host_platform::{ShellStatus, testing};
 use dim_agent_runtime::Names;
 use dim_agent_runtime::wait_active;
 use dim_agent_types::{ContentBlock, ToolContent};
@@ -99,6 +100,11 @@ impl Fixture {
         file.write_all(&serde_json::to_vec(&json!({"mcpServers":{"docs":configuration}})).unwrap())
             .unwrap();
         let root = Ctx::root().unwrap();
+        root.provide(testing::current(ShellStatus::Unavailable {
+            code: "test",
+            reason: "MCP stdio does not need a shell".into(),
+        }))
+        .unwrap();
         mcp_host::provide_credentials(&root);
         let catalog = dim_app_server::catalog();
         let build = Build::default();

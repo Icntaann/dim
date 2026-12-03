@@ -5,12 +5,11 @@
 
 use crate::{
     host::{HostError, HostFuture, ToolExecutionContext},
-    host_platform::{HostPlatform, ISOLATION_SUMMARY},
-    shell_session::{CallContext, ShellSession},
-    timeline_tree::TreeCommands,
+    host_platform::{HostInfo, HostPlatform, ISOLATION_SUMMARY},
+    shell_session::{CallContext, ShellCommandRequest},
     tool_registry::{ToolContribution, ToolHandler, ToolRegistry},
 };
-use dim_agent_runtime::{AgentBuilder, Names};
+use dim_agent_runtime::{AgentBuilder, LineCall, Names, SessionScope};
 use dim_agent_types::{ToolCall, ToolResult};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
@@ -18,7 +17,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 /// The `execute` tool definition.
-fn execute_definition(platform: &HostPlatform) -> dim_agent_types::ToolDefinition {
+fn execute_definition(platform: &HostInfo) -> dim_agent_types::ToolDefinition {
     let mut env_line = format!(
         "Environment: {}/{}",
         platform.os.node_platform(),
@@ -46,7 +45,7 @@ fn execute_definition(platform: &HostPlatform) -> dim_agent_types::ToolDefinitio
 
 /// The `execute` handler.
 struct ShellTool {
-    tree: Arc<TreeCommands>,
+    scope: Arc<SessionScope>,
 }
 
 impl ToolHandler for ShellTool {
@@ -56,14 +55,7 @@ impl ToolHandler for ShellTool {
         context: ToolExecutionContext,
         cancel: tokio_util::sync::CancellationToken,
     ) -> HostFuture<'_, ToolResult> {
-        let tree = self.tree.clone();
         Box::pin(async move {
-            let branch = tree
-                .get(&context.branch_id)
-                .map_err(|e| HostError::failed(e.to_string()))?;
-            let session = branch
-                .service::<ShellSession>()
-                .map_err(|e| HostError::failed(e.to_string()))?;
             let input = call.input;
             let command = input
                 .get("command")
@@ -83,10 +75,23 @@ impl ToolHandler for ShellTool {
                 request_id: context.request_id,
                 call_id: call.id,
             };
-            session
-                .run(command, call_context, timeout_ms, run_in_background, cancel)
-                .await
-                .map_err(|e| HostError::failed(e.to_string()))
+            let request = ShellCommandRequest {
+                command,
+                context: call_context,
+                timeout_ms,
+                run_in_background,
+            };
+            let reply = tokio::select! {
+                reply = self.scope.line_call(LineCall::new(
+                    context.branch_id.clone(),
+                    "shellSession",
+                    "runCommand",
+                    vec![serde_json::to_value(&request).expect("a shell request is data")],
+                )) => reply.map_err(|error| HostError::failed(error.to_string()))?,
+                _ = cancel.cancelled() => return Err(HostError::Cancelled("shell command cancelled".into())),
+            };
+            serde_json::from_value::<ToolResult>(reply.unwrap_or_default())
+                .map_err(|error| HostError::failed(error.to_string()))
         })
     }
 }
@@ -104,7 +109,7 @@ pub fn install(builder: &mut AgentBuilder) {
 pub struct ShellToolsPlugin {
     tools: Key<ToolRegistry>,
     platform: Key<HostPlatform>,
-    tree: Key<TreeCommands>,
+    scope: Key<SessionScope>,
 }
 
 impl ShellToolsPlugin {
@@ -112,7 +117,7 @@ impl ShellToolsPlugin {
         Ok(Self {
             tools: names.key()?,
             platform: names.key()?,
-            tree: names.key()?,
+            scope: names.key()?,
         })
     }
 }
@@ -122,20 +127,28 @@ impl DynPlugin for ShellToolsPlugin {
         "ShellTools"
     }
     fn injects(&self) -> Vec<TypeKey> {
-        vec![self.tools.erase(), self.platform.erase(), self.tree.erase()]
+        vec![
+            self.tools.erase(),
+            self.platform.erase(),
+            self.scope.erase(),
+        ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let tools = ctx.require_at(&self.tools)?;
             let platform = ctx.require_at(&self.platform)?;
-            let tree = ctx.require_at(&self.tree)?;
-            let mut definition = execute_definition(&platform);
+            let host = platform
+                .info()
+                .await
+                .map_err(|error| rutis::Error::msg(error.to_string()))?;
+            let scope = ctx.require_at(&self.scope)?;
+            let mut definition = execute_definition(&host);
             definition.risk = Some("execute_process".into());
             tools.register(
                 ctx,
                 ToolContribution {
                     definition,
-                    handler: Arc::new(ShellTool { tree }),
+                    handler: Arc::new(ShellTool { scope }),
                 },
             )?;
             Ok(Effect::Done)
