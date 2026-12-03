@@ -965,9 +965,9 @@ const scenarios = [
     },
   },
   {
-    name: 'fullscreen_composer_click_with_a_clipped_task_strip',
+    name: 'fullscreen_composer_click_with_activity_chips',
     area: 'composer',
-    title: 'Clicking a wrapped draft uses the visible textarea when task rows squeeze the composer',
+    title: 'Clicking a wrapped draft uses the visible textarea in a short pane with background work',
     async run(tui) {
       const tasks = ['A', 'B', 'C'];
       await tui.setup({
@@ -996,15 +996,21 @@ const scenarios = [
         pending.delete(screen.slice(screen.lastIndexOf('Permission required')).match(command)[1]);
         terminal.key('y');
       }
-      await terminal.waitFor('3 in background');
-      terminal.resize(80, 12);
+      await terminal.waitFor('◐ 3 tasks');
+      terminal.resize(54, 10);
 
-      const wrappedRowWidth = 72;
-      terminal.paste('first'.padEnd(wrappedRowWidth, '1') + 'target'.padEnd(wrappedRowWidth, '2') + 'tail');
+      const wrappedRowWidth = 47;
+      terminal.paste([
+        'first'.padEnd(wrappedRowWidth, '1'),
+        'target'.padEnd(wrappedRowWidth, '2'),
+        'third'.padEnd(wrappedRowWidth, '3'),
+        'fourth'.padEnd(wrappedRowWidth, '4'),
+        'tail',
+      ].join(''));
       await terminal.waitFor('target222');
       const lines = terminal.capture({join: false}).split('\n');
       const row = lines.findIndex((line) => line.includes('target222'));
-      assert(row >= 0 && lines[row + 1]?.includes('tail'), lines.join('\n'));
+      assert(row >= 0 && lines[row + 3]?.includes('tail'), lines.join('\n'));
       assert(!lines.some((line) => line.includes('first111')), lines.join('\n'));
       const column = lines[row].indexOf('target') + 3;
       const report = `\x1b[<0;${column};${row + 1}`;
@@ -2560,19 +2566,18 @@ const scenarios = [
       await terminal.waitFor('Permission required');
       terminal.key('a');
       await terminal.waitFor('Ran 1 command');
-      await terminal.waitFor(/│ Background tasks[^\n]*\n[^\n]*│ ◐ Fixture background work/);
-      await terminal.waitFor('1 in background');
+      await terminal.waitFor('◐ 1 task');
 
       terminal.send('/tasks');
       terminal.key('Enter');
       await terminal.waitFor('╭─ Background tasks');
       await terminal.waitFor('command · Running');
       terminal.key('x');
-      await terminal.waitForAbsent('1 in background');
+      await terminal.waitFor('command · Cancelled');
       terminal.key('Escape');
       await terminal.waitForAbsent('╭─ Background tasks');
-      await terminal.waitForAbsent('│ Background tasks');
-      assert(!terminal.capture({history: true}).includes('│ Background tasks'));
+      await terminal.waitForAbsent('◐ 1 task');
+      assert(!terminal.capture({history: true}).includes('◐ 1 task'));
       terminal.key('Escape');
       terminal.key('Escape');
       await terminal.untilComposer();
@@ -2581,9 +2586,9 @@ const scenarios = [
     },
   },
   {
-    name: 'task_strip_stays_and_switches_the_open_detail',
+    name: 'activity_chips_open_the_tasks_list',
     area: 'tasks',
-    title: 'The task strip stays drawn under an open task detail; in fullscreen a row click switches the detail and Esc closes it, keeping the draft',
+    title: 'Fullscreen chip clicks open the list and preserve the draft; scrollback opens the list above the composer',
     async run(tui) {
       const ticker = (name) => `for i in $(seq 1 60); do echo tick-${name}-$i; sleep 1; done`;
       await tui.setup({
@@ -2598,7 +2603,6 @@ const scenarios = [
           };
         },
       });
-      const stripRows = (text) => ['A', 'B'].every((name) => new RegExp(`◐ Ticker ${name}\\s+\\d+s`).test(text));
       const start = async (terminal) => {
         terminal.send('start two tickers');
         terminal.key('Enter');
@@ -2611,9 +2615,7 @@ const scenarios = [
           terminal.key('y');
         }
         await terminal.waitFor('Started both tickers.');
-        await terminal.waitFor('2 in background');
-        await terminal.waitFor('│ Background tasks');
-        assert(stripRows(terminal.capture()), `both task rows drawn\n${terminal.capture()}`);
+        await terminal.waitFor('◐ 2 tasks');
       };
 
       const full = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 140, rows: 40});
@@ -2631,38 +2633,52 @@ const scenarios = [
       full.send('keep this draft');
       await full.waitFor('keep this draft');
 
-      click(cellOf('◐ Ticker A'));
-      await full.waitFor('╭─ Ticker A');
-      await full.waitFor('x stop command · Esc close');
-      await full.waitFor(/tick-a-\d+/);
-      const first = Number(full.capture().match(/tick-a-(\d+)/g).at(-1).split('-').at(-1));
-      await full.waitFor(new RegExp(`tick-a-${first + 1}\\b`), {describe: 'the next live output line'});
-      assert(stripRows(full.capture()), `the strip stays under the detail\n${full.capture()}`);
-
-      click(cellOf('◐ Ticker B'));
+      const chip = cellOf('◐ 2 tasks');
+      click(chip);
+      await full.waitFor('╭─ Background tasks');
+      const list = full.capture({join: false}).split('\n');
+      const title = list.find((line) => line.includes('╭─ Background tasks'));
+      assert(title.indexOf('╭') > 15 && !title.slice(0, title.indexOf('╭')).includes('│'), list.join('\n'));
+      assert(list.some((line) => line.includes('Ticker A')) && list.some((line) => line.includes('Ticker B')), list.join('\n'));
+      assert.deepEqual(cellOf('◐ 2 tasks'), chip);
+      full.send('Ticker B');
+      await full.waitFor('> Ticker B');
+      click(chip);
+      full.key('Enter');
       await full.waitFor('╭─ Ticker B');
+      await full.waitFor('x stop command · Esc back');
+      assert(!full.capture().includes('◐ 2 tasks'));
       await full.waitFor(/tick-b-\d+/);
-      assert(!full.capture().includes('╭─ Ticker A'), `the click replaced the detail\n${full.capture()}`);
-      assert(stripRows(full.capture()), `the strip stays after the switch\n${full.capture()}`);
-
+      const first = Number(full.capture().match(/tick-b-(\d+)/g).at(-1).split('-').at(-1));
+      await full.waitFor(new RegExp(`tick-b-${first + 1}\\b`), {describe: 'the next live output line'});
       full.key('Escape');
-      await full.waitForAbsent('Esc close');
+      await full.waitFor('> Ticker B');
+      full.key('Escape');
+      await full.waitFor('Ticker A');
+      full.key('Escape');
+      await full.waitForAbsent('╭─ Background tasks');
       await full.waitFor('keep this draft');
-      assert(stripRows(full.capture()), `the strip is drawn with the composer\n${full.capture()}`);
+      await full.waitFor('◐ 2 tasks');
       for (let index = 0; index < 'keep this draft'.length; index += 1) full.key('BSpace');
       await full.untilComposer();
       await exitWith(full);
 
-      const scroll = await tui.launch([], {waitForComposer: true});
+      const scroll = await tui.launch([], {waitForComposer: true, cols: 100, rows: 32});
       await start(scroll);
+      const statusRow = scroll.capture({join: false}).split('\n').findIndex((line) => line.includes('◐ 2 tasks'));
+      scroll.bytes(Buffer.from(`\u001b[<0;3;${statusRow + 1}M\u001b[<0;3;${statusRow + 1}m`));
+      assert(!scroll.capture().includes('╭─ Background tasks'));
       scroll.send('/tasks');
       scroll.key('Enter');
       await scroll.waitFor('╭─ Background tasks');
-      assert(stripRows(scroll.capture()), `the strip stays under the list\n${scroll.capture()}`);
+      const inline = scroll.capture({join: false}).split('\n');
+      const panel = inline.findIndex((line) => line.includes('╭─ Background tasks'));
+      const composer = inline.findLastIndex((line) => line.includes('› Ask anything'));
+      assert(panel >= 0 && panel < composer, inline.join('\n'));
+      assert(!inline.some((line) => line.includes('◐ 2 tasks')), inline.join('\n'));
       scroll.key('Enter');
       await scroll.waitFor('x stop command · Esc back');
       await scroll.waitFor(/tick-[ab]-\d+/);
-      assert(stripRows(scroll.capture()), `the strip stays under the detail\n${scroll.capture()}`);
       scroll.key('Escape');
       await scroll.waitFor('╭─ Background tasks');
       scroll.key('Escape');
@@ -2674,9 +2690,59 @@ const scenarios = [
     },
   },
   {
+    name: 'loop_chip_follows_the_shown_branch',
+    area: 'tasks',
+    title: 'A live loop follows the shown branch, and the fullscreen chip prints the existing report',
+    async run(tui) {
+      await tui.setup({respond: () => ({text: ANSWER})});
+      const terminal = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 105, rows: 36});
+      const command = (text) => {
+        terminal.send(text);
+        terminal.key('Enter');
+      };
+      command('Start this session');
+      await terminal.waitFor(ANSWER);
+      command('/loop 10m Watch the build');
+      await terminal.waitFor('↻ 1 loop');
+
+      command('/branch Side observation');
+      await terminal.waitFor('Side observation');
+      command('/lines');
+      await terminal.waitFor('Enter show');
+      terminal.key('Home', 'Down', 'Enter');
+      await terminal.waitFor(/⑂.*Side observation/);
+      await terminal.waitForAbsent('↻ 1 loop');
+      command('/loop ');
+      await terminal.waitFor(/No loop on (?!main\.)[^ .]+\./);
+
+      command('/lines');
+      await terminal.waitFor('Enter show');
+      terminal.key('Home', 'Enter');
+      await terminal.waitFor('↻ 1 loop');
+      terminal.send('keep draft');
+      await terminal.waitFor('keep draft');
+      const lines = terminal.capture({join: false}).split('\n');
+      const index = lines.findIndex((line) => line.includes('↻ 1 loop'));
+      assert(index >= 0, lines.join('\n'));
+      const mouse = `\x1b[<0;${lines[index].indexOf('↻ 1 loop') + 1};${index + 1}`;
+      terminal.bytes(Buffer.from(`${mouse}M${mouse}m`));
+      await terminal.waitFor('Loops on main (1):');
+      assert(terminal.capture().includes('keep draft'));
+      assert(!terminal.capture().includes('╭─ Background tasks'));
+      for (const _ of 'keep draft') terminal.key('BSpace');
+
+      command('/loop stop');
+      await terminal.waitFor(/Loop \S+ stopped\./);
+      await terminal.waitForAbsent('↻ 1 loop');
+      command('/loop ');
+      await terminal.waitFor(/stopped round \d+.*Watch the build/);
+      await exitWith(terminal);
+    },
+  },
+  {
     name: 'member_conversation_and_stop_all',
     area: 'members',
-    title: 'A delegated member draws a task row, opens its conversation and stop-all settles it',
+    title: 'The Subagents chip preselects the member without hiding commands; x and stop-all honor their scopes',
     async run(tui) {
       const assignment = 'MEMBER-TASK: inspect the fixture workspace';
       const hasInput = (request, tag, text) => request.messages?.some((message) =>
@@ -2690,7 +2756,12 @@ const scenarios = [
           if (hasInput(request, 'dim-agent-message', assignment)) {
             return {text: 'member working line. '.repeat(60), chunkSize: 6, chunkDelayMs: 250};
           }
-          if (lastMessage(request).role === 'tool') return {text: 'The member was started.'};
+          if (lastMessage(request).role === 'tool') return {text: 'The work was started.'};
+          if (request.tools?.length && userText(request) === 'start background command') {
+            return {toolCalls: [{name: 'exec', arguments: {
+              command: 'sleep 180', runInBackground: true, title: 'Keep command running',
+            }}]};
+          }
           if (!request.tools?.length || userText(request) !== 'delegate-member-task') return {text: ANSWER};
           return {
             toolCalls: [
@@ -2712,42 +2783,50 @@ const scenarios = [
           };
         },
       });
-      const terminal = await tui.launch([], {waitForComposer: true});
+      const terminal = await tui.launch(['--fullscreen'], {waitForComposer: true, cols: 140, rows: 40});
+
+      terminal.send('start background command');
+      terminal.key('Enter');
+      await terminal.waitFor('Permission required');
+      await terminal.waitFor('sleep 180');
+      terminal.key('y');
+      await terminal.waitFor('◐ 1 task');
 
       terminal.send('delegate-member-task');
       terminal.key('Enter');
       await terminal.waitFor('Permission required');
       await terminal.waitFor('Tool `agent` requires approval');
       terminal.key('y');
-      await terminal.waitFor('The member was started.');
-      await terminal.waitFor('Fixture member task');
-      await terminal.waitFor('1 in background');
+      await terminal.waitFor('◉ 1 subagent');
 
-      terminal.send('/tasks');
-      terminal.key('Enter');
+      const lines = terminal.capture({join: false}).split('\n');
+      const chip = lines.findIndex((line) => line.includes('◉ 1 subagent'));
+      assert(chip >= 0, lines.join('\n'));
+      const mouse = `\x1b[<0;${lines[chip].indexOf('◉ 1 subagent') + 1};${chip + 1}`;
+      terminal.bytes(Buffer.from(`${mouse}M${mouse}m`));
       await terminal.waitFor('╭─ Background tasks');
+      await terminal.waitFor(/Keep command running\s+command · Running/);
       await terminal.waitFor('agent · fixture-member · Running');
       terminal.key('Enter');
-      await terminal.waitFor('Member conversation');
-      await terminal.waitFor('x interrupt member · Esc back');
-      await terminal.waitFor('Member Session:');
+      await terminal.waitFor('Read-only: you can watch this agent or stop it.');
       await waitForRequest(tui.model, (request) => hasInput(request, 'dim-agent-message', assignment), {
         describe: 'the assignment in the member model request',
       });
-      await terminal.waitFor('│ ◦ member working line.');
+      await terminal.waitFor('member working line.');
       terminal.key('Escape');
       await terminal.waitFor('╭─ Background tasks');
+      terminal.key('x');
+      await terminal.waitFor(/Fixture member task\s+agent · fixture-member · Cancelled/);
+      await terminal.waitFor(/Keep command running\s+command · Running/);
+      await terminal.waitForAbsent('◉ 1 subagent');
       terminal.key('C-x');
       await terminal.waitFor('attempted 1, errors 0, unavailable');
-      await terminal.waitFor('agent cancelled: stopped by the user');
+      await terminal.waitForAbsent('◐ 1 task');
       terminal.key('Escape');
       await terminal.waitForAbsent('╭─ Background tasks');
-      if (terminal.capture().includes('│ › /tasks')) {
-        for (const _ of '/tasks') terminal.key('BSpace');
-      }
       await terminal.untilComposer();
       await terminal.waitFor('Noted the cancellation.', {timeout: 30_000});
-      await terminal.waitForAbsent('1 in background');
+      await terminal.waitForAbsent('◉ 1 subagent');
       await exitWith(terminal);
     },
   },

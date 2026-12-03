@@ -24,8 +24,8 @@ use crate::model::session::{
 use crate::model::shell::Outcome as ShellOutcome;
 use crate::model::shell::ShellRun;
 use crate::model::view::{
-    CompactionState, Earlier, LineState, LineView, RowKind, SideLine, TaskOutcome, TaskTarget,
-    ViewRow, ViewSnapshot,
+    CompactionState, Earlier, LineState, LineView, LoopCount, RowKind, SideLine, TaskKind,
+    TaskOutcome, TaskTarget, ViewRow, ViewSnapshot,
 };
 use crate::ui::Env;
 use crate::ui::Initial;
@@ -51,6 +51,7 @@ use crate::ui::render::fullscreen::MouseOutcome;
 use crate::ui::render::markdown::FenceMachine;
 use crate::ui::render::markdown::{MarkdownRenderer, OpenFenceRows};
 use crate::ui::render::panel::{clip, wrap, wrap_words};
+use crate::ui::render::screen::ActivityChip;
 use crate::ui::render::{Frame, FullScreen, Overlay, Screen};
 use crate::ui::report_panel;
 use crate::ui::runtime_panel::RuntimePanel;
@@ -750,8 +751,17 @@ fn run_terminal(
                         app.set_notice(t("Copied to clipboard"));
                         dirty = true;
                     }
-                    MouseOutcome::Task(task) => {
-                        app.open_task(&task);
+                    MouseOutcome::Activity(chip) => {
+                        if app.prompt.is_none() && !app.composer.palette_open() {
+                            match chip {
+                                ActivityChip::Tasks | ActivityChip::Subagents => {
+                                    app.open_tasks(Some(chip));
+                                }
+                                ActivityChip::Loops => {
+                                    app.run_command("loop", "");
+                                }
+                            }
+                        }
                         dirty = true;
                     }
                     MouseOutcome::Models => {
@@ -1545,12 +1555,6 @@ struct App {
     message_blocks: Vec<usize>,
     /// The second their running time was last drawn for.
     card_second: u64,
-    /// The second the task line was last laid out for: its elapsed times
-    /// follow this, and it repaints the row so an ended task leaves on time.
-    task_second: u64,
-    /// Whether the task line was drawn in the frame the pulse last asked for:
-    /// the frame that erases it is the one where it stopped being drawn.
-    task_row: bool,
     session_id: String,
     /// The invocation's first message, submitted once the first frame is
     /// drawn.
@@ -1880,8 +1884,8 @@ const OVERLAY_MAX_ROWS: usize = 30;
 /// Least rows inside the fullscreen composer box.
 const FULLSCREEN_COMPOSER_ROWS: usize = 3;
 
-/// The rows the live region leaves a scrollback panel: below the composer,
-/// the blank row above the panel and the status line, never more than 18.
+/// The rows the live region leaves a scrollback panel after the composer,
+/// spacer and status line take their space, never more than 18.
 fn live_panel_rows(live_budget: usize, composer_rows: usize, status_rows: usize) -> usize {
     live_budget
         .saturating_sub(composer_rows + 1 + status_rows)
@@ -2070,8 +2074,6 @@ impl App {
             card_blocks: Vec::new(),
             message_blocks: Vec::new(),
             card_second: 0,
-            task_second: 0,
-            task_row: false,
             session_id: String::new(),
             initial: None,
             unsent: None,
@@ -2832,19 +2834,6 @@ impl App {
             self.card_second = second;
             self.refresh_cards();
             changed = true;
-        }
-        // The task row names a running task's elapsed time and drops an ended
-        // one after TASK_FADE, so it needs a frame on every new second while
-        // it is drawn, and one more once it is not: the pulse of a running
-        // turn is not enough, and a task that ends while the turn is idle
-        // would otherwise stay on screen.
-        if second != self.task_second {
-            let shown = self.task_line_shown();
-            if shown || self.task_row {
-                self.task_second = second;
-                self.task_row = shown;
-                changed = true;
-            }
         }
         if self.composer.mention_tick() {
             changed = true;
@@ -4608,7 +4597,11 @@ impl App {
                 return Outcome::Continue;
             }
             KeyCode::Enter
-                if key.mods.0 == 0 && self.composer.is_empty() && self.task_line_shown() =>
+                if key.mods.0 == 0
+                    && self.composer.is_empty()
+                    && self.snapshot.as_ref().is_some_and(|snapshot| {
+                        snapshot.tasks.iter().any(|task| task.finished.is_none())
+                    }) =>
             {
                 self.run_command("tasks", "");
                 return Outcome::Continue;
@@ -7025,12 +7018,7 @@ impl App {
                 Outcome::Continue
             }
             "tasks" => {
-                if let Some(snapshot) = &self.snapshot {
-                    let panel = TasksPanel::new(snapshot);
-                    let projection_id = snapshot.projection_id;
-                    self.open_prompt(Prompt::Tasks(panel));
-                    self.host.send(Command::TaskHistory { projection_id });
-                }
+                self.open_tasks(None);
                 Outcome::Continue
             }
             "theme" => {
@@ -7548,30 +7536,6 @@ impl App {
                 .collect();
             live.extend(panel.live.into_iter().map(|row| format!("{margin}{row}")));
         }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let task_start = live.len();
-        if matches!(self.prompt, None | Some(Prompt::Tasks(_)))
-            && let Some(snapshot) = &self.snapshot
-        {
-            let tasks = shown_tasks(&snapshot.tasks, now);
-            if !(self.fullscreen && self.composer.palette_open()) {
-                let first_task_row = live.len() + 1;
-                frame.task_rows = tasks
-                    .iter()
-                    .enumerate()
-                    .map(|(row, (task, _))| (first_task_row + row, task.id.clone()))
-                    .collect();
-            }
-            live.extend(
-                task_lines(tasks, now, width, &self.palette)
-                    .into_iter()
-                    .map(|line| format!("{}{line}", " ".repeat(MARGIN))),
-            );
-        }
-        let task_strip = live.len() - task_start;
         frame.anchor = live.len();
         let live_budget = crate::ui::render::live_row_budget(
             size.1 as usize,
@@ -7582,11 +7546,9 @@ impl App {
             },
         );
         let status_rows = 1;
-        let task_rows = task_strip.saturating_sub(1);
         let input_budget = live_budget
             .saturating_sub(
                 3 + status_rows
-                    + task_rows
                     + if !self.fullscreen && self.composer.palette_open() {
                         3
                     } else {
@@ -7594,7 +7556,7 @@ impl App {
                     },
             )
             .max(1);
-        live.push(String::new());
+        live.push(self.activity_row(cols, &mut frame));
         // The run status as (full, essential): the full text carries the
         // retry reason, and the essential one keeps only the phase, so the
         // border can drop the reason before it cuts the slot.
@@ -7864,11 +7826,7 @@ impl App {
             let budget = if native_selection {
                 size.1 as usize
             } else {
-                let strip = match self.prompt {
-                    Some(Prompt::Tasks(_)) => task_strip,
-                    _ => 0,
-                };
-                overlay_panel_rows(size.1 as usize, composer_rows + strip)
+                overlay_panel_rows(size.1 as usize, composer_rows)
             };
             let list_width = if native_selection {
                 cols
@@ -7981,9 +7939,15 @@ impl App {
                 .or_else(|| self.composer.mention_panel(outer, p))
                 .or(side_below),
         };
-        let panel_top = live.len();
+        let mut panel_top = live.len();
         if let Some(panel) = panel {
-            live.extend(panel.into_iter().map(|row| format!("{margin}{row}")));
+            let panel = panel.into_iter().map(|row| format!("{margin}{row}"));
+            if !self.fullscreen && matches!(self.prompt, Some(Prompt::Tasks(_))) && !command_entry {
+                panel_top = box_top;
+                live.splice(panel_top..panel_top, panel);
+            } else {
+                live.extend(panel);
+            }
         }
         live.extend(notice_rows);
         live.push(self.status_line(cols));
@@ -10000,18 +9964,21 @@ impl App {
         }
     }
 
-    fn open_task(&mut self, id: &str) {
+    fn open_tasks(&mut self, category: Option<ActivityChip>) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        let Some(task) = snapshot.tasks.iter().find(|task| task.id == id) else {
-            return;
-        };
-        let mut panel = TasksPanel::new(snapshot);
-        match panel.open_card(task.clone()) {
-            Effect::Notice(text) => self.set_notice(text),
-            _ => self.prompt = Some(Prompt::Tasks(panel)),
-        }
+        let preselect = category.and_then(|category| {
+            snapshot.tasks.iter().find(|task| {
+                task.finished.is_none()
+                    && matches!(task.kind, TaskKind::Member(_))
+                        == (category == ActivityChip::Subagents)
+            })
+        });
+        let panel = TasksPanel::new(snapshot, preselect.map(|task| task.id.as_str()));
+        let projection_id = snapshot.projection_id;
+        self.open_prompt(Prompt::Tasks(panel));
+        self.host.send(Command::TaskHistory { projection_id });
     }
 
     /// Opens what a picked or clicked card stands for: a delegation's
@@ -10041,7 +10008,7 @@ impl App {
             self.set_notice(t("That delegation is no longer in this transcript"));
             return;
         };
-        let mut panel = TasksPanel::new(snapshot);
+        let mut panel = TasksPanel::new(snapshot, None);
         match panel.open_card(card.task.clone()) {
             Effect::Notice(text) => self.set_notice(text),
             _ => self.prompt = Some(Prompt::Tasks(panel)),
@@ -10445,36 +10412,72 @@ impl App {
         }
     }
 
-    /// How many tasks the Session runs apart from the turn, as its own
-    /// status segment: none while every task has ended, so an idle Session
-    /// with nothing in the background draws no segment at all.
-    fn background_label(&self) -> Option<String> {
-        let count = self
-            .snapshot
-            .as_ref()?
-            .tasks
-            .iter()
-            .filter(|task| task.finished.is_none())
-            .count();
-        (count > 0).then(|| {
-            tf(
-                "{count} in background · /tasks",
-                &[("count", &count.to_string())],
-            )
-        })
-    }
-
-    /// Whether the task line draws now: a task runs, or one ended within
-    /// [`TASK_FADE`] seconds.
-    fn task_line_shown(&self) -> bool {
-        let Some(snapshot) = &self.snapshot else {
-            return false;
+    fn activity_row(&self, cols: usize, frame: &mut Frame) -> String {
+        let task_list_open = self.fullscreen
+            && matches!(&self.prompt, Some(Prompt::Tasks(panel)) if panel.shows_list());
+        let Some(snapshot) = self.snapshot.as_ref().filter(|_| {
+            (self.prompt.is_none() || task_list_open)
+                && !self.composer.palette_open()
+                && !self.composer.mention_open()
+        }) else {
+            return String::new();
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        !shown_tasks(&snapshot.tasks, now).is_empty()
+        let (mut tasks, mut members) = (0, 0);
+        for task in snapshot.tasks.iter().filter(|task| task.finished.is_none()) {
+            match task.kind {
+                TaskKind::Member(_) => members += 1,
+                TaskKind::Command(_) | TaskKind::Workflow(_) => tasks += 1,
+            }
+        }
+        let mut row = String::new();
+        let mut column = MARGIN + 1;
+        for (kind, count, mark, single, plural) in [
+            (
+                ActivityChip::Tasks,
+                LoopCount::Known(tasks),
+                "◐",
+                "1 task",
+                "{count} tasks",
+            ),
+            (
+                ActivityChip::Subagents,
+                LoopCount::Known(members),
+                "◉",
+                "1 subagent",
+                "{count} subagents",
+            ),
+            (
+                ActivityChip::Loops,
+                snapshot.active_loops,
+                "↻",
+                "1 loop",
+                "{count} loops",
+            ),
+        ] {
+            let label = match count {
+                LoopCount::Hidden | LoopCount::Known(0) => continue,
+                LoopCount::Known(1) => t(single).to_owned(),
+                LoopCount::Known(count) => tf(plural, &[("count", &count.to_string())]),
+                LoopCount::Unavailable => t("Loops unavailable").to_owned(),
+            };
+            let separator = if column == MARGIN + 1 { "" } else { " · " };
+            let start = column + display_width(separator);
+            let end = start + display_width(mark) + 1 + display_width(&label);
+            if end > cols.saturating_sub(2) {
+                continue;
+            }
+            if row.is_empty() {
+                row.push_str(&" ".repeat(column));
+            } else {
+                row.push_str(&fg(separator, &self.palette.muted));
+            }
+            row.push_str(&fg(&format!("{mark} {label}"), &self.palette.activity));
+            if self.fullscreen {
+                frame.activity_chips.push((frame.anchor, start..end, kind));
+            }
+            column = end;
+        }
+        row
     }
 
     /// `1.8K / 256K`: the main branch's context use against its window, with
@@ -10515,13 +10518,13 @@ impl App {
     }
 
     /// The composer's bottom-left status corner: the run status, the slot (a
-    /// notice in the highlight colour), background task count, goal and
+    /// notice in the highlight colour), goal and
     /// context use, fitted to `budget` cells. The first candidate that fits
     /// wins, in this order:
     ///
     /// 1. the full run status (phase and retry reason) with every optional part;
     /// 2. the phase with the slot and the optional parts, dropping context,
-    ///    then goal, then background tasks;
+    ///    then goal;
     /// 3. the optional parts with the slot and without the phase, dropped the
     ///    same way;
     /// 4. the slot alone.
@@ -10540,9 +10543,6 @@ impl App {
             fg(&slot, color)
         });
         let mut optional: Vec<String> = Vec::new();
-        if let Some(background) = self.background_label() {
-            optional.push(fg(&background, &p.muted));
-        }
         if let Some(goal) = self.goal_label() {
             optional.push(fg(goal, &p.muted));
         }
@@ -10927,126 +10927,6 @@ fn queue_strip(
         .into_iter()
         .map(|row| format!("{margin}{row}"))
         .collect()
-}
-
-/// A background task's end stays on the persistent line this long (seconds)
-/// after it ended, so it does not vanish from under the eye that just saw it.
-const TASK_FADE: u64 = 5;
-
-/// `elapsed` as the task line writes it: `0s`, `12s`, `1m12s`, `2h05m`.
-fn task_elapsed(seconds: u64) -> String {
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    if seconds < 3600 {
-        return format!("{}m{:02}s", seconds / 60, seconds % 60);
-    }
-    format!("{}h{:02}m", seconds / 3600, (seconds % 3600) / 60)
-}
-
-/// The tasks the line shows at `now` (Unix seconds): every unfinished task,
-/// then each finished one for [`TASK_FADE`] seconds after it ended. The
-/// second value is the task's end, absent while it runs.
-fn shown_tasks(
-    tasks: &[crate::model::view::TaskView],
-    now: u64,
-) -> Vec<(&crate::model::view::TaskView, Option<u64>)> {
-    tasks
-        .iter()
-        .filter_map(|task| match &task.finished {
-            None => Some((task, None)),
-            Some(finish) => {
-                let ended = finish.at / 1000;
-                (ended + TASK_FADE > now).then_some((task, Some(ended)))
-            }
-        })
-        .collect()
-}
-
-fn task_lines(
-    tasks: Vec<(&crate::model::view::TaskView, Option<u64>)>,
-    now: u64,
-    width: usize,
-    p: &Palette,
-) -> Vec<String> {
-    use crate::ui::text::truncate_cells;
-    if tasks.is_empty() {
-        return Vec::new();
-    }
-    let bg = p.surface.as_deref().or(p.tool_hover.as_deref());
-    let styled = |text: &str, fg| {
-        paint(
-            text,
-            Paint {
-                fg,
-                bg,
-                ..Paint::default()
-            },
-        )
-    };
-    let rail = styled("│ ", Some(&p.muted));
-    let width = width.saturating_sub(3);
-    let title = truncate_cells(t("Background tasks"), width);
-    let title_pad = " ".repeat(width.saturating_sub(display_width(&title)) + 1);
-    let mut rows = vec![format!(
-        "{rail}{}{}",
-        styled(&title, Some(&p.text)),
-        styled(&title_pad, None),
-    )];
-    for (task, end) in tasks {
-        let started = task.started_at / 1000;
-        let at = end.unwrap_or(now).max(started);
-        let elapsed = task_elapsed(at - started);
-        let label = crate::sanitize::safe(&task.label);
-        let label = label.split_whitespace().collect::<Vec<_>>().join(" ");
-        let (mark, color) = match &task.finished {
-            Some(finish) => (
-                finish.outcome.mark(),
-                match finish.outcome {
-                    TaskOutcome::Completed => &p.success,
-                    TaskOutcome::Failed => &p.danger,
-                    TaskOutcome::Stopped => &p.muted,
-                },
-            ),
-            None if task.kind
-                == crate::model::view::TaskKind::Member(
-                    crate::model::view::MemberTarget::Starting,
-                ) =>
-            {
-                ("◌ ", &p.activity)
-            }
-            None => ("◐ ", &p.activity),
-        };
-        let elapsed = if width >= display_width(mark) + elapsed.len() + 2 {
-            elapsed.as_str()
-        } else {
-            ""
-        };
-        let room = width.saturating_sub(display_width(mark) + elapsed.len() + 2);
-        let agent = task.agent.as_deref().map_or(String::new(), |name| {
-            let name = crate::sanitize::safe(name);
-            let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
-            let name = truncate_cells(&name, (room / 3).saturating_sub(3));
-            if name.is_empty() {
-                String::new()
-            } else {
-                format!(" · {name}")
-            }
-        });
-        let label = truncate_cells(&label, room.saturating_sub(display_width(&agent)));
-        let padding = width.saturating_sub(
-            display_width(mark) + display_width(&label) + display_width(&agent) + elapsed.len(),
-        );
-        rows.push(format!(
-            "{rail}{}{}{}{}{}",
-            styled(mark, Some(color)),
-            styled(&label, Some(&p.text)),
-            styled(&agent, Some(&p.muted)),
-            styled(&" ".repeat(padding), None),
-            styled(&format!("{elapsed} "), Some(&p.muted)),
-        ));
-    }
-    rows
 }
 
 /// The side panel's line drawn as its transcript, without the opening
@@ -14593,493 +14473,6 @@ mod tests {
         task
     }
 
-    /// A task that ended at `at_ms`, Unix milliseconds.
-    fn ended_at(
-        mut task: crate::model::view::TaskView,
-        at_ms: u64,
-    ) -> crate::model::view::TaskView {
-        task.finished = Some(crate::model::view::TaskFinish {
-            at: at_ms,
-            status: "Completed",
-            outcome: TaskOutcome::Completed,
-            replayed: false,
-            text: String::new(),
-            exit_code: None,
-        });
-        task
-    }
-
-    #[test]
-    fn the_dock_draws_the_task_line_above_the_composer_and_enter_opens_the_tasks() {
-        use crate::model::session::Command;
-        use crate::ui::render::panel::strip_escapes;
-        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let theme = test_theme();
-        let home = tempfile::tempdir().unwrap();
-        let mut app = App::new(
-            Box::new(Recorder(sent.clone())),
-            MarkdownRenderer::new(&theme),
-            theme.palette.clone(),
-            home.path().to_path_buf(),
-            "/work".into(),
-        );
-        let mut task = background_task("t1", "cargo build");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        task.started_at = (now - 72) * 1000;
-        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-            session_id: "s1".into(),
-            focus: "main".into(),
-            tasks: vec![task.clone()],
-            ..ViewSnapshot::default()
-        })));
-        for fullscreen in [false, true] {
-            app.fullscreen = fullscreen;
-            let rows: Vec<String> = app
-                .frame((80, 30))
-                .live
-                .iter()
-                .map(|row| strip_escapes(row))
-                .collect();
-            let line = rows
-                .iter()
-                .position(|row| row.contains("cargo build"))
-                .unwrap_or_else(|| panic!("{fullscreen}: no task line in {rows:?}"));
-            let composer = rows
-                .iter()
-                .position(|row| row.contains('╭'))
-                .expect("the composer's top border");
-            assert_eq!(rows[line - 1].trim(), "│ Background tasks");
-            assert!(line < composer, "{fullscreen}: the line sits above it");
-        }
-
-        let mut member = background_task("m1", "Review runtime ownership");
-        member.kind = crate::model::view::TaskKind::Member(
-            crate::model::view::MemberTarget::Session("member-session".into()),
-        );
-        member.agent = Some("Code Reviewer".into());
-        member.started_at = (now - 34) * 1000;
-        let mut starting = member.clone();
-        starting.id = "m2".into();
-        starting.label = "Inspect integration coverage".into();
-        starting.agent = Some("Test Explorer".into());
-        starting.kind =
-            crate::model::view::TaskKind::Member(crate::model::view::MemberTarget::Starting);
-        let mut stopped = ended_at(member.clone(), now * 1000);
-        stopped.finished.as_mut().unwrap().outcome = TaskOutcome::Stopped;
-        let mut failed = ended_at(starting.clone(), now * 1000);
-        failed.finished.as_mut().unwrap().outcome = TaskOutcome::Failed;
-        let mut types = member.clone();
-        types.id = "m3".into();
-        types.label = "Check generated types".into();
-        types.agent = Some("Type Checker".into());
-        let mut audit = member.clone();
-        audit.id = "m4".into();
-        audit.label = "Audit cancellation paths".into();
-        audit.agent = Some("Safety Reviewer".into());
-        audit.kind = crate::model::view::TaskKind::Member(
-            crate::model::view::MemberTarget::Session("audit-session".into()),
-        );
-        let cases = [
-            vec![member.clone(), starting.clone()],
-            vec![task.clone(), member.clone()],
-            vec![ended_at(task.clone(), now * 1000), stopped, failed],
-            vec![
-                task.clone(),
-                member.clone(),
-                starting.clone(),
-                member.clone(),
-            ],
-            vec![task.clone(), member, starting, types, audit],
-        ];
-        for fullscreen in [false, true] {
-            for size in [(32, 8), (44, 12), (44, 30), (80, 30), (120, 30)] {
-                for tasks in &cases {
-                    app.fullscreen = fullscreen;
-                    app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-                        session_id: "s1".into(),
-                        focus: "main".into(),
-                        tasks: tasks.clone(),
-                        ..ViewSnapshot::default()
-                    })));
-                    let frame = app.frame(size);
-                    assert_eq!(
-                        strip_escapes(&frame.live[frame.dock]).trim(),
-                        "│ Background tasks"
-                    );
-                    let rows: Vec<_> = frame.live[frame.dock + 1..frame.anchor]
-                        .iter()
-                        .map(|row| strip_escapes(row))
-                        .collect();
-                    assert_eq!(rows.len(), tasks.len(), "{rows:?}");
-                    let task_rows = if size.1 >= 30 {
-                        rows.as_slice()
-                    } else {
-                        &rows[rows.len() - 1..]
-                    };
-                    for (row, task) in rows.iter().zip(tasks) {
-                        assert!(display_width(row) <= size.0 as usize, "{row}");
-                        let prefix: String = task.label.chars().take(4).collect();
-                        assert!(row.contains(&prefix), "{row}");
-                        assert_eq!(
-                            row.matches('◐').count()
-                                + row.matches('◌').count()
-                                + row.matches('✓').count()
-                                + row.matches('⊘').count()
-                                + row.matches('✗').count(),
-                            1,
-                            "{row}"
-                        );
-                        if size.0 >= 80 {
-                            if let Some(agent) = &task.agent {
-                                assert!(row.contains(agent), "{row}");
-                            }
-                            let elapsed = row.split_whitespace().last().unwrap();
-                            assert!(
-                                elapsed.ends_with('s')
-                                    && elapsed.starts_with(|c: char| c.is_ascii_digit()),
-                                "{row}"
-                            );
-                        }
-                    }
-                    let bytes = if fullscreen {
-                        FullScreen::new(size, true).render(&frame, size, &app.palette, &app)
-                    } else {
-                        Screen::new(size, true).render(&frame, size)
-                    };
-                    let mut emu =
-                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-                    emu.feed(&bytes);
-                    let rendered = emu.rows_text().join("\n");
-                    assert!(
-                        rendered.contains("Ask anything"),
-                        "{fullscreen} {size:?}: {rendered}"
-                    );
-                    for row in task_rows {
-                        assert!(
-                            rendered.contains(row.trim_end().rsplit_once(' ').unwrap().0.trim()),
-                            "{fullscreen} {size:?}: {rendered}"
-                        );
-                    }
-                    assert!(emu.cursor_visible, "{fullscreen} {size:?}: {rendered}");
-
-                    app.composer.set_draft(
-                        "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nlast draft line",
-                    );
-                    let frame = app.frame(size);
-                    let bytes = if fullscreen {
-                        FullScreen::new(size, true).render(&frame, size, &app.palette, &app)
-                    } else {
-                        Screen::new(size, true).render(&frame, size)
-                    };
-                    let mut emu =
-                        crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-                    emu.feed(&bytes);
-                    let rendered = emu.rows_text().join("\n");
-                    assert!(
-                        rendered.contains("last draft line"),
-                        "{fullscreen} {size:?}: {rendered}"
-                    );
-                    for row in task_rows {
-                        assert!(
-                            rendered.contains(row.trim_end().rsplit_once(' ').unwrap().0.trim()),
-                            "{fullscreen} {size:?}: {rendered}"
-                        );
-                    }
-                    assert!(emu.cursor_visible, "{fullscreen} {size:?}: {rendered}");
-                    app.composer.set_draft("");
-                }
-            }
-        }
-
-        app.fullscreen = true;
-        app.composer.set_draft("keep this draft");
-        for size in [(80, 30), (44, 12)] {
-            use crate::ui::render::fullscreen::MouseOutcome;
-            use crate::ui::terminal::{MouseEvent, MouseKind};
-            let mut screen = FullScreen::new(size, true);
-            let frame = app.frame(size);
-            let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-            emu.feed(&screen.render(&frame, size, &app.palette, &app));
-            let row = emu
-                .rows_text()
-                .iter()
-                .position(|row| row.contains("Audit cancellation"))
-                .unwrap() as u16;
-            let event = |kind| MouseEvent {
-                kind,
-                column: 4,
-                row,
-            };
-            screen.mouse(event(MouseKind::Press), &app);
-            app.snapshot
-                .as_mut()
-                .unwrap()
-                .tasks
-                .last_mut()
-                .unwrap()
-                .started_at -= 1000;
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("m4".into())
-            );
-            app.open_task("m4");
-            let detail = app.frame(size);
-            let mut member_screen = FullScreen::new(size, true);
-            emu.feed(&member_screen.render(&detail, size, &app.palette, &app));
-            let rendered = emu.rows_text().join("\n");
-            if size.0 >= 80 {
-                assert!(rendered.contains("Audit cancellation"), "{rendered}");
-            }
-            assert!(rendered.contains("Read-only"), "{rendered}");
-            assert!(rendered.contains("Esc back"), "{rendered}");
-            assert!(!rendered.contains("keep this draft"), "{rendered}");
-            assert_eq!(
-                member_screen.mouse(event(MouseKind::Press), &app),
-                MouseOutcome::Ignored
-            );
-            assert!(matches!(
-                member_screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Click { .. } | MouseOutcome::Ignored
-            ));
-            app.handle_input(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-                KeyCode::Esc,
-                Modifiers::NONE,
-            )));
-            assert!(app.prompt.is_none());
-            assert_eq!(app.composer.text(), "keep this draft");
-
-            screen.invalidate();
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Press), &app);
-            screen.mouse(event(MouseKind::Drag), &app);
-            assert_ne!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("m4".into())
-            );
-            screen.mouse(event(MouseKind::Press), &app);
-            app.snapshot.as_mut().unwrap().tasks.swap(1, 4);
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Ignored
-            );
-            app.snapshot.as_mut().unwrap().tasks.swap(1, 4);
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Press), &app);
-            let resized = (size.0 - 1, size.1);
-            screen.render(&app.frame(resized), resized, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Ignored
-            );
-        }
-        app.snapshot
-            .as_mut()
-            .unwrap()
-            .tasks
-            .push(background_task("t2", "cargo test"));
-        app.open_task("t1");
-        app.sync_task_details();
-        {
-            use crate::ui::render::fullscreen::MouseOutcome;
-            use crate::ui::terminal::{MouseEvent, MouseKind};
-            let size = (80, 30);
-            let strip = |frame: &Frame| -> Vec<String> {
-                frame.live[frame.dock..frame.anchor]
-                    .iter()
-                    .map(|row| strip_escapes(row))
-                    .collect()
-            };
-            let frame = app.frame(size);
-            let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
-            assert!(overlay.contains("Loading output..."), "{overlay}");
-            assert!(overlay.contains("x stop command · Esc close"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 7, "the tasks prompt keeps the strip");
-            assert!(sent.borrow().iter().any(|command| matches!(command, Command::WatchTaskOutput { target: Some(target), .. } if target.task_id == "t1")));
-            let mut screen = FullScreen::new(size, true);
-            let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
-            emu.feed(&screen.render(&frame, size, &app.palette, &app));
-            let row = emu
-                .rows_text()
-                .iter()
-                .rposition(|row| row.contains("cargo test"))
-                .unwrap_or_else(|| panic!("{}", emu.rows_text().join("\n")))
-                as u16;
-            let event = |kind| MouseEvent {
-                kind,
-                column: 4,
-                row,
-            };
-            let watched_t2 = || {
-                sent.borrow().iter().any(|command| matches!(command, Command::WatchTaskOutput { target: Some(target), .. } if target.task_id == "t2"))
-            };
-            screen.mouse(event(MouseKind::Press), &app);
-            screen.mouse(
-                MouseEvent {
-                    kind: MouseKind::Drag,
-                    column: 4,
-                    row: row - 3,
-                },
-                &app,
-            );
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Drag), &app);
-            assert_ne!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("t2".into()),
-                "a drag under the tasks prompt cancels the row click"
-            );
-            app.sync_task_details();
-            assert!(!watched_t2(), "the watch stays on t1");
-            let overlay = strip_escapes(&app.frame(size).overlay.unwrap().rows.join("\n"));
-            assert!(overlay.contains("╭─ cargo build"), "{overlay}");
-
-            screen.mouse(event(MouseKind::Press), &app);
-            screen.render(&app.frame(size), size, &app.palette, &app);
-            assert_eq!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("t2".into()),
-                "a row click under the tasks prompt retargets the detail"
-            );
-            app.open_task("t2");
-            app.sync_task_details();
-            assert!(
-                matches!(sent.borrow().last(), Some(Command::WatchTaskOutput { target: Some(target), .. }) if target.task_id == "t2")
-            );
-            let frame = app.frame(size);
-            let overlay = strip_escapes(&frame.overlay.as_ref().unwrap().rows.join("\n"));
-            assert!(overlay.contains("cargo test"), "{overlay}");
-            assert_eq!(strip(&frame).len(), 7);
-
-            let mut approval = app.snapshot.clone().unwrap();
-            approval.approvals = vec![crate::model::view::ApprovalView {
-                member: None,
-                request_id: "r1".into(),
-                branch_id: "main".into(),
-                reason: "shell command".into(),
-                tool_name: "exec".into(),
-                tool_input: serde_json::Value::Null,
-                always: None,
-            }];
-            app.apply(Update::Snapshot(Box::new(approval)));
-            assert!(matches!(app.prompt, Some(Prompt::Permission(_))));
-            let frame = app.frame(size);
-            assert!(strip(&frame).is_empty(), "an approval hides the strip");
-            assert!(frame.task_rows.is_empty());
-            screen.render(&frame, size, &app.palette, &app);
-            screen.mouse(event(MouseKind::Press), &app);
-            assert_ne!(
-                screen.mouse(event(MouseKind::Release), &app),
-                MouseOutcome::Task("t2".into())
-            );
-            let mut cleared = app.snapshot.clone().unwrap();
-            cleared.approvals.clear();
-            app.apply(Update::Snapshot(Box::new(cleared)));
-            app.sync_task_details();
-            assert!(app.prompt.is_none());
-        }
-        app.composer.set_draft("");
-        app.fullscreen = false;
-        app.handle_input(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-            KeyCode::Enter,
-            Modifiers::NONE,
-        )));
-        assert!(
-            matches!(app.prompt, Some(Prompt::Tasks(_))),
-            "Enter on the line opens /tasks"
-        );
-        assert!(
-            sent.borrow()
-                .iter()
-                .any(|command| matches!(command, Command::TaskHistory { .. })),
-            "the panel reads the Session's task history"
-        );
-        app.handle_input(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
-            KeyCode::Enter,
-            Modifiers::NONE,
-        )));
-        let frame = app.frame((80, 30));
-        let rows: Vec<_> = frame.live.iter().map(|row| strip_escapes(row)).collect();
-        assert!(
-            rows.iter().any(|row| row.contains("Esc back")),
-            "a detail opened from the list goes back to it: {rows:?}"
-        );
-        assert_eq!(
-            frame.live[frame.dock..frame.anchor].len(),
-            7,
-            "the scrollback strip stays above the detail: {rows:?}"
-        );
-    }
-
-    /// The row's end is the pulse's doing: an ended task keeps its place while
-    /// it fades, and the tick that finds it gone asks for the frame that
-    /// erases the row, so the composer never keeps a row nothing draws into.
-    #[test]
-    fn the_pulse_asks_for_the_frame_that_erases_an_ended_task_row() {
-        use crate::ui::render::panel::strip_escapes;
-
-        let theme = test_theme();
-        let home = tempfile::tempdir().unwrap();
-        let mut app = App::new(
-            Box::new(Idle),
-            MarkdownRenderer::new(&theme),
-            theme.palette.clone(),
-            home.path().to_path_buf(),
-            "/work".into(),
-        );
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let snapshot = |tasks| {
-            Update::Snapshot(Box::new(ViewSnapshot {
-                session_id: "s1".into(),
-                tasks,
-                ..ViewSnapshot::default()
-            }))
-        };
-        let drawn = |app: &mut App| -> String {
-            app.frame((80, 30))
-                .live
-                .iter()
-                .map(|row| strip_escapes(row))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let fading = ended_at(background_task("t1", "cargo build"), (now - 1) * 1000);
-        app.apply(snapshot(vec![fading]));
-        assert!(app.tick(), "the pulse repaints the fading row");
-        let rows = drawn(&mut app);
-        assert!(
-            rows.contains("cargo build"),
-            "the fading row is drawn: {rows}"
-        );
-
-        let gone = ended_at(
-            background_task("t2", "cargo test"),
-            (now - TASK_FADE) * 1000,
-        );
-        app.apply(snapshot(vec![gone]));
-        let started = Instant::now();
-        while !app.tick() {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "the pulse never asked for the erasing frame"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let rows = drawn(&mut app);
-        assert!(
-            !rows.contains("cargo ") && !rows.contains("Background tasks"),
-            "the erasing frame removes the entire task strip: {rows}"
-        );
-        assert!(!app.tick(), "and then it stops asking");
-    }
-
     /// A task whose end a read of recorded history applied, as the attach
     /// read and every history page do.
     fn replayed(
@@ -15091,6 +14484,174 @@ mod tests {
             finish.replayed = true;
         }
         task
+    }
+
+    #[test]
+    fn composer_activity_counts_categories_without_filtering_the_task_list() {
+        use crate::model::view::MemberTarget;
+        use crate::ui::render::panel::strip_escapes;
+        use crate::ui::terminal::{MouseEvent, MouseKind};
+
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        app.host = Box::new(Recorder(sent.clone()));
+        let mut member = background_task("member", "Waiting for a member");
+        member.kind = TaskKind::Member(MemberTarget::Starting);
+        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            running: true,
+            tasks: vec![
+                background_task("build", "Build workspace"),
+                member,
+                finished(
+                    background_task("old", "Old command"),
+                    TaskOutcome::Completed,
+                ),
+                background_task("lint", "Check formatting"),
+            ],
+            active_loops: LoopCount::Known(1),
+            ..ViewSnapshot::default()
+        })));
+        app.composer.set_draft("keep this draft");
+        let size = (90, 32);
+        let key = |code| InputEvent::Key(KeyEvent::new(code, Modifiers::NONE));
+        let chips = "◐ 2 tasks · ◉ 1 subagent · ↻ 1 loop";
+        for fullscreen in [false, true] {
+            app.fullscreen = fullscreen;
+            let frame = app.frame(size);
+            assert_eq!(strip_escapes(&frame.live[frame.anchor]).trim(), chips);
+            assert!(strip_escapes(&frame.live[frame.anchor + 1]).contains('╭'));
+            if !fullscreen {
+                assert!(frame.activity_chips.is_empty());
+                app.run_command("tasks", "");
+                let frame = app.frame(size);
+                assert!(frame.overlay.is_none());
+                let rows = frame.live.join("\n");
+                assert!(
+                    rows.find("Background tasks").unwrap() < rows.find("keep this draft").unwrap()
+                );
+                app.handle_input(key(KeyCode::Esc));
+                continue;
+            }
+
+            let mut screen = FullScreen::new(size, true);
+            let mut emu = crate::ui::render::testterm::Emu::new(size.0 as usize, size.1 as usize);
+            emu.feed(&screen.render(&frame, size, &app.palette, &app));
+            let rows = emu.rows_text();
+            let (y, row) = rows
+                .iter()
+                .enumerate()
+                .find(|(_, row)| row.contains(chips))
+                .unwrap();
+            let cell = |text: &str| display_width(&row[..row.find(text).unwrap()]) as u16;
+            let press = |column| MouseEvent {
+                column,
+                row: y as u16,
+                kind: MouseKind::Press,
+            };
+            let release = |column| MouseEvent {
+                kind: MouseKind::Release,
+                ..press(column)
+            };
+            let dot = cell("·");
+            screen.mouse(press(dot), &app);
+            assert_eq!(screen.mouse(release(dot), &app), MouseOutcome::Ignored);
+            let label = cell("1 subagent");
+            screen.mouse(press(label), &app);
+            assert_eq!(
+                screen.mouse(release(label + 1), &app),
+                MouseOutcome::Ignored
+            );
+            screen.mouse(press(label), &app);
+            assert_eq!(
+                screen.mouse(release(label), &app),
+                MouseOutcome::Activity(ActivityChip::Subagents)
+            );
+            screen.mouse(press(label), &app);
+            assert!(screen.resize((size.0 - 1, size.1)));
+            assert_eq!(screen.mouse(release(label), &app), MouseOutcome::Ignored);
+
+            app.open_tasks(Some(ActivityChip::Subagents));
+            let panel = app.frame(size).overlay.unwrap().rows.join("\n");
+            assert!(
+                panel.contains("Build workspace") && panel.contains("Old command"),
+                "{panel}"
+            );
+            app.handle_input(key(KeyCode::Char('x')));
+            assert!(
+                app.notice
+                    .as_ref()
+                    .is_some_and(|(text, _)| { text.contains("no member Session to stop yet") })
+            );
+            assert!(!sent.borrow().iter().any(|command| matches!(
+                command,
+                Command::StopTask { .. } | Command::StopMember { .. }
+            )));
+            app.handle_input(key(KeyCode::Esc));
+            assert_eq!(app.composer.text(), "keep this draft");
+
+            let tight = app.frame((20, 20));
+            assert_eq!(strip_escapes(&tight.live[tight.anchor]).trim(), "◐ 2 tasks");
+            assert_eq!(tight.activity_chips.len(), 1);
+            app.open_tasks(Some(ActivityChip::Tasks));
+            app.handle_input(key(KeyCode::Char('x')));
+            assert!(sent.borrow().iter().any(|command| {
+                matches!(command, Command::StopTask { target, .. } if target.task_id == "build")
+            }));
+        }
+    }
+
+    #[test]
+    fn empty_composer_enter_opens_tasks_only_for_unfinished_work() {
+        let (mut app, _home) = status_app("local", "fixture-model", None);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        app.host = Box::new(Recorder(sent.clone()));
+        let mut member = background_task("member", "Review workspace");
+        member.kind = TaskKind::Member(crate::model::view::MemberTarget::Starting);
+        let size = (90, 32);
+        for fullscreen in [false, true] {
+            app.fullscreen = fullscreen;
+            for (tasks, loops, opens) in [
+                (
+                    vec![background_task("build", "Build workspace")],
+                    LoopCount::Hidden,
+                    true,
+                ),
+                (vec![member.clone()], LoopCount::Hidden, true),
+                (vec![], LoopCount::Known(1), false),
+                (
+                    vec![finished(
+                        background_task("old", "Old command"),
+                        TaskOutcome::Completed,
+                    )],
+                    LoopCount::Hidden,
+                    false,
+                ),
+            ] {
+                app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                    session_id: "s1".into(),
+                    tasks,
+                    active_loops: loops,
+                    ..ViewSnapshot::default()
+                })));
+                press(&mut app, KeyCode::Enter);
+                let frame = app.frame(size);
+                let rows = frame
+                    .overlay
+                    .as_ref()
+                    .map_or(&frame.live, |overlay| &overlay.rows);
+                assert_eq!(rows.join("\n").contains("Background tasks"), opens);
+                if opens {
+                    press(&mut app, KeyCode::Esc);
+                }
+            }
+        }
+        assert!(
+            !sent
+                .borrow()
+                .iter()
+                .any(|command| matches!(command, Command::Submit { .. }))
+        );
     }
 
     #[test]
@@ -15288,74 +14849,6 @@ mod tests {
                 outcome: TaskOutcome::Failed,
             }],
             "a task that ends after the return still reports"
-        );
-    }
-
-    #[test]
-    fn the_background_count_survives_a_running_turn() {
-        use crate::ui::render::panel::strip_escapes;
-        let theme = test_theme();
-        let home = tempfile::tempdir().unwrap();
-        let mut app = App::new(
-            Box::new(Idle),
-            MarkdownRenderer::new(&theme),
-            theme.palette.clone(),
-            home.path().to_path_buf(),
-            "/work".into(),
-        );
-        let bottom = |app: &mut App| -> (String, String) {
-            let rows: Vec<String> = app
-                .frame((160, 24))
-                .live
-                .iter()
-                .map(|row| strip_escapes(row))
-                .collect();
-            let border = rows
-                .iter()
-                .rev()
-                .find(|row| row.contains('╰'))
-                .cloned()
-                .expect("composer bottom border");
-            let footer = rows.last().cloned().expect("footer line");
-            (border, footer)
-        };
-        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
-            session_id: "s1".into(),
-            running: true,
-            tasks: vec![
-                background_task("t1", "cargo build"),
-                background_task("t2", "cargo test"),
-            ],
-            ..ViewSnapshot::default()
-        })));
-        for fullscreen in [false, true] {
-            app.fullscreen = fullscreen;
-            let (border, footer) = bottom(&mut app);
-            assert!(border.contains("esc interrupt"), "{border}");
-            assert!(border.contains("2 in background · /tasks"), "{border}");
-            assert!(footer.contains("Workspace write"), "{footer}");
-            assert!(!footer.contains("esc interrupt"), "{footer}");
-            assert!(!footer.contains("in background"), "{footer}");
-        }
-
-        let mut no_tasks = ViewSnapshot {
-            session_id: "s1".into(),
-            running: true,
-            ..ViewSnapshot::default()
-        };
-        app.fullscreen = false;
-        app.apply(Update::Snapshot(Box::new(no_tasks.clone())));
-        let (border, footer) = bottom(&mut app);
-        assert!(border.contains("esc interrupt"), "{border}");
-        assert!(!border.contains("in background"), "{border}");
-        assert!(!footer.contains("esc interrupt"), "{footer}");
-
-        no_tasks.tasks = vec![background_task("t3", "cargo fmt")];
-        app.apply(Update::Snapshot(Box::new(no_tasks)));
-        let (border, _) = bottom(&mut app);
-        assert!(
-            border.contains("1 in background · /tasks"),
-            "a new task counts again: {border}"
         );
     }
 
@@ -15592,17 +15085,13 @@ mod tests {
                 ..ViewSnapshot::default()
             })));
 
-            // 60 columns: all three parts need 53 cells, the budget is 51, so
-            // the context (the lowest part) goes and the other two stay.
+            // Both optional parts fit without a notice or foreground status.
             let (_, bottom, _) = composer_chrome(&mut app, 60);
-            assert!(bottom.contains("1 in background · /tasks"), "{bottom}");
             assert!(bottom.contains("◎ goal active"), "{bottom}");
-            assert!(!bottom.contains("98.3K"), "{bottom}");
+            assert!(bottom.contains("98.3K"), "{bottom}");
 
-            // 40 columns: only the task count fits beside the corner's border.
-            let (_, bottom, _) = composer_chrome(&mut app, 40);
-            assert!(bottom.contains("1 in background · /tasks"), "{bottom}");
-            assert!(!bottom.contains("goal active"), "{bottom}");
+            let (_, bottom, _) = composer_chrome(&mut app, 32);
+            assert!(bottom.contains("◎ goal active"), "{bottom}");
             assert!(!bottom.contains("98.3K"), "{bottom}");
 
             // A slot wider than the border is clipped from its end. It starts at
@@ -19635,7 +19124,7 @@ mod tests {
             task.kind = crate::model::view::TaskKind::Member(
                 crate::model::view::MemberTarget::Session("member".into()),
             );
-            let mut panel = TasksPanel::new(drawn.app.snapshot.as_ref().unwrap());
+            let mut panel = TasksPanel::new(drawn.app.snapshot.as_ref().unwrap(), None);
             panel.open_card(task);
             let mut member_thought = (*message(false)).clone();
             member_thought.row_id = "member-thought".into();
@@ -29469,7 +28958,7 @@ mod tests {
             let mut main = drawn.app.snapshot.as_ref().unwrap().clone();
             main.tasks.push(task.clone());
             drawn.app.apply(Update::Snapshot(Box::new(main.clone())));
-            let mut panel = TasksPanel::new(&main);
+            let mut panel = TasksPanel::new(&main, None);
             panel.open_card(task);
             panel.member(
                 "member",

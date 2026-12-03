@@ -1040,7 +1040,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 許可 · a 常に許可 · n 拒否 · ←→/Tab 移動 · Enter 確定"
         }
-        "{count} in background · /tasks" => "バックグラウンド {count} 件 · /tasks",
+        "1 subagent" => "サブエージェント 1 件",
+        "{count} subagents" => "サブエージェント {count} 件",
+        "1 loop" => "ループ 1 件",
+        "{count} loops" => "ループ {count} 件",
+        "Loops unavailable" => "ループの状態を取得できません",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 入力したテキストは {path} に保持されています"
         }

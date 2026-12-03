@@ -1092,7 +1092,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y erlauben · a immer · n ablehnen · ←→/Tab bewegen · Enter bestätigen"
         }
-        "{count} in background · /tasks" => "{count} im Hintergrund · /tasks",
+        "1 subagent" => "1 Subagent",
+        "{count} subagents" => "{count} Subagenten",
+        "1 loop" => "1 Schleife",
+        "{count} loops" => "{count} Schleifen",
+        "Loops unavailable" => "Schleifen nicht verfügbar",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Dein Text bleibt in {path}"
         }
