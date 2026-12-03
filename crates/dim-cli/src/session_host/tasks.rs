@@ -1274,7 +1274,7 @@ mod tests {
         worker.apply("b-7c", event(300, "r-loaded", "the second half."));
         let revision = worker.stream_revision;
 
-        worker.earlier("b-7c");
+        worker.earlier("b-7c", false);
         worker.poll_task_history().await.unwrap();
         // The page overlaps the loaded rows: one of its events continues the
         // request the loaded event completed, so the prepend concatenates
