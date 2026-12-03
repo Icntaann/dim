@@ -165,11 +165,13 @@ keeps: the old `workflow/runs.json` store, the old `workflow.json` Settings docu
 `.yaml` project scripts. Detection checks fixed paths and lists one directory; it never recurses.
 Each artifact is logged once and appears in the `list` result.
 
-Status returns a run summary, a bounded activity page and the current event sequence. The run
-archive is authoritative. Session events (`run.changed`, `activity.changed`, `progress.log`,
-`progress.phase`, `report.changed`) are notifications for the GUI and never enter model
-context. A reconnecting client reads status first and ignores events at or below the snapshot
-sequence.
+Status returns a run summary, a bounded activity page and the current event sequence. A status
+read without a run id lists recent runs: a request that names a Session gets the runs visible to
+it, so a management-started run that reports to that Session is found after reattach, while a
+read without a Session answers from the run index. The run archive is authoritative. Session
+events (`run.changed`, `activity.changed`, `progress.log`, `progress.phase`, `report.changed`)
+are notifications for the GUI and never enter model context. A reconnecting client reads status
+first and ignores events at or below the snapshot sequence.
 
 ## 8. Security
 

@@ -60,12 +60,12 @@ pub(crate) struct SubmitRun {
 ///
 /// A run started by a tool belongs to the Session that started it; any run
 /// whose report target is the caller's Session is visible to that Session.
-pub(crate) fn visible(run: &RunRecord, caller: &Caller) -> bool {
-    (matches!(run.started_by, StartedBy::Tool) && run.caller.session_id == caller.session_id)
+pub(crate) fn visible(run: &RunRecord, session_id: &str) -> bool {
+    (matches!(run.started_by, StartedBy::Tool) && run.caller.session_id == session_id)
         || run
             .report_to
             .as_ref()
-            .is_some_and(|to| to.session_id == caller.session_id)
+            .is_some_and(|to| to.session_id == session_id)
 }
 
 /// Starts one saved script.
@@ -239,7 +239,7 @@ pub(crate) async fn control(
     shared.available()?;
     let seen = shared.archive.read_run(run_id)?;
     if let Some(viewer) = viewer
-        && !visible(&seen, viewer)
+        && !visible(&seen, &viewer.session_id)
     {
         return Err(WorkflowError::run_not_found());
     }
@@ -391,7 +391,7 @@ pub(crate) fn status(
 ) -> Result<Value, WorkflowError> {
     let run = shared.archive.read_run(run_id)?;
     if let Some(viewer) = viewer
-        && !visible(&run, viewer)
+        && !visible(&run, &viewer.session_id)
     {
         return Err(WorkflowError::run_not_found());
     }
@@ -404,12 +404,12 @@ pub(crate) fn status(
 
 /// The recent runs a status read without a run id answers.
 ///
-/// The management view reads the index summaries only; the Session view reads
-/// each record because visibility depends on who started the run.
+/// A read with no Session reads the index summaries only. A Session-scoped
+/// read opens each record because visibility depends on who started the run.
 pub(crate) fn recent(
     shared: &Shared,
     limit: Option<u32>,
-    viewer: Option<&Caller>,
+    viewer: Option<&str>,
 ) -> Result<Value, WorkflowError> {
     let limit = limit_value(limit)? as usize;
     let index = shared.archive.read_index()?;
@@ -417,11 +417,11 @@ pub(crate) fn recent(
     let mut total = 0usize;
     for entry in &index.runs {
         let summary = match viewer {
-            Some(caller) => {
+            Some(session_id) => {
                 let Ok(run) = shared.archive.read_run(&entry.run_id) else {
                     continue;
                 };
-                if !visible(&run, caller) {
+                if !visible(&run, session_id) {
                     continue;
                 }
                 summary(shared, &run)

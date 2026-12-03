@@ -4,8 +4,8 @@ mod support;
 
 use dim_client::Message;
 use dim_workflow::run_archive::{
-    CallerRef, INDEX_FORMAT, ReportState, ResultRecord, RunArchive, RunIndex, RunIndexEntry,
-    RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy,
+    CallerRef, INDEX_FORMAT, ReportState, ReportTarget, ResultRecord, RunArchive, RunIndex,
+    RunIndexEntry, RunRecord, RunSource, RunState, ScriptSnapshot, StartedBy,
 };
 use dim_workflow::script_definition::source_hash;
 use serde_json::{Value, json};
@@ -939,6 +939,64 @@ async fn recent_runs_are_read_from_the_index_without_opening_run_records() {
     assert!(
         !home.path().join("workflow/runs/run-index-only").exists(),
         "the read answered from the index alone"
+    );
+    server.shutdown();
+}
+
+/// A Session-scoped recent read opens the records because a management-started
+/// run is visible only through its report target. The unscoped management read
+/// keeps the index summaries.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_scoped_recent_read_returns_the_runs_that_report_to_it() {
+    let home = home();
+    let source = script_with("review-changes", "return { ok: true };");
+    let archive = RunArchive::new(home.path());
+    let mut run = RunRecord::new(
+        "run-scoped",
+        "review-changes",
+        RunSource::User,
+        StartedBy::Management,
+        home.path().to_str().unwrap(),
+        CallerRef {
+            session_id: "management".into(),
+            branch_id: "management".into(),
+            call_id: "management".into(),
+        },
+        ScriptSnapshot::new(source_hash(source.as_bytes())),
+    );
+    run.state = RunState::Paused;
+    run.report_to = Some(ReportTarget {
+        session_id: "session-a".into(),
+        branch_id: "main".into(),
+    });
+    archive.create_run(&run, &source, "{}").unwrap();
+    archive.update_index(&run).unwrap();
+
+    let server = start(home.path()).await;
+    let mut client = connect(&server).await;
+
+    let scoped: Value = client
+        .typed("workflow.status", json!({"session_id": "session-a"}))
+        .await
+        .unwrap();
+    assert_eq!(scoped["total"], json!(1));
+    assert_eq!(scoped["runs"][0]["run_id"], json!("run-scoped"));
+    assert!(
+        scoped["runs"][0]["cwd"].is_string(),
+        "the Session read opened the record: {scoped}"
+    );
+
+    let other: Value = client
+        .typed("workflow.status", json!({"session_id": "session-b"}))
+        .await
+        .unwrap();
+    assert_eq!(other["total"], json!(0), "another Session sees nothing");
+
+    let all: Value = client.typed("workflow.status", json!({})).await.unwrap();
+    assert_eq!(all["total"], json!(1));
+    assert!(
+        all["runs"][0]["cwd"].is_null(),
+        "the unscoped read still answers from the index: {all}"
     );
     server.shutdown();
 }

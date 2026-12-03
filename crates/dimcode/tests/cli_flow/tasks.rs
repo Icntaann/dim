@@ -2228,8 +2228,10 @@ fn answer_status_quietly(wire: &mut Wire, record: &dyn Fn(&str) -> Value, window
             Ok(_) => {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(request["method"], "workflow.status", "unexpected {line}");
-                let id = request["params"]["run_id"].as_str().unwrap().to_owned();
-                wire.reply(&request, record(&id));
+                match request["params"]["run_id"].as_str() {
+                    Some(id) => wire.reply(&request, record(id)),
+                    None => wire.reply(&request, json!({"runs":[],"total":0,"truncated":false})),
+                }
             }
             Err(error)
                 if matches!(
@@ -2253,8 +2255,10 @@ fn answer_status(wire: &mut Wire, record: &dyn Fn(&str) -> Value) -> Value {
             continue;
         }
         if request["method"] == "workflow.status" {
-            let id = request["params"]["run_id"].as_str().unwrap().to_owned();
-            wire.reply(&request, record(&id));
+            match request["params"]["run_id"].as_str() {
+                Some(id) => wire.reply(&request, record(id)),
+                None => wire.reply(&request, json!({"runs":[],"total":0,"truncated":false})),
+            }
             continue;
         }
         return request;
@@ -2428,6 +2432,71 @@ fn tui_workflow_runs_are_discovered_from_facts_and_controlled_through_their_owne
     terminal.wait();
 }
 
+/// A panel reopened on a Session that never saw a notice or a tool result for
+/// a management-started run reads the Session's recent runs on open, then the
+/// run's details, so the run can be stopped.
+#[test]
+fn tui_reattached_panel_discovers_a_management_started_workflow_run() {
+    let home = Home::new();
+    let (stopped, wait_stopped) = std::sync::mpsc::channel();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&["workflow.status", "workflow.control"]);
+        let attach = wire.read("session.attach");
+        wire.reply(&attach, attach_record(&attach));
+        let history = wire.read("session.history");
+        wire.reply(
+            &history,
+            json!({"events":[],"through":0,"nextAfter":0,"done":true}),
+        );
+        wire.no_context();
+        let providers = wire.read("account.providers");
+        wire.reply(&providers, json!([]));
+        let recent = wire.read("workflow.status");
+        assert_eq!(recent["params"], json!({"session_id":"session"}));
+        wire.reply(
+            &recent,
+            json!({
+                "runs":[workflow_run("run-mgmt","nightly-check","running",3)],
+                "total":1,"truncated":false,
+            }),
+        );
+        let read = wire.read("workflow.status");
+        assert_eq!(read["params"], json!({"run_id":"run-mgmt"}));
+        wire.reply(
+            &read,
+            workflow_status("run-mgmt", "nightly-check", "running", 3),
+        );
+        let control = wire.read("workflow.control");
+        assert_eq!(
+            control["params"],
+            json!({"run_id":"run-mgmt","action":"stop"})
+        );
+        stopped.send(()).unwrap();
+        wire.reply(
+            &control,
+            workflow_run("run-mgmt", "nightly-check", "stopped", 5),
+        );
+        answer_status_quietly(
+            wire,
+            &|_| workflow_status("run-mgmt", "nightly-check", "stopped", 5),
+            Duration::from_millis(1500),
+        );
+    });
+    let mut terminal = Terminal::resume_tui(home.command());
+    terminal.until("test / model");
+    terminal.write(b"/tasks\r");
+    terminal.until("Background tasks");
+    terminal.until("nightly-check");
+    terminal.write(b"\r");
+    terminal.until("Run: run-mgmt");
+    terminal.write(b"x");
+    wait_stopped.recv_timeout(Duration::from_secs(10)).unwrap();
+    terminal.until("Stopped");
+    daemon.join().unwrap();
+    home.kill(&terminal);
+    terminal.wait();
+}
+
 #[test]
 fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other_targets() {
     let home = Home::new();
@@ -2442,11 +2511,7 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
         wire.reply(&providers, json!([]));
         workflow_facts(wire);
         let read = wire.read("workflow.status");
-        assert_eq!(read["params"], json!({"run_id":"run-a"}));
         wire.send(json!({"jsonrpc":"2.0","id":read["id"],"error":{"code":-32000,"message":"store busy","data":{"appError":"service_unavailable"}}}));
-        let read = wire.read("workflow.status");
-        assert_eq!(read["params"], json!({"run_id":"run-a"}));
-        wire.reply(&read, workflow_status("run-a", "nightly-check", "running", 4));
         let command = answer_status(wire, &|_| {
             workflow_status("run-a", "nightly-check", "running", 4)
         });
@@ -2468,10 +2533,16 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
                     assert_eq!(request["params"], json!({"run_id":"run-a","action":"stop"}));
                     assert!(control.replace(request).is_none(), "a second stop went out");
                 }
-                "workflow.status" => wire.reply(
-                    &request,
-                    workflow_status("run-a", "nightly-check", "running", 4),
-                ),
+                "workflow.status" => match request["params"]["run_id"].as_str() {
+                    Some(_) => wire.reply(
+                        &request,
+                        workflow_status("run-a", "nightly-check", "running", 4),
+                    ),
+                    None => wire.reply(
+                        &request,
+                        json!({"runs":[],"total":0,"truncated":false}),
+                    ),
+                },
                 method => panic!("unexpected request {method}"),
             }
         }
@@ -2486,10 +2557,16 @@ fn tui_workflow_read_failures_block_stop_all_until_reopen_and_stops_follow_other
             if wire.0.read_line(&mut line).is_ok() {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 assert_eq!(request["method"], "workflow.status", "unexpected {line}");
-                wire.reply(
-                    &request,
-                    workflow_status("run-a", "nightly-check", "stopped", 7),
-                );
+                match request["params"]["run_id"].as_str() {
+                    Some(_) => wire.reply(
+                        &request,
+                        workflow_status("run-a", "nightly-check", "stopped", 7),
+                    ),
+                    None => wire.reply(
+                        &request,
+                        json!({"runs":[],"total":0,"truncated":false}),
+                    ),
+                }
             }
         }
         wire.0.get_ref().set_read_timeout(None).unwrap();

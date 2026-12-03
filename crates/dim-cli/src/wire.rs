@@ -273,6 +273,13 @@ pub struct WorkflowStatus {
     pub activities: WorkflowPage,
 }
 
+/// The recent-runs form of `workflow.status` scoped to a Session: its runs
+/// without their activity pages.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct WorkflowRecent {
+    pub runs: Vec<WorkflowRun>,
+}
+
 /// Report settlement, apart from the run's own outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct WorkflowReport {

@@ -323,6 +323,41 @@ async fn launch_id_reclaims_a_stale_reservation() {
     server.join().await.unwrap();
 }
 
+/// A launch stored before `tools` and `skills` existed omits both keys. An
+/// identical retry with both omitted must match that stored fingerprint, while
+/// naming either list is a different request.
+#[test]
+fn an_omitted_tool_or_skill_list_keeps_the_stored_fingerprint() {
+    use crate::agents::sessions::{LaunchRequest, launch_fingerprint};
+
+    let request = LaunchRequest {
+        launch_id: Some("workflow:stage".into()),
+        agent: None,
+        cwd: "/work".into(),
+        model: None,
+        policy: None,
+        starter: None,
+        origin: None,
+        title: None,
+        tools: None,
+        skills: None,
+        worktree: None,
+    };
+    let stored = r#"{"agent":null,"cwd":"/work","model":null,"policy":null,"starter":null,"origin":null,"title":null,"worktree":null}"#;
+    assert_eq!(launch_fingerprint(&request).unwrap(), stored);
+
+    let tools = LaunchRequest {
+        tools: Some(vec!["exec".into()]),
+        ..request.clone()
+    };
+    let skills = LaunchRequest {
+        skills: Some(vec!["review".into()]),
+        ..request.clone()
+    };
+    assert_ne!(launch_fingerprint(&tools).unwrap(), stored);
+    assert_ne!(launch_fingerprint(&skills).unwrap(), stored);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_resolution_does_not_consume_the_launch_id() {
     use crate::agents::sessions::LaunchRequest;

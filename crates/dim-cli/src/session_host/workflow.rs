@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashSet};
 use super::*;
 use crate::model::view::WorkflowAction;
 use crate::wire::{
-    WorkflowEvent, WorkflowEventKind, WorkflowRun, WorkflowState, WorkflowStatus, workflow_report,
-    workflow_tool_run,
+    WorkflowEvent, WorkflowEventKind, WorkflowRecent, WorkflowRun, WorkflowState, WorkflowStatus,
+    workflow_report, workflow_tool_run,
 };
 
 /// The least time between automatic reads of known unfinished runs.
@@ -49,7 +49,8 @@ struct Known {
 pub(super) struct StatusRead {
     pub id: u64,
     projection_id: u64,
-    run_id: String,
+    /// The run this read refreshes; `None` is the Session's recent-runs read.
+    run_id: Option<String>,
     /// A control reply settled after this read was sent.
     stale: bool,
 }
@@ -217,6 +218,29 @@ impl Worker {
         }
     }
 
+    /// Reads the runs this Session owns before refreshing the details of the
+    /// ones already known.
+    async fn discover_workflow_runs(&mut self) {
+        self.workflow.discovery = false;
+        self.workflow.next_at = None;
+        match self
+            .client
+            .send("workflow.status", json!({"session_id": self.session_id}))
+            .await
+        {
+            Ok(id) => {
+                self.workflow.request = Some(StatusRead {
+                    id,
+                    projection_id: self.projection_id,
+                    run_id: None,
+                    stale: false,
+                });
+            }
+            Err(error) => self.workflow.fail(error.to_string()),
+        }
+        self.changed();
+    }
+
     pub(super) async fn poll_workflow(&mut self) {
         if !self.workflow_ready() {
             // A read in flight is a busy slot, not a stopped reader: it frees
@@ -235,7 +259,10 @@ impl Worker {
         {
             return;
         }
-        self.workflow.discovery = false;
+        if self.workflow.discovery {
+            self.discover_workflow_runs().await;
+            return;
+        }
         self.workflow.next_at = None;
         let last = self.workflow.last.clone().unwrap_or_default();
         let refreshes = |(id, known): &(&String, &Known)| self.workflow_refreshes(id, known);
@@ -263,7 +290,7 @@ impl Worker {
                 self.workflow.request = Some(StatusRead {
                     id: request_id,
                     projection_id: self.projection_id,
-                    run_id: id,
+                    run_id: Some(id),
                     stale: false,
                 });
             }
@@ -277,22 +304,32 @@ impl Worker {
         if request.projection_id != self.projection_id {
             return;
         }
-        self.workflow.next_at = Some(tokio::time::Instant::now() + REFRESH_INTERVAL);
-        self.changed();
         if request.stale {
+            self.workflow.next_at = Some(if request.run_id.is_some() {
+                tokio::time::Instant::now() + REFRESH_INTERVAL
+            } else {
+                tokio::time::Instant::now()
+            });
+            self.changed();
             return;
         }
+        let Some(run_id) = request.run_id else {
+            self.workflow_recent(result);
+            return;
+        };
+        self.workflow.next_at = Some(tokio::time::Instant::now() + REFRESH_INTERVAL);
+        self.changed();
         match result {
             Err(error) if app_error(&error) == Some("run_not_found") => {
-                if let Some(known) = self.workflow.known.get_mut(&request.run_id) {
+                if let Some(known) = self.workflow.known.get_mut(&run_id) {
                     known.unavailable = true;
                 }
-                self.projection.workflow_unavailable(&request.run_id);
+                self.projection.workflow_unavailable(&run_id);
             }
             Err(error) => self.workflow.fail(error.to_string()),
             Ok(value) => match serde_json::from_value::<WorkflowStatus>(value) {
-                Ok(status) if status.run.run_id == request.run_id => {
-                    let known = self.workflow.known.get(&request.run_id);
+                Ok(status) if status.run.run_id == run_id => {
+                    let known = self.workflow.known.get(&run_id);
                     if known.is_some_and(|known| status.run.event_sequence < known.applied) {
                         return;
                     }
@@ -306,7 +343,7 @@ impl Worker {
                         self.workflow.observed = true;
                     }
                     self.workflow
-                        .adopt(&request.run_id, &branch_id, status.run.event_sequence);
+                        .adopt(&run_id, &branch_id, status.run.event_sequence);
                     self.projection.set_workflow(&branch_id, status);
                 }
                 _ => self
@@ -314,6 +351,35 @@ impl Worker {
                     .fail("Invalid workflow.status response".into()),
             },
         }
+    }
+
+    /// Adopts the Session's recent runs and lets the next poll refresh their
+    /// details. The runs the panel already knew keep their line.
+    fn workflow_recent(&mut self, result: Result<serde_json::Value, client::RpcError>) {
+        match result {
+            Err(error) => self.workflow.fail(error.to_string()),
+            Ok(value) => match serde_json::from_value::<WorkflowRecent>(value) {
+                Ok(recent) => {
+                    if self.workflow.error.is_none() {
+                        self.workflow.observed = true;
+                    }
+                    for run in recent.runs {
+                        let branch_id = self.workflow.known.get(&run.run_id).map_or_else(
+                            || self.default_branch.clone(),
+                            |known| known.branch_id.clone(),
+                        );
+                        self.workflow
+                            .adopt(&run.run_id, &branch_id, run.event_sequence);
+                        self.projection.apply_workflow_run(&branch_id, run);
+                    }
+                    self.workflow.next_at = Some(tokio::time::Instant::now());
+                }
+                Err(_) => self
+                    .workflow
+                    .fail("Invalid workflow.status response".into()),
+            },
+        }
+        self.changed();
     }
 
     /// Applies one live notice of a run this Session owns. The notice is not
@@ -548,6 +614,11 @@ mod tests {
         })
     }
 
+    /// One run as the recent-runs form returns it: a summary without a page.
+    fn run_summary(run_id: &str, state: &str, event_sequence: u64) -> serde_json::Value {
+        status(run_id, state, event_sequence)["run"].clone()
+    }
+
     /// Answers the outstanding status read with `result`.
     async fn reply(worker: &mut Worker, result: Result<serde_json::Value, client::RpcError>) {
         let id = worker
@@ -632,16 +703,23 @@ mod tests {
 
         worker.discover_workflows();
         worker.poll_workflow().await;
-        let id = worker
-            .workflow
-            .request
-            .as_ref()
-            .expect("the retry's read")
-            .run_id
-            .clone();
-        reply(&mut worker, Ok(status(&id, "running", 0))).await;
         assert!(
-            worker.projection.workflow(&id).is_some(),
+            worker
+                .workflow
+                .request
+                .as_ref()
+                .expect("the retry's inventory")
+                .run_id
+                .is_none(),
+            "an open reads the Session's runs before the known details"
+        );
+        reply(
+            &mut worker,
+            Ok(json!({"runs": [run_summary("run-a", "running", 0)]})),
+        )
+        .await;
+        assert!(
+            worker.projection.workflow("run-a").is_some(),
             "the retry's run is shown"
         );
         assert!(
@@ -656,18 +734,25 @@ mod tests {
             "the next open clears the failure"
         );
         worker.poll_workflow().await;
-        let id = worker
-            .workflow
-            .request
-            .as_ref()
-            .expect("the read after the failure cleared")
-            .run_id
-            .clone();
-        reply(&mut worker, Ok(status(&id, "running", 0))).await;
+        reply(
+            &mut worker,
+            Ok(json!({"runs": [run_summary("run-a", "running", 0)]})),
+        )
+        .await;
         assert!(
             worker.workflow.observed,
             "a read without a failure observes the inventory"
         );
+        worker.poll_workflow().await;
+        let id = worker
+            .workflow
+            .request
+            .as_ref()
+            .expect("the read after the inventory")
+            .run_id
+            .clone()
+            .expect("a known run's details");
+        reply(&mut worker, Ok(status(&id, "running", 0))).await;
         assert!(
             worker.workflow.next_at.is_some(),
             "a successful reply schedules the next read"

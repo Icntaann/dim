@@ -229,7 +229,11 @@ struct LaunchFingerprint<'a> {
     starter: &'a Option<SessionRef>,
     origin: &'a Option<LaunchOrigin>,
     title: &'a Option<String>,
+    /// A launch stored before these fields existed omits both keys; an omitted
+    /// list must keep that fingerprint, while a present one changes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     tools: &'a Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     skills: &'a Option<Vec<String>>,
     worktree: &'a Option<crate::protocol::CreateWorktree>,
 }

@@ -403,7 +403,8 @@ impl WorkflowRuns {
                     Ok(status_reply(&value))
                 }
                 None => {
-                    let value = script_run::recent(shared, request.limit, Some(&caller))?;
+                    let value =
+                        script_run::recent(shared, request.limit, Some(&caller.session_id))?;
                     Ok(recent_reply(&value))
                 }
             },
@@ -932,6 +933,11 @@ async fn dispatch(
         }
         "workflow.status" => {
             let request: StatusParams = params(call.params)?;
+            if request.run_id.is_some() && request.session_id.is_some() {
+                return Err(rpc(WorkflowError::invalid_params(
+                    "status with a run id does not accept a session id",
+                )));
+            }
             match request.run_id {
                 Some(run_id) => script_run::status(
                     shared,
@@ -941,7 +947,12 @@ async fn dispatch(
                     None,
                 )
                 .map_err(rpc)?,
-                None => script_run::recent(shared, request.limit, None).map_err(rpc)?,
+                None => match request.session_id.as_deref() {
+                    Some(session_id) => {
+                        script_run::recent(shared, request.limit, Some(session_id)).map_err(rpc)?
+                    }
+                    None => script_run::recent(shared, request.limit, None).map_err(rpc)?,
+                },
             }
         }
         "workflow.control" => {
@@ -1024,6 +1035,9 @@ struct SubmitParams {
 struct StatusParams {
     #[serde(default)]
     run_id: Option<String>,
+    /// Scopes the recent-runs form to the runs this Session owns.
+    #[serde(default)]
+    session_id: Option<String>,
     #[serde(default)]
     cursor: Option<String>,
     #[serde(default)]
