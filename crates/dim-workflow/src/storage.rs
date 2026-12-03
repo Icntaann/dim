@@ -9,8 +9,21 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
 static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+static MANAGEMENT: Mutex<()> = Mutex::new(());
+
+/// Takes the lock that makes a management check and the write it guards one
+/// step.
+///
+/// Management runs in one process, so this lock is the whole of the exclusion:
+/// two callers that check for a name and then write cannot both pass the check.
+pub(crate) fn management_lock() -> MutexGuard<'static, ()> {
+    MANAGEMENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 #[derive(Debug)]
 pub(crate) enum ReadError {

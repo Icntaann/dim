@@ -529,7 +529,9 @@ impl EnabledStore {
     /// Sets one project script's enablement and returns the stored configuration.
     ///
     /// `expected_revision` makes the write conditional; a mismatch returns
-    /// [`ScriptDefinitionError::RevisionConflict`] and changes nothing.
+    /// [`ScriptDefinitionError::RevisionConflict`] and changes nothing. The read,
+    /// the check and the write are one step within this process, so callers
+    /// holding the same revision cannot both store it.
     pub fn set(
         &self,
         workspace: &Path,
@@ -543,6 +545,7 @@ impl EnabledStore {
         if !is_valid_name(name) {
             return Err(ScriptDefinitionError::InvalidName(name.to_string()));
         }
+        let _management = storage::management_lock();
         let mut config = self.read()?;
         if let Some(expected) = expected_revision
             && expected != config.revision
@@ -703,7 +706,8 @@ pub fn resolve_script(
 ///
 /// The definition is parsed before anything is written, and the request name
 /// must be the script's own `meta.name`. An existing file is replaced only
-/// with `overwrite`.
+/// with `overwrite`; the existence check and the write are one step within this
+/// process, so of two saves of a missing name exactly one stores its script.
 pub fn save_script(
     product: &Path,
     workspace: &Path,
@@ -728,6 +732,7 @@ pub fn save_script(
             ));
         }
     };
+    let _management = storage::management_lock();
     if path.exists() && !request.overwrite {
         return Err(ScriptDefinitionError::Exists(path));
     }

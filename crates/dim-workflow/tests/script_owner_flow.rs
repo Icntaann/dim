@@ -893,6 +893,110 @@ async fn a_project_save_needs_a_workspace_and_enabling_guards_the_revision() {
     server.shutdown();
 }
 
+/// Two management calls that check the same state and then write: one stores
+/// its change, the other fails and leaves the file as the winner wrote it.
+#[tokio::test(flavor = "multi_thread")]
+async fn colliding_management_writes_leave_exactly_one_change() {
+    let home = home();
+    let server = start(home.path()).await;
+    let mut first = connect(&server).await;
+    let mut second = connect(&server).await;
+
+    for round in 0..8u64 {
+        let name = format!("collide-{round}");
+        let scripts = [
+            script_with(&name, "return { owner: 1 };"),
+            script_with(&name, "return { owner: 2 };"),
+        ];
+        let (one, two) = tokio::join!(
+            first.rpc(
+                "workflow.save",
+                json!({"source": "project", "cwd": home.path(), "name": name, "script": scripts[0]}),
+            ),
+            second.rpc(
+                "workflow.save",
+                json!({"source": "project", "cwd": home.path(), "name": name, "script": scripts[1]}),
+            ),
+        );
+        let results = [one, two];
+        let winners: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: exactly one save of a missing name stores its script: {results:?}"
+        );
+        let stored =
+            std::fs::read_to_string(home.path().join(format!(".dimcode/workflows/{name}.js")))
+                .unwrap();
+        assert_eq!(
+            stored, scripts[winners[0]],
+            "round {round}: the loser's save changed nothing"
+        );
+        let error = results[1 - winners[0]].as_ref().unwrap_err().to_string();
+        assert!(
+            error.contains("definition_exists"),
+            "round {round}: {error}"
+        );
+    }
+
+    let enabled = home.path().join("workflow/enabled.json");
+    for round in 0..4u64 {
+        let names = [format!("enable-a-{round}"), format!("enable-b-{round}")];
+        for name in &names {
+            first
+                .rpc(
+                    "workflow.save",
+                    json!({"source": "project", "cwd": home.path(), "name": name,
+                        "script": script_with(name, "return {};")}),
+                )
+                .await
+                .unwrap();
+        }
+        let (one, two) = tokio::join!(
+            first.rpc(
+                "workflow.enable",
+                json!({"cwd": home.path(), "name": names[0], "enabled": true, "expected_revision": round}),
+            ),
+            second.rpc(
+                "workflow.enable",
+                json!({"cwd": home.path(), "name": names[1], "enabled": true, "expected_revision": round}),
+            ),
+        );
+        let results = [one, two];
+        let winners: Vec<usize> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| result.is_ok())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "round {round}: exactly one enable stores revision {}: {results:?}",
+            round + 1
+        );
+        let error = results[1 - winners[0]].as_ref().unwrap_err().to_string();
+        assert!(error.contains("conflict"), "round {round}: {error}");
+        let config: Value =
+            serde_json::from_str(&std::fs::read_to_string(&enabled).unwrap()).unwrap();
+        assert_eq!(config["revision"], json!(round + 1), "round {round}");
+        let listed = config["project"][home.path().to_str().unwrap()]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            listed.len() as u64,
+            round + 1,
+            "round {round}: the losing enable changed no name: {config}"
+        );
+    }
+    server.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stage_runs_under_the_policy_its_run_captured() {
     use dim_agent_types::{PermissionPolicy, PermissionPreset, ToolCall};
