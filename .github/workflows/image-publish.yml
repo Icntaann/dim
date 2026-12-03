@@ -20,7 +20,7 @@ env:
 jobs:
   build:
     if: github.repository == 'arcships/dim'
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, node-1]
     timeout-minutes: 60
     environment: image-release
     permissions:
@@ -162,7 +162,7 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: [self-hosted, Linux, X64]
+            runner: [self-hosted, Linux, X64, node-1]
           - arch: arm64
             runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
@@ -207,7 +207,7 @@ jobs:
   alpha:
     needs: [build, accept]
     if: ${{ inputs.publish && github.repository == 'arcships/dim' }}
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: [self-hosted, Linux, X64, node-1]
     timeout-minutes: 10
     environment: image-release
     permissions:
