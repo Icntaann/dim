@@ -1701,10 +1701,10 @@ async fn a_declared_media_model_served_by_the_adapter_is_an_option() {
     );
     let edit = operation(&snapshot, "edit");
     assert_eq!(edit["available"], false);
-    assert_eq!(edit["reasons"][0]["dimension"], "adapter");
+    assert_eq!(edit["reasons"][0]["dimension"], "configuration");
     assert_eq!(
         operation(&snapshot, "enhance")["reasons"][0]["dimension"],
-        "adapter"
+        "configuration"
     );
     server.shutdown();
     server.join().await.unwrap();
