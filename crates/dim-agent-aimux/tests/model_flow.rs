@@ -39,6 +39,7 @@ impl TestServer {
         let router = Router::new()
             .route("/v1/chat/completions", post(respond))
             .route("/v1/responses", post(respond_responses))
+            .route("/v1/tags/responses", post(respond_tags))
             .route(
                 "/v1beta/models/test-model:streamGenerateContent",
                 post(respond_gemini),
@@ -126,12 +127,6 @@ async fn respond_responses(
         json!({"input_tokens":3,"output_tokens":6,"total_tokens":9,
             "output_tokens_details":{"reasoning_tokens":0}})
     };
-    if let Some(scenario) = requested_text(&request).strip_prefix("tags:") {
-        return Response::builder()
-            .header("content-type", "text/event-stream")
-            .body(Body::from(responses_tag_script(scenario, usage)))
-            .unwrap();
-    }
     let body = sse_value(&[
         json!({"type":"response.output_item.added","output_index":0,
             "item":{"type":"message","id":"msg-1","role":"assistant","content":[]}}),
@@ -144,6 +139,23 @@ async fn respond_responses(
     Response::builder()
         .header("content-type", "text/event-stream")
         .body(Body::from(body))
+        .unwrap()
+}
+
+/// The `<thinking>` scenarios' own Responses route: each reply is the
+/// literal script its prompt names, and the shared route keeps answering
+/// the other flows unchanged.
+async fn respond_tags(State(endpoint): State<Endpoint>, Json(request): Json<Value>) -> Response {
+    endpoint.requests.lock().unwrap().push(request.clone());
+    let usage = json!({"input_tokens":3,"output_tokens":6,"total_tokens":9,
+        "output_tokens_details":{"reasoning_tokens":0}});
+    let scenario = requested_text(&request)
+        .strip_prefix("tags:")
+        .unwrap_or_default()
+        .to_owned();
+    Response::builder()
+        .header("content-type", "text/event-stream")
+        .body(Body::from(responses_tag_script(&scenario, usage)))
         .unwrap()
 }
 
@@ -668,6 +680,20 @@ async fn protocol_session(
         _ => server.url.clone(),
     };
     let models = Arc::new(AimuxModels::from_config(configuration_of(&base, kind)).unwrap());
+    let agent = model_agent(models, None).await;
+    let session = agent
+        .create_session(session_config(), Default::default())
+        .await
+        .unwrap();
+    (agent, session)
+}
+
+/// A Session whose Responses route is the `<thinking>` scenarios' own: the
+/// shared route keeps serving the other flows' replies unchanged.
+async fn tagged_session(server: &TestServer) -> (MinimalHost, dim_agent_runtime::Session) {
+    let base = format!("{}/tags", server.url);
+    let models =
+        Arc::new(AimuxModels::from_config(configuration_of(&base, "openai-responses")).unwrap());
     let agent = model_agent(models, None).await;
     let session = agent
         .create_session(session_config(), Default::default())
@@ -1897,7 +1923,7 @@ async fn thinking_text_flow(session: &dim_agent_runtime::Session) -> Vec<(String
 async fn tagged_replies_stream_verbatim_and_reach_the_next_request() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
-        let (agent, session) = protocol_session(&server, "openai-responses").await;
+        let (agent, session) = tagged_session(&server).await;
         session
             .submit("tags:convert".into(), InputMode::Queue, "main")
             .await
@@ -1966,7 +1992,7 @@ async fn tagged_replies_stream_verbatim_and_reach_the_next_request() {
 async fn incomplete_tag_replies_stream_verbatim() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
-        let (agent, session) = protocol_session(&server, "openai-responses").await;
+        let (agent, session) = tagged_session(&server).await;
         for scenario in ["thin", "unclosed"] {
             session
                 .submit(format!("tags:{scenario}"), InputMode::Queue, "main")
@@ -2007,7 +2033,7 @@ async fn incomplete_tag_replies_stream_verbatim() {
 async fn tag_only_replies_complete_as_their_verbatim_text() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = TestServer::start().await;
-        let (agent, session) = protocol_session(&server, "openai-responses").await;
+        let (agent, session) = tagged_session(&server).await;
         session
             .submit("tags:only".into(), InputMode::Queue, "main")
             .await
