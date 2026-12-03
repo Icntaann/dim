@@ -4394,7 +4394,7 @@ fn copy_fork_rows(
         if at > 0 {
             let forked = StoredEvent {
                 event: Arc::new(AgentEvent {
-                    id: uuid::Uuid::new_v4().to_string(),
+                    id: uuid::Uuid::now_v7().to_string(),
                     sequence: at + 1,
                     create_at: dim_agent_runtime::core::unix_millis(),
                     tags: None,
