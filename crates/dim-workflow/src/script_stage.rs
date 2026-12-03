@@ -291,6 +291,7 @@ impl SessionStages {
         run: &RunRecord,
         request: &StageRequest,
         cancel: &CancellationToken,
+        use_policy: bool,
     ) -> StageLaunch {
         if cancel.is_cancelled() {
             return StageLaunch::Failed {
@@ -298,7 +299,7 @@ impl SessionStages {
                 session: None,
             };
         }
-        let args = match serde_json::to_value(stage_launch(run, request)) {
+        let args = match serde_json::to_value(stage_launch(run, request, use_policy)) {
             Ok(args) => args,
             Err(error) => {
                 return StageLaunch::Failed {
@@ -610,12 +611,12 @@ impl StageRunner for SessionStages {
                             };
                         }
                     },
-                    None => match self.launch_session(&run, &request, &cancel).await {
+                    None => match self.launch_session(&run, &request, &cancel, false).await {
                         StageLaunch::Session { session, policy } => (session, policy),
                         other => return other,
                     },
                 },
-                None => match self.launch_session(&run, &request, &cancel).await {
+                None => match self.launch_session(&run, &request, &cancel, true).await {
                     StageLaunch::Session { session, policy } => (session, policy),
                     other => return other,
                 },
@@ -698,7 +699,7 @@ struct Launch {
 /// narrow a stage, never widen it. A management-started run names no starter:
 /// its first launch takes the host's Session defaults and every later launch
 /// carries the recorded policy.
-fn stage_launch(run: &RunRecord, request: &StageRequest) -> Launch {
+fn stage_launch(run: &RunRecord, request: &StageRequest, use_policy: bool) -> Launch {
     let starter = match run.started_by {
         StartedBy::Tool => Some(Starter {
             session_id: run.caller.session_id.clone(),
@@ -713,7 +714,7 @@ fn stage_launch(run: &RunRecord, request: &StageRequest) -> Launch {
         model: request.input.model.clone(),
         tools: request.input.tools.clone(),
         skills: request.input.skills.clone(),
-        policy: run.policy_cap.clone(),
+        policy: use_policy.then(|| run.policy_cap.clone()).flatten(),
         starter,
     }
 }
@@ -895,7 +896,7 @@ mod tests {
 
     #[test]
     fn every_stage_of_a_tool_run_names_the_starter_and_carries_the_recorded_policy() {
-        let first = stage_launch(&run(StartedBy::Tool, None), &request());
+        let first = stage_launch(&run(StartedBy::Tool, None), &request(), true);
         let starter = first
             .starter
             .expect("the first launch is capped by its starter");
@@ -908,7 +909,7 @@ mod tests {
             preset: PermissionPreset::FullAccess,
             ..PermissionPolicy::default()
         };
-        let later = stage_launch(&run(StartedBy::Tool, Some(cap.clone())), &request());
+        let later = stage_launch(&run(StartedBy::Tool, Some(cap.clone())), &request(), true);
         let starter = later
             .starter
             .expect("every stage of a tool run names its starter");
@@ -918,8 +919,20 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_first_launch_keeps_the_original_policy_shape() {
+        let cap = PermissionPolicy {
+            preset: PermissionPreset::FullAccess,
+            ..PermissionPolicy::default()
+        };
+        let launch = stage_launch(&run(StartedBy::Tool, Some(cap)), &request(), false);
+        assert!(launch.policy.is_none());
+        assert_eq!(launch.launch_id, "run-1:0:0");
+        assert!(launch.starter.is_some());
+    }
+
+    #[test]
     fn a_management_started_stage_never_names_a_starter() {
-        let first = stage_launch(&run(StartedBy::Management, None), &request());
+        let first = stage_launch(&run(StartedBy::Management, None), &request(), true);
         assert!(first.starter.is_none());
         assert!(first.policy.is_none());
 
@@ -927,7 +940,11 @@ mod tests {
             preset: PermissionPreset::WorkspaceWrite,
             ..PermissionPolicy::default()
         };
-        let later = stage_launch(&run(StartedBy::Management, Some(cap.clone())), &request());
+        let later = stage_launch(
+            &run(StartedBy::Management, Some(cap.clone())),
+            &request(),
+            true,
+        );
         assert!(later.starter.is_none());
         assert_eq!(later.policy, Some(cap));
     }
@@ -956,7 +973,7 @@ mod tests {
         request.input.agent = Some("reviewer".into());
         request.input.tools = Some(vec!["read".into(), "exec".into()]);
         request.input.skills = Some(vec!["review".into()]);
-        let launch = stage_launch(&run(StartedBy::Management, None), &request);
+        let launch = stage_launch(&run(StartedBy::Management, None), &request, true);
         assert_eq!(launch.agent.as_deref(), Some("reviewer"));
         assert_eq!(launch.tools, Some(vec!["read".into(), "exec".into()]));
         assert_eq!(launch.skills, Some(vec!["review".into()]));

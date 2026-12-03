@@ -924,6 +924,18 @@ impl Attempt {
         self.policy_cap.lock().expect("stage policy").clone()
     }
 
+    /// Whether the run record already carries the cap, including one written
+    /// by an earlier attempt of this run.
+    fn policy_recorded(&self) -> bool {
+        self.policy_cap().is_some()
+            || self
+                .archive
+                .read_run(&self.run_id)
+                .ok()
+                .and_then(|run| run.policy_cap)
+                .is_some()
+    }
+
     async fn stage(self: &Arc<Self>, request_json: &str) -> String {
         let options = match self.options(request_json) {
             Ok(options) => options,
@@ -1268,8 +1280,12 @@ impl Attempt {
         prior: Option<StageReference>,
         cancel: CancellationToken,
     ) -> StageLaunch {
-        if self.admitted.get().is_some() {
-            return self.runner.launch(request, prior, cancel).await;
+        if self.policy_recorded() {
+            let launch = self.runner.launch(request, prior, cancel).await;
+            if let StageLaunch::Session { policy, .. } = &launch {
+                self.adopt_policy(policy.clone());
+            }
+            return launch;
         }
         let _admission = tokio::select! {
             _ = cancel.cancelled() => return StageLaunch::Failed {
@@ -1282,7 +1298,9 @@ impl Attempt {
         if let StageLaunch::Session { policy, .. } = &launch {
             self.adopt_policy(policy.clone());
         }
-        let _ = self.admitted.set(());
+        if self.policy_recorded() {
+            let _ = self.admitted.set(());
+        }
         launch
     }
 

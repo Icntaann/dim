@@ -85,6 +85,7 @@ struct FakeState {
     settled: Mutex<Vec<String>>,
     block_running: Mutex<bool>,
     blocked: Mutex<Option<PathBuf>>,
+    fail_next: Mutex<usize>,
 }
 
 #[derive(Clone, Default)]
@@ -111,6 +112,10 @@ impl Fake {
 
     fn launches(&self) -> Vec<String> {
         self.state.launches.lock().unwrap().clone()
+    }
+
+    fn fail_next_launch(&self) {
+        *self.state.fail_next.lock().unwrap() += 1;
     }
 
     fn attached(&self) -> Vec<String> {
@@ -231,6 +236,13 @@ impl StageRunner for Fake {
         Box::pin(async move {
             *self.state.launching.lock().unwrap() += 1;
             self.await_launch_hold().await;
+            if *self.state.fail_next.lock().unwrap() > 0 {
+                *self.state.fail_next.lock().unwrap() -= 1;
+                return StageLaunch::Failed {
+                    error: StageError::failed("the first launch was refused"),
+                    session: None,
+                };
+            }
             let mut sessions = self.state.sessions.lock().unwrap();
             if let Some(prior) = prior {
                 let found = prior
@@ -664,6 +676,47 @@ async fn the_first_launch_is_admitted_alone_so_siblings_carry_its_policy() {
         archive.read_run("run-1").unwrap().policy_cap,
         Some(first),
         "the first effective policy is the recorded cap"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_first_launch_does_not_release_siblings_without_a_policy() {
+    let temp = tempfile::tempdir().unwrap();
+    let archive = Arc::new(RunArchive::new(temp.path()));
+    let source = script(
+        "try { await workflow.stage({ prompt: \"first\" }); } catch (error) {}\n\
+         await workflow.stage({ prompt: \"second\" });\n\
+         await workflow.stage({ prompt: \"third\" });\n\
+         return {};\n",
+    );
+    let _run = create_run(&archive, "run-1", &source, "{}", None);
+    let fake = Fake::default();
+    fake.watching(archive.clone());
+    let first = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let second = PermissionPolicy {
+        preset: PermissionPreset::ReadOnly,
+        ..PermissionPolicy::default()
+    };
+    fake.fail_next_launch();
+    fake.policies([first.clone(), second]);
+
+    RunEngine::new(temp.path(), Arc::new(fake.clone()))
+        .execute("run-1", &RunControl::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        archive.read_run("run-1").unwrap().policy_cap,
+        Some(first.clone()),
+        "the first successful launch records the cap"
+    );
+    assert_eq!(
+        fake.observed(),
+        vec![None, Some(first)],
+        "the stage after the successful launch carries the recorded cap"
     );
 }
 
