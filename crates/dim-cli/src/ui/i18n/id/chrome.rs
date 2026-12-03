@@ -1081,6 +1081,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Mode kode",
         "Shell" => "Shell",
+        "Paused" => "Dijeda",
+        "Pausing" => "Menjeda",
+        "Resuming" => "Melanjutkan",
+        "Activities" => "Aktivitas",
+        "Only the first page of activities is shown" => {
+            "Hanya halaman pertama aktivitas yang ditampilkan"
+        }
+        "Final result" => "Hasil akhir",
+        "The preview is cut; the run archive holds the whole result" => {
+            "Pratinjau dipotong; arsip proses menyimpan hasil lengkap"
+        }
+        "No result yet" => "Belum ada hasil",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p jeda · r lanjutkan · x hentikan alur kerja · Esc kembali"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p jeda · r lanjutkan · x hentikan alur kerja · Esc tutup"
+        }
         _ => return None,
     })
 }

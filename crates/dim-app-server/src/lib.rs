@@ -1310,7 +1310,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     let session_parts = config
         .session_typescript
         .as_ref()
-        .map(|parts| session_typescript::Parts::new(parts, &mut builder, &config.file_roots))
+        .map(|parts| session_typescript::Parts::new(parts, &mut builder))
         .transpose()?;
     if let Some(state) = &plugins {
         let state = state.clone();

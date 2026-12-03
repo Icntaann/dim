@@ -1029,6 +1029,22 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "일반",
         "Code Mode" => "코드 모드",
         "Shell" => "셸",
+        "Paused" => "일시 중지됨",
+        "Pausing" => "일시 중지 중",
+        "Resuming" => "재개 중",
+        "Activities" => "활동",
+        "Only the first page of activities is shown" => "활동의 첫 페이지만 표시됩니다",
+        "Final result" => "최종 결과",
+        "The preview is cut; the run archive holds the whole result" => {
+            "미리보기가 잘렸습니다. 실행 아카이브에 전체 결과가 있습니다"
+        }
+        "No result yet" => "아직 결과 없음",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 일시 중지 · r 재개 · x 워크플로 중지 · Esc 뒤로"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 일시 중지 · r 재개 · x 워크플로 중지 · Esc 닫기"
+        }
         _ => return None,
     })
 }
