@@ -2189,13 +2189,26 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
-    let memory = MemoryTimelineStore::default();
+    input_relation_pages(store.clone()).await;
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+    input_relation_pages(Arc::new(MemoryTimelineStore::default())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a disposable PostgreSQL Session database"]
+async fn postgres_input_identity_relations_keep_the_full_ancestor_range_across_pages_and_tails() {
+    use dim_app_server::storage::{PostgresStorage, PostgresTimelineStore};
+    let url = std::path::PathBuf::from(std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").unwrap());
+    let store = PostgresTimelineStore::new(PostgresStorage::open_url_file(&url).await.unwrap());
+    input_relation_pages(store.clone()).await;
+    store.shutdown().await.unwrap();
+}
+
+async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
+    let session = uuid::Uuid::new_v4().to_string();
     store
-        .create_session("properties", &SessionConfig::default())
-        .await
-        .unwrap();
-    memory
-        .create_session("properties", &SessionConfig::default())
+        .create_session(&session, &SessionConfig::default())
         .await
         .unwrap();
     let parent = vec![
@@ -2219,16 +2232,7 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
             }),
         ),
     ];
-    append(&store, key("properties", "main"), parent.clone())
-        .await
-        .unwrap();
-    memory
-        .append(
-            key("properties", "main"),
-            parent,
-            Box::new(|result| result.unwrap()),
-        )
-        .unwrap();
+    publish_records(&store, key(&session, "main"), parent).await;
     let mut child = vec![
         record(
             1,
@@ -2250,18 +2254,9 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
     for item in &mut child {
         Arc::make_mut(&mut item.event).id = format!("child-{}", item.event.sequence);
     }
-    append(&store, key("properties", "child"), child.clone())
-        .await
-        .unwrap();
-    memory
-        .append(
-            key("properties", "child"),
-            child,
-            Box::new(|result| result.unwrap()),
-        )
-        .unwrap();
+    publish_records(&store, key(&session, "child"), child).await;
     let mut range = TimelineReadScope {
-        key: key("properties", "child"),
+        key: key(&session, "child"),
         through: 3,
         segments: vec![
             TimelineReadSegment {
@@ -2284,6 +2279,11 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
         condition: Box::new(QueryFilter::And {
             conditions: vec![
                 eq("kind", json!("input/deleted")),
+                QueryFilter::Present {
+                    value: QueryOperand::Field {
+                        path: "data".into(),
+                    },
+                },
                 QueryFilter::Compare {
                     left: QueryOperand::Field {
                         path: "data.input_id".into(),
@@ -2319,36 +2319,34 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
     conditions[0] = QueryFilter::And {
         conditions: vec![conditions[0].clone(), eq("data.status", json!("absent"))],
     };
-    parity(&store, &memory, &range, &nested).await;
-    for direction in [
-        TimelineQueryDirection::Ascending,
-        TimelineQueryDirection::Descending,
-    ] {
-        query.order_by = vec![QueryOrder {
-            key: QueryOrderKey::Position,
-            direction,
-        }];
-        parity(&store, &memory, &range, &query).await;
+    async fn ids(
+        store: &dyn TimelineStore,
+        scope: &TimelineReadScope,
+        query: &QuerySpec,
+    ) -> Vec<Value> {
         let mut paging = page(1);
         let mut ids = Vec::new();
         loop {
-            let reply = store.query(&range, &query, Some(&paging)).await.unwrap();
+            let reply = store.query(scope, query, Some(&paging)).await.unwrap();
             let dim_agent_runtime::QueryOutput::Rows { rows } = reply.result else {
                 panic!("input identities")
             };
-            ids.extend(
-                rows.into_iter()
-                    .map(|row| serde_json::to_value(&row.values[0]).unwrap()),
-            );
+            assert!(rows.len() <= 1);
+            for row in rows {
+                let dim_agent_runtime::QueryValue::Value { value } = &row.values[0] else {
+                    panic!("input ID")
+                };
+                ids.push(value.clone());
+            }
             let Some(next) = reply.next else { break };
             paging.after = Some(next);
         }
-        assert_eq!(
-            ids.len(),
-            2,
-            "a child deletion excludes an ancestor input without narrowing the relation range on later pages"
-        );
+        ids
     }
+    assert_eq!(
+        ids(&*store, &range, &nested).await,
+        ["event-1", "event-2", "child-1"]
+    );
     let mut tail = record(
         4,
         EventKind::InputDeleted(InputDeletedData {
@@ -2356,34 +2354,43 @@ async fn input_identity_relations_keep_the_full_ancestor_range_across_pages_and_
         }),
     );
     Arc::make_mut(&mut tail.event).id = "child-4".into();
-    range.through = 4;
-    range.segments[1].through = 4;
-    range.segments[1].tail = vec![tail.event.clone()];
-    parity(&store, &memory, &range, &query).await;
-    query.select = QuerySelect::Count;
-    query.order_by.clear();
-    parity(&store, &memory, &range, &query).await;
-    let dim_agent_runtime::QueryOutput::Count { count } =
-        store.query(&range, &query, None).await.unwrap().result
-    else {
-        panic!("live input count")
-    };
-    assert_eq!(count, 1);
-    append(&store, key("properties", "child"), vec![tail.clone()])
-        .await
-        .unwrap();
-    memory
-        .append(
-            key("properties", "child"),
-            vec![tail],
-            Box::new(|result| result.unwrap()),
-        )
-        .unwrap();
-    range.segments[1].stored_through = 4;
-    range.segments[1].tail.clear();
-    parity(&store, &memory, &range, &query).await;
-    store.close().await.unwrap();
-    db.close().await.unwrap();
+    for phase in 0..3 {
+        if phase == 1 {
+            range.through = 4;
+            range.segments[1].through = 4;
+            range.segments[1].tail.push(tail.event.clone());
+        } else if phase == 2 {
+            publish_records(&store, key(&session, "child"), vec![tail.clone()]).await;
+            range.segments[1].stored_through = 4;
+            range.segments[1].tail.clear();
+        }
+        let mut expected = vec![json!("event-2")];
+        if phase == 0 {
+            expected.push(json!("child-1"));
+        }
+        for direction in [
+            TimelineQueryDirection::Ascending,
+            TimelineQueryDirection::Descending,
+        ] {
+            if direction == TimelineQueryDirection::Descending {
+                expected.reverse();
+            }
+            query.order_by = vec![QueryOrder {
+                key: QueryOrderKey::Position,
+                direction,
+            }];
+            assert_eq!(ids(&*store, &range, &query).await, expected);
+        }
+        let count = QuerySpec {
+            select: QuerySelect::Count,
+            order_by: Vec::new(),
+            ..query.clone()
+        };
+        assert!(
+            matches!(store.query(&range, &count, None).await.unwrap().result,
+            dim_agent_runtime::QueryOutput::Count { count } if count == expected.len() as u64)
+        );
+    }
 }
 
 #[tokio::test]

@@ -15,9 +15,31 @@ A daemon selects one authoritative store for its Sessions. An installation can k
 
 An operator selects PostgreSQL by setting `DIM_SESSION_POSTGRES_URL_FILE` to a private file containing a PostgreSQL connection URL. The process reads the connection details from that file. Connection failures must be reported without the URL. The PostgreSQL backend has its own format marker. A database with an unknown format cannot be initialized over existing records. Failure to reach PostgreSQL fails the storage operation, and a restarted Session reads its durable branch position from PostgreSQL.
 
+## Running a daemon
+
+Use a dedicated PostgreSQL 17 database with UTF-8 encoding and the built-in ICU `pg_catalog.unicode` collation. Give the daemon's database role permission to create and use its tables, indexes and functions. Start only one daemon against that database, including during maintenance. Use the same local Dim home on restart. The local database, its `.session-store` binding and its `.session-files` directory identify the files the daemon may clean up.
+
+Set the URL file on the process that launches the daemon. The default TLS connection verifies the server certificate and hostname. For a disposable PostgreSQL container bound to loopback, the URL can explicitly include `sslmode=disable`. For example, a local run with a mock model can use these commands after provisioning the database and its private URL file.
+
+```sh
+export DIM_SESSION_POSTGRES_URL_FILE="$PWD/pg-url.private"
+export DIMCODE_HOME="$PWD/test-home"
+dimcode app-server --home "$DIMCODE_HOME" --mock-model
+```
+
+The Agents service accesses Session ownership and launch records through the selected `SessionStore`. File contents stay on the resource node, so take backups of the local file directories alongside PostgreSQL. The database uses a separate flag for canonical UUID event IDs stored as 16 bytes. Other ID spellings and historical IDs retain their original bytes, including when copied through a fork.
+
 ## One-time import
 
 Stop the daemon before import. Import uses the existing SQLite store and its Session file directory at the same paths. It reads the original history through the v57 decoder and preserves Session and branch IDs, event IDs, ordering, batch boundaries, directory metadata, ownership, grants and file references. The target transaction admits an empty database, commits the source fingerprint with the imported rows, and can recognize a completed import after a lost response. A conflicting source or a populated unrelated target must be reported before modifying either store. The same local database continues to supply global settings and providers. Keep a pre-import backup for running an older daemon with its original file tree.
+
+Run the import with the daemon stopped and the same PostgreSQL URL file as the daemon. Pass the path of the existing SQLite v57 database.
+
+```sh
+dimcode app-server --import-postgres --database /path/to/existing.sqlite
+```
+
+After the command reports the imported Session count, restart the daemon with the same local database and URL file. Running the command again against the same committed source snapshot also completes the local binding if the process stopped after PostgreSQL committed.
 
 ## Rule check
 
