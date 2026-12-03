@@ -7,9 +7,9 @@ owns the command menu.
 
 ## Display with shipped facts
 
-Use the existing composer status and task strip in both modes. Foreground
-activity describes the selected branch. The task strip and `/tasks` retain
-their scope, labels, controls and terminal fade. Permission and question
+Use the existing composer status and [activity chips](background-task-list.md#task-titles-and-composer-rows)
+in both modes. Foreground activity describes the selected branch. `/tasks`
+retains its Session scope, labels and controls. Permission and question
 interactions take precedence, retry keeps its countdown, and a disconnected
 or synchronizing view says “Status pending sync” before asserting activity.
 
@@ -235,7 +235,7 @@ adopted inputs. Repainting adds zero RPCs, history scans or remote CI polls.
 
 ## Ablation review
 
-The existing composer, task strip and bounded projection suffice for
+The existing composer and bounded projection suffice for
 batch-level display. Keep batch and task identities separate because
 their lifetimes diverge at handoff. A per-call tracker, an additional
 store or a timer read cannot establish admission from the default facts.

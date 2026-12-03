@@ -104,6 +104,7 @@ impl Worker {
         self.line_configurations.clear();
         self.unreadable_line = None;
         self.focus = DEFAULT_BRANCH_ID.into();
+        self.reset_loops();
         self.side = None;
         self.lines.clear();
         self.task_history.clear();

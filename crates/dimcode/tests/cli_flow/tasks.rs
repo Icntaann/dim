@@ -2347,7 +2347,7 @@ fn tui_workflow_runs_are_discovered_from_facts_and_stopped_through_their_owner()
         wire.quiet(Duration::from_millis(1500));
     });
     let mut terminal = Terminal::resume_tui(home.command());
-    terminal.until("1 in background");
+    terminal.until("◐ 1 task");
     terminal.write(b"/tasks\r");
     terminal.until("nightly-check");
     terminal.until("workflow");
@@ -2439,7 +2439,7 @@ fn tui_workflow_inventory_errors_block_stop_all_until_reopen_and_stops_follow_ot
     });
     let mut terminal = Terminal::resume_tui(home.command());
     terminal.resize(160, 32);
-    terminal.until("2 in background");
+    terminal.until("◐ 2 tasks");
     terminal.write(b"/tasks\r");
     terminal.until("Workflow: last observed; refresh failed");
     terminal.until("store busy");

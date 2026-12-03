@@ -955,7 +955,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 允许 · a 始终允许 · n 拒绝 · ←→/Tab 切换 · Enter 确认"
         }
-        "{count} in background · /tasks" => "后台 {count} 项 · /tasks",
+        "1 subagent" => "1 个子智能体",
+        "{count} subagents" => "{count} 个子智能体",
+        "1 loop" => "1 个循环",
+        "{count} loops" => "{count} 个循环",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}：{error} 你的文本已保留在 {path}"
         }

@@ -1014,7 +1014,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y 허용 · a 항상 · n 거부 · ←→/Tab 이동 · Enter 확인"
         }
-        "{count} in background · /tasks" => "백그라운드 {count}개 · /tasks",
+        "1 subagent" => "하위 에이전트 1개",
+        "{count} subagents" => "하위 에이전트 {count}개",
+        "1 loop" => "루프 1개",
+        "{count} loops" => "루프 {count}개",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} 입력한 텍스트는 {path}에 보관됩니다"
         }

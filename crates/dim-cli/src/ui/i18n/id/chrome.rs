@@ -1066,7 +1066,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y izinkan · a selalu · n tolak · ←→/Tab pindah · Enter konfirmasi"
         }
-        "{count} in background · /tasks" => "{count} di latar belakang · /tasks",
+        "1 subagent" => "1 subagen",
+        "{count} subagents" => "{count} subagen",
+        "1 loop" => "1 perulangan",
+        "{count} loops" => "{count} perulangan",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Teks Anda disimpan di {path}"
         }

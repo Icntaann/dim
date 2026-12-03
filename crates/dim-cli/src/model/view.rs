@@ -346,18 +346,6 @@ pub enum TaskOutcome {
     Stopped,
 }
 
-impl TaskOutcome {
-    /// The mark the task row draws before a finished task's label, one cell
-    /// each.
-    pub fn mark(self) -> &'static str {
-        match self {
-            Self::Completed => "\u{2713} ",
-            Self::Failed => "\u{2717} ",
-            Self::Stopped => "\u{2298} ",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskFinish {
     pub at: u64,
@@ -512,6 +500,8 @@ pub struct ViewSnapshot {
     pub queued: Vec<QueuedInput>,
     /// Unfinished tasks followed by the latest 50 terminal facts.
     pub tasks: Vec<TaskView>,
+    /// Running or waiting Scheduler loops on the shown branch.
+    pub active_loops: usize,
     /// Native Agent identities whose shared name lookup has not settled.
     pub pending_agent_names: Vec<String>,
     pub task_history_loading: usize,

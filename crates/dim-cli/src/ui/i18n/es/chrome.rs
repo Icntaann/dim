@@ -1100,7 +1100,10 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "y allow · a always · n reject · ←→/Tab move · Enter confirm" => {
             "y permitir · a siempre · n denegar · ←→/Tab mover · Enter confirmar"
         }
-        "{count} in background · /tasks" => "{count} en segundo plano · /tasks",
+        "1 subagent" => "1 subagente",
+        "{count} subagents" => "{count} subagentes",
+        "1 loop" => "1 bucle",
+        "{count} loops" => "{count} bucles",
         "{field}: {error} Your text is kept in {path}" => {
             "{field}: {error} Tu texto se conserva en {path}"
         }
