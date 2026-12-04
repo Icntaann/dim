@@ -11265,11 +11265,14 @@ async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
     let command = events
         .iter()
         .find(|event| {
-            matches!(&event.kind, EventKind::InputMessage(data) if data.user.as_ref().is_some_and(|user| {
+            let EventKind::InputMessage(data) = &event.kind else {
+                return false;
+            };
+            data.user.as_ref().is_some_and(|user| {
                 user.content
                     .iter()
                     .any(|block| matches!(block, ContentBlock::Text { text } if text == &create))
-            }))
+            })
         })
         .map(|event| event.id.clone())
         .expect("the second create's input is committed");
@@ -11294,7 +11297,10 @@ async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
             _ => None,
         })
         .expect("the second create's turn committed a compaction pinning its input");
-    assert!(turn.is_some(), "the compaction names the turn that pinned it");
+    assert!(
+        turn.is_some(),
+        "the compaction names the turn that pinned it"
+    );
     assert!(
         replacement
             .iter()
