@@ -507,6 +507,7 @@ pub async fn write_result_from(
     let prefix = data
         .decode()
         .map_err(|error| PluginFileError::Io(error.to_string()))?;
+    let done = first.size <= dim_app_server::plugin_files::PAGE_BYTES || first.eof;
     let start = prefix.len() as u64;
     let whole = Arc::new(Mutex::new(Some(prefix)));
     let digest = Digest::default();
@@ -534,6 +535,9 @@ pub async fn write_result_from(
                         digest.update(&bytes);
                         *page.lock().unwrap() = bytes.len() as u64;
                         return Ok(Some(Bytes::new(&bytes)));
+                    }
+                    if done {
+                        return Ok(None);
                     }
                     let at = *page.lock().unwrap();
                     let reply = files_ref
