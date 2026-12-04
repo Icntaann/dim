@@ -3217,19 +3217,17 @@ impl App {
                 available,
                 saved,
             } => {
-                self.tool_mode = mode.clone();
-                self.tool_mode_effective = effective.clone();
-                self.tool_mode_available = available;
-                if saved
-                    && let Some(error) =
-                        crate::ui::config::write(&self.home, "tool_mode", mode.clone().into())
-                {
-                    self.notices.push(error);
+                if saved && let Some(error) = crate::configure::save_tool_mode(&self.home, &mode) {
+                    self.notices.push(format!("Tool mode not saved: {error}"));
                 }
+                self.tool_mode = mode;
+                self.tool_mode_effective = effective;
+                self.tool_mode_available = available;
                 if let Some(Prompt::Settings(panel)) = &mut self.prompt {
-                    let effective = (!self.session_id.is_empty()).then_some(effective.as_str());
+                    let effective =
+                        (!self.session_id.is_empty()).then_some(self.tool_mode_effective.as_str());
                     panel.set_tool_mode(&tool_mode_row(
-                        &mode,
+                        &self.tool_mode,
                         effective,
                         &self.tool_mode_available,
                     ));
@@ -21800,11 +21798,17 @@ mod tests {
             Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "shell"),
             _ => panic!("Home's tool mode switch reaches the host"),
         }
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("codemode".into()),
+            "the host saves the Home choice, not the UI"
+        );
+        assert_eq!(crate::configure::save_tool_mode(home.path(), "shell"), None);
         app.apply(Update::ToolMode {
             mode: "shell".into(),
             effective: "shell".into(),
             available: vec!["normal".into(), "codemode".into(), "shell".into()],
-            saved: true,
+            saved: false,
         });
         assert_eq!(
             crate::ui::config::read(home.path(), "tool_mode"),
@@ -21865,11 +21869,15 @@ mod tests {
             Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "normal"),
             _ => panic!("the Home switch reaches the host"),
         }
+        assert_eq!(
+            crate::configure::save_tool_mode(home.path(), "normal"),
+            None
+        );
         app.apply(Update::ToolMode {
             mode: "normal".into(),
             effective: "normal".into(),
             available: vec!["normal".into()],
-            saved: true,
+            saved: false,
         });
 
         let restarted = App::new(
@@ -21980,6 +21988,11 @@ mod tests {
             Some(Command::SetToolMode { mode }) => assert_eq!(mode.as_str(), "codemode"),
             _ => panic!("the Home switch starts from the saved default"),
         }
+        assert_eq!(
+            crate::ui::config::read(home.path(), "tool_mode"),
+            Some("normal".into()),
+            "the UI only sends the Home choice; the host saves it"
+        );
     }
 
     /// `/keys` fills an ordinary terminal, and a followed view draws the end of

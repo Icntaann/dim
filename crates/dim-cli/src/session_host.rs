@@ -2401,13 +2401,20 @@ impl Worker {
             Command::ReadToolMode => self.read_tool_mode().await,
             Command::SetToolMode { mode } => {
                 if self.session_id.is_empty() {
-                    let available = self.tool_modes();
-                    self.send(Update::ToolMode {
-                        effective: mode.clone(),
-                        mode,
-                        available,
-                        saved: true,
-                    });
+                    match configure::save_tool_mode(&self.options.home, &mode) {
+                        None => {
+                            let available = self.tool_modes();
+                            self.send(Update::ToolMode {
+                                effective: mode.clone(),
+                                mode,
+                                available,
+                                saved: false,
+                            });
+                        }
+                        Some(error) => {
+                            self.send(Update::Notice(format!("Tool mode not saved: {error}")));
+                        }
+                    }
                 } else if self.client.supports(&["session.tool_mode"]) {
                     let params = json!({"sessionId": self.session_id, "mode": mode});
                     match self
@@ -7943,12 +7950,11 @@ mod tests {
         }
     }
 
-    /// Home has no Session to write: the host echoes the choice so the client
-    /// can remember it for the next Session, and sends no `session.tool_mode`
-    /// request.
+    /// A Home selection is saved before the host acknowledges it; no
+    /// `session.tool_mode` request is sent.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_home_tool_mode_choice_is_echoed_without_a_session() {
+    async fn a_home_tool_mode_command_saves_before_acknowledging() {
         let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
         worker
             .command(Command::SetToolMode {
@@ -7956,6 +7962,11 @@ mod tests {
             })
             .await
             .expect("the command is handled");
+        assert_eq!(
+            crate::configure::saved_tool_mode(&worker.options.home),
+            Some("shell".to_owned()),
+            "the command saves before it acknowledges"
+        );
         match updates.recv().expect("an update") {
             Update::ToolMode {
                 mode,
@@ -7966,9 +7977,35 @@ mod tests {
                 assert_eq!(mode, "shell");
                 assert_eq!(effective, "shell");
                 assert_eq!(available, vec!["normal".to_owned()]);
-                assert!(saved, "the client writes its remembered mode");
+                assert!(!saved, "the host already saved the choice");
             }
             _ => panic!("the tool mode is echoed"),
+        }
+        assert!(
+            sent.lock().unwrap().is_empty(),
+            "no Session means no session.tool_mode request"
+        );
+    }
+
+    /// A Home save failure is reported and not acknowledged, so the row keeps
+    /// the old choice.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_home_tool_mode_save_failure_is_not_acknowledged() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        std::fs::write(worker.options.home.join("config.json"), "{").unwrap();
+        worker
+            .command(Command::SetToolMode {
+                mode: "shell".into(),
+            })
+            .await
+            .expect("the command is handled");
+        match updates.recv().expect("a notice") {
+            Update::Notice(text) => assert!(
+                text.contains("Tool mode not saved"),
+                "the failure is named: {text}"
+            ),
+            _ => panic!("the failure is reported as a notice"),
         }
         assert!(
             sent.lock().unwrap().is_empty(),
