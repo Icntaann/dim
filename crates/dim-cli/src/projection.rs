@@ -21,9 +21,9 @@ use crate::model::shell::ShellRun;
 use crate::model::view::{
     ApprovalView, CompactionDetail, CompactionDetailState, CompactionPart, CompactionPartSize,
     CompactionState, CompactionView, Dispatch, FailureDetail, LineCut, LineState, LineView,
-    MemberCard, MemberConversationState, MemberTarget, QueuedInput, RetryView, RowKind, RowTone,
-    TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, TurnEnd, ViewRow, ViewSnapshot,
-    WorkflowAction, WorkflowView,
+    MemberCard, MemberConversationState, MemberTarget, PlanRecovery, QueuedInput, RetryView,
+    RowKind, RowTone, TaskFinish, TaskKind, TaskOutcome, TaskTarget, TaskView, TurnEnd, ViewRow,
+    ViewSnapshot, WorkflowAction, WorkflowView,
 };
 use crate::wire::{
     ActivityState, Event, EventContent, Progress, ReportState, WorkflowEvent, WorkflowEventKind,
@@ -702,18 +702,36 @@ impl Projection {
                     budget,
                 } = &data.outcome
                 {
-                    let line = match (presentation, failure) {
-                        (Some(presentation), _) => {
+                    let plan = presentation
+                        .as_ref()
+                        .and_then(PlanRecovery::from_presentation);
+                    let line = match (presentation, failure, plan) {
+                        (_, Some(failure), Some(plan)) => {
+                            use crate::ui::i18n::t;
+                            let mut text = if incomplete {
+                                format!("{} ", t("The response above is incomplete."))
+                            } else {
+                                String::new()
+                            };
+                            text.push_str(t(match plan {
+                                PlanRecovery::Exhausted => "This period's credits are used up.",
+                                PlanRecovery::Expired => "Your plan has expired.",
+                                PlanRecovery::NoSubscription => "No active plan.",
+                                PlanRecovery::RenewOrUpgrade => "The plan or available credits do not cover this request. Run /usage for details.",
+                            }));
+                            Some((text, Some(failure_detail(failure, Some(plan)))))
+                        }
+                        (Some(presentation), _, _) => {
                             Some((presentation_line(presentation, error), None))
                         }
-                        (None, Some(failure)) => Some((
+                        (None, Some(failure), _) => Some((
                             failure_line(failure, incomplete),
-                            Some(failure_detail(failure)),
+                            Some(failure_detail(failure, None)),
                         )),
-                        (None, None) if budget.is_none() => {
+                        (None, None, _) if budget.is_none() => {
                             Some((format!("model failed: {error}"), None))
                         }
-                        (None, None) => None,
+                        (None, None, _) => None,
                     };
                     if let Some((text, detail)) = line {
                         self.push_error(text, detail);
@@ -836,11 +854,12 @@ impl Projection {
             .filter(|input| input.mode != InputMode::Steer && input.has_raw_blocks == Some(false))
     }
 
-    /// The content of a held operator message for user queue actions.
-    pub fn held_input(&self, input_id: &str) -> Option<&UserInput> {
-        self.user_queue()
-            .find(|input| input.input_id == input_id && !input.applied)
-            .and_then(|input| input.user.as_ref())
+    /// The original event sequence and content of a held operator message.
+    pub fn held_input(&self, input_id: &str) -> Option<(u64, &UserInput)> {
+        let input = self
+            .user_queue()
+            .find(|input| input.input_id == input_id && !input.applied)?;
+        Some((input.sequence, input.user.as_ref()?))
     }
 
     pub fn add_approval(
@@ -891,7 +910,10 @@ impl Projection {
         branch_id: &str,
         request_id: &str,
         detail: Option<
-            Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+            Result<
+                dim_agent_types::MemberApprovalDescriptorView,
+                crate::member_approval::DetailError,
+            >,
         >,
     ) {
         if let Some(approval) = self
@@ -1468,7 +1490,7 @@ impl Projection {
         &mut self,
         request: &str,
         call: &str,
-        origin: Option<dim_agent_types::ToolUseData>,
+        origin: Option<dim_agent_types::ToolUseView>,
     ) {
         if let Some(index) = self.rows.iter().position(|row| {
             row.batch.as_deref() == Some(request) && row.call_id.as_deref() == Some(call)
@@ -2411,13 +2433,10 @@ const SKILL_BLOCK: &str = "<dim-skill name=\"";
 /// The text of `blocks` verbatim, one block per line. For the model's own
 /// text — a tool result, a provider message — where a marker is part of what
 /// it said (`<dim-hooks …>` in a tool result stays as written).
-fn text_of(blocks: &[ContentBlock]) -> String {
+fn text_of(blocks: &[dim_agent_types::ToolContentBlock]) -> String {
     blocks
         .iter()
-        .filter_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => None,
-        })
+        .filter_map(dim_agent_types::ToolContentBlock::text)
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2433,12 +2452,9 @@ pub(crate) fn user_text(blocks: &[ContentBlock]) -> String {
         .enumerate()
         .filter(|(index, block)| match block {
             ContentBlock::Text { text } => !markup::runtime_context(*index, text),
-            ContentBlock::Image { .. } => true,
+            _ => true,
         })
-        .filter_map(|(_, block)| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            ContentBlock::Image { .. } => None,
-        })
+        .filter_map(|(_, block)| block.text())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -2493,7 +2509,7 @@ pub(crate) fn context_lines(blocks: &[ContentBlock]) -> Vec<String> {
                     None
                 }
             }
-            ContentBlock::Image { .. } => None,
+            _ => None,
         })
         .collect()
 }
@@ -2532,7 +2548,7 @@ pub(crate) fn hook_follow_up_label(lines: usize) -> String {
 fn recallable(blocks: &[ContentBlock]) -> bool {
     blocks.iter().enumerate().all(|(index, block)| match block {
         ContentBlock::Text { text } => index == 0 || markup::runtime_context(index, text),
-        ContentBlock::Image { .. } => false,
+        _ => false,
     })
 }
 
@@ -2562,7 +2578,9 @@ fn user_display(blocks: &[ContentBlock]) -> Option<String> {
     for (index, block) in blocks.iter().enumerate() {
         match block {
             ContentBlock::Text { text } if markup::runtime_context(index, text) => {}
-            ContentBlock::Text { text } => lines.push(text.clone()),
+            ContentBlock::Text { text } | ContentBlock::Attachment { text, .. } => {
+                lines.push(text.clone())
+            }
             ContentBlock::Image { .. } => {
                 images += 1;
                 lines.push(crate::images::marker(images, ""));
@@ -2657,8 +2675,9 @@ fn run_finish(run: &crate::wire::WorkflowRun) -> Option<TaskFinish> {
     })
 }
 
-fn failure_detail(failure: &ModelFailure) -> FailureDetail {
+fn failure_detail(failure: &ModelFailure, plan_recovery: Option<PlanRecovery>) -> FailureDetail {
     FailureDetail {
+        plan_recovery,
         kind: failure.kind,
         status: failure.status,
         provider_code: failure.provider_code.clone(),
@@ -3729,7 +3748,7 @@ mod tests {
         assert_eq!(live.snapshot().queued[0].text, "Compare\nwith");
         assert_eq!(live.snapshot().queued[0].display.as_deref(), Some(expected));
         assert_eq!(
-            serde_json::to_value(live.held_input("mixed-images").unwrap()).unwrap(),
+            serde_json::to_value(live.held_input("mixed-images").unwrap().1).unwrap(),
             mixed["data"]["user"],
             "display markers preserve the original queued image blocks"
         );
@@ -4543,6 +4562,95 @@ mod tests {
         let row = rows.iter().find(|row| row.kind == RowKind::Error).unwrap();
         assert_eq!(row.text, "model failed: provider words. Try later.");
         assert!(row.failure.is_none());
+    }
+
+    #[test]
+    fn dim_relay_plan_recovery_renders_full_targets_at_narrow_width() {
+        use crate::ui::render::markdown::MarkdownRenderer;
+        use crate::ui::theme::{Appearance, ColorMode, Theme};
+        use crate::ui::transcript::{block::project_row, blocks::render_block, tool_group::Detail};
+
+        let issuer = "https://accounts.enterprise.example.test";
+        let theme = Theme::system(ColorMode::TrueColor, Appearance::Dark, None);
+        let markdown = MarkdownRenderer::new(&theme);
+        let subscription = format!("{issuer}/console/subscription");
+        let pricing = format!("{issuer}/console/pricing");
+        for (reason, labels, urls, usage_hint) in [
+            (
+                "quota_exhausted",
+                &["Buy top-up pack", "Upgrade plan"][..],
+                vec![&subscription, &pricing],
+                false,
+            ),
+            (
+                "subscription_expired",
+                &["Renew current plan", "Choose another plan"][..],
+                vec![&subscription, &pricing],
+                false,
+            ),
+            (
+                "no_subscription",
+                &["Subscribe to a plan"][..],
+                vec![&pricing],
+                false,
+            ),
+            (
+                "feature_not_entitled",
+                &["Renew / upgrade"][..],
+                vec![&pricing],
+                true,
+            ),
+        ] {
+            let mut projection = Projection::default();
+            apply(
+                &mut projection,
+                &[model_end(
+                    1,
+                    failure_data(serde_json::json!({
+                        "failure": failure_fact(),
+                        "presentation": {"source": "dim_oauth_relay", "reason": reason, "action": "view_plan"},
+                    })),
+                )],
+            );
+            let rows = projection.snapshot().rows;
+            let index = rows
+                .iter()
+                .position(|row| row.kind == RowKind::Error)
+                .unwrap();
+            let block = project_row(&rows, index, Detail::Collapsed, Some(issuer));
+            for fullscreen in [false, true] {
+                let rendered = render_block(&block, 38, &theme.palette, &markdown, fullscreen);
+                let shown = rendered.join("\n");
+                assert_eq!(shown.contains("/usage"), usage_hint, "{shown}");
+                assert!(
+                    !shown.contains("view_plan") && !shown.contains("upstream 503"),
+                    "{shown}"
+                );
+                let mut offset = 0;
+                for (&label, url) in labels.iter().zip(&urls) {
+                    let after_label =
+                        shown[offset..].find(label).expect(label) + offset + label.len();
+                    let target = format!("\x1b]8;;{url}\x1b\\");
+                    let first = shown[after_label..].find(&target).expect(url) + after_label;
+                    assert!(
+                        shown[after_label..first].contains('\n'),
+                        "URL starts on the label row"
+                    );
+                    assert_eq!(
+                        shown.matches(&target).count(),
+                        2,
+                        "both wrapped rows must open the full URL"
+                    );
+                    offset = first + target.len();
+                }
+                let targets = shown.matches("\x1b]8;;https://").count();
+                assert_eq!(
+                    targets,
+                    urls.len() * 2,
+                    "unexpected recovery entry: {shown}"
+                );
+            }
+        }
     }
 
     #[test]

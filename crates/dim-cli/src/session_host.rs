@@ -126,6 +126,11 @@ struct AccountStatus {
     generation: AccountGeneration,
     account: Option<Account>,
 }
+
+enum AccountRead {
+    Providers(String),
+    Status(String),
+}
 /// `provider.update`'s answer to what it did with the record's models when
 /// the patch changed its connection.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -369,6 +374,7 @@ struct Worker {
     output_request: Option<(u64, bool)>,
     repository_request: Option<(u64, uuid::Uuid)>,
     catalog_request: Option<(u64, String, bool, SessionsScope, bool)>,
+    account_read: Option<(u64, AccountRead)>,
     account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
     expired_account: Option<AccountGeneration>,
     /// When the next snapshot goes out; set by the first unpublished change.
@@ -517,6 +523,7 @@ async fn prepare_draft(
     session: &str,
     parts: &mut [DraftPart],
     remote: bool,
+    source_references: bool,
 ) -> crate::Result<()> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -524,17 +531,13 @@ async fn prepare_draft(
         session_id: &'a str,
         text: &'a str,
     }
-    #[derive(Deserialize)]
-    struct Stored {
-        path: String,
-    }
     let mut pastes = 0;
     for part in parts {
         match part {
             DraftPart::Text(_) => {}
             DraftPart::Paste(text) => {
                 pastes += 1;
-                let stored: Stored = client
+                let stored: dim_agent_types::native_files::ImportedFile = client
                     .typed(
                         "attachment.put",
                         serde_json::to_value(Put {
@@ -549,10 +552,17 @@ async fn prepare_draft(
                     stored.path,
                     text.lines().count()
                 );
-                *part = if remote {
-                    DraftPart::Block(dim_agent_types::ContentBlock::Text { text })
-                } else {
-                    DraftPart::Text(text)
+                let block = stored.into_content(
+                    text,
+                    "paste.txt".into(),
+                    Some("text/plain".into()),
+                    source_references,
+                );
+                *part = match block {
+                    dim_agent_types::ContentBlock::Text { text } if !remote => {
+                        DraftPart::Text(text)
+                    }
+                    block => DraftPart::Block(block),
                 };
             }
             DraftPart::File {
@@ -560,9 +570,15 @@ async fn prepare_draft(
                 label,
                 target_image,
             } => {
-                let block =
-                    crate::attachments::resolve_file(client, session, path, label, *target_image)
-                        .await?;
+                let block = crate::attachments::resolve_file(
+                    client,
+                    session,
+                    path,
+                    label,
+                    *target_image,
+                    source_references,
+                )
+                .await?;
                 *part = DraftPart::Block(block);
             }
             DraftPart::Block(block) => {
@@ -706,6 +722,7 @@ async fn run(
                     let line = worker.focus.clone();
                     let config = worker.client.connection_config().clone();
                     let instance = worker.client.instance_id().to_owned();
+                    let source_references = worker.methods.contains("session.sources");
                     preparation.spawn(async move {
                         let prepare = async {
                             if !parts.iter().any(DraftPart::needs_preparation) {
@@ -715,7 +732,9 @@ async fn run(
                             if client.instance_id() != instance {
                                 return Err("Target changed during attachment preparation".into());
                             }
-                            prepare_draft(&mut client, &session, &mut parts, true).await
+                            prepare_draft(
+                                &mut client, &session, &mut parts, true, source_references,
+                            ).await
                         };
                         let result = tokio::select! {
                             result = prepare => result,
@@ -991,6 +1010,7 @@ impl Worker {
             output_request: None,
             repository_request: None,
             catalog_request: None,
+            account_read: None,
             account_expiration_request: None,
             expired_account: None,
             publish_at: None,
@@ -1713,6 +1733,7 @@ impl Worker {
             &self.session_id,
             &mut parts,
             self.options.endpoint.is_some(),
+            self.methods.contains("session.sources"),
         )
         .await
         {
@@ -1859,6 +1880,12 @@ impl Worker {
                 Some(line),
                 None,
                 "The centre moved before /usage ran; no report was printed",
+            ),
+            Command::Copy { line, session } => (
+                session,
+                Some(line),
+                None,
+                "The centre moved before /copy ran; nothing was copied",
             ),
             Command::Earlier { line, session, .. } => (
                 session,
@@ -2313,6 +2340,33 @@ impl Worker {
             }
             Command::Compact { line, .. } => self.compact(&line).await,
             Command::Report(request) => self.report_request(request).await,
+            Command::Copy { .. } => {
+                let text = match self.last_assistant_message().await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => {
+                        self.send(Update::Notice("No assistant message to copy.".into()));
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.report(error.to_string(), true);
+                        return Ok(());
+                    }
+                };
+                if let Some(writer) = crate::clipboard::native_writer() {
+                    let written = tokio::task::spawn_blocking(move || {
+                        crate::clipboard::write_native(writer, &text)
+                    })
+                    .await;
+                    let notice = if written.is_ok_and(|result| result.is_ok()) {
+                        "Copied the last assistant message as Markdown."
+                    } else {
+                        "Could not copy: clipboard unavailable."
+                    };
+                    self.send(Update::Notice(notice.into()));
+                } else {
+                    self.send(Update::CopyToTerminal(text));
+                }
+            }
             Command::Export(format) => {
                 let extension = match format {
                     crate::export::Format::Markdown => "md",
@@ -2795,11 +2849,7 @@ impl Worker {
                     .await;
             }
             Command::LoginStatus(provider_id) => {
-                let account = self
-                    .account(&provider_id)
-                    .await
-                    .map_err(|error| error.to_string());
-                self.send(Update::Login(account));
+                self.read_account(provider_id).await;
             }
             Command::ChatGptProfiles => self.chatgpt_profiles().await,
             Command::SelectChatGptProfile {
@@ -2863,11 +2913,7 @@ impl Worker {
                     Err(error) => format!("Sign-out failed: {error}"),
                 }));
                 if target.namespace == ACCOUNT_NAMESPACE {
-                    let account = self
-                        .account(&target.provider_id)
-                        .await
-                        .map_err(|error| error.to_string());
-                    self.send(Update::Login(account));
+                    self.read_account(target.provider_id).await;
                 } else {
                     let providers = self.providers().await;
                     self.send(Update::Providers(providers));
@@ -3170,7 +3216,7 @@ impl Worker {
                     }
                     return Ok(());
                 }
-                let Some(user) = self.shown().held_input(&input_id).cloned() else {
+                let Some((sequence, user)) = self.shown().held_input(&input_id) else {
                     return Ok(());
                 };
                 let mut params = json!({
@@ -3179,8 +3225,13 @@ impl Worker {
                     "inputId": input_id,
                 });
                 if action == "steer" {
-                    params["steer"] = json!(user);
+                    if self.methods.contains("session.sources") {
+                        params["steerSequence"] = json!(sequence);
+                    } else {
+                        params["steer"] = json!(user);
+                    }
                 }
+                let recalled = (action == "withdraw").then(|| user.clone());
                 #[derive(Deserialize)]
                 struct Withdrawn {
                     status: String,
@@ -3196,15 +3247,15 @@ impl Worker {
                     self.retired_inputs
                         .insert(input_id, withdrawn.status == "notHeld");
                 }
-                match result {
-                    Ok(withdrawn) if withdrawn.status == "notHeld" => {
+                match (result, recalled) {
+                    (Ok(withdrawn), _) if withdrawn.status == "notHeld" => {
                         self.send(Update::Notice(QUEUE_LEFT.into()))
                     }
-                    Ok(withdrawn) if withdrawn.status == "deleted" && action == "withdraw" => {
+                    (Ok(withdrawn), Some(user)) if withdrawn.status == "deleted" => {
                         self.send(Update::Withdrawn(user));
                     }
-                    Ok(_) => {}
-                    Err(error) => self.send(Update::Notice(error.to_string())),
+                    (Ok(_), _) => {}
+                    (Err(error), _) => self.send(Update::Notice(error.to_string())),
                 }
             }
         }
@@ -5061,30 +5112,67 @@ impl Worker {
         Ok(())
     }
 
-    /// The signed-in account of a managed provider, or none when signed out.
-    async fn account(&mut self, provider_id: &str) -> crate::Result<Option<Account>> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Provider {
-            provider_id: String,
+    async fn read_account(&mut self, provider_id: String) {
+        self.account_read = None;
+        match self.client.send("account.providers", json!({})).await {
+            Ok(id) => self.account_read = Some((id, AccountRead::Providers(provider_id))),
+            Err(error) => self.send(Update::Login(Err(error.to_string()))),
         }
-        let providers: Vec<Provider> = match self.client.typed("account.providers", json!({})).await
-        {
-            Err(error)
-                if error.downcast_ref::<client::RpcError>().and_then(app_error)
-                    == Some("unknown_method") =>
-            {
-                return Err(PLUGIN_MISSING.into());
+    }
+
+    async fn account_reply(&mut self, read: AccountRead, result: Result<Value, client::RpcError>) {
+        let account = match read {
+            AccountRead::Providers(provider_id) => {
+                let request = async {
+                    #[derive(Deserialize)]
+                    #[serde(rename_all = "camelCase")]
+                    struct Provider {
+                        provider_id: String,
+                    }
+                    let value = result.map_err(|error| {
+                        if app_error(&error) == Some("unknown_method") {
+                            PLUGIN_MISSING.to_owned()
+                        } else {
+                            error.to_string()
+                        }
+                    })?;
+                    let providers: Vec<Provider> = serde_json::from_value(value)
+                        .map_err(|_| "Invalid account.providers response".to_owned())?;
+                    if !providers
+                        .iter()
+                        .any(|entry| entry.provider_id == provider_id)
+                    {
+                        return Err(PLUGIN_MISSING.to_owned());
+                    }
+                    let id = self
+                        .client
+                        .send(
+                            "account.status",
+                            crate::login::target(ACCOUNT_NAMESPACE, &provider_id),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    Ok(id)
+                }
+                .await;
+                match request {
+                    Ok(id) => self.account_read = Some((id, AccountRead::Status(provider_id))),
+                    Err(message) => self.send(Update::Login(Err(message))),
+                }
+                return;
             }
-            result => result?,
+            AccountRead::Status(provider_id) => {
+                result.map_err(|error| error.to_string()).and_then(|value| {
+                    let snapshot = serde_json::from_value(value)
+                        .map_err(|_| "Invalid account.status response".to_owned())?;
+                    Ok(self.adopt_account(&provider_id, snapshot))
+                })
+            }
         };
-        if !providers
-            .iter()
-            .any(|provider| provider.provider_id == provider_id)
-        {
-            return Err(PLUGIN_MISSING.into());
-        }
-        let snapshot = self.account_status(provider_id).await?;
+        self.send(Update::Login(account));
+    }
+
+    fn adopt_account(&mut self, provider_id: &str, snapshot: AccountStatus) -> Option<Account> {
         if provider_id == DIM_OAUTH_ID
             && (snapshot.account.is_none()
                 || self
@@ -5094,12 +5182,12 @@ impl Worker {
         {
             self.clear_account_expiration();
         }
-        Ok(snapshot.account.map(|account| Account {
+        snapshot.account.map(|account| Account {
             issuer: account.issuer,
             subject: crate::sanitize::safe(&account.subject),
             email: account.email.as_deref().map(crate::sanitize::safe),
             name: account.name.as_deref().map(crate::sanitize::safe),
-        }))
+        })
     }
 
     async fn account_status(&mut self, provider_id: &str) -> crate::Result<AccountStatus> {
@@ -5454,6 +5542,15 @@ impl Worker {
         id: u64,
         result: Result<serde_json::Value, client::RpcError>,
     ) -> crate::Result<()> {
+        if self
+            .account_read
+            .as_ref()
+            .is_some_and(|(request, _)| *request == id)
+        {
+            let (_, read) = self.account_read.take().unwrap();
+            self.account_reply(read, result).await;
+            return Ok(());
+        }
         if self.loop_request == Some(id) {
             self.loop_request = None;
             if !self.loop_stale {
@@ -6135,6 +6232,66 @@ impl Worker {
                 Err(error) => self.send(Update::Notice(format!("Branch details: {error}"))),
             }
         }
+    }
+
+    async fn last_assistant_message(&mut self) -> crate::Result<Option<String>> {
+        let branch = &self.focus;
+        // A bounded window can omit the newest body or start halfway through it.
+        // Read backward at a fixed head, replaying one turn at a time without
+        // changing the shown window. Only the facts that form assistant rows
+        // need to travel across page boundaries.
+        let mut window = dim_client::window::Window::default();
+        let display = self
+            .client
+            .supports(&["session.history.display", "session.history.detail"]);
+        let indexed = self.client.offers("session.history.display.transcript");
+        let mut turn = Vec::new();
+        loop {
+            let params = window.params_with_display(&self.session_id, branch, false, indexed);
+            let (page, at_start): (dim_client::wire::HistoryWindow, bool) = if display {
+                let page: dim_client::wire::DisplayPage =
+                    self.client.typed("session.history.display", params).await?;
+                let at_start = indexed && page.done();
+                (page.into(), at_start)
+            } else {
+                (self.client.typed("session.history", params).await?, false)
+            };
+            let before = page.next(window.before, window.through)?;
+            for value in page.events.into_iter().rev() {
+                let event: Event = serde_json::from_value(value)?;
+                match &event.content {
+                    EventContent::Text(_)
+                    | EventContent::ToolUse(_)
+                    | EventContent::ModelEnd(_) => turn.push(event),
+                    EventContent::TurnEnd(_)
+                        if let Some(text) = Self::assistant_in_turn(branch, &mut turn) =>
+                    {
+                        return Ok(Some(text));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(before) = before.filter(|_| !at_start) else {
+                return Ok(Self::assistant_in_turn(branch, &mut turn));
+            };
+            window = dim_client::window::Window::earlier(before, page.through);
+        }
+    }
+
+    fn assistant_in_turn(branch: &str, reversed: &mut Vec<Event>) -> Option<String> {
+        let mut projection = Projection::for_branch(branch);
+        for event in reversed.drain(..).rev() {
+            projection.replay(branch, &event);
+        }
+        projection
+            .rows()
+            .iter()
+            .rev()
+            .find(|row| {
+                row.kind == crate::model::view::RowKind::AssistantMessage
+                    && !row.text.trim().is_empty()
+            })
+            .map(|row| row.text.clone())
     }
 
     /// The transcript the screen shows: the focused line's, or `main`'s.

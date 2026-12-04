@@ -53,6 +53,9 @@ export const part = definePlugin({
         alive()
         calls++
         if (call.arguments.text === 'malformed') return { content: { invalid: true } }
+        if (call.arguments.text === 'attachment') {
+          return { content: [{ type: 'attachment', text: 'file', fileId: 'file-1', name: 'note.txt', bytes: 4 }] }
+        }
         if (call.arguments.text === 'declares') {
           return {
             content: 'declared',
