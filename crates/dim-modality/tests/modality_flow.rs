@@ -7575,3 +7575,115 @@ async fn browser_task_files_are_owned_and_chat_results_survive_task_retention() 
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+/// The shipped batch script waits on the tasks it submitted, keeping each id
+/// with its destination: the shared queue would include other clients' work
+/// and miss this batch's tasks that already started.
+#[test]
+fn the_shipped_batch_waits_on_its_own_submissions() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let skill = std::fs::read_to_string(
+        root.join("../../runtime/plugins/modality/skills/modality/SKILL.md"),
+    )
+    .expect("the shipped Skill");
+    let script = skill
+        .split("```bash")
+        .skip(1)
+        .filter_map(|block| block.split("```").next())
+        .find(|block| block.contains("--no-wait") && block.contains("inputs.tsv"))
+        .expect("the batch script");
+    let directory = std::env::temp_dir().join(format!("dm-batch-{}", uuid::Uuid::new_v4()));
+    let bin = directory.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let stub = bin.join("dimcode");
+    std::fs::write(
+        &stub,
+        r#"#!/bin/sh
+echo "$*" >> "$STUB_DIR/calls.log"
+case "$*" in
+  *"task list"*) echo "the shipped batch must not list the shared queue" >&2; exit 3 ;;
+esac
+if [ "$1" = "image" ]; then
+  count=$(cat "$STUB_DIR/count" 2>/dev/null || echo 0)
+  count=$((count + 1))
+  echo "$count" > "$STUB_DIR/count"
+  echo "mt_$count"
+  exit 0
+fi
+if [ "$1" = "modality" ] && [ "$2" = "task" ] && [ "$3" = "wait" ]; then
+  id="$4"
+  shift 4
+  out="."
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--out" ]; then out="$2"; shift 2; continue; fi
+    shift
+  done
+  mkdir -p "$out"
+  printf '%s\n' "$id" > "$out/result.txt"
+  exit 0
+fi
+echo "unexpected call: $*" >&2
+exit 4
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        directory.join("inputs.tsv"),
+        "a boat\tin-1.png\nsecond\tin-2.png\n",
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .current_dir(&directory)
+        .env("PATH", path)
+        .env("STUB_DIR", &directory)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let pairs = std::fs::read_to_string(directory.join("tasks.tsv")).unwrap();
+    assert_eq!(pairs, "mt_1\tout/in-1\nmt_2\tout/in-2\n", "{pairs}");
+    for (id, out) in [("mt_1", "in-1"), ("mt_2", "in-2")] {
+        assert_eq!(
+            std::fs::read_to_string(directory.join(format!("out/{out}/result.txt"))).unwrap(),
+            format!("{id}\n"),
+            "the {out} row keeps its own result"
+        );
+    }
+    let calls = std::fs::read_to_string(directory.join("calls.log")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .filter(|line| line.starts_with("image "))
+            .count()
+            == 2,
+        "{calls}"
+    );
+    for id in ["mt_1", "mt_2"] {
+        assert!(
+            calls.lines().any(|line| line
+                == format!(
+                    "modality task wait {id} --out out/in-{}",
+                    id.trim_start_matches("mt_")
+                )),
+            "{id} is waited on with its own destination: {calls}"
+        );
+    }
+    assert!(
+        !calls.contains("task list"),
+        "the batch waits on its own submissions: {calls}"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}

@@ -53,19 +53,27 @@ there, and the record then says `remote_cancel: unsupported`.
 
 ## Batch: one program, not one call per file
 
-Put the loop in a script and run it once. Each line of `inputs.tsv` is an input row:
+Put the loop in a script and run it once. Each line of `inputs.tsv` is an input row. Keep every
+returned task id with the destination it was submitted for, and wait on those pairs: a shared
+`task list` of queued tasks includes other clients' work and misses this batch's tasks that have
+already started or finished.
 
 ```bash
 while IFS=$'\t' read -r prompt file; do
-  dimcode image edit "$prompt" "$file" --out "out/$(basename "${file%.*}")" --no-wait
-done < inputs.tsv
-for id in $(dimcode modality task list --state queued | cut -f1); do
-  dimcode modality task wait "$id" --out out
-done
+  out="out/$(basename "${file%.*}")"
+  id=$(dimcode image edit "$prompt" "$file" --no-wait)
+  printf '%s\t%s\n' "$id" "$out"
+done < inputs.tsv > tasks.tsv
+while IFS=$'\t' read -r id out; do
+  dimcode modality task wait "$id" --out "$out"
+done < tasks.tsv
 ```
 
-Submit with `--no-wait` for concurrent work, then wait; or run the whole loop with `wait` when
-each result is needed before the next step. Paginate with `--after ID` when a list fills.
+This submits the whole batch first and waits afterwards, so the provider works on it
+concurrently. With `--no-wait` each submission prints its task id and returns; `--out` on `wait`
+is what writes the result files, so each row's destination travels with its id in `tasks.tsv`. Run
+the submitting loop with `wait` instead when each result is needed before the next row. Paginate
+with `--after ID` when a `task list` fills.
 
 ## When there is no shell
 
@@ -78,10 +86,14 @@ daemon socket, call the `modality` tool instead. It offers the same work as five
 - `status` and `wait` read one task by `taskId`; `wait` takes `timeoutMs`.
 - `cancel` cancels it by `taskId`.
 
-The tool returns the task id, the state and the result files' paths, plus transcription or OCR
-text; it does not attach pixels, so `read` an image path to look at it. Input files must be
-inside the Session's file access; a path outside it, including a symbolic link that leaves it, is
-refused before anything is submitted.
+The tool returns the task id, the state and the result files' names, media types, sizes and
+paths, plus transcription or OCR text; it does not attach pixels, so `read` an image path to look
+at it. Outside full-access, reading a result path asks for approval, because the result lives in
+Modality's own files. Without a shell, a Web client imports the result into the Session by task id
+and file name (`modality-results`); a paired remote client has no download route, so it submits,
+reads the state and the text, and waits. Input files must be inside the Session's file access; a
+path outside it, including a symbolic link that leaves it, is refused before anything is
+submitted.
 
 ## Costs
 
