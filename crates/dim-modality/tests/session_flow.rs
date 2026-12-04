@@ -30,7 +30,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
@@ -369,6 +369,9 @@ impl Plugin for FaceProbe {
 // ---------------------------------------------------------------------------
 struct Client {
     stream: BufReader<UnixStream>,
+    /// Bytes of a frame whose newline has not arrived yet: a cancelled read
+    /// keeps what it had read here, so the 20 ms polls lose no frame.
+    pending: Vec<u8>,
     id: u64,
     notices: Vec<Value>,
 }
@@ -379,6 +382,7 @@ impl Client {
             .unwrap();
         let mut this = Self {
             stream: BufReader::new(stream),
+            pending: vec![],
             id: 0,
             notices: vec![],
         };
@@ -401,9 +405,17 @@ impl Client {
         self.id
     }
     async fn next(&mut self) -> Value {
-        let mut line = String::new();
-        assert_ne!(self.stream.read_line(&mut line).await.unwrap(), 0);
-        serde_json::from_str(&line).unwrap()
+        loop {
+            if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.pending.drain(..=end).collect();
+                let line = std::str::from_utf8(&line[..line.len() - 1]).unwrap();
+                return serde_json::from_str(line).unwrap();
+            }
+            let mut chunk = [0u8; 8192];
+            let count = self.stream.read(&mut chunk).await.unwrap();
+            assert_ne!(count, 0);
+            self.pending.extend_from_slice(&chunk[..count]);
+        }
     }
     async fn rpc(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params).await;
@@ -415,11 +427,61 @@ impl Client {
             self.notices.push(value);
         }
     }
+    /// Reads until the `session.event` of step `name` that names `call_id` in
+    /// its dispatched calls or in its results; notices read on the way stay in
+    /// `notices`.
+    async fn event(&mut self, name: &str, call_id: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(index) = self
+                .notices
+                .iter()
+                .position(|value| names_call(value, name, call_id))
+            {
+                return self.notices.remove(index)["params"]["event"].clone();
+            }
+            match tokio::time::timeout_at(deadline, self.next()).await {
+                Ok(value) => self.notices.push(value),
+                Err(_) => panic!(
+                    "the step {name} event of {call_id}: {} notices, last {:?}",
+                    self.notices.len(),
+                    self.notices.last().map(|value| &value["method"])
+                ),
+            }
+        }
+    }
     fn approval(&self) -> Option<&Value> {
         self.notices
             .iter()
             .find(|value| value["method"] == "approval.request")
     }
+}
+
+/// Whether `value` is the `session.event` of step `name` that names `call_id`
+/// in its dispatched calls or in its results.
+fn names_call(value: &Value, name: &str, call_id: &str) -> bool {
+    let event = &value["params"]["event"];
+    let data = &event["data"];
+    let names = |items: &Value| {
+        items.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["id"] == call_id || item["call_id"] == call_id)
+        })
+    };
+    value["method"] == "session.event"
+        && event["type"] == "step"
+        && event["name"] == name
+        && (names(&data["calls"]) || names(&data["results"]))
+}
+
+/// The result of `call_id` in a `step/tool-result` event.
+fn call_result(event: &Value, call_id: &str) -> Value {
+    event["data"]["results"]
+        .as_array()
+        .and_then(|results| results.iter().find(|result| result["call_id"] == call_id))
+        .cloned()
+        .expect("the call's result")
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +1062,9 @@ async fn a_build_unavailable_operation_keeps_the_owner_code_and_reasons_in_the_t
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_wait_releases_the_call_without_writing_the_record() {
     let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    // Held before the task is driven: the fixture's `wait` blocks, so the
+    // record stays `running` and only the stop can end the waiting call.
+    session.adapter.hold();
     session
         .turn(vec![call(
             "c1",
@@ -1007,7 +1072,6 @@ async fn a_cancelled_wait_releases_the_call_without_writing_the_record() {
         )])
         .await;
     let task_id = tool_task(&session);
-    session.adapter.hold();
     session.model.push(vec![call(
         "c2",
         json!({"action":"wait","taskId":task_id,"timeoutMs":60000}),
@@ -1019,17 +1083,7 @@ async fn a_cancelled_wait_releases_the_call_without_writing_the_record() {
             json!({"sessionId":session.id,"branchId":"main","text":"wait"}),
         )
         .await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let status = session
-            .client
-            .rpc("modality.task.status", json!({"task_id":task_id}))
-            .await;
-        if status["result"]["task"]["state"] == "running" {
-            break;
-        }
-        assert!(tokio::time::Instant::now() < deadline, "the wait starts");
-    }
+    session.client.event("tool-call", "c2").await;
     session
         .client
         .rpc(
@@ -1037,13 +1091,20 @@ async fn a_cancelled_wait_releases_the_call_without_writing_the_record() {
             json!({"sessionId":session.id,"branchId":"main"}),
         )
         .await;
+    let event = session.client.event("tool-result", "c2").await;
+    let result = call_result(&event, "c2");
+    let text = result["result"]["content"].as_str().unwrap_or_default();
+    assert!(
+        text.starts_with("operation_interrupted: "),
+        "the stop reaches the owner's wait: {result}"
+    );
     let status = session
         .client
         .rpc("modality.task.status", json!({"task_id":task_id}))
         .await;
     assert!(status.get("error").is_none(), "{status}");
-    assert_ne!(
-        status["result"]["task"]["state"], "cancelled",
+    assert_eq!(
+        status["result"]["task"]["state"], "running",
         "the record is untouched: {status}"
     );
     session.adapter.release();
