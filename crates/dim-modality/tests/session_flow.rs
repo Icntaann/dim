@@ -9,6 +9,7 @@ use dim_agent_capabilities::host::{
     HostFuture, ModalityConnection, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
     ModelStream,
 };
+use dim_agent_capabilities::methods::RpcError;
 use dim_agent_capabilities::{defaults, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names, SessionConfig};
 use dim_agent_types::grant::GrantMode;
@@ -19,11 +20,13 @@ use dim_agent_types::{
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_modality::{
     AdapterError, AdapterFuture, AdapterOperation, AdapterOutput, Job, JobFile, ModalityAdapter,
-    ModalityAdapterService, RealtimeEvent, RealtimeFrame, RealtimeOpened, RemoteCancel, Submitted,
+    ModalityAdapterService, ModalityTasksError, RealtimeEvent, RealtimeFrame, RealtimeOpened,
+    RemoteCancel, Submitted,
 };
 use rutis::Ctx;
 use rutis::Plugin;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis_bridge::session::{HostDispatch, Value as BridgeValue, decode_value, host_key, settle};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -348,6 +351,22 @@ impl DynPlugin for FactsPart {
 }
 
 // ---------------------------------------------------------------------------
+// The face probe: records the process context so a test can call
+// `modalityTasks` over its wire form, without naming the owner's type.
+// ---------------------------------------------------------------------------
+struct FaceProbe(Arc<Mutex<Option<Ctx>>>);
+impl Plugin for FaceProbe {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "SessionFlowFaceProbe"
+    }
+    async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+        *self.0.lock().unwrap() = Some(ctx.clone());
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The wire client: newline JSON-RPC over the Unix socket.
 // ---------------------------------------------------------------------------
 struct Client {
@@ -442,6 +461,7 @@ struct Session {
     client: Client,
     model: Arc<Script>,
     adapter: Arc<FixtureAdapter>,
+    face: Arc<Mutex<Option<Ctx>>>,
     home: PathBuf,
     workspace: PathBuf,
     id: String,
@@ -471,6 +491,8 @@ impl Session {
         };
         let facts = Arc::new(WorkspaceFacts(workspace.clone()));
         let fixture = adapter.clone();
+        let face = Arc::new(Mutex::new(None));
+        let probe = face.clone();
         let mut builder = AgentBuilder::new(AgentConfig::default());
         builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
             dim_agent_runtime::MemoryTimelineStore::default(),
@@ -495,6 +517,7 @@ impl Session {
             }),
         );
         builder.plugin(move |_| Ok(Box::new(FixturePlugin(fixture.clone()))));
+        builder.plugin(move |_| Ok(Box::new(FaceProbe(probe.clone()))));
         let server = serve(builder, config).await.unwrap();
         let mut client = Client::connect(&server).await;
         select_provider(&mut client).await;
@@ -508,6 +531,7 @@ impl Session {
             client,
             model,
             adapter,
+            face,
             home,
             workspace,
             id,
@@ -857,7 +881,7 @@ async fn a_local_input_outside_the_facts_is_refused_before_submission() {
 // Scenario 4: the failure vocabulary, a cancelled wait and a remote cancel.
 // ---------------------------------------------------------------------------
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn errors_keep_the_owner_codes_and_reasons() {
+async fn errors_keep_the_owner_codes() {
     let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
     for (input, code) in [
         (
@@ -868,21 +892,148 @@ async fn errors_keep_the_owner_codes_and_reasons() {
             json!({"action":"submit","category":"image","operation":"generate","params":"not an object"}),
             "invalid_input",
         ),
-        (
-            json!({"action":"submit","category":"music","operation":"generate","params":{}}),
-            "modality_failed",
-        ),
     ] {
         session.turn(vec![call("c1", input)]).await;
         let text = tool_text(&session);
         assert!(text.starts_with(code), "{code}: {text}");
     }
-    let unavailable = tool_text(&session);
-    assert!(
-        unavailable.contains("build"),
-        "the three-state reason: {unavailable}"
-    );
     session.cleanup().await;
+}
+
+fn never() -> BridgeValue {
+    BridgeValue::callback(|_| Ok(BridgeValue::future(std::future::pending())))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_unavailable_operation_keeps_the_owner_code_on_the_data_face() {
+    let session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    let ctx = session
+        .face
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the probe saw the process context");
+    let face = ctx
+        .get_at::<dyn HostDispatch>(&host_key("modalityTasks"))
+        .expect("the modalityTasks face is registered");
+    let reply = face
+        .invoke("capabilities", BridgeValue::List(vec![never()]))
+        .expect("capabilities is a face method");
+    let snapshot: Value = decode_value(settle(reply).await.expect("capabilities answers")).unwrap();
+    let reasons = snapshot["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|category| category["category"] == "music")
+        .and_then(|category| category["operations"].as_array())
+        .and_then(|operations| {
+            operations
+                .iter()
+                .find(|operation| operation["operation"] == "generate")
+        })
+        .map(|operation| operation["reasons"].as_array().unwrap().clone())
+        .expect("music.generate is in the snapshot");
+    let reply = face
+        .invoke(
+            "submit",
+            BridgeValue::List(vec![
+                json!({"category":"music","operation":"generate","params":{}}).into(),
+                never(),
+            ]),
+        )
+        .expect("submit is a face method");
+    let error = settle(reply)
+        .await
+        .expect_err("the build does not implement music.generate");
+    assert_eq!(error.code(), Some("modality_unavailable"), "{error}");
+    let mut expected = "music.generate is unavailable.".to_owned();
+    for reason in &reasons {
+        expected.push('\n');
+        expected.push_str(reason["dimension"].as_str().unwrap());
+        expected.push_str(": ");
+        expected.push_str(reason["detail"].as_str().unwrap());
+    }
+    assert_eq!(
+        error.data(),
+        Some(json!({"code":"modality_unavailable","message":expected})),
+        "{error}"
+    );
+    drop(face);
+    session.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_unavailable_operation_keeps_the_owner_code_and_reasons_in_the_tool() {
+    let mut session = Session::start(PermissionPreset::FullAccess, &[], true).await;
+    session
+        .turn(vec![call("c1", json!({"action":"capabilities"}))])
+        .await;
+    let snapshot: Value = serde_json::from_str(&tool_text(&session)).unwrap();
+    let reasons = snapshot["categories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|category| category["category"] == "music")
+        .and_then(|category| category["operations"].as_array())
+        .and_then(|operations| {
+            operations
+                .iter()
+                .find(|operation| operation["operation"] == "generate")
+        })
+        .map(|operation| operation["reasons"].as_array().unwrap().clone())
+        .expect("music.generate is in the snapshot");
+    session
+        .turn(vec![call(
+            "c2",
+            json!({"action":"submit","category":"music","operation":"generate","params":{}}),
+        )])
+        .await;
+    let mut expected = "modality_unavailable: music.generate is unavailable.".to_owned();
+    for reason in &reasons {
+        expected.push('\n');
+        expected.push_str(reason["dimension"].as_str().unwrap());
+        expected.push_str(": ");
+        expected.push_str(reason["detail"].as_str().unwrap());
+    }
+    assert_eq!(tool_text(&session), expected);
+    session.cleanup().await;
+}
+
+#[test]
+fn every_owner_code_round_trips_through_the_data_face_error() {
+    for (code, number) in [
+        ("invalid_input", -32602),
+        ("invalid_params", -32602),
+        ("not_found", -32000),
+        ("unavailable", -32000),
+        ("modality_unavailable", -32000),
+        ("modality_unknown_operation", -32000),
+        ("modality_invalid_selection", -32000),
+        ("modality_conflict", -32000),
+        ("model_unavailable", -32000),
+        ("default_unavailable", -32000),
+        ("no_default_model", -32000),
+        ("provider_error", -32000),
+        ("realtime_limit", -32000),
+        ("storage_error", -32000),
+        ("operation_interrupted", -32000),
+        ("service_reloading", -32000),
+        ("modality_failed", -32000),
+    ] {
+        let message = format!("{code} message");
+        let face = ModalityTasksError::from(RpcError::app(number, code, message.clone()));
+        assert_eq!(face.code(), code, "{code}");
+        let back = RpcError::from(face);
+        assert_eq!(back.code, number, "{code}");
+        assert_eq!(back.message, message, "{code}");
+        let data = back.data.expect("the owner's code travels as data");
+        assert_eq!(data.app_error, code, "{code}");
+        assert!(data.details.is_empty(), "{code}");
+        assert!(data.daemon_busy.is_none(), "{code}");
+    }
+    let unknown = ModalityTasksError::from(RpcError::app(-32000, "future_code", "future message"));
+    assert_eq!(unknown.code(), "modality_failed");
+    assert_eq!(unknown.to_string(), "future message");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
