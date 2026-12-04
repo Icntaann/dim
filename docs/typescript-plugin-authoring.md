@@ -367,23 +367,25 @@ Invalid, unversioned or unknown storage records return `invalid_data` and
 preserve the original bytes.
 
 There is no lease to retain and no `backup`; a transaction is one `withLock`.
-Quiesce stops new acquisition; close joins admitted work.
+There is no quiesce or close on the face: the host owns generation close, and a
+row drains its own work on unload.
 
-`readBytes` and `replaceBytes(name, bytes)` use the same names for raw bytes: no
-text envelope is involved, a text file's bytes are its stored envelope, and a
-file over 8 MiB fails `invalid_data`. `list(prefix)` returns one level of a
-directory, sorted, with each entry's name relative to the authorized root and
-its kind; a name is the stored components joined by `/`, ready to pass to
-another operation, and on Unix a backslash is part of a name while on Windows it
-is a separator. `remove(name)` removes a file or a directory tree, waits for a
-writer's key, and answers `cancelled` when the wait ends. Use
-`read(name, offset, length)` for larger files: it returns at most 64 KiB with
-the file's size and whether the page reached its end, an absent file answers
-`data: null`, and there is no reader id to release. `write(name, next)` pulls
-chunks until null and preserves the old file on failure or cancellation.
-`createDirectory(name)` creates the work directory and returns its node-local
-path. A text replacement whose serialized record would exceed the runtime's
-16 MiB frame fails that call; the file is unchanged.
+`readBytes({name})` and `replaceBytes({name, bytes})` use the same names for raw
+bytes: no text envelope is involved, a text file's bytes are its stored
+envelope, and a file over 8 MiB fails `invalid_data`. `list({prefix})` returns
+one level of a directory, sorted, with each entry's name relative to the
+authorized root and its kind; a name is the stored components joined by `/`,
+ready to pass to another operation, and on Unix a backslash is part of a name
+while on Windows it is a separator. `remove({name})` removes a file or a
+directory tree, waits for a writer's key, and answers `cancelled` when the wait
+ends. Use `read({name, offset, length})` for larger files: it returns at most
+64 KiB with the file's size and whether the page reached its end, an absent
+file answers `data: null`, and there is no reader id to release.
+`write({name}, next)` pulls chunks until null and preserves the old file on
+failure or cancellation. `createDirectory({name})` creates the work directory
+and returns its node-local path. A text replacement whose serialized record
+would exceed the 8 MiB whole-update limit fails that call; the file is
+unchanged.
 
 Native storage locking and durability do not make remote side effects atomic.
 After an uncertain external outcome, use that system's reconciliation contract

@@ -5,8 +5,9 @@ use dim_agent_capabilities::file_storage::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
@@ -29,6 +30,10 @@ struct RunDeclaration {
 
 const RELEASED: &str = "released";
 
+/// Nonces owned by live guards in this process. A declaration left by a
+/// previous generation is stale even though its PID and start time are ours.
+static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
 /// Holds a run declaration for the duration of one migration task. Dropping
 /// it releases the declaration under its nonce; a process that dies leaves it
 /// for the next run to reclaim.
@@ -40,6 +45,7 @@ pub(crate) struct RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
+        ACTIVE.lock().unwrap().remove(&self.nonce);
         let files = self.files.clone();
         let path = self.path.clone();
         let nonce = self.nonce.clone();
@@ -114,8 +120,9 @@ pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Resul
     };
     let bytes = serde_json::to_vec(&declaration)
         .map_err(|_| Error::Source("Migration run declaration cannot be encoded".into()))?;
-    let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
-    files
+    ACTIVE.lock().unwrap().insert(nonce.clone());
+    let bytes = Arc::new(Mutex::new(Some(bytes)));
+    let updated = files
         .update(
             UpdateRequest {
                 path: path.clone(),
@@ -129,11 +136,18 @@ pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Resul
                         let current = current
                             .decode()
                             .map_err(|error| FileError::rejected("invalid", error.to_string()))?;
-                        if serde_json::from_slice::<RunDeclaration>(&current).is_ok_and(
+                        let live = serde_json::from_slice::<RunDeclaration>(&current).is_ok_and(
                             |previous| {
-                                declaration_live(&previous) && previous.pid != declaration.pid
+                                if previous.pid == declaration.pid
+                                    && previous.started_at == declaration.started_at
+                                {
+                                    ACTIVE.lock().unwrap().contains(&previous.nonce)
+                                } else {
+                                    declaration_live(&previous)
+                                }
                             },
-                        ) {
+                        );
+                        if live {
                             return Err(FileError::rejected(
                                 "locked",
                                 "another migration run holds the task",
@@ -144,13 +158,16 @@ pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Resul
                 })
             },
         )
-        .await
-        .map_err(|error| match error {
-            FileError::Rejected { reason, .. } if reason == "locked" => {
-                Error::Object("Another migration run holds this task".into())
-            }
-            error => error.into(),
-        })?;
+        .await;
+    if updated.is_err() {
+        ACTIVE.lock().unwrap().remove(&nonce);
+    }
+    updated.map_err(|error| match error {
+        FileError::Rejected { reason, .. } if reason == "locked" => {
+            Error::Object("Another migration run holds this task".into())
+        }
+        error => error.into(),
+    })?;
     Ok(RunGuard {
         files: files.clone(),
         path,

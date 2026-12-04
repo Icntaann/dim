@@ -475,15 +475,15 @@ creates `<root>/<id>/` when it turns a plugin with code on
 an embedding host that supplies rows itself provisions the consumer directories
 at installation. Scheduler uses `scheduler/` and Workflow uses `workflow/`.
 Only `createDirectory` creates missing parents. For an absent parent,
-`write` returns `missing_parent`, `read` returns `data: null`, and `withLock`
-returns `invalid` before invoking its callback. The consumer surfaces that
+`write` returns `io`, `read` returns `data: null`, and `withLock`
+returns `io` before invoking its callback. The consumer surfaces that
 storage failure and starts no run effect; it does not create a Session or
 submit input without the required durable transition.
 
 The actual Node acceptance uses isolated product homes. Public process and
 Session-only configurations read and replace versioned text without a managed
 plugin. Closing the provider rejects new operations and waits for held
-transactions to settle. An unprovisioned parent returns `missing_parent`,
+transactions to settle. An unprovisioned parent returns `io`,
 creates no directory and does not enter the callback; invalid stored bytes
 return `invalid_data` and remain unchanged. Without a product root the process
 row stays Pending while native Sessions remain usable. Managed and public rows

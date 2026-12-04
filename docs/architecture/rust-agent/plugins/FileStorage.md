@@ -365,13 +365,8 @@ copied byte count.
 ## Tests
 
 [file_storage_flow.rs](../../../../crates/dim-agent-capabilities/tests/file_storage_flow.rs):
-the face's contract flow covers whole and paged reads (`size`, `eof`, an absent
-file, `too_large`, `offset == size`, `offset > size`), the four `stat` kinds,
-`write` chunk pulling and cleanup on a failing or cancelled source, `update`
-returning `None` and `Rejected` leaving the file unchanged, `import` of a
-missing, non-regular or oversized source, `create_directory` creating the whole
-tree beneath a missing parent, `list` omitting reserved resources, and `remove`
-waiting for a writer or ending with `cancelled`. The unit tests
+the face's read/write/update/list/remove and claim flows. Error and concurrency
+cases not listed here are covered by the owner's unit tests where present. The unit tests
 `a_generation_follows_the_directory_an_observation_reads`,
 `an_observation_a_release_overtook_installs_no_descriptor` and
 `lock_keys_stay_exclusive_across_concurrent_directory_removal` in the owner

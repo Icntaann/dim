@@ -36,7 +36,8 @@ export default definePlugin({
         if (call.method === 'files.cancel_stream') {
           progress({ phase: 'started' })
           const stop = Promise.withResolvers<Uint8Array | null>()
-          void cancelled.then(() => stop.resolve(null), () => stop.resolve(null))
+          const abort = () => stop.reject(new Error('cancelled'))
+          void cancelled.then(abort, abort)
           return { kind: 'value', value: await files.write({ name: 'media/work/input.bin' }, async () => stop.promise) }
         }
         if (call.method === 'files.stream' || call.method === 'files.failed_stream') {

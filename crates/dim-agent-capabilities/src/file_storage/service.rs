@@ -524,8 +524,6 @@ impl FileStorage {
         };
         {
             let _gate = claim.gate.lock().await;
-        }
-        {
             let mut state = self.state.lock().unwrap();
             state.claims.remove(&id);
         }
@@ -997,8 +995,24 @@ async fn next_chunk(source: Source) -> Result<Option<Bytes>, FileError> {
         return Ok(None);
     };
     if source.read == source.len {
-        guard.take();
-        return Ok(None);
+        let mut extra = [0u8; 1];
+        match source.file.read(&mut extra) {
+            Ok(0) if source.file.metadata()?.len() == source.len => {
+                guard.take();
+                return Ok(None);
+            }
+            Ok(0) => {
+                return Err(FileError::invalid(
+                    "the import source shrank while it was read",
+                ));
+            }
+            Ok(_) => {
+                return Err(FileError::too_large(
+                    "the import source grew beyond its opened length",
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     let remaining = source.len - source.read;
     let mut buffer = vec![0; PAGE_LIMIT.min(remaining) as usize];

@@ -170,6 +170,12 @@ async fn node_public_plugin_files_process_storage_and_caller_cancel() {
     );
     let cancel = client.send("files.cancel_stream", json!({})).await;
     started(&mut client, cancel).await;
+    let restart = tokio::time::timeout(Duration::from_secs(10), server.restart("Rpc")).await;
+    assert!(
+        restart.is_ok(),
+        "Rpc restart waited for the cancelled write"
+    );
+    restart.unwrap().unwrap();
     drop(client);
     let mut client = Client::new_version(&server, false, 3).await;
     tokio::time::sleep(Duration::from_millis(100)).await;

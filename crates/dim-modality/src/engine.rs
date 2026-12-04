@@ -2759,24 +2759,20 @@ impl Shared {
                 }
                 return;
             }
-            let result =
-                task::write_result_from(&self.files, &record.task_id, &file.name, &source_name)
-                    .await;
-            if result.is_ok() {
-                written.push(file.name.clone());
-            }
-            let (bytes, sha256) = match result.map_err(|error| error.to_string()) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.discard_results(&record.task_id, &written).await;
-                    self.fail_settled(slot, cap, "storage_error", error).await;
-                    return;
-                }
-            };
+            let staged =
+                match task::stage_result_from(&self.files, &record.task_id, &source_name).await {
+                    Ok(staged) => staged,
+                    Err(error) => {
+                        self.discard_results(&record.task_id, &written).await;
+                        self.fail_settled(slot, cap, "storage_error", error.to_string())
+                            .await;
+                        return;
+                    }
+                };
             if let Some(limit) = cap {
-                total = total.saturating_add(bytes);
+                total = total.saturating_add(staged.bytes);
                 if total > limit {
-                    let _ = task::remove_result(&self.files, &record.task_id, &file.name).await;
+                    task::discard_staged_result(&self.files, &staged).await;
                     self.discard_results(&record.task_id, &written).await;
                     self.fail_settled(
                         slot,
@@ -2787,13 +2783,23 @@ impl Shared {
                     .await;
                     return;
                 }
-                self.artifacts.after_count(&work, &file.name);
             }
+            self.artifacts.after_count(&work, &file.name);
+            if let Err(error) =
+                task::commit_staged_result(&self.files, &record.task_id, &file.name, &staged).await
+            {
+                task::discard_staged_result(&self.files, &staged).await;
+                self.discard_results(&record.task_id, &written).await;
+                self.fail_settled(slot, cap, "storage_error", error.to_string())
+                    .await;
+                return;
+            }
+            written.push(file.name.clone());
             results.push(ResultFile {
                 name: file.name,
                 media_type: file.media_type,
-                bytes,
-                sha256,
+                bytes: staged.bytes,
+                sha256: staged.sha256,
             });
         }
         let data = match data {

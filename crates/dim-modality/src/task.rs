@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 use std::io::{self, Read};
 use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 /// The record format this build reads and writes (A.4).
 pub const FORMAT_VERSION: u32 = 1;
@@ -485,28 +486,40 @@ pub async fn write_result(
     Ok((digest.bytes(), digest.sha256()))
 }
 
-/// Copies the result file `source_name` to `result_name` in one pass,
-/// answering the byte count and digest of exactly the bytes written.
-pub async fn write_result_from(
+/// A result copied to a private staging file before the caller's count hook
+/// runs, so the bytes published after the hook are exactly the staged bytes.
+pub struct StagedResult {
+    pub staging: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Copies `source_name` to a private staging file and answers the bytes and
+/// digest of that snapshot. A source that changes size while it is read fails
+/// instead of being published short or mixed.
+pub async fn stage_result_from(
     files: &Arc<PluginFiles>,
     task_id: &str,
-    name: &str,
     source_name: &str,
-) -> Result<(u64, String), StoreError> {
+) -> Result<StagedResult, StoreError> {
+    let staging = format!("{}/.stage-{}", result_dir_name(task_id), Uuid::new_v4());
     let digest = Digest::default();
     let counted = digest.clone();
     let files_ref = files.clone();
     let source_name = source_name.to_owned();
     let offset = Arc::new(Mutex::new(0u64));
+    let expected = Arc::new(Mutex::new(None::<u64>));
     let page = offset.clone();
+    let wanted = expected.clone();
     files
         .write(
             NameRequest {
-                name: result_name(task_id, name),
+                name: staging.clone(),
             },
             move || {
                 let source_name = source_name.clone();
                 let page = page.clone();
+                let wanted = wanted.clone();
                 let digest = counted.clone();
                 let files_ref = files_ref.clone();
                 Box::pin(async move {
@@ -514,6 +527,80 @@ pub async fn write_result_from(
                     let reply = files_ref
                         .read(dim_app_server::plugin_files::Read {
                             name: source_name.clone(),
+                            offset: at,
+                            length: dim_app_server::plugin_files::PAGE_BYTES,
+                        })
+                        .await?;
+                    let mut wanted = wanted.lock().unwrap();
+                    let size = *wanted.get_or_insert(reply.size);
+                    if reply.size != size {
+                        return Err(PluginFileError::Io(
+                            "the result source changed size while it was read".into(),
+                        ));
+                    }
+                    let Some(data) = reply.data else {
+                        if at < size {
+                            return Err(PluginFileError::Io(
+                                "the result source shrank while it was read".into(),
+                            ));
+                        }
+                        return Ok(None);
+                    };
+                    let bytes = data
+                        .decode()
+                        .map_err(|error| PluginFileError::Io(error.to_string()))?;
+                    if bytes.is_empty() {
+                        if at < size {
+                            return Err(PluginFileError::Io(
+                                "the result source shrank while it was read".into(),
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    *page.lock().unwrap() = at + bytes.len() as u64;
+                    digest.update(&bytes);
+                    Ok(Some(Bytes::new(&bytes)))
+                })
+            },
+        )
+        .await?;
+    Ok(StagedResult {
+        staging,
+        bytes: digest.bytes(),
+        sha256: digest.sha256(),
+    })
+}
+
+/// Copies a staged result to its final name and verifies that the bytes and
+/// digest are unchanged. The staging file is removed on both outcomes.
+pub async fn commit_staged_result(
+    files: &Arc<PluginFiles>,
+    task_id: &str,
+    name: &str,
+    staged: &StagedResult,
+) -> Result<(), StoreError> {
+    let final_name = result_name(task_id, name);
+    let digest = Digest::default();
+    let counted = digest.clone();
+    let files_ref = files.clone();
+    let staging = staged.staging.clone();
+    let offset = Arc::new(Mutex::new(0u64));
+    let page = offset.clone();
+    files
+        .write(
+            NameRequest {
+                name: final_name.clone(),
+            },
+            move || {
+                let staging = staging.clone();
+                let page = page.clone();
+                let digest = counted.clone();
+                let files_ref = files_ref.clone();
+                Box::pin(async move {
+                    let at = *page.lock().unwrap();
+                    let reply = files_ref
+                        .read(dim_app_server::plugin_files::Read {
+                            name: staging,
                             offset: at,
                             length: dim_app_server::plugin_files::PAGE_BYTES,
                         })
@@ -534,7 +621,29 @@ pub async fn write_result_from(
             },
         )
         .await?;
-    Ok((digest.bytes(), digest.sha256()))
+    let bytes = digest.bytes();
+    let sha256 = digest.sha256();
+    let _ = files
+        .remove(NameRequest {
+            name: staged.staging.clone(),
+        })
+        .await;
+    if bytes != staged.bytes || sha256 != staged.sha256 {
+        let _ = files.remove(NameRequest { name: final_name }).await;
+        return Err(StoreError::Invalid(
+            "the staged result changed while it was committed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Removes a staging file whose result is not going to be published.
+pub async fn discard_staged_result(files: &PluginFiles, staged: &StagedResult) {
+    let _ = files
+        .remove(NameRequest {
+            name: staged.staging.clone(),
+        })
+        .await;
 }
 
 /// Removes one result file of `task_id`, if it exists.
