@@ -111,6 +111,10 @@ fn text(path: &Path) -> String {
 
 #[tokio::test]
 async fn the_face_reads_writes_updates_lists_and_removes() {
+    run_the_face_reads_writes_updates_lists_and_removes().await;
+}
+
+async fn run_the_face_reads_writes_updates_lists_and_removes() {
     let directory = Directory::new();
     let root = directory.root();
     let (_ctx, _plugin, storage) = mount(root.clone()).await;
@@ -323,6 +327,10 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
 
 #[tokio::test]
 async fn a_claim_holds_the_marker_across_updates() {
+    run_a_claim_holds_the_marker_across_updates().await;
+}
+
+async fn run_a_claim_holds_the_marker_across_updates() {
     let directory = Directory::new();
     let root = directory.root();
     let (_ctx, _plugin, storage) = mount(root.clone()).await;
@@ -371,4 +379,18 @@ async fn a_claim_holds_the_marker_across_updates() {
     assert_eq!(fs::read(&auth).unwrap(), b"{\"token\":\"one\"}".to_vec());
 
     let _ = CancellationToken::new();
+}
+
+/// Windows CI runs the two face flows under this name.
+#[cfg(windows)]
+#[test]
+fn file_storage_flow() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("a test runtime");
+    runtime.block_on(async {
+        run_the_face_reads_writes_updates_lists_and_removes().await;
+        run_a_claim_holds_the_marker_across_updates().await;
+    });
 }

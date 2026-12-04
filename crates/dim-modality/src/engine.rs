@@ -2728,7 +2728,7 @@ impl Shared {
                     return;
                 }
             };
-            let Some(_) = first.data else {
+            if first.data.is_none() {
                 let message = match file.name.as_str() {
                     dim_ocr::RESULT_FILE => "The OCR helper wrote no readable result",
                     dim_ocr::TEXT_FILE => "The OCR helper wrote no text",
@@ -2738,7 +2738,7 @@ impl Shared {
                 self.fail_settled(slot, cap, "executor_error", message)
                     .await;
                 return;
-            };
+            }
             if let Some(limit) = cap {
                 total = total.saturating_add(first.size);
                 if total > limit {
@@ -2759,6 +2759,7 @@ impl Shared {
                 &record.task_id,
                 &file.name,
                 &source_name,
+                first,
                 None,
             )
             .await;

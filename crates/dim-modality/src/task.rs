@@ -493,15 +493,9 @@ pub async fn write_result_from(
     task_id: &str,
     name: &str,
     source_name: &str,
+    first: dim_app_server::plugin_files::ReadReply,
     cap: Option<u64>,
 ) -> Result<(u64, String), StoreError> {
-    let first = files
-        .read(dim_app_server::plugin_files::Read {
-            name: source_name.to_owned(),
-            offset: 0,
-            length: dim_app_server::plugin_files::PAGE_BYTES,
-        })
-        .await?;
     let Some(data) = first.data else {
         return Err(StoreError::Invalid("the result source is missing".into()));
     };
@@ -510,20 +504,16 @@ pub async fn write_result_from(
             "the result source exceeds its size limit".into(),
         ));
     }
-    let whole = if first.size <= dim_app_server::plugin_files::PAGE_BYTES || first.eof {
-        Some(
-            data.decode()
-                .map_err(|error| PluginFileError::Io(error.to_string()))?,
-        )
-    } else {
-        None
-    };
-    let whole = Arc::new(Mutex::new(whole));
+    let prefix = data
+        .decode()
+        .map_err(|error| PluginFileError::Io(error.to_string()))?;
+    let start = prefix.len() as u64;
+    let whole = Arc::new(Mutex::new(Some(prefix)));
     let digest = Digest::default();
     let counted = digest.clone();
     let files_ref = files.clone();
     let source_name = source_name.to_owned();
-    let offset = Arc::new(Mutex::new(0u64));
+    let offset = Arc::new(Mutex::new(start));
     let page = offset.clone();
     files
         .write(
