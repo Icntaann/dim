@@ -8,7 +8,8 @@
 //!
 //! [#2242]: https://github.com/arcships/dim/issues/2242
 use crate::engine::{
-    AdmittedInput, Caller, ModalityTasksError, TaskExport, open_verified, same_file,
+    AdmittedInput, Caller, ModalityTasksError, TaskExport, cancel_as, export_as, open_verified,
+    same_file, status_as, submit_as, task_directory, wait_as,
 };
 use crate::task::TaskState;
 use crate::{ModalityTasks, TaskSubmit};
@@ -263,9 +264,7 @@ impl ToolHandler for ModalityTool {
                         let caller = self
                             .caller(&tasks, &task_id, GrantMode::Read, &cancel)
                             .await;
-                        match tasks
-                            .status_as(caller.clone(), crate::TaskStatus { task_id })
-                            .await
+                        match status_as(&tasks, caller.clone(), crate::TaskStatus { task_id }).await
                         {
                             Ok(reply) => self.describe(&tasks, &caller, reply).await,
                             Err(error) => Ok(task_error(error)),
@@ -278,16 +277,16 @@ impl ToolHandler for ModalityTool {
                         let caller = self
                             .caller(&tasks, &task_id, GrantMode::Read, &cancel)
                             .await;
-                        match tasks
-                            .wait_as(
-                                caller.clone(),
-                                crate::TaskWait {
-                                    task_id,
-                                    timeout_ms: input.timeout_ms,
-                                },
-                                cancelled,
-                            )
-                            .await
+                        match wait_as(
+                            &tasks,
+                            caller.clone(),
+                            crate::TaskWait {
+                                task_id,
+                                timeout_ms: input.timeout_ms,
+                            },
+                            cancelled,
+                        )
+                        .await
                         {
                             Ok(reply) => self.describe(&tasks, &caller, reply).await,
                             Err(error) => Ok(task_error(error)),
@@ -300,9 +299,13 @@ impl ToolHandler for ModalityTool {
                         let caller = self
                             .caller(&tasks, &task_id, GrantMode::Write, &cancel)
                             .await;
-                        match tasks
-                            .cancel_as(caller.clone(), crate::TaskCancel { task_id }, cancelled)
-                            .await
+                        match cancel_as(
+                            &tasks,
+                            caller.clone(),
+                            crate::TaskCancel { task_id },
+                            cancelled,
+                        )
+                        .await
                         {
                             Ok(reply) => self.describe(&tasks, &caller, reply).await,
                             Err(error) => Ok(task_error(error)),
@@ -343,10 +346,7 @@ impl ModalityTool {
             client_task_id: input.client_task_id,
         };
         let caller = Caller::Session(self.scope.session_id().clone());
-        match tasks
-            .submit_as(caller.clone(), request, files, cancelled)
-            .await
-        {
+        match submit_as(tasks, caller.clone(), request, files, cancelled).await {
             Ok(reply) => self.describe(tasks, &caller, reply).await,
             Err(error) => Ok(task_error(error)),
         }
@@ -362,7 +362,7 @@ impl ModalityTool {
         cancel: &CancellationToken,
     ) -> Caller {
         let granted = async {
-            let Some(directory) = tasks.task_directory(task_id).await else {
+            let Some(directory) = task_directory(tasks, task_id).await else {
                 return false;
             };
             let Some(facts) = self.ctx.get_at(&self.facts) else {
@@ -510,15 +510,15 @@ impl ModalityTool {
         let mut files = Vec::new();
         if let Some(result) = &record.result {
             for file in &result.files {
-                let path = match tasks
-                    .export_as(
-                        caller.clone(),
-                        TaskExport {
-                            task_id: record.task_id.clone(),
-                            name: file.name.clone(),
-                        },
-                    )
-                    .await
+                let path = match export_as(
+                    tasks,
+                    caller.clone(),
+                    TaskExport {
+                        task_id: record.task_id.clone(),
+                        name: file.name.clone(),
+                    },
+                )
+                .await
                 {
                     Ok(source) => source.path,
                     Err(error) => format!("(path unavailable: {})", error.code()),

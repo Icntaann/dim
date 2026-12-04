@@ -1708,8 +1708,7 @@ impl ModalityTasks {
         request: TaskSubmit,
         cancelled: CancelledFn,
     ) -> Result<TaskReply, ModalityTasksError> {
-        self.submit_as(Caller::of(ctx), request, Vec::new(), cancelled)
-            .await
+        submit_as(self, Caller::of(ctx), request, Vec::new(), cancelled).await
     }
 
     /// `modality.task.status` (A.3).
@@ -1800,93 +1799,97 @@ impl ModalityTasks {
     }
 }
 
-impl ModalityTasks {
-    /// The task directory the Session tool checks a file grant against; `None`
-    /// when this generation does not know the task, so an unknown id never
-    /// creates a directory.
-    pub(crate) async fn task_directory(&self, task_id: &str) -> Option<PathBuf> {
-        self.shared.slot(task_id)?;
-        self.shared
-            .files
-            .directory(&task::task_dir(task_id))
-            .await
-            .ok()
-    }
-
-    /// `modality.task.submit` with inputs the Session tool opened and verified
-    /// (ADR 014); the handles are imported as given, never reopened by path.
-    pub(crate) async fn submit_as(
-        &self,
-        caller: Caller,
-        request: TaskSubmit,
-        admitted: Vec<AdmittedInput>,
-        cancelled: CancelledFn,
-    ) -> Result<TaskReply, ModalityTasksError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), async {
-            self.submit_inner(&caller, request, admitted, &cancel)
-                .await
-                .map_err(ModalityTasksError::from)
-        })
+/// The task directory the Session tool checks a file grant against; `None`
+/// when this generation does not know the task, so an unknown id never creates
+/// a directory.
+pub(crate) async fn task_directory(tasks: &ModalityTasks, task_id: &str) -> Option<PathBuf> {
+    tasks.shared.slot(task_id)?;
+    tasks
+        .shared
+        .files
+        .directory(&task::task_dir(task_id))
         .await
-    }
+        .ok()
+}
 
-    /// `modality.task.status` for the Session tool's chosen caller.
-    pub(crate) async fn status_as(
-        &self,
-        caller: Caller,
-        request: TaskStatus,
-    ) -> Result<TaskReply, ModalityTasksError> {
-        self.status_inner(&caller, request)
+/// `modality.task.submit` with inputs the Session tool opened and verified
+/// (ADR 014); the handles are imported as given, never reopened by path.
+pub(crate) async fn submit_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskSubmit,
+    admitted: Vec<AdmittedInput>,
+    cancelled: CancelledFn,
+) -> Result<TaskReply, ModalityTasksError> {
+    let cancel = CancellationToken::new();
+    let _dropped = cancel.clone().drop_guard();
+    call_until_cancelled(cancelled, cancel.clone(), async {
+        tasks
+            .submit_inner(&caller, request, admitted, &cancel)
             .await
             .map_err(ModalityTasksError::from)
-    }
+    })
+    .await
+}
 
-    /// `modality.task.wait` for the Session tool's chosen caller.
-    pub(crate) async fn wait_as(
-        &self,
-        caller: Caller,
-        request: TaskWait,
-        cancelled: CancelledFn,
-    ) -> Result<TaskReply, ModalityTasksError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), async {
-            self.wait_inner(&caller, request, &cancel, None)
-                .await
-                .map_err(ModalityTasksError::from)
-        })
+/// `modality.task.status` for the Session tool's chosen caller.
+pub(crate) async fn status_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskStatus,
+) -> Result<TaskReply, ModalityTasksError> {
+    tasks
+        .status_inner(&caller, request)
         .await
-    }
+        .map_err(ModalityTasksError::from)
+}
 
-    /// `modality.task.cancel` for the Session tool's chosen caller.
-    pub(crate) async fn cancel_as(
-        &self,
-        caller: Caller,
-        request: TaskCancel,
-        cancelled: CancelledFn,
-    ) -> Result<TaskReply, ModalityTasksError> {
-        let cancel = CancellationToken::new();
-        let _dropped = cancel.clone().drop_guard();
-        call_until_cancelled(cancelled, cancel.clone(), async {
-            self.cancel_inner(&caller, request, &cancel)
-                .await
-                .map_err(ModalityTasksError::from)
-        })
-        .await
-    }
-
-    /// `modality.task.export` for the Session tool's chosen caller.
-    pub(crate) async fn export_as(
-        &self,
-        caller: Caller,
-        request: TaskExport,
-    ) -> Result<dim_agent_types::TaskFileSource, ModalityTasksError> {
-        self.export_inner(&caller, request)
+/// `modality.task.wait` for the Session tool's chosen caller.
+pub(crate) async fn wait_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskWait,
+    cancelled: CancelledFn,
+) -> Result<TaskReply, ModalityTasksError> {
+    let cancel = CancellationToken::new();
+    let _dropped = cancel.clone().drop_guard();
+    call_until_cancelled(cancelled, cancel.clone(), async {
+        tasks
+            .wait_inner(&caller, request, &cancel, None)
             .await
             .map_err(ModalityTasksError::from)
-    }
+    })
+    .await
+}
+
+/// `modality.task.cancel` for the Session tool's chosen caller.
+pub(crate) async fn cancel_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskCancel,
+    cancelled: CancelledFn,
+) -> Result<TaskReply, ModalityTasksError> {
+    let cancel = CancellationToken::new();
+    let _dropped = cancel.clone().drop_guard();
+    call_until_cancelled(cancelled, cancel.clone(), async {
+        tasks
+            .cancel_inner(&caller, request, &cancel)
+            .await
+            .map_err(ModalityTasksError::from)
+    })
+    .await
+}
+
+/// `modality.task.export` for the Session tool's chosen caller.
+pub(crate) async fn export_as(
+    tasks: &ModalityTasks,
+    caller: Caller,
+    request: TaskExport,
+) -> Result<dim_agent_types::TaskFileSource, ModalityTasksError> {
+    tasks
+        .export_inner(&caller, request)
+        .await
+        .map_err(ModalityTasksError::from)
 }
 
 /// `modality.task.wait` for one management call, with its per-call progress
