@@ -48,6 +48,12 @@ export class ProtocolError extends Error {
 
 type Json = Record<string, unknown>
 
+function readMcp(value: unknown, at: string): import("./protocol").McpToolIdentity | undefined {
+  if (value === undefined || value === null) return undefined
+  const source = obj(value, at)
+  return { serverId: str(source, "serverId", at), toolName: str(source, "toolName", at) }
+}
+
 function fail(at: string, expected: string): never {
   throw new ProtocolError(`Invalid ${at}: expected ${expected}`)
 }
@@ -709,18 +715,22 @@ function content(type: string, name: string, data: Json, at: string): EventConte
       return { kind: "thinking", requestId: str(data, "request_id", at), delta: str(data, "delta", at) }
     case "step/text":
       return { kind: "text", requestId: str(data, "request_id", at), delta: str(data, "delta", at) }
-    case "step/tool-use-start":
-      return { kind: "tool-use-start", requestId: str(data, "request_id", at), callId: str(data, "call_id", at), name: str(data, "name", at) }
+    case "step/tool-use-start": {
+      const mcp = readMcp(data.mcp, `${at}.mcp`)
+      return { kind: "tool-use-start", requestId: str(data, "request_id", at), callId: str(data, "call_id", at), name: str(data, "name", at), ...(mcp === undefined ? {} : { mcp }) }
+    }
     case "step/tool-call":
       return { kind: "tool-call", requestId: str(data, "request_id", at), asks: readAsks(arr(data.calls, `${at}.calls`), `${at}.calls`) }
     case "step/tool-use": {
       const call = obj(data.call, `${at}.call`)
+      const mcp = readMcp(call.mcp, `${at}.call.mcp`)
       return {
         kind: "tool-use",
         requestId: str(data, "request_id", at),
         callId: str(call, "id", `${at}.call`),
         name: str(call, "name", `${at}.call`),
         input: obj(call.input, `${at}.call.input`),
+        ...(mcp === undefined ? {} : { mcp }),
       }
     }
     case "step/tool-completed":
@@ -750,8 +760,20 @@ function content(type: string, name: string, data: Json, at: string): EventConte
         ...(cancelled === undefined ? {} : { cancelled }),
       }
     }
-    case "context/configured":
-      return { kind: "context-configured", model: { providerId: str(data, "provider_id", at), modelId: str(data, "model_id", at) } }
+    case "context/configured": {
+      const tools = data.tools === undefined || data.tools === null
+        ? undefined
+        : arr(data.tools, `${at}.tools`).map((item, index) => {
+          const tool = obj(item, `${at}.tools[${index}]`)
+          const mcp = readMcp(tool.mcp, `${at}.tools[${index}].mcp`)
+          return {
+            name: str(tool, "name", `${at}.tools[${index}]`),
+            source: str(tool, "source", `${at}.tools[${index}]`),
+            ...(mcp === undefined ? {} : { mcp }),
+          }
+        })
+      return { kind: "context-configured", model: { providerId: str(data, "provider_id", at), modelId: str(data, "model_id", at) }, ...(tools === undefined ? {} : { tools }) }
+    }
     default:
       return { kind: "other" }
   }
@@ -808,6 +830,7 @@ function readAsks(calls: unknown[], at: string): AskCall[] {
   const asks: AskCall[] = []
   for (const [index, item] of calls.entries()) {
     const call = obj(item, `${at}[${index}]`)
+    readMcp(call.mcp, `${at}[${index}].mcp`)
     if (str(call, "name", `${at}[${index}]`) !== "ask_user") continue
     const questions = readAskQuestions(obj(call.input, `${at}[${index}].input`))
     if (questions !== undefined) asks.push({ callId: str(call, "id", `${at}[${index}]`), questions })
@@ -837,12 +860,13 @@ function readApproval(params: Json): ApprovalRequest {
   const call = obj(params.call, `${at}.call`)
   const source = obj(params.source, `${at}.source`)
   const callId = source.kind === "tool" ? str(source, "call_id", `${at}.source`) : undefined
+  const mcp = readMcp(call.mcp, `${at}.call.mcp`)
   return {
     sessionId: str(params, "sessionId", at),
     branchId: str(params, "branchId", at),
     requestId: str(params, "requestId", at),
     ...(callId === undefined ? {} : { callId }),
-    call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`) },
+    call: { name: str(call, "name", `${at}.call`), input: obj(call.input, `${at}.call.input`), ...(mcp === undefined ? {} : { mcp }) },
     reason: str(params, "reason", at),
   }
 }
@@ -855,10 +879,11 @@ export function readMemberApproval(value: unknown): MemberApprovalDetail {
   const descriptor = obj(source.descriptor, `${at}.descriptor`)
   const member = obj(descriptor.member, `${at}.member`)
   const call = obj(descriptor.call, `${at}.call`)
+  const mcp = readMcp(call.mcp, `${at}.call.mcp`)
   return { state: "pending", approvalId: str(source, "approvalId", at), descriptor: {
     delegationId: str(descriptor, "delegationId", at), requestId: str(descriptor, "requestId", at), reason: str(descriptor, "reason", at),
     member: { agentId: str(member, "agentId", at), sessionId: str(member, "sessionId", at), branchId: str(member, "branchId", at) },
-    call: { name: str(call, "name", at), input: obj(call.input, at) },
+    call: { name: str(call, "name", at), input: obj(call.input, at), ...(mcp === undefined ? {} : { mcp }) },
   } }
 }
 
@@ -907,6 +932,18 @@ export function readNotification(method: string, value: unknown): Notification |
       const thinkingPartId = optStr(params, "thinkingPartId", method)
       const retry = readRetryProgress(params.retry, `${method}.retry`)
       const thinkingStartedAt = optNum(params, "thinkingStartedAt", method)
+      const tools = params.tools === undefined || params.tools === null
+        ? undefined
+        : arr(params.tools, `${method}.tools`).map((item, index) => {
+          const tool = obj(item, `${method}.tools[${index}]`)
+          const mcp = readMcp(tool.mcp, `${method}.tools[${index}].mcp`)
+          return {
+            callId: str(tool, "callId", `${method}.tools[${index}]`),
+            name: str(tool, "name", `${method}.tools[${index}]`),
+            arguments: str(tool, "arguments", `${method}.tools[${index}]`),
+            ...(mcp === undefined ? {} : { mcp }),
+          }
+        })
       return {
         method,
         progress: {
@@ -920,6 +957,7 @@ export function readNotification(method: string, value: unknown): Notification |
           thinkingOffset: num(params, "thinkingOffset", method),
           ...(thinkingStartedAt === undefined ? {} : { thinkingStartedAt }),
           ...(retry === undefined ? {} : { retry }),
+          ...(tools === undefined ? {} : { tools }),
         },
       }
     }
@@ -1123,7 +1161,8 @@ export function readTool(value: unknown) {
   if (source.call === null) return undefined
   const data = obj(source.call, `${at}.call`)
   const call = obj(data.call, `${at}.call.call`)
-  return { requestId: str(data, "request_id", `${at}.call`), callId: str(call, "id", `${at}.call.call`), name: str(call, "name", `${at}.call.call`), input: obj(call.input, `${at}.call.call.input`) }
+  const mcp = readMcp(call.mcp, `${at}.call.call.mcp`)
+  return { requestId: str(data, "request_id", `${at}.call`), callId: str(call, "id", `${at}.call.call`), name: str(call, "name", `${at}.call.call`), input: obj(call.input, `${at}.call.call.input`), ...(mcp === undefined ? {} : { mcp }) }
 }
 
 export function readUploadedImage(value: unknown): { type: "file"; mediaType: string; fileId: string } {

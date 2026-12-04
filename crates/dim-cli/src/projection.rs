@@ -891,7 +891,10 @@ impl Projection {
         branch_id: &str,
         request_id: &str,
         detail: Option<
-            Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+            Result<
+                dim_agent_types::MemberApprovalDescriptorView,
+                crate::member_approval::DetailError,
+            >,
         >,
     ) {
         if let Some(approval) = self
@@ -1468,7 +1471,7 @@ impl Projection {
         &mut self,
         request: &str,
         call: &str,
-        origin: Option<dim_agent_types::ToolUseData>,
+        origin: Option<dim_agent_types::ToolUseView>,
     ) {
         if let Some(index) = self.rows.iter().position(|row| {
             row.batch.as_deref() == Some(request) && row.call_id.as_deref() == Some(call)
