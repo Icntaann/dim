@@ -1,7 +1,7 @@
 use crate::{Error, ObjectResult, Progress, Result, TaskReport, TaskState, TaskStatus};
 use dim_agent_capabilities::file_storage::{
-    Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RemoveTarget, RootRef,
-    UpdateRequest, WriteRequest,
+    Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RootRef, UpdateRequest,
+    WriteRequest, process_owns_marker, process_started_at,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -27,21 +27,63 @@ struct RunDeclaration {
     nonce: String,
 }
 
+const RELEASED: &str = "released";
+
 /// Holds a run declaration for the duration of one migration task. Dropping
-/// it removes the declaration; a process that dies leaves it for the next
-/// run to reclaim.
+/// it releases the declaration under its nonce; a process that dies leaves it
+/// for the next run to reclaim.
 pub(crate) struct RunGuard {
     files: Arc<FileStorage>,
     path: String,
+    nonce: String,
 }
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
         let files = self.files.clone();
         let path = self.path.clone();
+        let nonce = self.nonce.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = files.remove(RemoveTarget::Path { path }).await;
+                let released = RunDeclaration {
+                    pid: 0,
+                    started_at: 0,
+                    nonce: RELEASED.into(),
+                };
+                let Ok(bytes) = serde_json::to_vec(&released) else {
+                    return;
+                };
+                let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
+                let _ = files
+                    .update(
+                        UpdateRequest {
+                            path,
+                            claim_id: None,
+                        },
+                        move |current| {
+                            let bytes = bytes.clone();
+                            let nonce = nonce.clone();
+                            Box::pin(async move {
+                                let Some(current) = current else {
+                                    return Ok(None);
+                                };
+                                let current = current.decode().map_err(|error| {
+                                    FileError::rejected("invalid", error.to_string())
+                                })?;
+                                let held = serde_json::from_slice::<RunDeclaration>(&current)
+                                    .map(|held| held.nonce == nonce)
+                                    .unwrap_or(false);
+                                if !held {
+                                    return Err(FileError::rejected(
+                                        "nonce",
+                                        "the migration run declaration changed",
+                                    ));
+                                }
+                                Ok(bytes.lock().unwrap().take().map(Bytes::new))
+                            })
+                        },
+                    )
+                    .await;
             });
         }
     }
@@ -54,15 +96,21 @@ fn now_millis() -> u64 {
         .as_millis() as u64
 }
 
-fn process_alive(pid: u32) -> bool {
-    pid == std::process::id() || Path::new("/proc").join(pid.to_string()).exists()
+/// A declaration whose process is gone is dead; a released one is too.
+fn declaration_live(declaration: &RunDeclaration) -> bool {
+    if declaration.nonce == RELEASED {
+        return false;
+    }
+    process_owns_marker(declaration.pid, declaration.started_at).unwrap_or(true)
 }
 
 pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Result<RunGuard> {
+    let started_at = process_started_at(std::process::id()).unwrap_or_else(|_| now_millis());
+    let nonce = uuid::Uuid::new_v4().to_string();
     let declaration = RunDeclaration {
         pid: std::process::id(),
-        started_at: now_millis(),
-        nonce: uuid::Uuid::new_v4().to_string(),
+        started_at,
+        nonce: nonce.clone(),
     };
     let bytes = serde_json::to_vec(&declaration)
         .map_err(|_| Error::Source("Migration run declaration cannot be encoded".into()))?;
@@ -83,7 +131,7 @@ pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Resul
                             .map_err(|error| FileError::rejected("invalid", error.to_string()))?;
                         if serde_json::from_slice::<RunDeclaration>(&current).is_ok_and(
                             |previous| {
-                                process_alive(previous.pid) && previous.pid != declaration.pid
+                                declaration_live(&previous) && previous.pid != declaration.pid
                             },
                         ) {
                             return Err(FileError::rejected(
@@ -106,6 +154,7 @@ pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Resul
     Ok(RunGuard {
         files: files.clone(),
         path,
+        nonce,
     })
 }
 
@@ -237,7 +286,7 @@ impl Ledger {
         let Ok(declaration) = serde_json::from_slice::<RunDeclaration>(&bytes) else {
             return Ok(false);
         };
-        Ok(process_alive(declaration.pid))
+        Ok(declaration_live(&declaration))
     }
 
     pub async fn state(&self, id: &str) -> Result<TaskState> {
@@ -343,5 +392,47 @@ impl Ledger {
                 "Migration cancellation record is invalid".into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn declaration(pid: u32, started_at: u64, nonce: &str) -> RunDeclaration {
+        RunDeclaration {
+            pid,
+            started_at,
+            nonce: nonce.into(),
+        }
+    }
+
+    #[test]
+    fn a_released_declaration_is_dead() {
+        assert!(!declaration_live(&declaration(
+            std::process::id(),
+            now_millis(),
+            RELEASED
+        )));
+    }
+
+    #[test]
+    fn this_process_owns_its_declaration() {
+        let started_at = process_started_at(std::process::id()).unwrap();
+        assert!(declaration_live(&declaration(
+            std::process::id(),
+            started_at,
+            "live"
+        )));
+    }
+
+    #[test]
+    fn a_reused_pid_started_later_does_not_own_the_declaration() {
+        let started_at = process_started_at(std::process::id()).unwrap();
+        assert!(!declaration_live(&declaration(
+            std::process::id(),
+            started_at.saturating_sub(1),
+            "live"
+        )));
     }
 }

@@ -444,7 +444,7 @@ impl Service {
 
     /// Holds the account marker for this row; every write of the record runs
     /// under it.
-    async fn claim(&self, cancel: &CancellationToken) -> Result<Uuid> {
+    async fn claim(self: &Arc<Self>, cancel: &CancellationToken) -> Result<Uuid> {
         let path = self.path().await?;
         let claimed = tokio::select! {
             _ = cancel.cancelled() => return Err(OAuthError::Closed),
@@ -452,6 +452,11 @@ impl Service {
         };
         let claim_id = claimed?.claim_id;
         self.claims.lock().unwrap().insert(claim_id);
+        let owner = self.clone();
+        let _ = self.ctx.effect(move || async move {
+            owner.close().await;
+            Ok(())
+        });
         Ok(claim_id)
     }
 
@@ -1027,7 +1032,7 @@ impl Service {
         Ok(())
     }
     async fn commit_attempt(
-        &self,
+        self: &Arc<Self>,
         id: Uuid,
         revision: Revision,
         tokens: Tokens,
@@ -1065,7 +1070,7 @@ impl Service {
         result
     }
     async fn credential_inner(
-        &self,
+        self: &Arc<Self>,
         rejected: Option<&CredentialLease>,
         cancel: &CancellationToken,
     ) -> Result<CredentialLease> {
@@ -1167,7 +1172,7 @@ impl Service {
         Ok(to_lease(tokens, &state, self.key))
     }
     async fn finish_rejected_inner(
-        &self,
+        self: &Arc<Self>,
         rejected: &CredentialLease,
         cancel: &CancellationToken,
     ) -> Result<()> {
@@ -1189,7 +1194,7 @@ impl Service {
         self.release(claim).await;
         result
     }
-    async fn logout_inner(&self, cancel: &CancellationToken) -> Result<()> {
+    async fn logout_inner(self: &Arc<Self>, cancel: &CancellationToken) -> Result<()> {
         let claim = self.claim(cancel).await?;
         let mut attempts = self.attempts.lock().await;
         let result = async {

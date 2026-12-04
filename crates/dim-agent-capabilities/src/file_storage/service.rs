@@ -372,10 +372,15 @@ impl From<rutis::host::CallError> for FileError {
 }
 
 /// A held physical lock and the file it locks.
-struct Held {
+pub(super) struct Held {
     parent: std::fs::File,
     name: OsString,
     _lock: super::PhysicalLock,
+}
+impl Held {
+    fn nonce(&self) -> Option<&[u8]> {
+        self._lock.owner.as_deref()
+    }
 }
 
 impl FileStorage {
@@ -517,15 +522,14 @@ impl FileStorage {
                 .cloned()
                 .ok_or(FileStorageError::InvalidPath("unknown claim id"))?
         };
-        let _gate = claim.gate.lock().await;
+        {
+            let _gate = claim.gate.lock().await;
+        }
         {
             let mut state = self.state.lock().unwrap();
             state.claims.remove(&id);
         }
-        let marker = claim.marker.lock().unwrap().take();
-        if let Some(marker) = marker {
-            super::release_account(&claim.parent, &marker, Some(&claim.nonce))?;
-        }
+        drop(claim);
         Ok(())
     }
 
@@ -827,35 +831,42 @@ impl FileStorage {
             return Err(FileError::invalid("only auth.json takes an account claim"));
         }
         let owner = self.owner()?;
-        let nonce = format!(
-            "{}\n{}\n{}\n",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|error| FileError::Io {
-                    message: error.to_string(),
-                })?
-                .as_millis(),
-            Uuid::new_v4()
-        )
-        .into_bytes();
-        let marker =
-            create_marker(parent.try_clone()?, nonce.clone(), owner, cancel.clone()).await?;
+        let held = self
+            .hold(parent.try_clone()?, name.clone(), &cancel)
+            .await?;
+        let nonce = held
+            .nonce()
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| FileError::invalid("auth.json has no account marker"))?;
         let id = Uuid::new_v4();
         let claim = Arc::new(Claim {
             path,
             parent,
             name,
             nonce,
-            marker: std::sync::Mutex::new(Some(marker)),
+            held,
             gate: tokio::sync::Mutex::new(()),
         });
         {
             let mut state = self.state.lock().unwrap();
-            self.check(&cancel)?;
+            if let Err(error) = self.check(&cancel) {
+                return Err(FileError::from(error));
+            }
             state.claims.insert(id, claim.clone());
         }
-        let _ = caller;
+        let owner = owner.clone();
+        if caller
+            .effect(move || async move {
+                let _ = owner.release_claim(id).await;
+                Ok(())
+            })
+            .is_err()
+        {
+            let _ = self.release_claim(id).await;
+            return Err(FileError::Closed {
+                message: "the claim owner is closed".into(),
+            });
+        }
         Ok(Claimed { claim_id: id })
     }
 
@@ -931,45 +942,6 @@ impl FileStorage {
     }
 }
 
-async fn create_marker(
-    parent: std::fs::File,
-    nonce: Vec<u8>,
-    owner: Arc<FileStorage>,
-    cancel: CancellationToken,
-) -> Result<std::fs::File, FileError> {
-    loop {
-        if cancel.is_cancelled() {
-            return Err(FileError::cancelled());
-        }
-        let parent = parent.try_clone()?;
-        let nonce = nonce.clone();
-        let owner = owner.clone();
-        let cancel = cancel.clone();
-        let attempt = tokio::task::spawn_blocking(move || {
-            owner.check(&cancel)?;
-            match super::native::create_account_file(&parent, OsStr::new("auth.json.lock")) {
-                Ok(mut marker) => {
-                    marker.write_all(&nonce)?;
-                    marker.sync_all()?;
-                    Ok::<_, FileStorageError>(Some(marker))
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = super::reclaim_account(&parent)?;
-                    Ok(None)
-                }
-                Err(error) => Err(error.into()),
-            }
-        })
-        .await??;
-        if let Some(marker) = attempt {
-            return Ok(marker);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-type Source = Arc<tokio::sync::Mutex<Option<std::fs::File>>>;
-
 async fn open_source(path: &str, max_bytes: u64) -> Result<Source, FileError> {
     let path = std::path::PathBuf::from(path);
     let file = tokio::task::spawn_blocking(move || {
@@ -988,14 +960,18 @@ async fn open_source(path: &str, max_bytes: u64) -> Result<Source, FileError> {
                 "Source is not a regular file within the size limit",
             ));
         }
-        Ok::<_, std::io::Error>(file)
+        Ok::<_, std::io::Error>((file, metadata.len()))
     })
     .await
     .map_err(|error| FileError::Io {
         message: error.to_string(),
     })?;
     match file {
-        Ok(file) => Ok(Arc::new(tokio::sync::Mutex::new(Some(file)))),
+        Ok((file, len)) => Ok(Arc::new(tokio::sync::Mutex::new(Some(SourceFile {
+            file,
+            len,
+            read: 0,
+        })))),
         Err(error)
             if matches!(
                 error.kind(),
@@ -1008,16 +984,35 @@ async fn open_source(path: &str, max_bytes: u64) -> Result<Source, FileError> {
     }
 }
 
+struct SourceFile {
+    file: std::fs::File,
+    len: u64,
+    read: u64,
+}
+type Source = Arc<tokio::sync::Mutex<Option<SourceFile>>>;
+
 async fn next_chunk(source: Source) -> Result<Option<Bytes>, FileError> {
     let mut guard = source.lock().await;
-    let Some(file) = guard.as_mut() else {
+    let Some(source) = guard.as_mut() else {
         return Ok(None);
     };
-    let mut buffer = vec![0; PAGE_LIMIT as usize];
-    let count = file.read(&mut buffer)?;
-    if count == 0 {
+    if source.read == source.len {
         guard.take();
         return Ok(None);
+    }
+    let remaining = source.len - source.read;
+    let mut buffer = vec![0; PAGE_LIMIT.min(remaining) as usize];
+    let count = source.file.read(&mut buffer)?;
+    if count == 0 {
+        return Err(FileError::invalid(
+            "the import source shrank while it was read",
+        ));
+    }
+    source.read += count as u64;
+    if source.read == source.len && source.file.metadata()?.len() != source.len {
+        return Err(FileError::too_large(
+            "the import source grew beyond its opened length",
+        ));
     }
     buffer.truncate(count);
     Ok(Some(Bytes::new(buffer)))

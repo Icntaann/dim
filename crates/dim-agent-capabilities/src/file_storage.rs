@@ -38,6 +38,35 @@ pub use service::{
     WriteRequest, Written,
 };
 
+/// Whether process `pid` started no later than `created_at` (Unix
+/// milliseconds), using the platform's own start time where available.
+pub fn process_owns_marker(pid: u32, created_at: u64) -> io::Result<bool> {
+    native::process_owns_marker(pid, created_at)
+}
+
+/// The wall-clock start of process `pid` in Unix milliseconds.
+pub fn process_started_at(pid: u32) -> io::Result<u64> {
+    #[cfg(unix)]
+    {
+        let pid = libc::pid_t::try_from(pid).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "process id is out of range")
+        })?;
+        native::process_started_at(pid)
+    }
+    #[cfg(windows)]
+    {
+        native::process_started_at(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "process start time is unavailable on this platform",
+        ))
+    }
+}
+
 /// Read-only lifetime observations for filesystem flow tests.
 #[cfg(feature = "testing")]
 pub mod testing {
@@ -171,7 +200,7 @@ struct Claim {
     parent: File,
     name: OsString,
     nonce: Vec<u8>,
-    marker: Mutex<Option<File>>,
+    held: service::Held,
     gate: tokio::sync::Mutex<()>,
 }
 
@@ -713,11 +742,10 @@ impl FileStorage {
             };
             if let Some(claims) = claims {
                 for claim in claims.into_values() {
-                    let _gate = claim.gate.lock().await;
-                    let marker = claim.marker.lock().unwrap().take();
-                    if let Some(marker) = marker {
-                        release_account(&claim.parent, &marker, Some(&claim.nonce))?;
+                    {
+                        let _gate = claim.gate.lock().await;
                     }
+                    drop(claim);
                 }
                 let errors = std::mem::take(&mut self.state.lock().unwrap().cleanup_errors);
                 return if errors.is_empty() {
@@ -1838,7 +1866,7 @@ mod native {
     }
 
     #[cfg(target_os = "macos")]
-    fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
+    pub(super) fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of_val(&info) as libc::c_int;
         let inspected = unsafe {
@@ -1857,7 +1885,7 @@ mod native {
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
+    pub(super) fn process_started_at(pid: libc::pid_t) -> io::Result<u64> {
         let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid process start time");
         let stat = std::fs::read(format!("/proc/{pid}/stat"))?;
         let stat = String::from_utf8_lossy(&stat);
@@ -1886,7 +1914,7 @@ mod native {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
-    fn process_started_at(_: libc::pid_t) -> io::Result<u64> {
+    pub(super) fn process_started_at(_: libc::pid_t) -> io::Result<u64> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "process start time is unavailable on this platform",

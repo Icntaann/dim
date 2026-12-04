@@ -2739,9 +2739,24 @@ impl Shared {
                     .await;
                 return;
             }
+            let result =
+                task::write_result_from(&self.files, &record.task_id, &file.name, &source_name)
+                    .await;
+            if result.is_ok() {
+                written.push(file.name.clone());
+            }
+            let (bytes, sha256) = match result.map_err(|error| error.to_string()) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.discard_results(&record.task_id, &written).await;
+                    self.fail_settled(slot, cap, "storage_error", error).await;
+                    return;
+                }
+            };
             if let Some(limit) = cap {
-                total = total.saturating_add(first.size);
+                total = total.saturating_add(bytes);
                 if total > limit {
+                    let _ = task::remove_result(&self.files, &record.task_id, &file.name).await;
                     self.discard_results(&record.task_id, &written).await;
                     self.fail_settled(
                         slot,
@@ -2754,26 +2769,6 @@ impl Shared {
                 }
                 self.artifacts.after_count(&work, &file.name);
             }
-            let result = task::write_result_from(
-                &self.files,
-                &record.task_id,
-                &file.name,
-                &source_name,
-                first,
-                None,
-            )
-            .await;
-            if result.is_ok() {
-                written.push(file.name.clone());
-            }
-            let (bytes, sha256) = match result.map_err(|error| error.to_string()) {
-                Ok(result) => result,
-                Err(error) => {
-                    self.discard_results(&record.task_id, &written).await;
-                    self.fail_settled(slot, cap, "storage_error", error).await;
-                    return;
-                }
-            };
             results.push(ResultFile {
                 name: file.name,
                 media_type: file.media_type,

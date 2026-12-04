@@ -485,36 +485,19 @@ pub async fn write_result(
     Ok((digest.bytes(), digest.sha256()))
 }
 
-/// Copies the result file `source_name` to `result_name` page by page,
-/// answering the byte count and digest. `cap` refuses a source over the
-/// limit before any byte is written.
+/// Copies the result file `source_name` to `result_name` in one pass,
+/// answering the byte count and digest of exactly the bytes written.
 pub async fn write_result_from(
     files: &Arc<PluginFiles>,
     task_id: &str,
     name: &str,
     source_name: &str,
-    first: dim_app_server::plugin_files::ReadReply,
-    cap: Option<u64>,
 ) -> Result<(u64, String), StoreError> {
-    let Some(data) = first.data else {
-        return Err(StoreError::Invalid("the result source is missing".into()));
-    };
-    if cap.is_some_and(|cap| first.size > cap) {
-        return Err(StoreError::Invalid(
-            "the result source exceeds its size limit".into(),
-        ));
-    }
-    let prefix = data
-        .decode()
-        .map_err(|error| PluginFileError::Io(error.to_string()))?;
-    let done = first.size <= dim_app_server::plugin_files::PAGE_BYTES || first.eof;
-    let start = prefix.len() as u64;
-    let whole = Arc::new(Mutex::new(Some(prefix)));
     let digest = Digest::default();
     let counted = digest.clone();
     let files_ref = files.clone();
     let source_name = source_name.to_owned();
-    let offset = Arc::new(Mutex::new(start));
+    let offset = Arc::new(Mutex::new(0u64));
     let page = offset.clone();
     files
         .write(
@@ -526,19 +509,7 @@ pub async fn write_result_from(
                 let page = page.clone();
                 let digest = counted.clone();
                 let files_ref = files_ref.clone();
-                let whole = whole.clone();
                 Box::pin(async move {
-                    if let Some(bytes) = whole.lock().unwrap().take() {
-                        if bytes.is_empty() {
-                            return Ok(None);
-                        }
-                        digest.update(&bytes);
-                        *page.lock().unwrap() = bytes.len() as u64;
-                        return Ok(Some(Bytes::new(&bytes)));
-                    }
-                    if done {
-                        return Ok(None);
-                    }
                     let at = *page.lock().unwrap();
                     let reply = files_ref
                         .read(dim_app_server::plugin_files::Read {
