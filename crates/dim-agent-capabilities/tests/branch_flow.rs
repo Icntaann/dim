@@ -1352,6 +1352,10 @@ struct TestStore {
     seam: Mutex<Seam>,
     /// Wakes the test that waits for a hold to be taken.
     holding: tokio::sync::Notify,
+    /// The Session whose close waits in `release_session` until the test has
+    /// read the captured tree inside the window, with the notifications that
+    /// mark the window open and let the close go.
+    close_window: Mutex<Option<(String, Arc<Notify>, Arc<Notify>)>>,
 }
 
 /// One batch's admission: its events and the callback that answers it.
@@ -1573,7 +1577,19 @@ impl TimelineStore for TestStore {
         self.memory.rollback_session(id)
     }
     fn release_session<'a>(&'a self, id: &'a str) -> dim_agent_runtime::BoxFuture<'a, Result<()>> {
-        self.memory.release_session(id)
+        Box::pin(async move {
+            let window = self
+                .close_window
+                .lock()
+                .unwrap()
+                .take()
+                .filter(|(session, _, _)| session == id);
+            if let Some((_, entered, release)) = window {
+                entered.notify_one();
+                release.notified().await;
+            }
+            self.memory.release_session(id).await
+        })
     }
     fn session_config<'a>(
         &'a self,
@@ -13218,6 +13234,13 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
             .is_err(),
         "a second move must wait for the admitted one to settle"
     );
+    // The failed batch faults the Session; its close is where it has settled.
+    // Arm the close window before the failure so the supervisor's close cannot
+    // pass `release_session` first.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *store.close_window.lock().unwrap() =
+        Some((session.id().to_owned(), entered.clone(), release.clone()));
     store.release_failed();
     let failed = soon(&mut next).await;
     assert!(
@@ -13229,13 +13252,64 @@ async fn a_cancelled_move_whose_publication_fails_keeps_the_tree_until_it_settle
         "main",
         "a failed publication changes nothing"
     );
+    let mut closing = Box::pin(session.close());
+    let first_line = first.clone();
+    let read = |line: &str| {
+        let tree = tree.clone();
+        let line = line.to_owned();
+        async move {
+            let head =
+                TreeTestExt::head(tree.as_ref(), &line).expect("the captured tree holds the line");
+            TreeTestExt::line_page(tree.as_ref(), line, 0, LINE_PAGE, head)
+                .await
+                .unwrap()
+        }
+    };
+    let notes = |events: &[Arc<AgentEvent>]| {
+        blocks_with(events, "<dim-branch-line ")
+            .iter()
+            .filter(|text| text.contains(" default=\""))
+            .count()
+    };
+    let intact = |main: &[Arc<AgentEvent>], first: &[Arc<AgentEvent>]| {
+        assert!(
+            main.iter().any(|event| matches!(&event.kind, EventKind::BranchCreate(data) if data.branch == first_line)),
+            "the failed publication kept main's create of line {first_line}"
+        );
+        assert!(
+            first
+                .iter()
+                .any(|event| matches!(event.kind, EventKind::BranchStart(_))),
+            "the failed publication kept line {first_line}'s start"
+        );
+    };
+    tokio::select! {
+        result = &mut closing => panic!("the Session closed before its window: {result:?}"),
+        _ = entered.notified() => {}
+    }
+    let (main_window, first_window) = (read("main").await, read(&first).await);
     assert_eq!(
-        default_notes(&session, &["main", &first]).await,
-        [("main".to_owned(), 0), (first.clone(), 0)],
+        (notes(&main_window), notes(&first_window)),
+        (0, 0),
         "no participant is told about a move that did not commit"
     );
-    // The failed batch faults the Session; its close is where it has settled.
-    let _ = soon(session.close()).await;
+    intact(&main_window, &first_window);
+    release.notify_one();
+    let (main_released, first_released) = (read("main").await, read(&first).await);
+    assert_eq!(
+        (notes(&main_released), notes(&first_released)),
+        (0, 0),
+        "the released close still reads no note"
+    );
+    intact(&main_released, &first_released);
+    let _ = soon(&mut closing).await;
+    let (main_closed, first_closed) = (read("main").await, read(&first).await);
+    assert_eq!(
+        (notes(&main_closed), notes(&first_closed)),
+        (0, 0),
+        "the closed Session's captured tree still reads no note"
+    );
+    intact(&main_closed, &first_closed);
     let _ = soon(agent.close()).await;
 }
 
