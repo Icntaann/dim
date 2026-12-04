@@ -105,6 +105,17 @@ impl TargetWrite {
     }
 }
 
+fn require_static_credential(record: &StaticProviderRecord) -> Result<(), ProviderError> {
+    if record.enabled
+        && record.credential_authority == CredentialAuthority::Static
+        && record.auth != StaticAuth::Anonymous
+        && record.credential.is_none()
+    {
+        return Err(ProviderError::AuthRequired);
+    }
+    Ok(())
+}
+
 impl ProviderService {
     async fn mutate_static_target(
         self: &Arc<Self>,
@@ -140,6 +151,7 @@ impl ProviderService {
                             ));
                         }
                         let write = change(&mut record, &tx)?;
+                        require_static_credential(&record)?;
                         record.version =
                             record.version.checked_add(1).ok_or(ProviderError::Failed)?;
                         validate_static_record(&provider_id, &mut record)
@@ -257,13 +269,7 @@ impl ProviderService {
                             ));
                         }
                         change(&mut record, &tx)?;
-                        if record.enabled
-                            && record.credential_authority == CredentialAuthority::Static
-                            && record.auth != StaticAuth::Anonymous
-                            && record.credential.is_none()
-                        {
-                            return Err(ProviderError::AuthRequired);
-                        }
+                        require_static_credential(&record)?;
                         record.version =
                             record.version.checked_add(1).ok_or(ProviderError::Failed)?;
                         validate_static_record(&provider_id, &mut record)
@@ -1298,5 +1304,29 @@ impl ProviderService {
             })
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_static_record_without_a_credential_requires_authentication() {
+        let bundled = BundledCatalog::load().unwrap();
+        let mut record = bundled_seed(bundled.provider_header("deepseek").unwrap()).unwrap();
+        record.enabled = true;
+        record.credential = None;
+        assert!(matches!(
+            require_static_credential(&record),
+            Err(ProviderError::AuthRequired)
+        ));
+        record.credential = Some(StaticCredential::Inline(ProviderSecret::Token(
+            "key".into(),
+        )));
+        assert!(require_static_credential(&record).is_ok());
+        record.credential = None;
+        record.auth = StaticAuth::Anonymous;
+        assert!(require_static_credential(&record).is_ok());
     }
 }

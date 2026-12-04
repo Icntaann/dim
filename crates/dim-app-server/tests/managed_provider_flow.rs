@@ -241,7 +241,7 @@ impl ManagedProvider for Provider {
         Box::pin(async move {
             let models = if empty {
                 vec![]
-            } else {
+            } else if catalog_size > 1 {
                 let mut entry = dim_app_server::model_catalog::BundledCatalog::load()
                     .unwrap()
                     .model("deepseek", "deepseek-v4-flash")
@@ -265,6 +265,18 @@ impl ManagedProvider for Provider {
                     });
                 }
                 models
+            } else {
+                let mut entry = dim_app_server::model_catalog::BundledCatalog::load()
+                    .unwrap()
+                    .model("deepseek", "deepseek-v4-flash")
+                    .unwrap();
+                entry.metadata.get_or_insert_default().service_tier = service_tier;
+                vec![dim_app_server::managed_provider::ManagedModel {
+                    entry,
+                    protocol: ModelProtocol::OpenaiCompatible,
+                    unavailable_reason: None,
+                    zdr: false,
+                }]
             };
             Ok(ManagedCatalog {
                 account: account(1),
@@ -1273,9 +1285,10 @@ async fn an_account_catalog_summary_write_scopes_to_its_target() {
         (1, 1),
         "only the edited account model's name row is replaced"
     );
-    assert!(
-        probe(&db, "provider_name_keys", "insert") <= 8,
-        "only the edited account model's name keys are replaced"
+    assert_eq!(
+        probe(&db, "provider_name_keys", "insert"),
+        3,
+        "the edited account model gains its display, fallback and equality keys"
     );
     assert_eq!(
         (

@@ -1104,9 +1104,10 @@ async fn summary_model_writes_read_and_rewrite_only_the_target_at_4096_models() 
         (1, 1),
         "only the edited target's name row is replaced"
     );
-    assert!(
-        probe(&db, "provider_name_keys", "insert") <= 8,
-        "only the edited target's name keys are replaced"
+    assert_eq!(
+        probe(&db, "provider_name_keys", "insert"),
+        3,
+        "the edited target gains its display, fallback and equality keys"
     );
     assert_eq!(
         (
