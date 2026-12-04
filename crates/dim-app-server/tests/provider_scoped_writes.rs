@@ -277,12 +277,12 @@ async fn summary_writes_decode_only_the_target_at_one_and_4096_models() {
 async fn summary_writes_scope_their_replies_and_payloads() {
     summary_model_and_preference_replies_build_no_discarded_projection().await;
     summary_writes_decode_only_the_target_at_one_and_4096_models().await;
+    an_enabled_static_provider_without_a_credential_requires_auth().await;
 }
 
 /// The static write guard keeps its typed error: enabling a non-anonymous
 /// Provider with no credential is refused as auth-required, not as a storage
 /// validation failure.
-#[tokio::test]
 async fn an_enabled_static_provider_without_a_credential_requires_auth() {
     let cancel = CancellationToken::new();
     let home = temp_home("provider-auth-required");
