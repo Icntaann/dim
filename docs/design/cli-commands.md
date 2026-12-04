@@ -317,7 +317,7 @@ did not open keeps its own `Esc` behavior. The Web composer follows the same
 levels
 ([Web workspace §4.2](web-workspace.md#42-model-discovery-and-slash-commands)).
 
-A Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
+In the `/` menu, a Skill row reads `/skill:<name>` with its description. Only an enabled, unshadowed,
 user-invocable Skill whose name the token can carry is listed: a name holding a character outside
 `A-Z`, `a-z`, `0-9`, `_`, `-` and `.`, or ending with a full stop, cannot be referenced, so it is
 not listed either. Home reads the launch workspace's catalog on startup and on return
@@ -330,8 +330,22 @@ names only. A draft that begins with `/skill:` is sent as a message and never ru
 a command, and a token may stand mid-sentence as long as it starts the message or
 follows whitespace. Skills come after commands; a Skill leads only when its name
 starts with the query and no command name or alias does, so a name shared with a
-command keeps both rows, the command first. `/` is the only trigger: `@` stays the
-file picker.
+command keeps both rows, the command first.
+
+In scrollback and fullscreen, typing `$` into an empty composer opens a Skills-only
+list with the same eligible entries. Each row shows the Skill's bare name and
+description, without the `/skill:` prefix. Typing after `$` filters by Skill name;
+Up and Down move the selection. Enter or Tab still inserts the `/skill:<name>`
+reference without sending the draft. With no match, Enter leaves the query in the
+draft without sending it. Esc clears a filter first, then closes the unfiltered
+list. A `$` typed in an existing draft is ordinary text.
+`/` still opens the combined command menu, and `@` stays the file picker.
+
+```text
+› $|                     Enter → › /skill:status |
+  > status
+    staged
+```
 
 The draft and the transcript highlight the same `/skill:<name>` reference. Subsequent text is plain:
 
@@ -415,7 +429,7 @@ Commands
   /compact     compact the context of the shown line
   /usage       show the context window usage
   /effort      show or set the reasoning effort
-  $commit      write a commit message for the staged changes
+  /skill:commit  write a commit message for the staged changes
 
 / + Enter          -> start a new session
 /ex + Enter        -> /exit (completion only)
@@ -1114,6 +1128,12 @@ force when it falls back, e.g. `Code Mode → Normal`; a mode the daemon does no
 advertise is marked `(unavailable)` and keeps the choice while running
 `normal` (design
 [agent-tool-modes §5](agent-tool-modes.md#5-configuration-creation-and-switching)).
+
+With no Session shown (Home), the row edits the client's remembered mode
+instead: it shows the mode saved for new Sessions and no `effective` mode, and
+a change writes only that memory, so the next Session created starts with it.
+Availability still comes from `hello.features`. Once a Session is shown, the
+row reads `session.tool_mode.get` and shows its `{mode, effective}` pair.
 
 ```text
 Tools
