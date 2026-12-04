@@ -1,7 +1,7 @@
 use dim_agent_capabilities::file_storage::{
-    AddRoot, Bytes, ClaimRequest, EntryKind, FileError, FileStorage, FileStoragePlugin,
-    FileStorageRoots, ImportRequest, Name, PathRequest, Permissions, ReadRequest, ReleaseRequest,
-    RemoveTarget, RootRef, StatKind, UpdateRequest, WriteRequest,
+    AddRoot, Bytes, EntryKind, FileError, FileStorage, FileStoragePlugin, FileStorageRoots,
+    ImportRequest, Name, PathRequest, Permissions, ReadRequest, RemoveTarget, RootRef, StatKind,
+    UpdateRequest, WriteRequest,
 };
 use rutis::host::{BoxFuture, CtxHost, FiberState, FiberView};
 use rutis::{Ctx, Plugin};
@@ -10,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
 };
-use tokio_util::sync::CancellationToken;
 
 struct Directory(PathBuf);
 impl Directory {
@@ -203,7 +202,6 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
             &ctx,
             UpdateRequest {
                 path: text(&document),
-                claim_id: None,
             },
             whole(b"{\"a\":2}"),
         )
@@ -215,7 +213,6 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
             &ctx,
             UpdateRequest {
                 path: text(&document),
-                claim_id: None,
             },
             rejected(),
         )
@@ -241,7 +238,6 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
             &ctx,
             UpdateRequest {
                 path: text(&path.join("new.json")),
-                claim_id: None,
             },
             |_| Box::pin(async { Ok(None) }),
         )
@@ -343,64 +339,6 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
     assert_eq!(fs::read(path.join("imported.bin")).unwrap(), b"host bytes");
 }
 
-#[tokio::test]
-async fn a_claim_holds_the_marker_across_updates() {
-    run_a_claim_holds_the_marker_across_updates().await;
-}
-
-async fn run_a_claim_holds_the_marker_across_updates() {
-    let directory = Directory::new();
-    let root = directory.root();
-    let (ctx, _plugin, storage, roots) = mount(root.clone()).await;
-    let (_index, path) = root_of(&storage, &roots, &root).await;
-    let auth = path.join("auth.json");
-
-    let caller = Ctx::root().unwrap();
-    let claimed = storage
-        .claim(&caller, ClaimRequest { path: text(&auth) })
-        .await
-        .unwrap();
-    assert!(path.join("auth.json.lock").exists());
-
-    storage
-        .update(
-            &ctx,
-            UpdateRequest {
-                path: text(&auth),
-                claim_id: Some(claimed.claim_id),
-            },
-            whole(b"{\"token\":\"one\"}"),
-        )
-        .await
-        .unwrap();
-    assert_eq!(fs::read(&auth).unwrap(), b"{\"token\":\"one\"}".to_vec());
-
-    let blocked = tokio::time::timeout(
-        std::time::Duration::from_millis(100),
-        storage.write(
-            &ctx,
-            WriteRequest {
-                path: text(&auth),
-                permissions: Permissions::Preserve,
-            },
-            source(vec![Some(b"x")]),
-        ),
-    )
-    .await;
-    assert!(blocked.is_err(), "write waits for the held marker");
-
-    storage
-        .release(ReleaseRequest {
-            claim_id: claimed.claim_id,
-        })
-        .await
-        .unwrap();
-    assert!(!path.join("auth.json.lock").exists());
-    assert_eq!(fs::read(&auth).unwrap(), b"{\"token\":\"one\"}".to_vec());
-
-    let _ = CancellationToken::new();
-}
-
 /// Windows CI runs the two face flows under this name.
 #[cfg(windows)]
 #[test]
@@ -411,7 +349,6 @@ fn file_storage_flow() {
         .expect("a test runtime");
     runtime.block_on(async {
         run_the_face_reads_writes_updates_lists_and_removes().await;
-        run_a_claim_holds_the_marker_across_updates().await;
     });
 }
 
@@ -472,7 +409,6 @@ async fn a_queued_update_cancelled_with_its_caller_leaves_the_file_unchanged() {
         &caller,
         UpdateRequest {
             path: text(&target),
-            claim_id: None,
         },
         whole(b"queued"),
     );

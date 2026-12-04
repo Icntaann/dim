@@ -312,47 +312,40 @@ impl PluginFiles {
             let change = Arc::new(Mutex::new(Some(change)));
             files
                 .storage
-                .update(
-                    &caller,
-                    UpdateRequest {
-                        path,
-                        claim_id: None,
-                    },
-                    move |current| {
-                        let change = change.lock().unwrap().take().expect("one withLock change");
-                        let slot = slot.clone();
-                        Box::pin(async move {
-                            let text = match current {
-                                None => None,
-                                Some(data) => {
-                                    let bytes = data.decode().map_err(|error| {
-                                        FileError::rejected("invalid_data", error.to_string())
-                                    })?;
-                                    Some(decode_text(&bytes).map_err(|_| {
-                                        FileError::rejected(
-                                            "invalid_data",
-                                            "not a version 1 text record",
-                                        )
-                                    })?)
-                                }
-                            };
-                            let Some(mut next) = change(text).await.map_err(to_file_error)? else {
-                                return Ok(None);
-                            };
-                            if next
-                                .text
-                                .as_ref()
-                                .is_some_and(|text| text.len() > MAX_TEXT_RECORD_BYTES)
-                            {
-                                return Err(FileError::TooLarge {
-                                    message: "the text record exceeds 16 MiB".into(),
-                                });
+                .update(&caller, UpdateRequest { path }, move |current| {
+                    let change = change.lock().unwrap().take().expect("one withLock change");
+                    let slot = slot.clone();
+                    Box::pin(async move {
+                        let text = match current {
+                            None => None,
+                            Some(data) => {
+                                let bytes = data.decode().map_err(|error| {
+                                    FileError::rejected("invalid_data", error.to_string())
+                                })?;
+                                Some(decode_text(&bytes).map_err(|_| {
+                                    FileError::rejected(
+                                        "invalid_data",
+                                        "not a version 1 text record",
+                                    )
+                                })?)
                             }
-                            *slot.lock().unwrap() = next.value;
-                            Ok(next.text.take().map(|text| Bytes::new(encode_text(text))))
-                        })
-                    },
-                )
+                        };
+                        let Some(mut next) = change(text).await.map_err(to_file_error)? else {
+                            return Ok(None);
+                        };
+                        if next
+                            .text
+                            .as_ref()
+                            .is_some_and(|text| text.len() > MAX_TEXT_RECORD_BYTES)
+                        {
+                            return Err(FileError::TooLarge {
+                                message: "the text record exceeds 16 MiB".into(),
+                            });
+                        }
+                        *slot.lock().unwrap() = next.value;
+                        Ok(next.text.take().map(|text| Bytes::new(encode_text(text))))
+                    })
+                })
                 .await
                 .map_err(file_error)?;
             let value = value.lock().unwrap().clone();

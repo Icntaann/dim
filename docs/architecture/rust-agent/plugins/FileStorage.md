@@ -5,7 +5,7 @@ Owner: [file_storage.rs](../../../../crates/dim-agent-capabilities/src/file_stor
 and [windows.rs](../../../../crates/dim-agent-capabilities/src/file_storage/windows.rs).
 
 Provides the process-scoped `fsHost` data face: authorized-root file operations,
-atomic replacement under one lock, account-marker claims and directory
+atomic replacement under one lock, an internal account marker and directory
 management. Business owners choose authorization, document formats and
 permissions.
 
@@ -17,7 +17,7 @@ No injected services (`Deps = ()`).
 
 No Timeline events. Each `apply` opens fresh root-directory handles; blocking
 operations are tracked by that generation. Close stops admission, drains
-accepted operations and claims, releases every root descriptor and every claim
+accepted operations, releases every root descriptor and every internal account
 marker. Retained old service handles reject new operations. Clone the plugin to
 preserve append-only authorized-root indices across reload; rebuilding from the
 original list could reuse indices. Cancellation is checked before commit, not
@@ -44,12 +44,10 @@ The Rust binding is the same `FileStorage` methods, called directly.
 | `read` | `{path, offset?, length?}` | `{data?, size, eof}` |
 | `write` | `{path, permissions?}` and a `source` callback | `{size}` |
 | `import` | `{path, source, maxBytes, permissions?}` | `{size}` |
-| `update` | `{path, claimId?}` and a `change` callback | `{applied}` |
+| `update` | `{path}` and a `change` callback | `{applied}` |
 | `create_directory` | `{path}` | — |
 | `list` | `{path}` | `{entries}` |
 | `remove` | `{path}` or `{parent, name}` | — |
-| `claim` | `{path}` | `{claimId}` |
-| `release` | `{claimId}` | — |
 
 `stat` answers `file` with its size, `directory`, `other` (a link, reparse point
 or special file, never followed) or `missing`. `list` answers each entry's
@@ -60,7 +58,7 @@ Unix bytes or Windows UTF-16 code units. A listed name is passed unchanged to
 directory.
 
 `read` is stateless: a whole document when neither `offset` nor `length` is
-given, limited to 8 MiB; otherwise one page, where `length` is at most 64 KiB
+given, limited to 16 MiB plus the text envelope; otherwise one page, where `length` is at most 64 KiB
 and the reply carries the file's `size` and whether the page reaches its end.
 `offset == size` is an empty last page, `offset > size` is `invalid`, and an
 absent file answers `data: null`. There is no read id or handle; a caller that
@@ -76,17 +74,11 @@ source that is missing, not a regular file or larger than `maxBytes` is
 `update` reads the current content while holding the file's key, passes it to
 `change`, and writes the returned bytes atomically. `change` returning `None`
 writes nothing: an existing file keeps its content, a missing file stays
-missing (`applied: false`). With `claim_id`, the call runs under that claim,
-takes no second lock and verifies the marker's nonce.
+missing (`applied: false`).
 
-`claim` creates the published `auth.json.lock` marker beside `auth.json` and
-answers a claim id bound to the calling row. `release` removes only the marker
-carrying this claim's nonce. `write`, `import` and `remove` take the marker in
-their own call and wait for any holder, including the same row; a row holding a
-claim writes only through `update(claimId)` and must release before other
-operations. Row unload waits for admitted claim-carrying updates to settle, then
-releases the claim; owner close drains accepted operations before releasing
-every claim.
+A write to `auth.json` takes the published `auth.json.lock` marker only inside
+that operation. `write`, `import`, `update` and `remove` each wait for the
+marker and release it before returning; callers never see or retain it.
 
 Root registration is a host-only Rust binding (`FileStorageRoots::add_root`), not a
 catalog operation; no plugin row can name it. Errors are one `FileError` value with a `code`: `invalid`, `missing_parent`, `too_large`,
@@ -365,7 +357,7 @@ copied byte count.
 ## Tests
 
 [file_storage_flow.rs](../../../../crates/dim-agent-capabilities/tests/file_storage_flow.rs):
-the face's read/write/update/list/remove and claim flows. Error and concurrency
+the face's read/write/update/list/remove and account-marker flows. Error and concurrency
 cases not listed here are covered by the owner's unit tests where present. The unit tests
 `a_generation_follows_the_directory_an_observation_reads`,
 `an_observation_a_release_overtook_installs_no_descriptor` and
@@ -390,11 +382,11 @@ ownership a restore registered when its caller stopped waiting.
 
 ## Managed OAuth
 
-The two managed providers (`managed_oauth.rs`) and DimOAuth use `claim`,
-`read`, `update(claimId)` and `release`. A refresh that is already admitted
-finishes writing before the row unload releases the claim; cancellation waits
-for the write it started to settle. A refresh whose write-back fails with
-`io`, `closed`, `rejected` or `claim-lost` reports the failure and releases;
+The two managed providers (`managed_oauth.rs`) and DimOAuth each serialize
+login, refresh and logout in a process queue: read, request the token outside
+the store callback, `update` the record, then change in-memory state. Several
+modules share `auth.json`; each update merges only that owner's fields and
+preserves the others. A refresh whose write-back fails reports the failure;
 `unsynced` counts as success. When the provider has rotated a refresh token and
 the record is unchanged, the next refresh is refused with `rejected` and the
 record becomes `rejected` until the user signs in again

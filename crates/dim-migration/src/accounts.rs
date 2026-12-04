@@ -27,10 +27,7 @@ async fn insert(
         .files
         .update(
             &Ctx::root().unwrap(),
-            UpdateRequest {
-                path,
-                claim_id: None,
-            },
+            UpdateRequest { path },
             move |current| {
                 let slot = slot.clone();
                 let id = id.clone();
@@ -396,10 +393,7 @@ async fn import_mcp(
         .files
         .update(
             &Ctx::root().unwrap(),
-            UpdateRequest {
-                path,
-                claim_id: None,
-            },
+            UpdateRequest { path },
             move |current| {
                 let slot = slot.clone();
                 let id = id.clone();

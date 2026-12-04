@@ -339,27 +339,18 @@ impl ChatGpt {
             let bytes = Arc::new(Mutex::new(Some(bytes)));
             return self
                 .files
-                .update(
-                    &caller,
-                    UpdateRequest {
-                        path,
-                        claim_id: None,
-                    },
-                    move |current| {
-                        let bytes = bytes.clone();
-                        Box::pin(async move {
-                            if current.is_some() {
-                                return Err(
-                                    dim_agent_capabilities::file_storage::FileError::rejected(
-                                        "exists",
-                                        "the ChatGPT account was initialized concurrently",
-                                    ),
-                                );
-                            }
-                            Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                        })
-                    },
-                )
+                .update(&caller, UpdateRequest { path }, move |current| {
+                    let bytes = bytes.clone();
+                    Box::pin(async move {
+                        if current.is_some() {
+                            return Err(dim_agent_capabilities::file_storage::FileError::rejected(
+                                "exists",
+                                "the ChatGPT account was initialized concurrently",
+                            ));
+                        }
+                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
+                    })
+                })
                 .await
                 .map(|_| ())
                 .map_err(storage);
@@ -367,36 +358,29 @@ impl ChatGpt {
         let bytes = Arc::new(Mutex::new(Some(bytes)));
         let outcome = self
             .files
-            .update(
-                &caller,
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
-                move |current| {
-                    let bytes = bytes.clone();
-                    Box::pin(async move {
-                        let current = match current {
-                            None => None,
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("invalid_store", error.to_string())
-                                })?;
-                                Some(decode_store_bytes(&bytes).map_err(|_| {
-                                    FileError::rejected("invalid_store", "invalid store")
-                                })?)
-                            }
-                        };
-                        if current.as_ref().map(Store::revision) != expected {
-                            return Err(FileError::rejected(
-                                "account_changed",
-                                "the account record changed",
-                            ));
+            .update(&caller, UpdateRequest { path }, move |current| {
+                let bytes = bytes.clone();
+                Box::pin(async move {
+                    let current = match current {
+                        None => None,
+                        Some(data) => {
+                            let bytes = data.decode().map_err(|error| {
+                                FileError::rejected("invalid_store", error.to_string())
+                            })?;
+                            Some(decode_store_bytes(&bytes).map_err(|_| {
+                                FileError::rejected("invalid_store", "invalid store")
+                            })?)
                         }
-                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                    })
-                },
-            )
+                    };
+                    if current.as_ref().map(Store::revision) != expected {
+                        return Err(FileError::rejected(
+                            "account_changed",
+                            "the account record changed",
+                        ));
+                    }
+                    Ok(bytes.lock().unwrap().take().map(Bytes::new))
+                })
+            })
             .await;
         match outcome {
             Ok(_) | Err(FileError::Unsynced { .. }) => Ok(()),
@@ -922,120 +906,111 @@ impl ChatGpt {
         let slot = result.clone();
         let outcome = self
             .files
-            .update(
-                &caller,
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
-                move |current| {
-                    let owner = owner.clone();
-                    let slot = slot.clone();
-                    let rejected = rejected.clone();
-                    Box::pin(async move {
-                        let current = match current {
-                            None => None,
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("invalid_store", error.to_string())
-                                })?;
-                                Some(decode_store_bytes(&bytes).map_err(|_| {
-                                    FileError::rejected("invalid_store", "invalid store")
-                                })?)
-                            }
-                        };
-                        let mut state = current.ok_or_else(|| {
-                            FileError::rejected("token_missing", "the account is signed out")
-                        })?;
-                        if state.revision() != revision {
-                            return Err(FileError::rejected(
-                                "account_changed",
-                                "the account record changed",
-                            ));
-                        }
-                        let active = state.active;
-                        let profile = state
-                            .profiles
-                            .iter()
-                            .find(|p| Some(p.id) == active)
-                            .ok_or_else(|| {
-                                FileError::rejected("token_missing", "no active profile")
+            .update(&caller, UpdateRequest { path }, move |current| {
+                let owner = owner.clone();
+                let slot = slot.clone();
+                let rejected = rejected.clone();
+                Box::pin(async move {
+                    let current = match current {
+                        None => None,
+                        Some(data) => {
+                            let bytes = data.decode().map_err(|error| {
+                                FileError::rejected("invalid_store", error.to_string())
                             })?;
-                        let grant = profile
-                            .tokens
-                            .as_ref()
-                            .ok_or_else(|| FileError::rejected("token_missing", "no token"))?;
-                        let now = now();
-                        let refresh_due = match rejected.as_deref() {
-                            Some(bearer) => grant.access == bearer || grant.expires_at <= now,
-                            None => grant.expires_at <= now.saturating_add(60),
-                        };
-                        if !refresh_due {
-                            let access = grant.access.clone();
-                            *slot.lock().unwrap() =
-                                Some(Ok((state.snapshot(&owner.issuer), access)));
-                            return Ok(None);
+                            Some(decode_store_bytes(&bytes).map_err(|_| {
+                                FileError::rejected("invalid_store", "invalid store")
+                            })?)
                         }
-                        if grant.earliest_refresh_at.is_some_and(|time| time > now) {
-                            let answer = if rejected.is_none() && grant.expires_at > now {
-                                Ok((state.snapshot(&owner.issuer), grant.access.clone()))
-                            } else {
-                                Err(ManagedError::Transient)
-                            };
-                            *slot.lock().unwrap() = Some(answer);
-                            return Ok(None);
-                        }
-                        let client_id = profile.client_id.clone();
-                        let refresh = grant.refresh.clone();
-                        let client = owner.client().await.map_err(|error| {
-                            FileError::rejected("transient", format!("{error:?}"))
-                        })?;
-                        let resource = owner.resource();
-                        let response: Result<TokenReply> = receive(
-                            client.post(owner.token_url()).form(&[
-                                ("grant_type", "refresh_token"),
-                                ("client_id", client_id.as_str()),
-                                ("refresh_token", refresh.as_str()),
-                                ("resource", &resource),
-                            ]),
-                            64 * 1024,
-                        )
-                        .await;
-                        let answer = match response.and_then(TokenReply::grant) {
-                            Ok(grant) => {
-                                let access = grant.access.clone();
-                                if let Some(profile) =
-                                    state.profiles.iter_mut().find(|p| Some(p.id) == active)
-                                {
-                                    profile.tokens = Some(grant);
-                                }
-                                Ok((state.snapshot(&owner.issuer), access))
-                            }
-                            Err(ManagedError::RefreshRejected | ManagedError::PlanNotGranted) => {
-                                if let Some(profile) =
-                                    state.profiles.iter_mut().find(|p| Some(p.id) == active)
-                                {
-                                    profile.tokens = None;
-                                }
-                                state.change_account().map_err(|_| {
-                                    FileError::rejected("invalid_store", "account state")
-                                })?;
-                                Err(ManagedError::RefreshRejected)
-                            }
-                            Err(error) => Err(error),
+                    };
+                    let mut state = current.ok_or_else(|| {
+                        FileError::rejected("token_missing", "the account is signed out")
+                    })?;
+                    if state.revision() != revision {
+                        return Err(FileError::rejected(
+                            "account_changed",
+                            "the account record changed",
+                        ));
+                    }
+                    let active = state.active;
+                    let profile = state
+                        .profiles
+                        .iter()
+                        .find(|p| Some(p.id) == active)
+                        .ok_or_else(|| FileError::rejected("token_missing", "no active profile"))?;
+                    let grant = profile
+                        .tokens
+                        .as_ref()
+                        .ok_or_else(|| FileError::rejected("token_missing", "no token"))?;
+                    let now = now();
+                    let refresh_due = match rejected.as_deref() {
+                        Some(bearer) => grant.access == bearer || grant.expires_at <= now,
+                        None => grant.expires_at <= now.saturating_add(60),
+                    };
+                    if !refresh_due {
+                        let access = grant.access.clone();
+                        *slot.lock().unwrap() = Some(Ok((state.snapshot(&owner.issuer), access)));
+                        return Ok(None);
+                    }
+                    if grant.earliest_refresh_at.is_some_and(|time| time > now) {
+                        let answer = if rejected.is_none() && grant.expires_at > now {
+                            Ok((state.snapshot(&owner.issuer), grant.access.clone()))
+                        } else {
+                            Err(ManagedError::Transient)
                         };
-                        let write =
-                            answer.is_ok() || matches!(answer, Err(ManagedError::RefreshRejected));
                         *slot.lock().unwrap() = Some(answer);
-                        if !write {
-                            return Ok(None);
+                        return Ok(None);
+                    }
+                    let client_id = profile.client_id.clone();
+                    let refresh = grant.refresh.clone();
+                    let client = owner
+                        .client()
+                        .await
+                        .map_err(|error| FileError::rejected("transient", format!("{error:?}")))?;
+                    let resource = owner.resource();
+                    let response: Result<TokenReply> = receive(
+                        client.post(owner.token_url()).form(&[
+                            ("grant_type", "refresh_token"),
+                            ("client_id", client_id.as_str()),
+                            ("refresh_token", refresh.as_str()),
+                            ("resource", &resource),
+                        ]),
+                        64 * 1024,
+                    )
+                    .await;
+                    let answer = match response.and_then(TokenReply::grant) {
+                        Ok(grant) => {
+                            let access = grant.access.clone();
+                            if let Some(profile) =
+                                state.profiles.iter_mut().find(|p| Some(p.id) == active)
+                            {
+                                profile.tokens = Some(grant);
+                            }
+                            Ok((state.snapshot(&owner.issuer), access))
                         }
-                        let bytes = serde_json::to_vec(&state)
-                            .map_err(|_| FileError::rejected("invalid_store", "cannot encode"))?;
-                        Ok(Some(Bytes::new(bytes)))
-                    })
-                },
-            )
+                        Err(ManagedError::RefreshRejected | ManagedError::PlanNotGranted) => {
+                            if let Some(profile) =
+                                state.profiles.iter_mut().find(|p| Some(p.id) == active)
+                            {
+                                profile.tokens = None;
+                            }
+                            state.change_account().map_err(|_| {
+                                FileError::rejected("invalid_store", "account state")
+                            })?;
+                            Err(ManagedError::RefreshRejected)
+                        }
+                        Err(error) => Err(error),
+                    };
+                    let write =
+                        answer.is_ok() || matches!(answer, Err(ManagedError::RefreshRejected));
+                    *slot.lock().unwrap() = Some(answer);
+                    if !write {
+                        return Ok(None);
+                    }
+                    let bytes = serde_json::to_vec(&state)
+                        .map_err(|_| FileError::rejected("invalid_store", "cannot encode"))?;
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            })
             .await;
         match outcome {
             Ok(_) | Err(FileError::Unsynced { .. }) => {}

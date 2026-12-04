@@ -380,10 +380,7 @@ impl Native {
         self.files
             .update(
                 &Ctx::root().unwrap(),
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
+                UpdateRequest { path },
                 move |current| {
                     let slot = slot.clone();
                     let plugin = plugin.clone();

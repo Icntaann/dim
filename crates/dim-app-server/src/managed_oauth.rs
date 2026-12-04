@@ -1,7 +1,6 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use dim_agent_capabilities::file_storage::{
-    Bytes, ClaimRequest, FileError, FileStorage, ReadRequest, ReleaseRequest, RootRef,
-    UpdateRequest,
+    Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
 };
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
@@ -10,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -23,6 +22,11 @@ use uuid::Uuid;
 const FRESH_MS: u64 = 30_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_ATTEMPTS: usize = 32;
+/// One credential file is shared by every managed provider instance in this
+/// process. The queue serializes their read, token request and write.
+static QUEUE: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
 const AUTH_FILE: &str = "auth.json";
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
@@ -232,7 +236,6 @@ enum AttemptKind {
 
 pub struct Service {
     files: Arc<FileStorage>,
-    ctx: Ctx,
     root: usize,
     key: &'static str,
     state_key: &'static str,
@@ -242,7 +245,7 @@ pub struct Service {
     fail_client_build: std::sync::atomic::AtomicBool,
     stopping: CancellationToken,
     attempts: Mutex<HashMap<Uuid, Attempt>>,
-    claims: std::sync::Mutex<HashSet<Uuid>>,
+    queue: Arc<tokio::sync::Mutex<()>>,
     tasks: TaskTracker,
     admission: std::sync::Mutex<()>,
 }
@@ -276,10 +279,6 @@ impl Service {
             }
         }
         self.tasks.wait().await;
-        let claims: Vec<_> = self.claims.lock().unwrap().drain().collect();
-        for claim_id in claims {
-            let _ = self.files.release(ReleaseRequest { claim_id }).await;
-        }
     }
     pub(crate) async fn status(self: &Arc<Self>, c: &CancellationToken) -> Result<AuthStatus> {
         self.owned(c, |s, c| async move { s.status_inner(&c).await })
@@ -328,14 +327,14 @@ impl Service {
     }
     pub(crate) async fn recover(self: &Arc<Self>, c: &CancellationToken) -> Result<()> {
         self.owned(c, |s, c| async move {
-            let claim = s.claim(&c).await?;
+            let _claim = s.claim(&c).await?;
             let result = async {
                 let record = s.read(&c).await?;
-                s.refresh(claim, record, true, &c).await?;
+                s.refresh(record, true, &c).await?;
                 Ok(())
             }
             .await;
-            s.release(claim).await;
+            drop(_claim);
             result
         })
         .await
@@ -366,7 +365,7 @@ impl Service {
 impl Service {
     pub fn new(
         files: Arc<FileStorage>,
-        ctx: Ctx,
+        _ctx: Ctx,
         root: usize,
         key: &'static str,
         config: Config,
@@ -380,7 +379,6 @@ impl Service {
         };
         Ok(Arc::new(Self {
             files,
-            ctx,
             root,
             key,
             state_key,
@@ -390,7 +388,7 @@ impl Service {
             fail_client_build: std::sync::atomic::AtomicBool::new(false),
             stopping: CancellationToken::new(),
             attempts: Mutex::new(HashMap::new()),
-            claims: std::sync::Mutex::new(HashSet::new()),
+            queue: QUEUE.clone(),
             tasks: TaskTracker::new(),
             admission: std::sync::Mutex::new(()),
         }))
@@ -443,27 +441,13 @@ impl Service {
             .into_owned())
     }
 
-    /// Holds the account marker for this row; every write of the record runs
-    /// under it.
-    async fn claim(self: &Arc<Self>, cancel: &CancellationToken) -> Result<Uuid> {
-        let path = self.path().await?;
-        let claimed = tokio::select! {
-            _ = cancel.cancelled() => return Err(OAuthError::Closed),
-            claimed = self.files.claim(&self.ctx, ClaimRequest { path }) => claimed,
-        };
-        let claim_id = claimed?.claim_id;
-        self.claims.lock().unwrap().insert(claim_id);
-        let owner = self.clone();
-        let _ = self.ctx.effect(move || async move {
-            owner.close().await;
-            Ok(())
-        });
-        Ok(claim_id)
-    }
-
-    async fn release(&self, claim_id: Uuid) {
-        self.claims.lock().unwrap().remove(&claim_id);
-        let _ = self.files.release(ReleaseRequest { claim_id }).await;
+    /// Serializes this service's reads, token requests and writes.
+    async fn claim(&self, cancel: &CancellationToken) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::select! {
+            _ = self.stopping.cancelled() => Err(OAuthError::Closed),
+            _ = cancel.cancelled() => Err(OAuthError::Closed),
+            guard = self.queue.clone().lock_owned() => Ok(guard),
+        }
     }
 
     /// Reads the current record; writes are atomic, so a fresh record needs
@@ -578,7 +562,6 @@ impl Service {
     }
     async fn persist(
         &self,
-        claim_id: Uuid,
         record: Record,
         tokens: Option<&Tokens>,
         new_account: bool,
@@ -616,47 +599,52 @@ impl Service {
             serde_json::to_value(&state).map_err(|_| OAuthError::InvalidStore("account state"))?,
         );
         let path = self.path().await?;
-        let mut bytes = serde_json::to_vec_pretty(&Value::Object(doc))
-            .map_err(|_| OAuthError::InvalidStore("cannot encode"))?;
-        bytes.push(b'\n');
-        let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
+        let key = self.key;
+        let state_key = self.state_key;
+        let expected_own = (expected.get(key).cloned(), expected.get(state_key).cloned());
+        let next = doc;
         let caller = Ctx::root().map_err(|_| OAuthError::Transient(None))?;
         match self
             .files
-            .update(
-                &caller,
-                UpdateRequest {
-                    path,
-                    claim_id: Some(claim_id),
-                },
-                move |current| {
-                    let bytes = bytes.clone();
-                    let expected = expected.clone();
-                    Box::pin(async move {
-                        let current = match current {
-                            None => Map::new(),
-                            Some(data) => {
-                                let bytes = data.decode().map_err(|error| {
-                                    FileError::rejected("invalid", error.to_string())
-                                })?;
-                                serde_json::from_slice::<Value>(&bytes)
-                                    .ok()
-                                    .and_then(|value| value.as_object().cloned())
-                                    .ok_or_else(|| {
-                                        FileError::rejected("invalid", "invalid store")
-                                    })?
-                            }
-                        };
-                        if current != expected {
-                            return Err(FileError::rejected(
-                                "conflict",
-                                "the account record changed while signing in",
-                            ));
+            .update(&caller, UpdateRequest { path }, move |current| {
+                let next = next.clone();
+                let expected_own = expected_own.clone();
+                Box::pin(async move {
+                    let mut current = match current {
+                        None => Map::new(),
+                        Some(data) => {
+                            let bytes = data.decode().map_err(|error| {
+                                FileError::rejected("invalid", error.to_string())
+                            })?;
+                            serde_json::from_slice::<Value>(&bytes)
+                                .ok()
+                                .and_then(|value| value.as_object().cloned())
+                                .ok_or_else(|| FileError::rejected("invalid", "invalid store"))?
                         }
-                        Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                    })
-                },
-            )
+                    };
+                    if (current.get(key).cloned(), current.get(state_key).cloned()) != expected_own
+                    {
+                        return Err(FileError::rejected(
+                            "conflict",
+                            "the account record changed while signing in",
+                        ));
+                    }
+                    for field in [key, state_key] {
+                        match next.get(field) {
+                            Some(value) => {
+                                current.insert(field.to_owned(), value.clone());
+                            }
+                            None => {
+                                current.remove(field);
+                            }
+                        }
+                    }
+                    let mut bytes = serde_json::to_vec_pretty(&Value::Object(current))
+                        .map_err(|_| FileError::rejected("invalid", "cannot encode"))?;
+                    bytes.push(b'\n');
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            })
             .await
         {
             Ok(_) | Err(FileError::Unsynced { .. }) => Ok(state),
@@ -1046,7 +1034,7 @@ impl Service {
             let attempt = attempts.get(&id).ok_or(OAuthError::AttemptNotFound)?;
             (attempt.cancel.clone(), attempt.expires_at)
         };
-        let claim = self
+        let _claim = self
             .cancellable(self.claim(cancel), cancel, &attempt_cancel, expires)
             .await?;
         let result = async {
@@ -1064,12 +1052,12 @@ impl Service {
             {
                 return Err(OAuthError::AttemptClosed);
             }
-            self.persist(claim, record, Some(&tokens), true).await?;
+            self.persist(record, Some(&tokens), true).await?;
             attempt.status = AttemptStatus::Completed;
             Ok(())
         }
         .await;
-        self.release(claim).await;
+        drop(_claim);
         result
     }
     async fn credential_inner(
@@ -1085,16 +1073,16 @@ impl Service {
         {
             return Ok(lease);
         }
-        let claim = self.claim(cancel).await?;
+        let _claim = self.claim(cancel).await?;
         let result = async {
             let record = self.read(cancel).await?;
             if let Some(lease) = self.reusable(&record, rejected)? {
                 return Ok(lease);
             }
-            self.refresh(claim, record, false, cancel).await
+            self.refresh(record, false, cancel).await
         }
         .await;
-        self.release(claim).await;
+        drop(_claim);
         result
     }
     /// The record's lease when it needs no token request, after checking that
@@ -1124,7 +1112,6 @@ impl Service {
     }
     async fn refresh(
         &self,
-        claim_id: Uuid,
         mut record: Record,
         new_account: bool,
         cancel: &CancellationToken,
@@ -1156,19 +1143,17 @@ impl Service {
         if !status.is_success() {
             let error = classify(status, &value);
             if matches!(error, OAuthError::Rejected) {
-                self.persist(claim_id, record, None, true).await?;
+                self.persist(record, None, true).await?;
             }
             return Err(error);
         }
         let account_id = tokens.account_id.clone();
         let tokens = self.tokens_from_value(value, Some(tokens))?;
         if !new_account && tokens.account_id != account_id {
-            self.persist(claim_id, record, Some(&tokens), true).await?;
+            self.persist(record, Some(&tokens), true).await?;
             return Err(OAuthError::AccountChanged);
         }
-        let state = self
-            .persist(claim_id, record, Some(&tokens), new_account)
-            .await?;
+        let state = self.persist(record, Some(&tokens), new_account).await?;
         if self.stopping.is_cancelled() || cancel.is_cancelled() {
             return Err(OAuthError::Closed);
         }
@@ -1179,7 +1164,7 @@ impl Service {
         rejected: &CredentialLease,
         cancel: &CancellationToken,
     ) -> Result<()> {
-        let claim = self.claim(cancel).await?;
+        let _claim = self.claim(cancel).await?;
         let result = async {
             let record = self.read(cancel).await?;
             record.revision()?;
@@ -1189,27 +1174,26 @@ impl Service {
                 && rejected.revision == state.credential_revision
                 && rejected.access == tokens.access
             {
-                self.persist(claim, record, None, true).await?;
+                self.persist(record, None, true).await?;
             }
             Ok(())
         }
         .await;
-        self.release(claim).await;
+        drop(_claim);
         result
     }
     async fn logout_inner(self: &Arc<Self>, cancel: &CancellationToken) -> Result<()> {
-        let claim = self.claim(cancel).await?;
+        let _claim = self.claim(cancel).await?;
         let mut attempts = self.attempts.lock().await;
         let result = async {
             let record = self.read(cancel).await?;
             if self.stopping.is_cancelled() || cancel.is_cancelled() {
                 return Err(OAuthError::Closed);
             }
-            self.persist(claim, record, None, true).await?;
+            self.persist(record, None, true).await?;
             Ok(())
         }
         .await;
-        self.release(claim).await;
         result?;
         for a in attempts.values_mut() {
             a.cancel.cancel();

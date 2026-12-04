@@ -159,41 +159,6 @@ export interface WorktreeAssociations {
   associate(request: WorktreeAssociation): Promise<void>
 }
 
-export type RootRef = {
-  root: number | bigint
-}
-
-export type RootPathReply = {
-  path: string
-}
-
-/**
- * The eight failure kinds of the face. `Rejected` carries the code the
- * failing callback threw.
- */
-export type FileError =
-  | { code: "invalid"; message: string }
-  | { code: "missing_parent"; message: string }
-  | { code: "too_large"; message: string }
-  | { code: "rejected"; reason: string; message: string }
-  | { code: "io"; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "closed"; message: string }
-
-export type PathRequest = {
-  path: string
-}
-
-export type StatKind = "file" | "directory" | "other" | "missing"
-
-/** What `stat` answers. */
-export type Stat = {
-  kind: StatKind
-  /** The file's size; zero for every other kind. */
-  size: number | bigint
-}
-
 export type ReadRequest = {
   path: string
   offset?: number | bigint | null
@@ -211,6 +176,41 @@ export type ReadReply = {
   data?: Bytes | null
   size: number | bigint
   eof: boolean
+}
+
+/**
+ * The eight failure kinds of the face. `Rejected` carries the code the
+ * failing callback threw.
+ */
+export type FileError =
+  | { code: "invalid"; message: string }
+  | { code: "missing_parent"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "rejected"; reason: string; message: string }
+  | { code: "io"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "closed"; message: string }
+
+export type RootRef = {
+  root: number | bigint
+}
+
+export type RootPathReply = {
+  path: string
+}
+
+export type PathRequest = {
+  path: string
+}
+
+export type StatKind = "file" | "directory" | "other" | "missing"
+
+/** What `stat` answers. */
+export type Stat = {
+  kind: StatKind
+  /** The file's size; zero for every other kind. */
+  size: number | bigint
 }
 
 /** Replacements preserve an existing file's mode unless asked otherwise. */
@@ -234,7 +234,6 @@ export type ImportRequest = {
 
 export type UpdateRequest = {
   path: string
-  claimId?: string | null
 }
 
 export type Updated = {
@@ -259,19 +258,14 @@ export type Listing = {
 
 export type RemoveTarget = { path: string } | { parent: string; name: import('./plugin.js').FsEntryName }
 
-export type ClaimRequest = {
-  path: string
-}
-
-export type Claimed = {
-  claimId: string
-}
-
-export type ReleaseRequest = {
-  claimId: string
-}
-
 export interface FileStorage {
+  /**
+   * Reads a whole document, capped at 16 MiB, or one 64 KiB page when
+   * `offset` and `length` are both given. `offset == size` is an empty
+   * last page; `offset > size` is `invalid`.
+   * @throws {FileErrorThrown}
+   */
+  read(request: ReadRequest): Promise<ReadReply>
   /**
    * The absolute path of an authorized root.
    * @throws {FileErrorThrown}
@@ -282,13 +276,6 @@ export interface FileStorage {
    * @throws {FileErrorThrown}
    */
   stat(request: PathRequest): Promise<Stat>
-  /**
-   * Reads a whole document, capped at 16 MiB, or one 64 KiB page when
-   * `offset` and `length` are both given. `offset == size` is an empty
-   * last page; `offset > size` is `invalid`.
-   * @throws {FileErrorThrown}
-   */
-  read(request: ReadRequest): Promise<ReadReply>
   /**
    * Replaces `path` with the chunks `source` yields, one chunk at a time,
    * under the file's key. A failing or cancelled source leaves the target
@@ -304,8 +291,7 @@ export interface FileStorage {
   /**
    * Reads the current content under the file's key, lets `change` decide
    * the next content, and writes it back atomically. `change` returning
-   * `None` writes nothing. With `claim_id`, the call runs under that claim
-   * without taking the marker again.
+   * `None` writes nothing.
    * @throws {FileErrorThrown}
    */
   update(request: UpdateRequest, change: (arg0: Bytes | null) => Bytes | null | Promise<Bytes | null>): Promise<Updated>
@@ -326,16 +312,6 @@ export interface FileStorage {
    * @throws {FileErrorThrown}
    */
   remove(request: RemoveTarget): Promise<void>
-  /**
-   * Holds the published `auth.json.lock` marker for the calling row.
-   * @throws {FileErrorThrown}
-   */
-  claim(request: ClaimRequest): Promise<Claimed>
-  /**
-   * Releases this row's claim.
-   * @throws {FileErrorThrown}
-   */
-  release(request: ReleaseRequest): Promise<void>
 }
 
 /** The `variables` reply: the names only, never a credential value. */

@@ -512,65 +512,56 @@ impl SettingsService {
                     let written_document = document_slot.clone();
                     let outcome = owner
                         .files
-                        .update(
-                            &caller,
-                            UpdateRequest {
-                                path,
-                                claim_id: None,
-                            },
-                            move |current| {
-                                let format = changed.clone();
-                                let expected = expected_for_change.clone();
-                                let document = document
-                                    .lock()
-                                    .unwrap()
-                                    .take()
-                                    .expect("the settings document is written once");
-                                let check = check
-                                    .lock()
-                                    .unwrap()
-                                    .take()
-                                    .expect("the settings change runs once");
-                                let value = value.clone();
-                                let written_document = written_document.clone();
-                                Box::pin(async move {
-                                    let bytes = match current {
-                                        None => None,
-                                        Some(data) => Some(data.decode().map_err(|error| {
-                                            FileError::rejected("invalid", error.to_string())
-                                        })?),
-                                    };
-                                    let current =
-                                        snapshot(&*format, bytes.as_deref()).map_err(|error| {
-                                            FileError::rejected("invalid", error.to_string())
-                                        })?;
-                                    if current.revision != expected {
-                                        return Err(FileError::rejected(
-                                            "conflict",
-                                            "settings changed before the update",
-                                        ));
-                                    }
-                                    check(&current.document, &document).map_err(
-                                        |error| match error {
-                                            SettingsError::UserOnlyField(field) => {
-                                                FileError::rejected("user_only_field", field)
-                                            }
-                                            error => {
-                                                FileError::rejected("invalid", error.to_string())
-                                            }
-                                        },
-                                    )?;
-                                    let mut bytes =
-                                        serde_json::to_vec_pretty(&document).map_err(|_| {
-                                            FileError::rejected("invalid", "cannot encode settings")
-                                        })?;
-                                    bytes.push(b'\n');
-                                    *value.lock().unwrap() = Some(revision(Some(&bytes)));
-                                    *written_document.lock().unwrap() = Some(document);
-                                    Ok(Some(Bytes::new(bytes)))
-                                })
-                            },
-                        )
+                        .update(&caller, UpdateRequest { path }, move |current| {
+                            let format = changed.clone();
+                            let expected = expected_for_change.clone();
+                            let document = document
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("the settings document is written once");
+                            let check = check
+                                .lock()
+                                .unwrap()
+                                .take()
+                                .expect("the settings change runs once");
+                            let value = value.clone();
+                            let written_document = written_document.clone();
+                            Box::pin(async move {
+                                let bytes = match current {
+                                    None => None,
+                                    Some(data) => Some(data.decode().map_err(|error| {
+                                        FileError::rejected("invalid", error.to_string())
+                                    })?),
+                                };
+                                let current =
+                                    snapshot(&*format, bytes.as_deref()).map_err(|error| {
+                                        FileError::rejected("invalid", error.to_string())
+                                    })?;
+                                if current.revision != expected {
+                                    return Err(FileError::rejected(
+                                        "conflict",
+                                        "settings changed before the update",
+                                    ));
+                                }
+                                check(&current.document, &document).map_err(
+                                    |error| match error {
+                                        SettingsError::UserOnlyField(field) => {
+                                            FileError::rejected("user_only_field", field)
+                                        }
+                                        error => FileError::rejected("invalid", error.to_string()),
+                                    },
+                                )?;
+                                let mut bytes =
+                                    serde_json::to_vec_pretty(&document).map_err(|_| {
+                                        FileError::rejected("invalid", "cannot encode settings")
+                                    })?;
+                                bytes.push(b'\n');
+                                *value.lock().unwrap() = Some(revision(Some(&bytes)));
+                                *written_document.lock().unwrap() = Some(document);
+                                Ok(Some(Bytes::new(bytes)))
+                            })
+                        })
                         .await;
                     let revision = observed
                         .lock()

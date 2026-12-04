@@ -18,7 +18,6 @@
 use rutis::host::ErrorKind;
 use rutis::{Ctx, Plugin};
 use std::{
-    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{File, Permissions as FsPermissions, TryLockError},
     io::{self, Read, Write},
@@ -32,10 +31,9 @@ use uuid::Uuid;
 
 mod service;
 pub use service::{
-    AddRoot, AddedRoot, Bytes, ClaimRequest, Claimed, Entry, FileError, FileStorageRoots,
-    ImportRequest, Listing, Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest,
-    ReleaseRequest, RemoveTarget, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated,
-    WHOLE_LIMIT, WriteRequest, Written,
+    AddRoot, AddedRoot, Bytes, Entry, FileError, FileStorageRoots, ImportRequest, Listing, Name,
+    PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, RemoveTarget, RootPathReply,
+    RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT, WriteRequest, Written,
 };
 
 /// Whether process `pid` started no later than `created_at` (Unix
@@ -190,20 +188,7 @@ struct State {
     /// One slot per authorized root, in registration order.
     roots: Vec<Root>,
     active: usize,
-    claims: HashMap<Uuid, Arc<Claim>>,
     cleanup_errors: Vec<io::Error>,
-}
-
-/// A held account marker: the published `auth.json.lock` and the nonce it
-/// carries. `gate` settles an `update` that runs under the claim before a
-/// release removes the marker.
-struct Claim {
-    path: FilePath,
-    parent: File,
-    name: OsString,
-    nonce: Vec<u8>,
-    held: Mutex<Option<service::Held>>,
-    gate: tokio::sync::Mutex<()>,
 }
 
 /// What this generation holds for one authorized root. A released slot holds
@@ -368,7 +353,6 @@ impl FileStorage {
             state: Mutex::new(State {
                 roots: handles.into_iter().map(Root::held).collect(),
                 active: 0,
-                claims: HashMap::new(),
                 cleanup_errors: Vec::new(),
             }),
             stopping: CancellationToken::new(),
@@ -739,28 +723,17 @@ impl FileStorage {
         self.stopping.cancel();
         loop {
             let changed = self.drained.notified();
-            let claims = {
+            {
                 let mut state = self.state.lock().unwrap();
                 if state.active == 0 {
                     state.roots.clear();
-                    Some(std::mem::take(&mut state.claims))
-                } else {
-                    None
+                    let errors = std::mem::take(&mut state.cleanup_errors);
+                    return if errors.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(FileStorageError::Release(errors))
+                    };
                 }
-            };
-            if let Some(claims) = claims {
-                for claim in claims.into_values() {
-                    {
-                        let _gate = claim.gate.lock().await;
-                    }
-                    drop(claim);
-                }
-                let errors = std::mem::take(&mut self.state.lock().unwrap().cleanup_errors);
-                return if errors.is_empty() {
-                    Ok(())
-                } else {
-                    Err(FileStorageError::Release(errors))
-                };
             }
             changed.await;
         }

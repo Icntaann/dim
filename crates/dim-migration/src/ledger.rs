@@ -1,15 +1,12 @@
 use crate::{Error, ObjectResult, Progress, Result, TaskReport, TaskState, TaskStatus};
 use dim_agent_capabilities::file_storage::{
-    Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RootRef, UpdateRequest,
-    WriteRequest, process_owns_marker, process_started_at,
+    Bytes, FileStorage, PathRequest, Permissions, ReadRequest, RootRef, WriteRequest,
 };
 use rutis::{Ctx, host::CtxHost};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 use tokio::sync::watch;
 
 #[derive(Clone)]
@@ -19,163 +16,29 @@ pub(crate) struct Ledger {
     progress: watch::Sender<Option<Progress>>,
 }
 
-/// One snapshot-run declaration: the process that owns the run and when it
-/// declared it. A declaration whose process is gone is reclaimed.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RunDeclaration {
-    pid: u32,
-    started_at: u64,
-    nonce: String,
-}
-
-const RELEASED: &str = "released";
-
-/// Nonces owned by live guards in this process. A declaration left by a
-/// previous generation is stale even though its PID and start time are ours.
-static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// Holds a run declaration for the duration of one migration task. Dropping
-/// it releases the declaration under its nonce; a process that dies leaves it
-/// for the next run to reclaim.
+/// Holds the system file lock for one migration run. The lock is released
+/// when the file closes, including when the process exits.
 pub(crate) struct RunGuard {
-    files: Arc<FileStorage>,
-    path: String,
-    nonce: String,
+    _file: File,
 }
 
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        ACTIVE.lock().unwrap().remove(&self.nonce);
-        let files = self.files.clone();
-        let path = self.path.clone();
-        let nonce = self.nonce.clone();
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let released = RunDeclaration {
-                    pid: 0,
-                    started_at: 0,
-                    nonce: RELEASED.into(),
-                };
-                let Ok(bytes) = serde_json::to_vec(&released) else {
-                    return;
-                };
-                let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
-                let _ = files
-                    .update(
-                        &Ctx::root().unwrap(),
-                        UpdateRequest {
-                            path,
-                            claim_id: None,
-                        },
-                        move |current| {
-                            let bytes = bytes.clone();
-                            let nonce = nonce.clone();
-                            Box::pin(async move {
-                                let Some(current) = current else {
-                                    return Ok(None);
-                                };
-                                let current = current.decode().map_err(|error| {
-                                    FileError::rejected("invalid", error.to_string())
-                                })?;
-                                let held = serde_json::from_slice::<RunDeclaration>(&current)
-                                    .map(|held| held.nonce == nonce)
-                                    .unwrap_or(false);
-                                if !held {
-                                    return Err(FileError::rejected(
-                                        "nonce",
-                                        "the migration run declaration changed",
-                                    ));
-                                }
-                                Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                            })
-                        },
-                    )
-                    .await;
-            });
-        }
+pub(crate) async fn acquire_run(path: String) -> Result<RunGuard> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| Error::Source(format!("Migration run lock cannot be opened: {error}")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(RunGuard { _file: file }),
+        Err(TryLockError::WouldBlock) => Err(Error::Object(
+            "Another migration run holds this task".into(),
+        )),
+        Err(TryLockError::Error(error)) => Err(Error::Source(format!(
+            "Migration run lock cannot be acquired: {error}"
+        ))),
     }
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
-/// A declaration whose process is gone is dead; a released one is too.
-fn declaration_live(declaration: &RunDeclaration) -> bool {
-    if declaration.nonce == RELEASED {
-        return false;
-    }
-    process_owns_marker(declaration.pid, declaration.started_at).unwrap_or(true)
-}
-
-pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Result<RunGuard> {
-    let started_at = process_started_at(std::process::id()).unwrap_or_else(|_| now_millis());
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let declaration = RunDeclaration {
-        pid: std::process::id(),
-        started_at,
-        nonce: nonce.clone(),
-    };
-    let bytes = serde_json::to_vec(&declaration)
-        .map_err(|_| Error::Source("Migration run declaration cannot be encoded".into()))?;
-    ACTIVE.lock().unwrap().insert(nonce.clone());
-    let bytes = Arc::new(Mutex::new(Some(bytes)));
-    let updated = files
-        .update(
-            &Ctx::root().unwrap(),
-            UpdateRequest {
-                path: path.clone(),
-                claim_id: None,
-            },
-            move |current| {
-                let bytes = bytes.clone();
-                let declaration = declaration.clone();
-                Box::pin(async move {
-                    if let Some(current) = current {
-                        let current = current
-                            .decode()
-                            .map_err(|error| FileError::rejected("invalid", error.to_string()))?;
-                        let live = serde_json::from_slice::<RunDeclaration>(&current).is_ok_and(
-                            |previous| {
-                                if previous.pid == declaration.pid
-                                    && previous.started_at == declaration.started_at
-                                {
-                                    ACTIVE.lock().unwrap().contains(&previous.nonce)
-                                } else {
-                                    declaration_live(&previous)
-                                }
-                            },
-                        );
-                        if live {
-                            return Err(FileError::rejected(
-                                "locked",
-                                "another migration run holds the task",
-                            ));
-                        }
-                    }
-                    Ok(bytes.lock().unwrap().take().map(Bytes::new))
-                })
-            },
-        )
-        .await;
-    if updated.is_err() {
-        ACTIVE.lock().unwrap().remove(&nonce);
-    }
-    updated.map_err(|error| match error {
-        FileError::Rejected { reason, .. } if reason == "locked" => {
-            Error::Object("Another migration run holds this task".into())
-        }
-        error => error.into(),
-    })?;
-    Ok(RunGuard {
-        files: files.clone(),
-        path,
-        nonce,
-    })
 }
 
 impl Ledger {
@@ -261,7 +124,7 @@ impl Ledger {
     /// process refuses a second run; a dead one is reclaimed.
     pub async fn lock(&self, id: &str) -> Result<RunGuard> {
         let path = self.at(self.relative(id, "run")?);
-        acquire_run(&self.files, path).await
+        acquire_run(path).await
     }
 
     pub async fn save(&self, task: &TaskState) -> Result<()> {
@@ -301,13 +164,17 @@ impl Ledger {
     }
 
     async fn run_is_live(&self, id: &str) -> Result<bool> {
-        let Some(bytes) = self.read_bytes(self.relative(id, "run")?).await? else {
+        let path = self.at(self.relative(id, "run")?);
+        let Ok(file) = File::options().read(true).write(true).open(path) else {
             return Ok(false);
         };
-        let Ok(declaration) = serde_json::from_slice::<RunDeclaration>(&bytes) else {
-            return Ok(false);
-        };
-        Ok(declaration_live(&declaration))
+        match file.try_lock() {
+            Ok(()) => Ok(false),
+            Err(TryLockError::WouldBlock) => Ok(true),
+            Err(TryLockError::Error(error)) => Err(Error::Source(format!(
+                "Migration run lock cannot be inspected: {error}"
+            ))),
+        }
     }
 
     pub async fn state(&self, id: &str) -> Result<TaskState> {
@@ -420,40 +287,16 @@ impl Ledger {
 mod tests {
     use super::*;
 
-    fn declaration(pid: u32, started_at: u64, nonce: &str) -> RunDeclaration {
-        RunDeclaration {
-            pid,
-            started_at,
-            nonce: nonce.into(),
-        }
-    }
-
-    #[test]
-    fn a_released_declaration_is_dead() {
-        assert!(!declaration_live(&declaration(
-            std::process::id(),
-            now_millis(),
-            RELEASED
-        )));
-    }
-
-    #[test]
-    fn this_process_owns_its_declaration() {
-        let started_at = process_started_at(std::process::id()).unwrap();
-        assert!(declaration_live(&declaration(
-            std::process::id(),
-            started_at,
-            "live"
-        )));
-    }
-
-    #[test]
-    fn a_reused_pid_started_later_does_not_own_the_declaration() {
-        let started_at = process_started_at(std::process::id()).unwrap();
-        assert!(!declaration_live(&declaration(
-            std::process::id(),
-            started_at.saturating_sub(1),
-            "live"
-        )));
+    #[tokio::test]
+    async fn a_second_run_lock_is_refused_until_the_first_guard_drops() {
+        let directory = std::env::temp_dir().join(format!("dim-run-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("run").to_string_lossy().into_owned();
+        let first = acquire_run(path.clone()).await.unwrap();
+        assert!(acquire_run(path.clone()).await.is_err());
+        drop(first);
+        let second = acquire_run(path).await.unwrap();
+        drop(second);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

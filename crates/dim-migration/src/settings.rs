@@ -122,10 +122,7 @@ async fn file_fill(
         .files
         .update(
             &Ctx::root().unwrap(),
-            UpdateRequest {
-                path,
-                claim_id: None,
-            },
+            UpdateRequest { path },
             move |current| {
                 let fields = fields.lock().unwrap().take();
                 let slot = slot.clone();

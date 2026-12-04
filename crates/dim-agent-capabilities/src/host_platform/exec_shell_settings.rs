@@ -218,32 +218,26 @@ impl ExecShellSettingsHost {
         let written = bytes.clone();
         let caller = Ctx::root().map_err(|_| ExecShellSettingsError::Unavailable)?;
         storage
-            .update(
-                &caller,
-                UpdateRequest {
-                    path,
-                    claim_id: None,
-                },
-                move |current| {
-                    let expected = expected.clone();
-                    let bytes = bytes.clone();
-                    Box::pin(async move {
-                        let current = match current {
+            .update(&caller, UpdateRequest { path }, move |current| {
+                let expected = expected.clone();
+                let bytes = bytes.clone();
+                Box::pin(async move {
+                    let current =
+                        match current {
                             None => None,
                             Some(data) => Some(data.decode().map_err(|error| {
                                 FileError::rejected("invalid", error.to_string())
                             })?),
                         };
-                        if revision(current.as_deref()) != expected {
-                            return Err(FileError::rejected(
-                                "conflict",
-                                "execution shell preference changed",
-                            ));
-                        }
-                        Ok(Some(Bytes::new(bytes)))
-                    })
-                },
-            )
+                    if revision(current.as_deref()) != expected {
+                        return Err(FileError::rejected(
+                            "conflict",
+                            "execution shell preference changed",
+                        ));
+                    }
+                    Ok(Some(Bytes::new(bytes)))
+                })
+            })
             .await?;
         self.shell_settings_snapshot(Some(&written)).await
     }

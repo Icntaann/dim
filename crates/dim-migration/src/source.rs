@@ -238,7 +238,6 @@ impl Source {
         let target = PathBuf::from(files.root_path(RootRef { root: target_root }).await?.path);
         let home = validate_source_home(&home, &target)?;
         let run = crate::ledger::acquire_run(
-            &files,
             target
                 .join("migration/snapshot-run")
                 .to_string_lossy()

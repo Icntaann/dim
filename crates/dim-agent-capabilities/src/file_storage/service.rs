@@ -1,12 +1,11 @@
-//! The `fsHost` data face: FileStorage's twelve operations.
+//! The `fsHost` data face: FileStorage's nine operations.
 //!
 //! Every operation takes an absolute path inside an authorized root. Roots are
-//! host values, not permissions. `claim`/`release` hold the published
-//! `auth.json.lock` marker; `update` is the only operation that accepts a claim
-//! id and runs under that claim without taking the marker again.
+//! host values, not permissions. A write to `auth.json` takes the published
+//! `auth.json.lock` marker only inside that operation.
 use super::{
-    Claim, DirectoryEntry, EntryKind, FilePath, FileStat, FileStorage, FileStorageError,
-    ReplacementMode, Result as StorageResult,
+    DirectoryEntry, EntryKind, FilePath, FileStat, FileStorage, FileStorageError, ReplacementMode,
+    Result as StorageResult,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rutis::Ctx;
@@ -18,7 +17,6 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
-use uuid::Uuid;
 
 /// The whole-document read limit.
 pub const WHOLE_LIMIT: u64 = 16 * 1024 * 1024 + 64 * 1024;
@@ -192,12 +190,6 @@ pub struct Listing {
     pub entries: Vec<Entry>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Claimed {
-    pub claim_id: Uuid,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AddRoot {
@@ -248,8 +240,6 @@ pub struct ImportRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateRequest {
     pub path: String,
-    #[serde(default)]
-    pub claim_id: Option<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -257,18 +247,6 @@ pub struct UpdateRequest {
 pub enum RemoveTarget {
     Path { path: String },
     Entry { parent: String, name: Name },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ClaimRequest {
-    pub path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReleaseRequest {
-    pub claim_id: Uuid,
 }
 
 /// The eight failure kinds of the face. `Rejected` carries the code the
@@ -395,12 +373,9 @@ pub(super) struct Held {
     name: OsString,
     _lock: super::PhysicalLock,
 }
-impl Held {
-    fn nonce(&self) -> Option<&[u8]> {
-        self._lock.owner.as_deref()
-    }
-}
+impl Held {}
 
+#[rutis::service(name = "fsHost")]
 impl FileStorage {
     async fn open_parent(
         &self,
@@ -457,7 +432,6 @@ impl FileStorage {
     where
         F: FnMut() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
-        let owner = self.owner()?;
         #[cfg(not(unix))]
         let read_only = matches!(mode, ReplacementMode::ReadOnly);
         let permissions = match mode {
@@ -497,8 +471,6 @@ impl FileStorage {
             }
             let parent = held.parent.try_clone()?;
             let name = held.name.clone();
-            let owner = owner.clone();
-            let cancel = cancel.clone();
             let committing = committing.try_clone()?;
             tokio::task::spawn_blocking(move || {
                 if let Some(permissions) = permissions {
@@ -511,7 +483,6 @@ impl FileStorage {
                     temp.set_permissions(permissions)?;
                 }
                 temp.sync_all()?;
-                owner.check(&cancel)?;
                 super::native::replace(&temp, &committing, &name, &parent, &name)?;
                 super::native::sync_replacement(&temp, &committing, &parent)
                     .map_err(FileStorageError::Unsynced)
@@ -537,101 +508,6 @@ impl FileStorage {
         }
         result?;
         Ok(size)
-    }
-
-    async fn release_claim(&self, id: Uuid) -> StorageResult<()> {
-        let claim = {
-            let state = self.state.lock().unwrap();
-            state
-                .claims
-                .get(&id)
-                .cloned()
-                .ok_or(FileStorageError::InvalidPath("unknown claim id"))?
-        };
-        {
-            let _gate = claim.gate.lock().await;
-            let mut state = self.state.lock().unwrap();
-            state.claims.remove(&id);
-        }
-        claim.held.lock().unwrap().take();
-        drop(claim);
-        Ok(())
-    }
-
-    /// Reads the claim's marker and answers whether it still carries this
-    /// claim's nonce.
-    fn claim_held(&self, claim: &Claim) -> Result<(), FileError> {
-        let name = OsString::from("auth.json.lock");
-        let mut current = super::native::read_account_file(&claim.parent, &name)?;
-        let mut observed = Vec::new();
-        (&mut current)
-            .take(claim.nonce.len() as u64 + 1)
-            .read_to_end(&mut observed)?;
-        if observed != claim.nonce {
-            return Err(FileError::rejected(
-                "claim-lost",
-                "the account claim was lost",
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[rutis::service(name = "fsHost")]
-impl FileStorage {
-    async fn add_root_inner(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
-        let cancel = self.stopping.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let root = self.register_root(request.path.into(), &cancel).await?;
-        Ok(AddedRoot { root })
-    }
-
-    /// The absolute path of an authorized root.
-    pub async fn root_path(&self, request: RootRef) -> Result<RootPathReply, FileError> {
-        let path = self.root_path_of(request.root)?;
-        Ok(RootPathReply {
-            path: path
-                .to_str()
-                .ok_or_else(|| FileError::invalid("the root path is not text"))?
-                .to_owned(),
-        })
-    }
-
-    /// What exists at `path`, without following links.
-    pub async fn stat(&self, request: PathRequest) -> Result<Stat, FileError> {
-        let cancel = self.stopping.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let path = self.resolve(Path::new(&request.path))?;
-        let relative = path.relative.clone();
-        let reply = self
-            .run(&path, &cancel, move |root, _, _, _| {
-                let (parent, name) = match super::native::parent(root, &relative) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(FileStat::Missing);
-                    }
-                    result => result?,
-                };
-                super::native::file_stat(&parent, &name)
-            })
-            .await?;
-        Ok(match reply {
-            FileStat::File { size } => Stat {
-                kind: StatKind::File,
-                size,
-            },
-            FileStat::Directory => Stat {
-                kind: StatKind::Directory,
-                size: 0,
-            },
-            FileStat::Other => Stat {
-                kind: StatKind::Other,
-                size: 0,
-            },
-            FileStat::Missing => Stat {
-                kind: StatKind::Missing,
-                size: 0,
-            },
-        })
     }
 
     /// Reads a whole document, capped at 16 MiB, or one 64 KiB page when
@@ -706,6 +582,61 @@ impl FileStorage {
         Ok(reply)
     }
 
+    async fn add_root_inner(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let root = self.register_root(request.path.into(), &cancel).await?;
+        Ok(AddedRoot { root })
+    }
+
+    /// The absolute path of an authorized root.
+    pub async fn root_path(&self, request: RootRef) -> Result<RootPathReply, FileError> {
+        let path = self.root_path_of(request.root)?;
+        Ok(RootPathReply {
+            path: path
+                .to_str()
+                .ok_or_else(|| FileError::invalid("the root path is not text"))?
+                .to_owned(),
+        })
+    }
+
+    /// What exists at `path`, without following links.
+    pub async fn stat(&self, request: PathRequest) -> Result<Stat, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let path = self.resolve(Path::new(&request.path))?;
+        let relative = path.relative.clone();
+        let reply = self
+            .run(&path, &cancel, move |root, _, _, _| {
+                let (parent, name) = match super::native::parent(root, &relative) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(FileStat::Missing);
+                    }
+                    result => result?,
+                };
+                super::native::file_stat(&parent, &name)
+            })
+            .await?;
+        Ok(match reply {
+            FileStat::File { size } => Stat {
+                kind: StatKind::File,
+                size,
+            },
+            FileStat::Directory => Stat {
+                kind: StatKind::Directory,
+                size: 0,
+            },
+            FileStat::Other => Stat {
+                kind: StatKind::Other,
+                size: 0,
+            },
+            FileStat::Missing => Stat {
+                kind: StatKind::Missing,
+                size: 0,
+            },
+        })
+    }
+
     /// Replaces `path` with the chunks `source` yields, one chunk at a time,
     /// under the file's key. A failing or cancelled source leaves the target
     /// as it was and removes the temporary file.
@@ -751,8 +682,7 @@ impl FileStorage {
 
     /// Reads the current content under the file's key, lets `change` decide
     /// the next content, and writes it back atomically. `change` returning
-    /// `None` writes nothing. With `claim_id`, the call runs under that claim
-    /// without taking the marker again.
+    /// `None` writes nothing.
     pub async fn update<F>(
         &self,
         caller: &Ctx,
@@ -766,47 +696,14 @@ impl FileStorage {
         let _guard = cancel.clone().drop_guard();
         let _caller = caller_cancel(&cancel, caller);
         let path = self.resolve(Path::new(&request.path))?;
-        match request.claim_id {
-            Some(id) => {
-                let claim = {
-                    let state = self.state.lock().unwrap();
-                    state
-                        .claims
-                        .get(&id)
-                        .cloned()
-                        .ok_or_else(|| FileError::invalid("unknown claim id"))?
-                };
-                if claim.path != path {
-                    return Err(FileError::invalid("the claim holds another path"));
-                }
-                let _gate = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(FileError::cancelled()),
-                    gate = claim.gate.lock() => gate,
-                };
-                if !self.state.lock().unwrap().claims.contains_key(&id) {
-                    return Err(FileError::invalid("unknown claim id"));
-                }
-                self.claim_held(&claim)?;
-                match self
-                    .update_under(&claim.parent, &claim.name, &cancel, &change)
-                    .await?
-                {
-                    Some(()) => Ok(Updated { applied: true }),
-                    None => Ok(Updated { applied: false }),
-                }
-            }
-            None => {
-                let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
-                let held = self.hold(parent, name, &cancel).await?;
-                match self
-                    .update_under(&held.parent, &held.name, &cancel, &change)
-                    .await?
-                {
-                    Some(()) => Ok(Updated { applied: true }),
-                    None => Ok(Updated { applied: false }),
-                }
-            }
+        let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
+        let held = self.hold(parent, name, &cancel).await?;
+        match self
+            .update_under(&held.parent, &held.name, &cancel, &change)
+            .await?
+        {
+            Some(()) => Ok(Updated { applied: true }),
+            None => Ok(Updated { applied: false }),
         }
     }
 
@@ -858,62 +755,6 @@ impl FileStorage {
             }
         };
         self.remove_path(&path, &cancel).await?;
-        Ok(())
-    }
-
-    /// Holds the published `auth.json.lock` marker for the calling row.
-    pub async fn claim(&self, caller: &Ctx, request: ClaimRequest) -> Result<Claimed, FileError> {
-        let cancel = self.stopping.child_token();
-        let _guard = cancel.clone().drop_guard();
-        let _caller = caller_cancel(&cancel, caller);
-        let path = self.resolve(Path::new(&request.path))?;
-        let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
-        if name != OsStr::new("auth.json") {
-            return Err(FileError::invalid("only auth.json takes an account claim"));
-        }
-        let owner = self.owner()?;
-        let held = self
-            .hold(parent.try_clone()?, name.clone(), &cancel)
-            .await?;
-        let nonce = held
-            .nonce()
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| FileError::invalid("auth.json has no account marker"))?;
-        let id = Uuid::new_v4();
-        let claim = Arc::new(Claim {
-            path,
-            parent,
-            name,
-            nonce,
-            held: std::sync::Mutex::new(Some(held)),
-            gate: tokio::sync::Mutex::new(()),
-        });
-        {
-            let mut state = self.state.lock().unwrap();
-            if let Err(error) = self.check(&cancel) {
-                return Err(FileError::from(error));
-            }
-            state.claims.insert(id, claim.clone());
-        }
-        let owner = owner.clone();
-        if caller
-            .effect(move || async move {
-                let _ = owner.release_claim(id).await;
-                Ok(())
-            })
-            .is_err()
-        {
-            let _ = self.release_claim(id).await;
-            return Err(FileError::Closed {
-                message: "the claim owner is closed".into(),
-            });
-        }
-        Ok(Claimed { claim_id: id })
-    }
-
-    /// Releases this row's claim.
-    pub async fn release(&self, request: ReleaseRequest) -> Result<(), FileError> {
-        self.release_claim(request.claim_id).await?;
         Ok(())
     }
 }
@@ -984,9 +825,8 @@ impl FileStorage {
                 mode,
                 &owner,
                 &cancel,
-                |temp, owner, cancel| {
+                |temp, _owner, _cancel| {
                     for chunk in bytes.chunks(64 * 1024) {
-                        owner.check(cancel)?;
                         temp.write_all(chunk)?;
                     }
                     Ok(())

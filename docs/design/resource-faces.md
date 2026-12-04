@@ -21,7 +21,7 @@ Resource and state operations use these public services:
 | --- | --- | --- | --- |
 | `execShellSettingsHost` | `read`, `update` | the process owner | #1295 |
 | `hostPlatform` | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput`, `stderrTail`, `closeStdin`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | the process owner | #1295 |
-| `fsHost` | `rootPath`, `stat`, `read`, `write`, `import`, `update`, `createDirectory`, `list`, `remove`, `claim`, `release`; root registration is the host-only Rust `FileStorageRoots` binding | the file-storage owner | #1297 |
+| `fsHost` | `rootPath`, `stat`, `read`, `write`, `import`, `update`, `createDirectory`, `list`, `remove`; root registration is the host-only Rust `FileStorageRoots` binding | the file-storage owner | #1297 |
 | `store` | Session-row repository operations (§5.2) | the process state owner | #1298 |
 | `timelineStore` | Timeline operations and completion notifications (§5.1) | the Session state owner | #1298 |
 
@@ -71,7 +71,7 @@ whether a call may run, or consults who is calling.
    given are node-absolute. Every other operation, the task and shell operations included, takes
    a path the resolver or the caller's own record already returned. Returned paths are stable for
    history: the same file always resolves to the same path.
-4. **Ids are values.** A task, read or claim id is a string the provider issues or the caller
+4. **Ids are values.** A task or read id is a string the provider issues or the caller
    assigns; ids carry no authority.
 5. **Pages are bounded.** Large output and long results cross as pages with a cursor, never as a
    stream. No reply carries unbounded bytes.
@@ -191,21 +191,19 @@ operation.
 | --- | --- | --- | --- |
 | `rootPath` | async | `{root}` | `{path}` |
 | `stat` | async | `{path}` | `{kind: "file" \| "directory" \| "missing" \| "other", size?}` |
-| `read` | async | `{path, offset?, length?}` | `{data, size, eof}`; whole read is capped at 8 MiB, page at 64 KiB |
+| `read` | async | `{path, offset?, length?}` | `{data, size, eof}`; whole read is capped at 16 MiB plus the text envelope, page at 64 KiB |
 | `write` | async | `{path, permissions?}` + source callback | `{size}` |
 | `import` | async | `{path, source, maxBytes, permissions?}` | `{size}` |
-| `update` | async | `{path, claimId?}` + change callback | `{applied}` |
+| `update` | async | `{path}` + change callback | `{applied}` |
 | `createDirectory` | async | `{path}` | `{}` |
 | `list` | async | `{path}` | `{entries: [{name, kind}]}` |
 | `remove` | async | `{path}` / `{parent, name}` | `{}` |
-| `claim` | async | `{path}` | `{claimId}`; holds the `auth.json` marker for the caller row |
-| `release` | async | `{claimId}` | `{}` |
 
 Every path is absolute and inside an authorized root. `read` answers one page when `offset` and
 `length` are both given; `offset == size` is an empty last page and `offset > size` is `invalid`.
 `write` streams chunks until the source answers null and preserves the old file on failure or
-cancellation. `update` runs under the file's key; `claim`/`release` bind the published
-`auth.json.lock` marker to the calling row. `permissions` is data (`preserve`, `private`,
+cancellation. `update` and every write to `auth.json` use the file's key; the published
+`auth.json.lock` marker is taken and released inside that one operation. `permissions` is data (`preserve`, `private`,
 `privateReadOnly`), not an OS object.
 
 A listed name passes unchanged to `remove({parent, name})`: a Unicode string, `{Unix: number[]}`
@@ -688,7 +686,7 @@ The owners that read node files or start node processes, and the operations they
 | WorkspaceTools file tools | `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions` (WorkspaceTools face, not `fsHost`) |
 | SessionStore Session files and command output | `sessionFiles` for Session files; `fsHost` `createDirectory`, `write`, `update`, `list`, `remove`; shell output removal stays the Rust `remove_output_directory` call |
 | Settings sources and their CAS writes | `stat`, `read`, `update`, `createDirectory` |
-| MCP auth store, managed OAuth and OAuth token stores | `stat`, `read`, `write`, `update`, `claim`, `release` |
+| MCP auth store, managed OAuth and OAuth token stores | `stat`, `read`, `write`, `update` |
 | Hooks project file (`.dimcode/hooks.json`) | `stat`, `read` |
 | PromptSources (environment, project and user rule files) | `hostPlatform.info` (`os`, `home`, `timezone`, `execShell`), `stat`, `read` |
 | UI extension resources | `uiResources.publishFile`, `uiResources.withdraw` |
