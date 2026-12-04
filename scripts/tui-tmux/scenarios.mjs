@@ -2507,6 +2507,20 @@ const scenarios = [
       terminal.send('$');
       await terminal.waitFor('$review-note');
       assert(!terminal.capture().includes('Tab / Enter complete'), '$ in an existing draft stays literal');
+
+      terminal.key('End', 'C-u');
+      terminal.paste('$review-note');
+      terminal.key('Enter');
+      await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note');
+      await terminal.untilComposer();
+      terminal.send('$ draft');
+      await terminal.waitFor('$ draft');
+      terminal.key('Home', 'Up');
+      await terminal.waitForAbsent('$ draft');
+      assert(!terminal.capture().includes('Tab / Enter complete'), 'history recall does not open the Skill picker');
+      const after = tui.model.requests.length;
+      terminal.key('Enter');
+      await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note', {after});
     },
   })),
   ...['scrollback', 'fullscreen'].map((mode) => ({

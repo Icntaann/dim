@@ -1287,6 +1287,7 @@ impl Composer {
         {
             let (shell, entry) = Shell::split(&entry);
             self.shell = shell;
+            self.dollar_palette = false;
             self.area.set_text(entry);
             self.area.set_cursor(cursor.min(entry.len()));
             self.tokens.clear();
