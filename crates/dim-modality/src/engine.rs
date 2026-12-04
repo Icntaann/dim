@@ -15,7 +15,9 @@ use crate::task::{
     self, Executor, Expect, InputFile, ResultFile, TaskError, TaskRecord, TaskResult, TaskState,
     Write,
 };
-use crate::{Evaluation, OcrLookup, Snapshot, catalog_category, evaluate, host_target, is_understand};
+use crate::{
+    Evaluation, OcrLookup, Snapshot, catalog_category, evaluate, host_target, is_understand,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::file_storage::{EntryKind, FsHost, OpenRead};
 use dim_agent_capabilities::host::{

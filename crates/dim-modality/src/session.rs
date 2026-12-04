@@ -39,7 +39,9 @@ const MAX_REPLY_TEXT_BYTES: usize = 32 * 1024;
 /// The Session tool and the branch advice, in one feature (ADR 006 D3).
 pub fn feature() -> Feature {
     Feature::new("ModalitySession")
-        .session(TOOL, |names| Ok(Box::new(ModalitySessionPlugin::new(names)?)))
+        .session(TOOL, |names| {
+            Ok(Box::new(ModalitySessionPlugin::new(names)?))
+        })
         .branch("ModalityApproval", |names| {
             Ok(Box::new(ModalityApprovalPlugin::new(names)?))
         })
@@ -240,8 +242,9 @@ impl ToolHandler for ModalityTool {
             match input.action {
                 Action::Capabilities => match self.tasks.capabilities(cancelled).await {
                     Ok(snapshot) => Ok(ToolResult::text(
-                        serde_json::to_string_pretty(&snapshot)
-                            .unwrap_or_else(|error| format!("The snapshot cannot be written: {error}")),
+                        serde_json::to_string_pretty(&snapshot).unwrap_or_else(|error| {
+                            format!("The snapshot cannot be written: {error}")
+                        }),
                     )),
                     Err(error) => Ok(task_error(error)),
                 },
@@ -254,10 +257,12 @@ impl ToolHandler for ModalityTool {
                     Ok(reply) => self.describe(reply).await,
                     Err(error) => Ok(task_error(error)),
                 },
-                Action::Cancel => match self.tasks.cancel(cancel_request(&input), cancelled).await {
-                    Ok(reply) => self.describe(reply).await,
-                    Err(error) => Ok(task_error(error)),
-                },
+                Action::Cancel => {
+                    match self.tasks.cancel(cancel_request(&input), cancelled).await {
+                        Ok(reply) => self.describe(reply).await,
+                        Err(error) => Ok(task_error(error)),
+                    }
+                }
             }
         })
     }
@@ -354,7 +359,10 @@ impl ModalityTool {
     /// One task record as the model reads it: identity, state, executor,
     /// remote facts, the result files' real paths and the transcription or
     /// OCR text.
-    async fn describe(&self, reply: crate::TaskReply) -> Result<ToolResult, dim_agent_capabilities::host::HostError> {
+    async fn describe(
+        &self,
+        reply: crate::TaskReply,
+    ) -> Result<ToolResult, dim_agent_capabilities::host::HostError> {
         let record = reply.task;
         let mut out = String::new();
         let _ = writeln!(out, "task_id: {}", record.task_id);
@@ -568,4 +576,3 @@ impl AdviseTool for ModalityAdvice {
         })
     }
 }
-
