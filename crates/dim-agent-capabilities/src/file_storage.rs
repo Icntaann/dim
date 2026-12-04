@@ -2429,7 +2429,7 @@ mod unsupported {
         _: &OsString,
         _: &File,
         _: &OsString,
-        _: Option<&Permissions>,
+        _: Option<&FsPermissions>,
     ) -> io::Result<File> {
         Err(unsupported())
     }

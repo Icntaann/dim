@@ -123,6 +123,42 @@ fn open_fifo(path: &std::path::Path, flags: libc::c_int) -> Result<std::fs::File
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+/// Whether `fd` is readable within `remaining`; poll has no `FD_SETSIZE`
+/// limit, while macOS keeps the `select` the confined helper tests rely on.
+fn ready_before(fd: std::os::fd::RawFd, remaining: std::time::Duration) -> libc::c_int {
+    #[cfg(target_os = "macos")]
+    {
+        let mut set = unsafe { std::mem::zeroed::<libc::fd_set>() };
+        // SAFETY: FD_SET writes into the set and the descriptor is open.
+        unsafe { libc::FD_SET(fd, &mut set) };
+        let mut timeout = libc::timeval {
+            tv_sec: remaining.as_secs() as libc::time_t,
+            tv_usec: remaining.subsec_micros() as libc::suseconds_t,
+        };
+        // SAFETY: select only reads the descriptor set and the timeout.
+        unsafe {
+            libc::select(
+                fd + 1,
+                &mut set,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut timeout,
+            )
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut polled = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: poll reads one descriptor entry and does not retain it.
+        unsafe { libc::poll(&mut polled, 1, millis) }
+    }
+}
+
 /// Whether the descriptor is readable before `deadline`.
 fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
     loop {
@@ -131,14 +167,7 @@ fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
             return false;
         }
         let fd = file.as_raw_fd();
-        let mut polled = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let millis = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: poll reads one descriptor entry and does not retain it.
-        let ready = unsafe { libc::poll(&mut polled, 1, millis) };
+        let ready = ready_before(fd, remaining);
         if ready > 0 {
             return true;
         }
@@ -147,7 +176,7 @@ fn readable(file: &std::fs::File, deadline: std::time::Instant) -> bool {
             assert_eq!(
                 error.kind(),
                 std::io::ErrorKind::Interrupted,
-                "poll the health channel: {error}"
+                "wait for the health channel: {error}"
             );
         }
     }

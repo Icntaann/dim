@@ -4098,6 +4098,7 @@ async fn job_released(pid: u32, tree: Option<&[u32]>) -> bool {
     }
     #[cfg(windows)]
     {
+        let _ = pid;
         tree.is_some_and(|tree| tree.iter().copied().all(|pid| !native::process_alive(pid)))
     }
 }

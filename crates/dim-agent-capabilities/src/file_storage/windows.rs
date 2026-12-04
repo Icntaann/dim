@@ -637,7 +637,7 @@ pub(super) fn read_user_file(parent: &File, name: &OsString) -> io::Result<File>
     }
     Ok(file)
 }
-pub(super) fn permissions(parent: &File, name: &OsString) -> io::Result<Option<Permissions>> {
+pub(super) fn permissions(parent: &File, name: &OsString) -> io::Result<Option<FsPermissions>> {
     match read_user_file(parent, name) {
         Ok(file) => Ok(Some(file.metadata()?.permissions())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -782,7 +782,7 @@ pub(crate) fn create_temp(
     name: &OsString,
     business_parent: &File,
     target: &OsString,
-    _: Option<&Permissions>,
+    _: Option<&FsPermissions>,
 ) -> io::Result<File> {
     let security = match open(
         Some(business_parent),
