@@ -15131,6 +15131,7 @@ async fn seed_interrupted_create(store: Arc<dyn TimelineStore>, source: BranchSo
                 source,
                 branch: "interrupted".into(),
                 prompt: "interrupted".into(),
+                title: None,
             })
             .into(),
         )
