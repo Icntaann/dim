@@ -746,6 +746,9 @@ impl FileStorage {
                     _ = cancel.cancelled() => return Err(FileError::cancelled()),
                     gate = claim.gate.lock() => gate,
                 };
+                if !self.state.lock().unwrap().claims.contains_key(&id) {
+                    return Err(FileError::invalid("unknown claim id"));
+                }
                 self.claim_held(&claim)?;
                 match self
                     .update_under(&claim.parent, &claim.name, &cancel, &change)

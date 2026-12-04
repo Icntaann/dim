@@ -2759,6 +2759,19 @@ impl Shared {
                 }
                 return;
             }
+            if let Some(limit) = cap
+                && total.saturating_add(first.size) > limit
+            {
+                self.discard_results(&record.task_id, &written).await;
+                self.fail_settled(
+                    slot,
+                    cap,
+                    "executor_error",
+                    format!("The OCR artifacts exceed {limit} bytes"),
+                )
+                .await;
+                return;
+            }
             let staged =
                 match task::stage_result_from(&self.files, &record.task_id, &source_name).await {
                     Ok(staged) => staged,
@@ -2853,13 +2866,34 @@ impl Shared {
     /// describes exactly the bytes it names (decision 8).
     async fn published_result_pages(&self, task_id: &str) -> Result<Value, String> {
         let name = task::result_name(task_id, dim_ocr::RESULT_FILE);
-        let bytes = self
-            .files
-            .read_bytes(NameRequest { name })
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| "The OCR helper wrote no readable result".to_owned())?;
-        let bytes = bytes.decode().map_err(|error| error.to_string())?;
+        let mut offset = 0u64;
+        let mut bytes = Vec::new();
+        loop {
+            let reply = self
+                .files
+                .read(PluginRead {
+                    name: name.clone(),
+                    offset,
+                    length: PAGE_BYTES,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            let Some(data) = reply.data else {
+                break;
+            };
+            let page = data.decode().map_err(|error| error.to_string())?;
+            if page.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&page);
+            offset += page.len() as u64;
+            if offset >= reply.size {
+                break;
+            }
+        }
+        if bytes.is_empty() {
+            return Err("The OCR helper wrote no readable result".to_owned());
+        }
         let parsed = tokio::task::spawn_blocking(move || {
             dim_ocr::read_pages(std::io::Cursor::new(bytes), MAX_DATA_TEXT_BYTES)
         })

@@ -442,28 +442,30 @@ The provider depends only on FileStorage, preserving §5.1's stable boundary.
 Session and branch parts resolve this same shared service through the existing
 catalog; a Session-only configuration must not require a dummy process row.
 
-The face offers `withLock(name, work)`, `read(name, offset, length)`,
-`readBytes(name)`, `replaceBytes(name, bytes)`, `write(name, next)`,
-`createDirectory(name)`, `list(prefix)` and `remove(name)`; there is no scope,
-lease or reader object ([PluginFiles](plugins/PluginFiles.md)). `list` returns
+The face offers `withLock({name}, work)`, `read({name, offset, length})`,
+`readBytes({name})`, `replaceBytes({name, bytes})`, `write({name}, next)`,
+`createDirectory({name})`, `list({prefix})` and `remove({name})`; there is no scope,
+lease or reader object ([PluginFiles](plugins/PluginFiles.md)). `list({prefix})` returns
 one level of a directory prefix, sorted, each entry its name relative to the
 authorized root and its kind, and never enters a directory entry; a returned
 name is the resolved components joined by `/`, so it can be passed straight to
 another operation, and on Unix a backslash is part of a name while on Windows
-it separates. `remove` takes a file or a directory tree, waits for a writer's
+it separates. `remove({name})` takes a file or a directory tree, waits for a writer's
 key until cancellation, and answers `cancelled` when the wait ends. Text and
 binary are separate operations on the same names: `withLock` uses the v1 text
-envelope, `readBytes` and `replaceBytes` carry raw bytes. A text read of a raw
+envelope, `readBytes({name})` and `replaceBytes({name, bytes})` carry raw bytes. A text read of a raw
 file fails `invalid_data` and leaves it untouched, and a binary read of a text
 file returns its envelope bytes. The byte operations are whole-buffer and
 capped at 8 MiB, which bounds one allocation. A text replacement is admitted
-when its serialized record fits the runtime's 16 MiB frame; a larger one fails
-that call before the file changes.
+when its serialized record fits FileStorage's 8 MiB whole-update limit; a larger
+one fails `invalid_data` before the file changes. This is the owner's content
+limit, independent of transport framing; the former 16 MiB frame is not a text
+record limit.
 
-`createDirectory(name)` creates missing parents and returns the node-local work
-path. `read(name, offset, length)` returns one 64 KiB page, its file size and
+`createDirectory({name})` creates missing parents and returns the node-local work
+path. `read({name, offset, length})` returns one 64 KiB page, its file size and
 whether it reached the end; an absent file answers `data: null`, and there is
-no reader id to release. `write(name, next)` consumes byte chunks until null
+no reader id to release. `write({name}, next)` consumes byte chunks until null
 and replaces the file atomically; source failure or cancellation discards the
 partial replacement.
 

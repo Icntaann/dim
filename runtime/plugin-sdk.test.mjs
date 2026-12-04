@@ -211,7 +211,7 @@ void auxiliary.complete({ providerId: 'provider', modelId: 'title' }, { messages
 void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1 });
 // @ts-expect-error a title's source is auto or manual.
 void metadata.setTitle({ sessionId: at.sessionId, expectedRevision: 1, title: { text: 'x', source: 'user' } });
-const page: { data: string | null; size: number; eof: boolean } =
+const page: { data?: string | null; size: number | bigint; eof: boolean } =
   await files.read({ name: 'notebook/state.json', offset: 0, length: 64 });
 const transaction: Promise<unknown> = files.withLock(
   { name: 'notebook/state.json' },

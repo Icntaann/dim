@@ -65,14 +65,13 @@ whether a call may run, or consults who is calling.
 2. **One call per operation.** `read`, `write`, `edit`, `glob`, `grep` and `mentions` are one call
    each; a traversal is one call, not one call per file.
 3. **Paths are node paths.** A request carries a node-absolute resolved path; a reply returns
-   node-absolute resolved paths only. A relative path in a request is `invalid`, with one
-   exception: **`fsHost.resolve` is the resolution entry point**, so it accepts the path as the
-   model gave it — relative to the `cwd` the caller passes, starting with `~`, containing `..`,
-   following symlinks — because only the node can resolve it. `cwd`, `workspace` and the
-   confirmed roots it is given are node-absolute. Every other operation, the task and shell
-   operations included, takes a path a `resolve` reply or the caller's own record already returned.
-   Returned paths are stable for history: the same file always resolves to the same path.
-4. **Ids are values.** A task, read or lease id is a string the provider issues or the caller
+   node-absolute resolved paths only. A relative path in a request is `invalid`. File-tool
+   resolution (`resolve`) is a WorkspaceTools operation, not an `fsHost` operation; `fsHost`
+   takes node-absolute paths only. `cwd`, `workspace` and the confirmed roots the resolver is
+   given are node-absolute. Every other operation, the task and shell operations included, takes
+   a path the resolver or the caller's own record already returned. Returned paths are stable for
+   history: the same file always resolves to the same path.
+4. **Ids are values.** A task, read or claim id is a string the provider issues or the caller
    assigns; ids carry no authority.
 5. **Pages are bounded.** Large output and long results cross as pages with a cursor, never as a
    stream. No reply carries unbounded bytes.
@@ -214,6 +213,9 @@ name is a single component.
 
 ### 4.2 `resolve`
 
+`resolve` and the tool operations in §4.3–§4.6 are WorkspaceTools file-tool operations, not
+`fsHost` operations. `fsHost` is the storage face in §4.1 and accepts only absolute paths.
+
 `resolve {path, cwd, workspace, roots?, recognize?}` resolves `path` the way the file tools do —
 `cwd`, `~`, `..` and symlinks settled, and the longest existing prefix resolved so a Session
 started through a symlinked directory still matches — and answers:
@@ -263,7 +265,7 @@ moves the Git probe away from the Session that has to persist the result.
 
 | Concern | Owner |
 | --- | --- |
-| Git probe, repository identity, fixed-prefix mapping, root directory identity | `fsHost.resolve`, on the node holding the files |
+| Git probe, repository identity, fixed-prefix mapping, root directory identity | `WorkspaceTools.resolve`, on the node holding the files |
 | Session view: confirmed roots with their identities, in-flight recognitions, "already known" answers, branch-independent cache | the file facts Session part — ADR 014's `fileAccessFacts` service — on the control node (worktree access §3) |
 | Worktree directory record and Session usage association, deduplicated and written atomically | `store.associateWorktree`, provided by SessionStore (worktree access §4, R2) |
 | Publishing the expanded range, and its revalidation | the Session part, after the store acknowledges (§4.2.2) |
@@ -358,7 +360,7 @@ or changed one:
 - The control side records the returned binding in `FileReads` for the branch; that record stays
   branch memory on the control node and is not reconstructed from the node.
 - `write` and `edit` are admitted before they run, so their `path` is the resolved path `resolve`
-  returned. `ToolHost.resolve_write` asks `fsHost.resolve` for a remote Session instead of
+  returned. `ToolHost.resolve_write` asks `WorkspaceTools.resolve` for a remote Session instead of
   resolving locally; the resolved call is what approval and execution receive, as today.
 
 ### 4.4 `glob`, `grep` and `mentions`
@@ -404,7 +406,7 @@ and is read through the branch's `backgroundExec.output` / `backgroundExec.outpu
 | `invalid` | A relative path, an unbounded request, an id the provider does not hold |
 | `not_found` | A storage operation on a missing path where one is required |
 | `too_large` | A bounded read whose file exceeds `limit`; no partial bytes |
-| `locked` | A `lock` whose lease is held by another call; the retry policy is the caller's |
+| `locked` | A write or claim whose key is held by another call; the retry policy is the caller's |
 | `cancelled` | The call was cancelled before it changed anything |
 
 Operation refusals are not in this table: they arrive as the tool result's own `isError` with the
@@ -666,7 +668,7 @@ original path argument and ownership exclusion.
 | Old name | Face | What the name is now |
 | --- | --- | --- |
 | `hostPlatform` | `hostPlatform` | The process service and its Rust binding; its public data methods serve `info`, the command task operations, the persistent shell, the configured/confined helpers, removal and child path (the list is in §3). `ProcessTree`, `PtyProcessTree`, temporary directories, shell preparation and the `_process` cores are internals (`#[service(skip)]`) |
-| `fileStorage` | `fsHost` | The provider and its binding: roots, leases, generations and one validated path component per open are its internals |
+| `fileStorage` | `fsHost` | The provider and its binding: roots, generations and one validated path component per open are its internals |
 | `sqliteStorage` | `sqliteStorage.storageReport({})` | SQLite file, WAL and reclaimable bytes ([native storage](appserver/native-storage-format.md)). Session repository operations belong to `store`. |
 | `timelineStore` | `timelineStore` | Session-scoped Timeline operations; the `TimelineStore` trait is its native binding |
 
@@ -680,12 +682,12 @@ The owners that read node files or start node processes, and the operations they
 
 | Owner | Operations |
 | --- | --- |
-| WorkspaceTools file tools | `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions` |
-| SessionStore Session files and command output | `createDirectory`, `replace`, `list`, `remove`; shell output removal stays the Rust `remove_output_directory` call |
-| Settings sources and their CAS writes | `readBytes`, `stat`, `lock`, `readBytes {leaseId}`, `replace {leaseId}`, `unlock` |
-| MCP auth store, managed OAuth and OAuth token stores | `readBytes`, `lock`, `readBytes {leaseId}`, `backup`, `replace {leaseId}`, `unlock` |
-| Hooks project file (`.dimcode/hooks.json`) | `stat`, `readBytes` |
-| PromptSources (environment, project and user rule files) | `hostPlatform.info` (`os`, `home`, `timezone`, `execShell`), `stat`, `readBytes` |
+| WorkspaceTools file tools | `resolve`, `read`, `write`, `edit`, `glob`, `grep`, `mentions` (WorkspaceTools face, not `fsHost`) |
+| SessionStore Session files and command output | `sessionFiles` for Session files; `fsHost` `createDirectory`, `write`, `update`, `list`, `remove`; shell output removal stays the Rust `remove_output_directory` call |
+| Settings sources and their CAS writes | `stat`, `read`, `update`, `createDirectory` |
+| MCP auth store, managed OAuth and OAuth token stores | `stat`, `read`, `write`, `update`, `claim`, `release` |
+| Hooks project file (`.dimcode/hooks.json`) | `stat`, `read` |
+| PromptSources (environment, project and user rule files) | `hostPlatform.info` (`os`, `home`, `timezone`, `execShell`), `stat`, `read` |
 | UI extension resources | `uiResources.publishFile`, `uiResources.withdraw` |
 | Migration ledger and snapshots | `createDirectory`, `list`, `remove` |
 | Hooks configuration commands | Hooks' own process start (Rust); `hostPlatform.configured` only if a foreign caller needs it |

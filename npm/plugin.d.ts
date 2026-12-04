@@ -12,17 +12,18 @@ export interface PluginFiles {
    * key. `text` writes the next inner text; a missing `text` leaves the file as
    * it is. Answers the callback's `value`. */
   withLock(request: { name: string }, work: (text: string | null) =>
-    Promise<{ text?: string | null; value: unknown }>): Promise<unknown>;
+    { text?: string | null; value: BridgeJsonValue } | null |
+    Promise<{ text?: string | null; value: BridgeJsonValue } | null>): Promise<BridgeJsonValue>;
   /** One page of at most 64 KiB from `offset`, with the file's size and whether
    * the page reaches its end. An absent file answers `data: null`. */
-  read(request: { name: string; offset: number; length: number }):
-    Promise<{ data: string | null; size: number; eof: boolean }>;
+  read(request: { name: string; offset: number | bigint; length: number | bigint }):
+    Promise<{ data?: string | null; size: number | bigint; eof: boolean }>;
   /** The whole file as base64, or null when absent; refuses over 8 MiB. */
   readBytes(request: { name: string }): Promise<string | null>;
   /** Replaces the file with base64 bytes, at most 8 MiB, atomically. */
   replaceBytes(request: { name: string; bytes: string }): Promise<void>;
   /** Pulls base64 chunks from `source` until it answers null. */
-  write(request: { name: string }, source: () => Promise<string | null>): Promise<void>;
+  write(request: { name: string }, source: () => string | null | Promise<string | null>): Promise<void>;
   /** Creates `name` and its missing parents and answers the absolute path. */
   createDirectory(request: { name: string }): Promise<string>;
   /** One level under `prefix`, sorted by name and named relative to the root. */

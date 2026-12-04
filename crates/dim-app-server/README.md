@@ -559,12 +559,12 @@ payload schema:
 
 Both fields are required; `version` is the integer `1`, `text` is a string,
 and additional fields are invalid. The host does not parse or validate `text`.
-`replace(text)` atomically writes this envelope through the existing FileStorage
-lease, preserving the existing permissions, durability and cancellation rules.
-`read()` decodes and validates the envelope at this external storage boundary
-and returns only `text`; a missing file still returns `null`. Only `read` and
-`replace` use the envelope; `readBytes` and `replaceBytes` carry the file's
-bytes as they are.
+`withLock` atomically writes this envelope through FileStorage's key,
+preserving the existing permissions, durability and cancellation rules.
+`read` decodes and validates the envelope at this external storage boundary
+and returns only `text`; a missing file still returns `null`. Only `withLock`
+and `read` use the envelope; `readBytes({name})` and `replaceBytes({name, bytes})`
+carry the file's bytes as they are.
 
 An unversioned file, malformed record, unknown version or invalid UTF-8 returns
 the existing fixed `invalid_data` error, without file contents or parser details.
@@ -576,12 +576,7 @@ explicitly decide whether to recreate that state or preserve it for manual
 recovery. The host never resets, converts or deletes these files on read. This
 baseline is separate from native SQLite storage and changes no database format.
 
-`backup(suffix)` remains a byte-for-byte copy of the stored file, including its
-envelope or any rejected legacy bytes. A backup must not decode, re-encode or
-upgrade its source. An explicit `replace` writes version 1; the caller still owns
-the decision to replace existing data and to make a successful backup first.
-`readBytes` and `replaceBytes` do not use this envelope: a binary file is raw
-bytes, and a text file's bytes are its envelope.
+`readBytes({name})` and `replaceBytes({name, bytes})` do not use this envelope: a binary file is raw bytes, and a text file's bytes are its envelope. There is no backup operation: a caller that needs one writes it through the same face before replacing.
 
 ##### Rule check
 
@@ -598,8 +593,8 @@ None (§4 rule 8). Existing atomic
 replacement, listing, removal and directory primitives cover the operations.
 Acceptance uses disposable plugin roots to verify round-trip text and binary
 files, stored version, reopen, version rejection with byte preservation, the
-whole-buffer bound, listings, removal under a held lease, work directories and
-unchanged transaction/backup/lifecycle behavior.
+whole-buffer bound, listings, removal under a held key, work directories and
+unchanged transaction/lifecycle behavior.
 
 ## Managed provider contract
 
