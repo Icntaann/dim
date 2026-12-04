@@ -1466,5 +1466,9 @@ async fn deleting_committed_goal_triggers_keeps_the_latest_state_without_queries
     let env = env.restore().await;
     assert_eq!(env.goal("get", json!({})).await.unwrap()["goal"], before);
     assert_eq!(env.settled("main").await.len(), writes);
+    // A change and a read of the restored generation route to its line (#2033).
+    env.goal("pause", json!({})).await.unwrap();
+    let read = env.goal("get", json!({})).await.unwrap();
+    assert_eq!(read["goal"]["status"]["kind"], json!("paused"));
     env.close().await;
 }
