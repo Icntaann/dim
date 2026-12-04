@@ -1229,7 +1229,7 @@ export type TimelineInfo = {
    * `branch/create` recorded none. A populated directory already names such
    * a line by the first line of its prompt.
    */
-  title?: string | null
+  title?: string
 }
 
 /** Whether a line takes input, is finishing a committed end, or has ended. */
@@ -1375,7 +1375,7 @@ export type BranchOptions = {
    * The short name the line is shown by; absent means the first line of
    * `prompt`.
    */
-  title?: string | null
+  title?: string
 }
 
 /**
