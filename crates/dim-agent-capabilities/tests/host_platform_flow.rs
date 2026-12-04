@@ -4100,19 +4100,18 @@ async fn a_removed_path_skips_the_shell_prelude() {
 async fn a_started_process_reads_the_product_home_as_dimcode_home() {
     let home = std::env::temp_dir().join(unique("dim-product-home"));
     std::fs::create_dir_all(&home).unwrap();
+    let home = home.canonicalize().unwrap();
     let root = rutis::Ctx::root_with(tokio::runtime::Handle::current());
-    let storage = root.plugin(dim_agent_capabilities::file_storage::FileStoragePlugin::new(
-        vec![home.clone()],
-    ));
+    let storage = root
+        .plugin(dim_agent_capabilities::file_storage::FileStoragePlugin::new(vec![home.clone()]));
     (&storage).await.unwrap();
     let catalog = dim_agent_capabilities::catalog();
-    let names = dim_agent_runtime::Names::copy(&catalog, &Default::default());
+    let build = Default::default();
+    let names = dim_agent_runtime::Names::copy(&catalog, &build);
     let _execution = root
         .provide(ExecutionSettingsHost::fixed(Default::default()))
         .unwrap();
-    let _toolchain = root
-        .provide(ToolchainSourceHost::fixed(vec![]))
-        .unwrap();
+    let _toolchain = root.provide(ToolchainSourceHost::fixed(vec![])).unwrap();
     let platform = root.plugin(
         HostPlatformPlugin::new(
             &names,

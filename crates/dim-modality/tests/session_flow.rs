@@ -22,8 +22,8 @@ use dim_modality::{
     ModalityAdapterService, RealtimeEvent, RealtimeFrame, RealtimeOpened, RemoteCancel, Submitted,
 };
 use rutis::Ctx;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::Plugin;
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -164,7 +164,11 @@ impl ModalityAdapter for FixtureAdapter {
     fn categories(&self) -> Vec<String> {
         vec!["image".into(), "speech".into(), "video".into()]
     }
-    fn operations(&self, _: &ModelId, _: Option<dim_agent_types::ModelProtocol>) -> Vec<AdapterOperation> {
+    fn operations(
+        &self,
+        _: &ModelId,
+        _: Option<dim_agent_types::ModelProtocol>,
+    ) -> Vec<AdapterOperation> {
         OPERATIONS
             .iter()
             .map(|id| {
@@ -227,7 +231,8 @@ impl ModalityAdapter for FixtureAdapter {
                 ),
             };
             let path = job.work_dir.join(&name);
-            std::fs::write(&path, body).map_err(|error| AdapterError::provider_error(error.to_string()))?;
+            std::fs::write(&path, body)
+                .map_err(|error| AdapterError::provider_error(error.to_string()))?;
             Ok(AdapterOutput {
                 files: vec![JobFile {
                     name,
@@ -368,8 +373,13 @@ impl Client {
     }
     async fn send(&mut self, method: &str, params: Value) -> u64 {
         self.id += 1;
-        let text = json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}).to_string();
-        self.stream.get_mut().write_all(text.as_bytes()).await.unwrap();
+        let text =
+            json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params}).to_string();
+        self.stream
+            .get_mut()
+            .write_all(text.as_bytes())
+            .await
+            .unwrap();
         self.stream.get_mut().write_all(b"\n").await.unwrap();
         self.id
     }
@@ -479,10 +489,11 @@ impl Session {
         if install {
             dim_modality::install_with(&mut builder, Default::default());
         }
-        builder.require_feature(Feature::new("SessionFlowFacts").session(
-            "SessionFlowFacts",
-            move |names| Ok(Box::new(FactsPart::new(names, facts.clone())?) as Box<dyn DynPlugin>),
-        ));
+        builder.require_feature(
+            Feature::new("SessionFlowFacts").session("SessionFlowFacts", move |names| {
+                Ok(Box::new(FactsPart::new(names, facts.clone())?) as Box<dyn DynPlugin>)
+            }),
+        );
         builder.plugin(move |_| Ok(Box::new(FixturePlugin(fixture.clone()))));
         let server = serve(builder, config).await.unwrap();
         let mut client = Client::connect(&server).await;
@@ -490,9 +501,7 @@ impl Session {
         let created = client.rpc("session.create", json!({"cwd":workspace})).await;
         assert!(created.get("error").is_none(), "{created}");
         let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-        let attached = client
-            .rpc("session.attach", json!({"sessionId":id}))
-            .await;
+        let attached = client.rpc("session.attach", json!({"sessionId":id})).await;
         assert!(attached.get("error").is_none(), "{attached}");
         Self {
             server,
@@ -557,7 +566,8 @@ impl Session {
                 self.model.count(),
                 self.client.notices
             );
-            if let Ok(value) = tokio::time::timeout(Duration::from_millis(20), self.client.next()).await
+            if let Ok(value) =
+                tokio::time::timeout(Duration::from_millis(20), self.client.next()).await
             {
                 self.client.notices.push(value);
             }
@@ -640,7 +650,10 @@ async fn the_tool_declares_no_adapter_schema_and_answers_from_the_owner() {
     session
         .turn(vec![call("c1", json!({"action":"capabilities"}))])
         .await;
-    let tool = session.model.tool("modality").expect("the tool is declared");
+    let tool = session
+        .model
+        .tool("modality")
+        .expect("the tool is declared");
     assert_eq!(tool.risk.as_deref(), Some("network"));
     let schema = serde_json::to_value(&tool.input_schema).unwrap();
     let properties = schema["properties"].as_object().unwrap();
@@ -698,7 +711,10 @@ async fn submit_status_wait_and_cancel_read_the_task_and_its_result_paths() {
         text.contains("state: queued") || text.contains("state: running"),
         "{text}"
     );
-    let job = session.adapter.job(&task_id).expect("the owner submitted it");
+    let job = session
+        .adapter
+        .job(&task_id)
+        .expect("the owner submitted it");
     assert_eq!(job.params["prompt"], "a boat");
     session
         .turn(vec![call("c2", json!({"action":"wait","taskId":task_id}))])
@@ -719,11 +735,17 @@ async fn submit_status_wait_and_cancel_read_the_task_and_its_result_paths() {
     );
     assert!(Path::new(path).is_file(), "the path reads: {path}");
     session
-        .turn(vec![call("c3", json!({"action":"status","taskId":task_id}))])
+        .turn(vec![call(
+            "c3",
+            json!({"action":"status","taskId":task_id}),
+        )])
         .await;
     assert!(tool_text(&session).contains("state: succeeded"));
     session
-        .turn(vec![call("c4", json!({"action":"cancel","taskId":task_id}))])
+        .turn(vec![call(
+            "c4",
+            json!({"action":"cancel","taskId":task_id}),
+        )])
         .await;
     assert!(tool_text(&session).contains("state: succeeded"));
     // A transcription's text reaches the reply, not a file copy.
@@ -931,7 +953,10 @@ async fn a_video_remote_cancel_is_reported_as_unsupported() {
         .await;
     let task_id = tool_task(&session);
     session
-        .turn(vec![call("c2", json!({"action":"cancel","taskId":task_id}))])
+        .turn(vec![call(
+            "c2",
+            json!({"action":"cancel","taskId":task_id}),
+        )])
         .await;
     let text = tool_text(&session);
     assert!(text.contains("remote_handle: handle-"), "{text}");

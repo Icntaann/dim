@@ -68,7 +68,8 @@ async fn the_catalog_reports_the_source_of_every_entry() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_shipped_modality_plugin_lists_its_skill() {
     use std::os::unix::fs::PermissionsExt;
-    let home = std::path::PathBuf::from("/tmp").join(format!("dm-modality-skill-{}", uuid::Uuid::new_v4()));
+    let home = std::path::PathBuf::from("/tmp")
+        .join(format!("dm-modality-skill-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(home.join("rust")).unwrap();
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -86,7 +87,7 @@ async fn the_shipped_modality_plugin_lists_its_skill() {
         Arc::new(MockTools),
         ServerConfig {
             product_home: Some(home.clone()),
-            target_home: None,
+            target_home: Some(home.join("rust")),
             plugin_defaults: Some(defaults),
             ..Default::default()
         },
@@ -104,11 +105,16 @@ async fn the_shipped_modality_plugin_lists_its_skill() {
         .unwrap_or_else(|| panic!("modality is listed: {reply}"));
     assert_eq!(modality["enabled"], true, "{modality}");
     assert!(
-        modality["source"].as_str().is_some_and(|source| source.starts_with("plugin:")),
+        modality["source"]
+            .as_str()
+            .is_some_and(|source| source.starts_with("plugin:")),
         "{modality}"
     );
-    let path = modality["file_path"].as_str().expect("a file path");
-    assert!(path.ends_with("runtime/plugins/modality/skills/modality/SKILL.md"), "{path}");
+    let path = modality["filePath"].as_str().expect("a file path");
+    assert!(
+        path.ends_with("runtime/plugins/modality/skills/modality/SKILL.md"),
+        "{path}"
+    );
     let body = std::fs::read_to_string(path).unwrap();
     assert!(body.contains("dimcode modality --json"), "{body}");
     assert!(body.contains("modality task wait"), "{body}");
