@@ -1622,18 +1622,27 @@ pub(crate) async fn wait_with_progress(
     tasks.wait_inner(params, cancel, progress).await
 }
 
-/// A `modalityTasks` failure: the owner's code and message, as data.
+/// A `modalityTasks` failure: the owner's code and message, as data. Every
+/// code the owner produces has its own variant; `ModalityFailed` remains the
+/// fallback for a code this type does not know (a future owner code, or an
+/// error with no application code), which it reports as `modality_failed`
+/// with the original message.
 #[derive(Debug, Serialize)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ModalityTasksError {
     InvalidInput { message: String },
+    InvalidParams { message: String },
     NotFound { message: String },
     Unavailable { message: String },
+    ModalityUnavailable { message: String },
     ModalityUnknownOperation { message: String },
+    ModalityInvalidSelection { message: String },
+    ModalityConflict { message: String },
     ModelUnavailable { message: String },
     DefaultUnavailable { message: String },
     NoDefaultModel { message: String },
     ProviderError { message: String },
+    RealtimeLimit { message: String },
     StorageError { message: String },
     OperationInterrupted { message: String },
     ServiceReloading { message: String },
@@ -1644,13 +1653,18 @@ impl ModalityTasksError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidInput { .. } => "invalid_input",
+            Self::InvalidParams { .. } => "invalid_params",
             Self::NotFound { .. } => "not_found",
             Self::Unavailable { .. } => "unavailable",
+            Self::ModalityUnavailable { .. } => "modality_unavailable",
             Self::ModalityUnknownOperation { .. } => "modality_unknown_operation",
+            Self::ModalityInvalidSelection { .. } => "modality_invalid_selection",
+            Self::ModalityConflict { .. } => "modality_conflict",
             Self::ModelUnavailable { .. } => "model_unavailable",
             Self::DefaultUnavailable { .. } => "default_unavailable",
             Self::NoDefaultModel { .. } => "no_default_model",
             Self::ProviderError { .. } => "provider_error",
+            Self::RealtimeLimit { .. } => "realtime_limit",
             Self::StorageError { .. } => "storage_error",
             Self::OperationInterrupted { .. } => "operation_interrupted",
             Self::ServiceReloading { .. } => "service_reloading",
@@ -1660,13 +1674,18 @@ impl ModalityTasksError {
     fn message(&self) -> &str {
         match self {
             Self::InvalidInput { message }
+            | Self::InvalidParams { message }
             | Self::NotFound { message }
             | Self::Unavailable { message }
+            | Self::ModalityUnavailable { message }
             | Self::ModalityUnknownOperation { message }
+            | Self::ModalityInvalidSelection { message }
+            | Self::ModalityConflict { message }
             | Self::ModelUnavailable { message }
             | Self::DefaultUnavailable { message }
             | Self::NoDefaultModel { message }
             | Self::ProviderError { message }
+            | Self::RealtimeLimit { message }
             | Self::StorageError { message }
             | Self::OperationInterrupted { message }
             | Self::ServiceReloading { message }
@@ -1691,13 +1710,18 @@ impl From<RpcError> for ModalityTasksError {
         let message = error.message;
         match code {
             "invalid_input" => Self::InvalidInput { message },
+            "invalid_params" => Self::InvalidParams { message },
             "not_found" => Self::NotFound { message },
             "unavailable" => Self::Unavailable { message },
+            "modality_unavailable" => Self::ModalityUnavailable { message },
             "modality_unknown_operation" => Self::ModalityUnknownOperation { message },
+            "modality_invalid_selection" => Self::ModalityInvalidSelection { message },
+            "modality_conflict" => Self::ModalityConflict { message },
             "model_unavailable" => Self::ModelUnavailable { message },
             "default_unavailable" => Self::DefaultUnavailable { message },
             "no_default_model" => Self::NoDefaultModel { message },
             "provider_error" => Self::ProviderError { message },
+            "realtime_limit" => Self::RealtimeLimit { message },
             "storage_error" => Self::StorageError { message },
             "operation_interrupted" => Self::OperationInterrupted { message },
             "service_reloading" => Self::ServiceReloading { message },
@@ -1707,7 +1731,7 @@ impl From<RpcError> for ModalityTasksError {
 }
 impl From<ModalityTasksError> for RpcError {
     fn from(error: ModalityTasksError) -> Self {
-        let code = if error.code() == "invalid_input" {
+        let code = if matches!(error.code(), "invalid_input" | "invalid_params") {
             -32602
         } else {
             -32000

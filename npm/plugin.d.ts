@@ -160,9 +160,11 @@ export interface ModalityTaskRecord {
 /** A result file's real path under the Modality root; the file is not copied. */
 export interface ModalityTaskFileSource { path: string; image: boolean }
 export interface ModalityTasksError extends Error {
-  code: 'invalid_input' | 'not_found' | 'unavailable' | 'modality_unknown_operation' |
-    'model_unavailable' | 'default_unavailable' | 'no_default_model' | 'provider_error' |
-    'storage_error' | 'operation_interrupted' | 'service_reloading' | 'modality_failed';
+  code: 'invalid_input' | 'invalid_params' | 'not_found' | 'unavailable' |
+    'modality_unavailable' | 'modality_unknown_operation' | 'modality_invalid_selection' |
+    'modality_conflict' | 'model_unavailable' | 'default_unavailable' | 'no_default_model' |
+    'provider_error' | 'realtime_limit' | 'storage_error' | 'operation_interrupted' |
+    'service_reloading' | 'modality_failed';
 }
 /** Process service `modalityTasks`: the task operations, owned by Modality, and the
  * availability snapshot. A submission takes input files as their absolute paths and

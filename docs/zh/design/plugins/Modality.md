@@ -400,7 +400,7 @@ Session 部分注册一个工具 `modality`，使用 `toolRegistry`，`source: e
 
 #### A.3.2 `modalityTasks` 方法
 
-数据面以无参数调用提供 `capabilities()`，并以下方 `modality.task.*` 行的请求与回复提供 `submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result`；`export` 取 `{ task_id, name }`，回答结果文件的真实路径而不复制。可能等待的方法接收调用方的取消函数，取消后以 `operation_interrupted` 结束且不改动记录。错误是内部标记的 `ModalityTasksError`，其变体名就是 owner 的码（`invalid_input`、`not_found`、`unavailable`、`modality_unknown_operation`、`model_unavailable`、`default_unavailable`、`no_default_model`、`provider_error`、`storage_error`、`operation_interrupted`、`service_reloading`、`modality_failed`）；Rust 读取方与 wire 收到相同的码与消息。
+数据面以无参数调用提供 `capabilities()`，并以下方 `modality.task.*` 行的请求与回复提供 `submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result`；`export` 取 `{ task_id, name }`，回答结果文件的真实路径而不复制。可能等待的方法接收调用方的取消函数，取消后以 `operation_interrupted` 结束且不改动记录。错误是内部标记的 `ModalityTasksError`，其变体名就是 owner 的码；数据面方法回答它们能产生的子集，类型本身列出 owner 产生的全部码（`invalid_input`、`invalid_params`、`not_found`、`unavailable`、`modality_unavailable`、`modality_unknown_operation`、`modality_invalid_selection`、`modality_conflict`、`model_unavailable`、`default_unavailable`、`no_default_model`、`provider_error`、`realtime_limit`、`storage_error`、`operation_interrupted`、`service_reloading`、`modality_failed`），集合之外的码回退为 `modality_failed`；Rust 读取方与 wire 收到相同的码与消息。
 
 `modalityTargets` 数据面（进程，无 key）提供一个异步方法
 `resolve({ category, operation, model? })`。回复为
