@@ -527,6 +527,7 @@ impl FileStorage {
             let mut state = self.state.lock().unwrap();
             state.claims.remove(&id);
         }
+        claim.held.lock().unwrap().take();
         drop(claim);
         Ok(())
     }
@@ -845,7 +846,7 @@ impl FileStorage {
             parent,
             name,
             nonce,
-            _held: held,
+            held: std::sync::Mutex::new(Some(held)),
             gate: tokio::sync::Mutex::new(()),
         });
         {
