@@ -31,6 +31,7 @@
 mod adapter;
 mod engine;
 mod realtime;
+mod session;
 mod targets;
 pub mod task;
 pub use adapter::{
@@ -55,7 +56,8 @@ use dim_app_server::{
 };
 pub use engine::{
     ArtifactHook, Clock, DEFAULT_LIST_LIMIT, MAX_INLINE_BYTES, MAX_LIST_LIMIT, MAX_RESULT_BYTES,
-    MAX_RUNNING_PER_CATEGORY, MAX_SUBMISSION_BYTES, MAX_WAIT_MS, ModalityTasks, NoArtifactHook,
+    MAX_RUNNING_PER_CATEGORY, MAX_SUBMISSION_BYTES, MAX_WAIT_MS, ModalityTasks, ModalityTasksError,
+    NoArtifactHook,
     PROGRESS_INTERVAL, SystemClock, TaskCancel, TaskInput, TaskList, TaskListReply, TaskReply,
     TaskResultQuery, TaskResultReply, TaskStatus, TaskSubmit, TaskWait,
 };
@@ -1360,7 +1362,7 @@ impl DynPlugin for ModalityPlugin {
             ));
             let tasks = Arc::new(ModalityTasks::new(shared.clone()));
             let task_handle = tasks.clone();
-            ctx.provide_at(Key::<ModalityTasks>::named("modalityTasks"), tasks)?;
+            ctx.provide_at(Key::<ModalityTasks>::of(), tasks)?;
             // The realtime layer: sessions live in this generation and end
             // with it (§3.3).
             let realtime = Arc::new(Realtime::new(shared.clone(), self.options.realtime));
@@ -1509,7 +1511,7 @@ impl DynPlugin for ModalityPlugin {
                             }
                             "modality.task.submit" => {
                                 let request: TaskSubmit = params(value)?;
-                                reply(tasks.submit(request, &stopping).await?)
+                                reply(tasks.submit(request, cancelled_when(stopping)).await?)
                             }
                             "modality.task.status" => {
                                 let request: TaskStatus = params(value)?;
@@ -1521,18 +1523,26 @@ impl DynPlugin for ModalityPlugin {
                             }
                             "modality.task.wait" => {
                                 let request: TaskWait = params(value)?;
-                                reply(tasks.wait(request, &stopping, Some(&progress)).await?)
+                                reply(
+                                    engine::wait_with_progress(
+                                        &tasks,
+                                        request,
+                                        &stopping,
+                                        Some(&progress),
+                                    )
+                                    .await?,
+                                )
                             }
                             "modality.task.cancel" => {
                                 let request: TaskCancel = params(value)?;
-                                reply(tasks.cancel(request, &stopping).await?)
+                                reply(tasks.cancel(request, cancelled_when(stopping)).await?)
                             }
                             "modality.task.export" => {
                                 reply(tasks.export(params::<engine::TaskExport>(value)?).await?)
                             }
                             "modality.task.result" => {
                                 let request: TaskResultQuery = params(value)?;
-                                reply(tasks.result(request, &stopping).await?)
+                                reply(tasks.result(request, cancelled_when(stopping)).await?)
                             }
                             "modality.realtime.open" => {
                                 let request: realtime::RealtimeOpen = params(value)?;
@@ -1623,10 +1633,25 @@ impl std::fmt::Debug for InstallOptions {
 /// host executable to observe the OCR path.
 pub fn install_with(builder: &mut AgentBuilder, options: InstallOptions) {
     dim_agent_runtime::names::register::<ModalityAdapterService>(builder.catalog_mut(), None);
+    dim_agent_runtime::names::register::<ModalityTasks>(builder.catalog_mut(), None);
     builder.catalog_mut().register_shared("modalityTargets");
+    builder.catalog_mut().register_shared("modalityTasks");
     builder.optional_plugin(move |names| {
         Ok(Box::new(ModalityPlugin::new(names, options.clone())?) as Box<dyn DynPlugin>)
     });
+    builder.require_feature(session::feature());
+}
+
+/// The management method's cancellation token as the function a data face
+/// method takes: the callback completes when the token is cancelled.
+fn cancelled_when(token: CancellationToken) -> dim_agent_capabilities::host::CancelledFn {
+    Arc::new(move || {
+        let token = token.clone();
+        Box::pin(async move {
+            token.cancelled().await;
+            Ok(())
+        })
+    })
 }
 
 #[cfg(test)]

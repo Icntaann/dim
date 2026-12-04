@@ -15,12 +15,12 @@ use crate::task::{
     self, Executor, Expect, InputFile, ResultFile, TaskError, TaskRecord, TaskResult, TaskState,
     Write,
 };
-use crate::{Evaluation, catalog_category, host_target, is_understand};
+use crate::{Evaluation, OcrLookup, Snapshot, catalog_category, evaluate, host_target, is_understand};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use dim_agent_capabilities::file_storage::{EntryKind, FsHost, OpenRead};
 use dim_agent_capabilities::host::{
-    ModalityConnection, ModalityConnectionHost, ModalityTarget, ModelSelectionHost,
-    SelectableModelsHost,
+    CancelledFn, ModalityConnection, ModalityConnectionHost, ModalityTarget, ModelSelectionHost,
+    SelectableModelsHost, call_until_cancelled,
 };
 use dim_agent_capabilities::host_platform::{
     ConfinedReply, ConfinedRequest, HostPlatform, HostPlatformError, OutputLimits, SystemServices,
@@ -892,7 +892,7 @@ impl ModalityTasks {
     /// `modality.task.submit` (A.3): validates the boundary, resolves the
     /// model, writes `queued` and the inputs, and leaves the scheduler to
     /// start it.
-    pub async fn submit(
+    async fn submit_inner(
         &self,
         params: TaskSubmit,
         cancel: &CancellationToken,
@@ -1184,7 +1184,7 @@ impl ModalityTasks {
     }
 
     /// `modality.task.status` (A.3).
-    pub async fn status(&self, params: TaskStatus) -> Result<TaskReply, RpcError> {
+    async fn status_inner(&self, params: TaskStatus) -> Result<TaskReply, RpcError> {
         let slot = self
             .shared
             .slot(&params.task_id)
@@ -1195,7 +1195,7 @@ impl ModalityTasks {
     }
 
     /// `modality.task.list` (A.3): newest first, one page at a time.
-    pub async fn list(&self, params: TaskList) -> Result<TaskListReply, RpcError> {
+    async fn list_inner(&self, params: TaskList) -> Result<TaskListReply, RpcError> {
         let limit = match params.limit {
             None => DEFAULT_LIST_LIMIT,
             Some(limit) if limit == 0 || limit > MAX_LIST_LIMIT => {
@@ -1252,7 +1252,7 @@ impl ModalityTasks {
 
     /// `modality.task.wait` (A.3): returns the record when it reaches a
     /// terminal state or the timeout; progress goes to the caller's sink.
-    pub async fn wait(
+    async fn wait_inner(
         &self,
         params: TaskWait,
         cancel: &CancellationToken,
@@ -1306,7 +1306,7 @@ impl ModalityTasks {
 
     /// `modality.task.cancel` (A.3): idempotent; the first terminal write
     /// wins.
-    pub async fn cancel(
+    async fn cancel_inner(
         &self,
         params: TaskCancel,
         cancel: &CancellationToken,
@@ -1361,7 +1361,7 @@ impl ModalityTasks {
         })
     }
 
-    pub async fn export(
+    async fn export_inner(
         &self,
         params: TaskExport,
     ) -> Result<dim_agent_types::TaskFileSource, RpcError> {
@@ -1393,7 +1393,7 @@ impl ModalityTasks {
 
     /// `modality.task.result` (A.3): a chunk of one result file, read
     /// through the streaming read.
-    pub async fn result(
+    async fn result_inner(
         &self,
         params: TaskResultQuery,
         cancel: &CancellationToken,
@@ -1474,6 +1474,243 @@ impl ModalityTasks {
         };
         client_guard.guard = Some(lock.lock_owned().await);
         Some(client_guard)
+    }
+
+    /// The availability snapshot `modality.capabilities` answers, read at call
+    /// time.
+    async fn capabilities_inner(&self, cancel: &CancellationToken) -> Result<Snapshot, RpcError> {
+        let shared = &self.shared;
+        let (revision, evaluation) = evaluate(
+            &shared.settings,
+            &shared.selectable,
+            &shared.selection,
+            &shared.ctx,
+            shared.ocr_helper.as_deref(),
+            cancel,
+            OcrLookup::Read,
+        )
+        .await?;
+        Ok(evaluation.snapshot(&revision))
+    }
+}
+
+/// The `modalityTasks` data face (Modality A.3): the task operations and the
+/// availability snapshot as data, served by name to other process plugins and
+/// called directly by Rust readers that hold `Key<ModalityTasks>`. Each method
+/// delegates to the one implementation above; a call that can wait takes the
+/// caller's cancellation function.
+#[rutis::service]
+impl ModalityTasks {
+    /// The snapshot `modality.capabilities` answers.
+    pub async fn capabilities(
+        &self,
+        cancelled: CancelledFn,
+    ) -> Result<Snapshot, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.capabilities_inner(&cancel)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+
+    /// `modality.task.submit` (A.3).
+    pub async fn submit(
+        &self,
+        request: TaskSubmit,
+        cancelled: CancelledFn,
+    ) -> Result<TaskReply, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.submit_inner(request, &cancel)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+
+    /// `modality.task.status` (A.3).
+    pub async fn status(&self, request: TaskStatus) -> Result<TaskReply, ModalityTasksError> {
+        self.status_inner(request)
+            .await
+            .map_err(ModalityTasksError::from)
+    }
+
+    /// `modality.task.list` (A.3).
+    pub async fn list(&self, request: TaskList) -> Result<TaskListReply, ModalityTasksError> {
+        self.list_inner(request)
+            .await
+            .map_err(ModalityTasksError::from)
+    }
+
+    /// `modality.task.wait` (A.3): the record when it reaches a terminal state
+    /// or the timeout. A routed caller reads no progress; the management
+    /// method's sink is its own.
+    pub async fn wait(
+        &self,
+        request: TaskWait,
+        cancelled: CancelledFn,
+    ) -> Result<TaskReply, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.wait_inner(request, &cancel, None)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+
+    /// `modality.task.cancel` (A.3).
+    pub async fn cancel(
+        &self,
+        request: TaskCancel,
+        cancelled: CancelledFn,
+    ) -> Result<TaskReply, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.cancel_inner(request, &cancel)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+
+    /// `modality.task.export` (A.3): the result file's real path, without
+    /// copying it.
+    pub async fn export(
+        &self,
+        request: TaskExport,
+    ) -> Result<dim_agent_types::TaskFileSource, ModalityTasksError> {
+        self.export_inner(request)
+            .await
+            .map_err(ModalityTasksError::from)
+    }
+
+    /// `modality.task.result` (A.3): a chunk of one result file.
+    pub async fn result(
+        &self,
+        request: TaskResultQuery,
+        cancelled: CancelledFn,
+    ) -> Result<TaskResultReply, ModalityTasksError> {
+        let cancel = CancellationToken::new();
+        let _dropped = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), async {
+            self.result_inner(request, &cancel)
+                .await
+                .map_err(ModalityTasksError::from)
+        })
+        .await
+    }
+}
+
+/// `modality.task.wait` for one management call, with its per-call progress
+/// sink: the routed `wait` carries no sink, and this is the management
+/// method's entry into the same implementation.
+pub(crate) async fn wait_with_progress(
+    tasks: &ModalityTasks,
+    params: TaskWait,
+    cancel: &CancellationToken,
+    progress: Option<&Progress>,
+) -> Result<TaskReply, RpcError> {
+    tasks.wait_inner(params, cancel, progress).await
+}
+
+/// A `modalityTasks` failure: the owner's code and message, as data.
+#[derive(Debug, Serialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum ModalityTasksError {
+    InvalidInput { message: String },
+    NotFound { message: String },
+    Unavailable { message: String },
+    ModalityUnknownOperation { message: String },
+    ModelUnavailable { message: String },
+    DefaultUnavailable { message: String },
+    NoDefaultModel { message: String },
+    ProviderError { message: String },
+    StorageError { message: String },
+    OperationInterrupted { message: String },
+    ServiceReloading { message: String },
+    ModalityFailed { message: String },
+}
+impl ModalityTasksError {
+    /// The owner's application code this error reports.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidInput { .. } => "invalid_input",
+            Self::NotFound { .. } => "not_found",
+            Self::Unavailable { .. } => "unavailable",
+            Self::ModalityUnknownOperation { .. } => "modality_unknown_operation",
+            Self::ModelUnavailable { .. } => "model_unavailable",
+            Self::DefaultUnavailable { .. } => "default_unavailable",
+            Self::NoDefaultModel { .. } => "no_default_model",
+            Self::ProviderError { .. } => "provider_error",
+            Self::StorageError { .. } => "storage_error",
+            Self::OperationInterrupted { .. } => "operation_interrupted",
+            Self::ServiceReloading { .. } => "service_reloading",
+            Self::ModalityFailed { .. } => "modality_failed",
+        }
+    }
+    fn message(&self) -> &str {
+        match self {
+            Self::InvalidInput { message }
+            | Self::NotFound { message }
+            | Self::Unavailable { message }
+            | Self::ModalityUnknownOperation { message }
+            | Self::ModelUnavailable { message }
+            | Self::DefaultUnavailable { message }
+            | Self::NoDefaultModel { message }
+            | Self::ProviderError { message }
+            | Self::StorageError { message }
+            | Self::OperationInterrupted { message }
+            | Self::ServiceReloading { message }
+            | Self::ModalityFailed { message } => message,
+        }
+    }
+}
+impl std::fmt::Display for ModalityTasksError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+impl std::error::Error for ModalityTasksError {}
+
+impl From<RpcError> for ModalityTasksError {
+    fn from(error: RpcError) -> Self {
+        let code = error
+            .data
+            .as_ref()
+            .map(|data| data.app_error.as_str())
+            .unwrap_or("");
+        let message = error.message;
+        match code {
+            "invalid_input" => Self::InvalidInput { message },
+            "not_found" => Self::NotFound { message },
+            "unavailable" => Self::Unavailable { message },
+            "modality_unknown_operation" => Self::ModalityUnknownOperation { message },
+            "model_unavailable" => Self::ModelUnavailable { message },
+            "default_unavailable" => Self::DefaultUnavailable { message },
+            "no_default_model" => Self::NoDefaultModel { message },
+            "provider_error" => Self::ProviderError { message },
+            "storage_error" => Self::StorageError { message },
+            "operation_interrupted" => Self::OperationInterrupted { message },
+            "service_reloading" => Self::ServiceReloading { message },
+            _ => Self::ModalityFailed { message },
+        }
+    }
+}
+impl From<ModalityTasksError> for RpcError {
+    fn from(error: ModalityTasksError) -> Self {
+        let code = if error.code() == "invalid_input" {
+            -32602
+        } else {
+            -32000
+        };
+        RpcError::app(code, error.code(), error.to_string())
     }
 }
 

@@ -127,6 +127,64 @@ export interface ModalityTargets {
   resolve(request: { category: string; operation: string; model?: ModelId | null }): Promise<ModalityTargetReply>;
 }
 
+/** Why an operation is unavailable, by dimension: `build`, `configuration` or `adapter`. */
+export interface ModalityReason { dimension: string; detail: string }
+/** The persisted choice, or `null` when none was saved. */
+export interface ModalityOption {
+  providerId: string; modelId: string; available: boolean; reason?: ModalityReason | null;
+}
+export interface ModalityOperation {
+  operation: string; key?: string | null; available: boolean; reasons: ModalityReason[];
+  default: ModalityOption | null;
+  effective: { providerId: string; modelId: string; source: 'default' | 'automatic' } | null;
+  options: ModalityOption[];
+}
+export interface ModalityCategory {
+  category: string; available: boolean; reasons: ModalityReason[]; operations: ModalityOperation[];
+}
+/** The one shape `capabilities` and `modality.capabilities` answer. */
+export interface ModalitySnapshot { revision: string; categories: ModalityCategory[] }
+export type ModalityTaskState = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'interrupted';
+/** A task record (format version 1): Modality's own, with every write's `revision`. */
+export interface ModalityTaskRecord {
+  version: number; task_id: string; client_task_id?: string | null; revision: number;
+  category: string; operation: string;
+  executor: { kind: 'provider'; provider: ModelId; adapter: string } |
+    { kind: 'host'; node?: string | null; target: { providerId: string; modelId: string }; confined?: boolean | null };
+  params: JsonObject; state: ModalityTaskState; remote_handle?: string | null;
+  progress?: { fraction?: number; message?: string } | null;
+  result?: { files: { name: string; media_type: string; bytes: number; sha256: string }[]; data?: JsonValue } | null;
+  error?: { code: string; message: string } | null; remote_cancel?: string | null;
+  created_at: string; updated_at: string; finished_at?: string | null;
+}
+/** A result file's real path under the Modality root; the file is not copied. */
+export interface ModalityTaskFileSource { path: string; image: boolean }
+export interface ModalityTasksError extends Error {
+  code: 'invalid_input' | 'not_found' | 'unavailable' | 'modality_unknown_operation' |
+    'model_unavailable' | 'default_unavailable' | 'no_default_model' | 'provider_error' |
+    'storage_error' | 'operation_interrupted' | 'service_reloading' | 'modality_failed';
+}
+/** Process service `modalityTasks`: the task operations, owned by Modality, and the
+ * availability snapshot. A submission takes input files as their absolute paths and
+ * never copies a result; `wait` reaches a terminal record or its timeout. */
+export interface ModalityTasks {
+  capabilities(cancelled?: () => Promise<void>): Promise<ModalitySnapshot>;
+  submit(request: {
+    category: string; operation: string; params?: JsonObject;
+    files?: { name: string; media_type: string; data_base64?: string | null; node_path?: string | null }[];
+    model?: ModelId | null; node?: string | null; client_task_id?: string | null;
+  }, cancelled?: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
+  status(request: { task_id: string }): Promise<{ task: ModalityTaskRecord }>;
+  list(request?: { state?: string | null; category?: string | null; limit?: number | null; after?: string | null }):
+    Promise<{ tasks: ModalityTaskRecord[]; next?: string | null }>;
+  wait(request: { task_id: string; timeout_ms?: number | null }, cancelled?: () => Promise<void>):
+    Promise<{ task: ModalityTaskRecord }>;
+  cancel(request: { task_id: string }, cancelled?: () => Promise<void>): Promise<{ task: ModalityTaskRecord }>;
+  export(request: { task_id: string; name: string }): Promise<ModalityTaskFileSource>;
+  result(request: { task_id: string; name: string; offset?: number; length: number }, cancelled?: () => Promise<void>):
+    Promise<{ data_base64: string; eof: boolean }>;
+}
+
 export type PermissionPreset = 'read-only' | 'workspace-write' | 'full-access';
 /** Session command-rule read; the owner checks the current user source on each call. */
 export type CommandRule = { command: string; match: 'exact' | 'prefix'; decision: 'allow' | 'deny' }
