@@ -622,6 +622,11 @@ async fn run(
             .unwrap_or(dim_agent_types::PermissionPreset::WorkspaceWrite),
         ..Default::default()
     })));
+    let account = worker
+        .account(DIM_OAUTH_ID)
+        .await
+        .map_err(|error| error.to_string());
+    worker.send(Update::Login(account));
     if let Err(error) = worker.open().await {
         let _ = updates.send(Update::StartupFailed {
             message: error.to_string(),

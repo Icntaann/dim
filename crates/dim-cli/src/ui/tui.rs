@@ -324,7 +324,6 @@ fn run_terminal(
     app.startup_session = surroundings.resume;
     app.terminal_clipboard =
         terminal.clipboard_protocol() && crate::clipboard::terminal::native_unreachable();
-    app.host.send(Command::LoginStatus(DIM_OAUTH_ID.into()));
     app.theme_context = Some(ThemeContext {
         mode: detected.mode,
         appearance: detected.appearance,
@@ -459,7 +458,6 @@ fn run_terminal(
                 app.retained_uploads = std::mem::take(&mut old.retained_uploads);
                 app.restore_retained_upload();
                 old.host.shutdown();
-                app.host.send(Command::LoginStatus(DIM_OAUTH_ID.into()));
                 app.reflow_requested = true;
                 leader_full = None;
                 if full.is_some() {
@@ -1618,6 +1616,7 @@ struct App {
     fullscreen: bool,
     /// The Dim account is signed in (the host's last report).
     signed_in: bool,
+    account_issuer: Option<String>,
     /// The session's model offers `/fast`'s service tiers.
     service_tiers: bool,
     /// Where the fullscreen transcript goes next: the bottom once a message
@@ -2109,6 +2108,7 @@ impl App {
             history_request: None,
             fullscreen: false,
             signed_in: false,
+            account_issuer: None,
             service_tiers: false,
             jump: None,
             settings_return: None,
@@ -3631,6 +3631,9 @@ impl App {
             Update::Login(account) => {
                 let signed_in = matches!(account, Ok(Some(_)));
                 self.signed_in = signed_in;
+                if let Ok(account) = &account {
+                    self.account_issuer = account.as_ref().map(|account| account.issuer.clone());
+                }
                 let dim = match &mut self.prompt {
                     Some(Prompt::Login(view)) => {
                         view.set_account(account);
@@ -5706,6 +5709,7 @@ impl App {
                 self.set_notice(tf("Connected {provider}", &[("provider", &provider_id)]));
                 if provider_id == DIM_OAUTH_ID {
                     self.signed_in = true;
+                    self.host.send(Command::LoginStatus(provider_id.clone()));
                 }
                 if std::mem::take(&mut self.remote_login_return) {
                     self.open_prompt(Prompt::RemoteAccess(Box::new(
@@ -7522,9 +7526,9 @@ impl App {
                 let most = (size.1 as usize / 3).max(1);
                 let reply = side_reply(
                     side,
-                    cols,
-                    most,
+                    (cols, most),
                     self.tool_detail,
+                    self.account_issuer.as_deref(),
                     &|row| {
                         let session = &self.snapshot.as_ref().expect("side snapshot").session_id;
                         let expanded = self
@@ -8194,7 +8198,12 @@ impl App {
                     expanded: detail == Detail::Expanded,
                     streamed: false,
                 },
-                _ => project_row(&snapshot.rows, index, detail),
+                _ => project_row(
+                    &snapshot.rows,
+                    index,
+                    detail,
+                    self.account_issuer.as_deref(),
+                ),
             };
             if let Some(expanded) = self.member_expansions.get(&row.row_id) {
                 match &mut block {
@@ -8920,7 +8929,12 @@ impl App {
                 }
                 (RowKind::AssistantMessage, Some(batch)) => streamed(batch),
                 _ => {
-                    let mut block = project_row(&rows_view, index, detail_of(index));
+                    let mut block = project_row(
+                        &rows_view,
+                        index,
+                        detail_of(index),
+                        self.account_issuer.as_deref(),
+                    );
                     if self.fullscreen
                         && let Block::Thinking {
                             source_id,
@@ -9089,7 +9103,12 @@ impl App {
                     rendered
                 }
                 LiveItem::Row(index) => render_block(
-                    &project_row(&rows_view, *index, detail_of(*index)),
+                    &project_row(
+                        &rows_view,
+                        *index,
+                        detail_of(*index),
+                        self.account_issuer.as_deref(),
+                    ),
                     width,
                     p,
                     markdown,
@@ -10978,9 +10997,9 @@ fn queue_strip(
 /// the panel shows.
 fn side_reply(
     side: &SideLine,
-    cols: usize,
-    height: usize,
+    (cols, height): (usize, usize),
     detail: Detail,
+    issuer: Option<&str>,
     thinking: &dyn Fn(&ViewRow) -> (Detail, String, String),
     p: &Palette,
     markdown: &MarkdownRenderer,
@@ -11020,7 +11039,7 @@ fn side_reply(
                     streamed: false,
                 }
             }
-            _ => project_row(&side.rows, index, detail),
+            _ => project_row(&side.rows, index, detail, issuer),
         };
         let rendered = render_block(&block, inner, p, markdown, false);
         rows += rendered.len() + 1;
@@ -17438,9 +17457,9 @@ mod tests {
         };
         let tail = side_reply(
             &side,
-            80,
-            10,
+            (80, 10),
             Detail::Collapsed,
+            None,
             &|_| (Detail::Expanded, String::new(), String::new()),
             &app.palette,
             &app.markdown,
@@ -29172,6 +29191,7 @@ mod tests {
         error.text = "The provider reported a server error: The server is overloaded. Try again later or choose another model.".into();
         error.tone = Some(crate::model::view::RowTone::Danger);
         error.failure = Some(FailureDetail {
+            plan_recovery: None,
             kind: ModelFailureKind::ServerError,
             status: Some(503),
             provider_code: Some("overloaded".into()),

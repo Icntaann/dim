@@ -2036,8 +2036,7 @@ fn link_at(row: &str, column: usize) -> Option<String> {
             continue;
         }
         if rest.starts_with('\x1b') {
-            let (piece, _) = clip(rest, 0);
-            rest = &rest[piece.len().max(1)..];
+            rest = &rest[escape_len(rest)..];
             continue;
         }
         let next = rest.find('\x1b').unwrap_or(rest.len());
@@ -4155,7 +4154,10 @@ mod tests {
         let (mut screen, mut emu) = setup();
         let mut doc = Doc::new();
         let link = crate::ui::render::osc8::hyperlink("https://a.example/x", "docs");
-        doc.say(&[&format!("see {link} or"), "(https://b.example/y)."]);
+        doc.say(&[
+            &format!("see \x1b[32m{link}\x1b[0m or"),
+            "(https://b.example/y).",
+        ]);
         doc.headers.insert((Some(0), 1), "header-with-link".into());
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert_eq!(

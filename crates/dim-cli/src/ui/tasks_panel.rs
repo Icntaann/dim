@@ -684,7 +684,7 @@ impl TasksPanel {
                     if row.kind == RowKind::ToolCall && !opens_group(&snapshot.rows, index) {
                         continue;
                     }
-                    let block = project_row(&snapshot.rows, index, ToolDetail::Expanded);
+                    let block = project_row(&snapshot.rows, index, ToolDetail::Expanded, None);
                     lines.extend(crate::ui::transcript::blocks::render_block(
                         &block, inner, p, markdown, false,
                     ));
