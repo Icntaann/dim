@@ -307,7 +307,9 @@ impl Projection {
     /// own start: the cuts that count it show nothing until a later read
     /// reaches the start, and the counts folded until now stop counting it.
     /// A text block whose own start the page never showed shows its bytes
-    /// literally: no tag can group from a start that is not there.
+    /// literally: no tag can group from a start that is not there. The rows
+    /// are the line this projection draws; another line's declaration only
+    /// updates the cut counts.
     pub fn missing_history(&mut self, branch: &str) {
         if self.incomplete.insert(branch.to_owned()) {
             for index in 0..self.lines.len() {
@@ -315,6 +317,9 @@ impl Projection {
                     self.lines[index].cut = None;
                 }
             }
+        }
+        if !self.owns(branch) {
+            return;
         }
         let fragments: Vec<String> = self.candidates.iter().cloned().collect();
         for row_id in fragments {
@@ -342,10 +347,15 @@ impl Projection {
 
     /// Records that the loaded history of `branch` reaches its own start, and
     /// folds the counts of the cuts that were waiting for it. Every block
-    /// start is visible from here on, so no row is a fragment any more.
+    /// start of the line this projection draws is visible from here on, so no
+    /// row is a fragment any more; another line's declaration only folds the
+    /// cuts.
     pub fn whole_history(&mut self, branch: &str) {
         if self.incomplete.remove(branch) {
             self.resolve_cuts();
+        }
+        if !self.owns(branch) {
+            return;
         }
         let proven: Vec<String> = self
             .candidates

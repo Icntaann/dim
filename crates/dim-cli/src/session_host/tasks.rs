@@ -696,8 +696,14 @@ impl Worker {
                 }
                 if missing_prefix {
                     self.projection.missing_history(&request.branch_id);
+                    if let Some(line) = self.lines.get_mut(&request.branch_id) {
+                        line.projection.missing_history(&request.branch_id);
+                    }
                 } else {
                     self.projection.whole_history(&request.branch_id);
+                    if let Some(line) = self.lines.get_mut(&request.branch_id) {
+                        line.projection.whole_history(&request.branch_id);
+                    }
                 }
             }
         }
@@ -949,7 +955,7 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::client::Message;
-    use crate::model::view::ViewSnapshot;
+    use crate::model::view::{RowKind, ViewSnapshot};
 
     /// One `step/text` event, as the daemon sends it on the wire and in a page.
     fn text(sequence: u64, request: &str, delta: &str) -> serde_json::Value {
@@ -2226,6 +2232,296 @@ mod tests {
                 "{first}/{second}: the newer request stays: {rows:?}"
             );
         }
+    }
+
+    /// A projection's rows as a page join has to reproduce them: kind, text
+    /// and row id.
+    fn rows_of(projection: &crate::projection::Projection) -> Vec<(RowKind, String, String)> {
+        projection
+            .snapshot()
+            .rows
+            .iter()
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect()
+    }
+
+    /// The rows the branch's whole history shows: every event in one pass,
+    /// through the declaration the host makes at the branch's start.
+    fn whole_rows(branch: &str, events: &[serde_json::Value]) -> Vec<(RowKind, String, String)> {
+        let mut whole = crate::projection::Projection::for_branch(branch);
+        for event in events {
+            whole.apply(branch, &tell(event.clone()));
+        }
+        whole.whole_history(branch);
+        rows_of(&whole)
+    }
+
+    /// Every row a partial view drew as a thought must be the same thought in
+    /// the whole history; a row whose start the loaded pages never showed may
+    /// stay literal there.
+    fn assert_thoughts_cover_whole(
+        partial: &[(RowKind, String, String)],
+        whole: &[(RowKind, String, String)],
+        label: &str,
+    ) {
+        let thoughts: Vec<&str> = whole
+            .iter()
+            .filter(|(kind, ..)| *kind == RowKind::Thinking)
+            .map(|(_, text, _)| text.as_str())
+            .collect();
+        for (kind, text, row_id) in partial {
+            if *kind != RowKind::Thinking {
+                continue;
+            }
+            assert!(
+                thoughts.contains(&text.as_str()),
+                "{label}: Thinking {text:?} (row {row_id}) is not the whole history's thought: partial {partial:?}, whole {whole:?}"
+            );
+        }
+    }
+
+    /// Opens the child line `b-7c` and answers its first history page.
+    async fn open_child_page(worker: &mut Worker, page: serde_json::Value) {
+        worker.session_id = "s1".into();
+        worker.discover_branch("b-7c");
+        worker.task_history_queue.clear();
+        worker
+            .command(crate::model::session::Command::FocusLine("b-7c".into()))
+            .await
+            .unwrap();
+        worker.task_history_queue.clear();
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(worker, page).await;
+    }
+
+    /// A child page that starts inside an assistant block has no proof of the
+    /// block's start: the tag stays literal. The page that brings the prefix
+    /// joins the fragments under the first event's id, equal to one pass.
+    #[tokio::test]
+    async fn a_child_page_that_starts_inside_a_block_keeps_its_tag_literal() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        open_child_page(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(40, "text-2", "rA", "<thinking>literal</thinking> tail"),
+                    output_end(41, "rA"),
+                ],
+                40,
+                false,
+            ),
+        )
+        .await;
+        let events = [
+            text_with_id(2, "text-1", "rA", "示例："),
+            text_with_id(40, "text-2", "rA", "<thinking>literal</thinking> tail"),
+            output_end(41, "rA"),
+        ];
+        let partial = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            partial,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>literal</thinking> tail".to_owned(),
+                "assistant-text-2".to_owned(),
+            )],
+            "the child page starts inside the block, so the tag stays literal: {partial:?}"
+        );
+        assert_thoughts_cover_whole(&partial, &whole_rows("b-7c", &events), "child first page");
+
+        worker.task_history.get_mut("b-7c").unwrap().done = true;
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(vec![text_with_id(2, "text-1", "rA", "示例：")], 1, true),
+        )
+        .await;
+        let joined = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            joined,
+            whole_rows("b-7c", &events),
+            "the page that brings the prefix joins the block as one pass does: {joined:?}"
+        );
+        assert!(
+            joined
+                .iter()
+                .any(|(kind, text, row_id)| *kind == RowKind::AssistantMessage
+                    && text == "示例：<thinking>literal</thinking> tail"
+                    && row_id == "assistant-text-1"),
+            "the joined row keeps the first event's id: {joined:?}"
+        );
+    }
+
+    /// A child page that reaches the line's start proves the blocks it loaded:
+    /// a leading tag that a suffix page kept literal groups after the empty
+    /// page that completes the history, exactly as one pass groups it.
+    #[tokio::test]
+    async fn a_child_page_that_reaches_the_start_groups_its_leading_tag() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        let events = [
+            text_with_id(40, "text-2", "rA", "<thinking>secret</thinking>answer"),
+            output_end(41, "rA"),
+        ];
+        open_child_page(&mut worker, transcript_page(events.to_vec(), 40, false)).await;
+        let partial = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            partial,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>secret</thinking>answer".to_owned(),
+                "assistant-text-2".to_owned(),
+            )],
+            "the page has no start event, so the tag stays literal: {partial:?}"
+        );
+        assert_thoughts_cover_whole(&partial, &whole_rows("b-7c", &events), "child page");
+
+        worker.task_history.get_mut("b-7c").unwrap().done = true;
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        answer(&mut worker, transcript_page(vec![], 1, true)).await;
+        let rows = rows_of(&worker.lines["b-7c"].projection);
+        assert_eq!(
+            rows,
+            whole_rows("b-7c", &events),
+            "the page that reaches the start groups the tag as one pass does: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|(kind, text, row_id)| *kind == RowKind::Thinking
+                    && text == "secret"
+                    && row_id == "scan-thought-assistant-text-2"),
+            "the thought keeps the scan id: {rows:?}"
+        );
+    }
+
+    /// The cut read of a child line only counts the line's cuts: it leaves
+    /// the main transcript's rows, including an unproven block's marker, as
+    /// they were.
+    #[tokio::test]
+    async fn a_child_cut_does_not_rewrite_the_main_transcript() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        worker.discover_branch("b-7c");
+        worker.task_history_queue.clear();
+        worker.apply(
+            "main",
+            tell(text_with_id(
+                20,
+                "text-main",
+                "rMain",
+                "<thinking>literal</thinking> tail",
+            )),
+        );
+        worker.apply("main", tell(output_end(21, "rMain")));
+        let before = rows_of(&worker.projection);
+        assert!(
+            before
+                .iter()
+                .any(|(kind, text, _)| *kind == RowKind::Thinking && text == "literal"),
+            "the main row is an unproven block the live fold grouped: {before:?}"
+        );
+
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({"branchId":"b-7c","through":12,"turn":null,"output":null}),
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the child's cut read leaves the main transcript as it was"
+        );
+    }
+
+    /// A completed child read declares its own history incomplete or whole;
+    /// neither declaration rescans the main transcript, whose prefix was
+    /// never read.
+    #[tokio::test]
+    async fn a_completed_child_read_does_not_rewrite_the_main_transcript() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        worker.discover_branch("b-7c");
+        worker.task_history_queue.clear();
+        worker.apply(
+            "main",
+            tell(text_with_id(
+                20,
+                "text-main",
+                "rMain",
+                "<thinking>literal</thinking> tail",
+            )),
+        );
+        worker.apply("main", tell(output_end(21, "rMain")));
+        worker.projection.missing_history("main");
+        let before = rows_of(&worker.projection);
+        assert_eq!(
+            before,
+            vec![(
+                RowKind::AssistantMessage,
+                "<thinking>literal</thinking> tail".to_owned(),
+                "assistant-text-main".to_owned(),
+            )],
+            "main's own incomplete declaration settles its row literally"
+        );
+
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({"branchId":"b-7c","through":40,"turn":null,"output":null}),
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the cut read does not touch main's fragments"
+        );
+
+        worker.task_history_queue.clear();
+        worker
+            .command(crate::model::session::Command::FocusLine("b-7c".into()))
+            .await
+            .unwrap();
+        worker.task_history_queue.clear();
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            transcript_page(
+                vec![
+                    text_with_id(40, "text-2", "rA", "<thinking>literal</thinking> tail"),
+                    output_end(41, "rA"),
+                ],
+                40,
+                false,
+            ),
+        )
+        .await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the child's incomplete declaration does not touch main's fragments"
+        );
+
+        worker.task_history.get_mut("b-7c").unwrap().done = true;
+        worker.earlier("b-7c", false);
+        worker.poll_task_history().await.unwrap();
+        answer(&mut worker, transcript_page(vec![], 1, true)).await;
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the child's whole declaration does not rescan main's fragments"
+        );
     }
 
     /// A mid-turn window has no turn start of its own. The earlier page that
