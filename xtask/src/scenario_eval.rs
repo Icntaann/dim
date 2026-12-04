@@ -3214,6 +3214,13 @@ struct PendingSwitch {
     /// next input happen now, or on a retry while the line is not ready. A
     /// chained move is due once the input before it has been consumed.
     triggered: bool,
+    /// This move fires on the input the move before it sent, not on its own
+    /// target's first turn.
+    chained: bool,
+    /// The role's target failed before it opened and no line has taken the
+    /// role since: a later tool line can still name the target. Such a wait
+    /// alone does not keep the run from settling.
+    released: bool,
     /// The further attempts left while the move answers `unknown_branch`.
     retries_left: u32,
     /// `session.branch_set_default` answered: the follow-ups this move sends
@@ -3251,6 +3258,8 @@ impl PendingSwitch {
             switch,
             line,
             triggered: chained,
+            chained,
+            released: false,
             retries_left: UNKNOWN_BRANCH_RETRIES,
             moved: false,
             former: None,
@@ -3286,6 +3295,7 @@ impl PendingSwitch {
                 // The role names the latest line a tool opened, and this one
                 // never opened: a later one can still name the target.
                 self.line = None;
+                self.released = true;
             } else {
                 let reason = event["data"]["error"]
                     .as_str()
@@ -3337,6 +3347,7 @@ impl PendingSwitch {
                 )
             {
                 self.line = Some(line.to_owned());
+                self.released = false;
             }
             return;
         }
@@ -3346,6 +3357,19 @@ impl PendingSwitch {
         {
             self.triggered = true;
         }
+    }
+
+    /// Gives a chained move the latest tool line that is still there when the
+    /// line it named failed before it opened. The move fires on the input
+    /// before it, so a line that opened earlier is still a usable target; a
+    /// single move needs its target's own first turn and keeps waiting for a
+    /// later line instead.
+    fn retarget(&mut self, latest_tool_line: Option<&str>) {
+        if !self.chained || !self.released {
+            return;
+        }
+        self.line = latest_tool_line.map(str::to_owned);
+        self.released = self.line.is_none();
     }
 
     /// Activates a chained move: it fires once the input the move before it
@@ -8196,11 +8220,11 @@ async fn drive(
         return driven;
     }
     let mut default = "main".to_owned();
-    // The latest tool line the run has seen opened. The role
-    // `latest_tool_line` names it, and a move activated after the line opened
-    // uses it: a `branch/create` reaches only the move that is front when it
-    // arrives.
-    let mut latest_tool_line: Option<String> = None;
+    // The tool lines the run has seen announced and not failed, in the order
+    // their `branch/create` notices arrived. The role `latest_tool_line` names
+    // the last one: a line whose creation failed never opened, so it leaves
+    // the list and the latest line the role can still name stays.
+    let mut tool_lines: Vec<String> = Vec::new();
     // The follow-ups the moves sent and the notes their lines must carry: a
     // move waits for its notes before it sends them, and the run is not judged
     // when a request consumed one without its note.
@@ -8283,7 +8307,7 @@ async fn drive(
                 &session,
                 &mut switches,
                 &mut default,
-                latest_tool_line.as_deref(),
+                tool_lines.last().map(String::as_str),
                 Some(&mut switch_notes),
             ),
         )
@@ -8348,7 +8372,7 @@ async fn drive(
         // first in this pass, so a subscription the model made in its last
         // turn has already started the clock and keeps the run open here
         // (EventHub design A.4).
-        let pending = !switches.is_empty()
+        let pending = switches.front().is_some_and(|pending| !pending.released)
             || steers.iter().any(|(_, fired)| !fired)
             || events.iter().any(|(event, fired)| {
                 !fired
@@ -8470,9 +8494,7 @@ async fn drive(
                             // belongs to no line.
                             branches.remove(failed);
                             calls.forget(failed);
-                            if latest_tool_line.as_deref() == Some(failed) {
-                                latest_tool_line = None;
-                            }
+                            tool_lines.retain(|line| line != failed);
                         }
                         // A line that compacted on its own is not compacted
                         // again after the idle: a second compaction of the same
@@ -8483,8 +8505,10 @@ async fn drive(
                         {
                             compacted.insert(branch.clone());
                         }
-                        if let Some(line) = tool_line(&event) {
-                            latest_tool_line = Some(line.to_owned());
+                        if let Some(line) = tool_line(&event)
+                            && tool_lines.last().map(String::as_str) != Some(line)
+                        {
+                            tool_lines.push(line.to_owned());
                         }
                         // A steer is taken inside the turn it reaches, so no
                         // turn starts for it: either event means the input is
@@ -8510,6 +8534,12 @@ async fn drive(
                         }
                         if let Some(pending) = switches.front_mut() {
                             pending.notice(&branch, &event);
+                            // A chained move fires on the input before it, so
+                            // the latest line that is still there can take the
+                            // role a failed line no longer names.
+                            if event["type"] == "branch" && event["name"] == "create-failed" {
+                                pending.retarget(tool_lines.last().map(String::as_str));
+                            }
                         }
                         match fire_triggered(
                             client,
@@ -8570,7 +8600,12 @@ async fn drive(
                     .find(|branch| calls.outstanding(branch) == Some(id))
                     .cloned();
                 if let Some(branch) = branch
-                    && let Err(error) = calls.reply(&branch, result.map_err(Into::into))
+                    && let Err(error) = read_idle_reply(
+                        &branch,
+                        result.map_err(Into::into),
+                        &mut phases,
+                        &mut calls,
+                    )
                 {
                     driven.stop = "error";
                     driven.error = Some(format!("{branch}: {error}"));
@@ -10169,6 +10204,26 @@ async fn settle_after_idle(
     Ok(submitted)
 }
 
+/// Reads one `session.idle` reply the way both readers of a reply must: a
+/// line that answered idle leaves its phase, and a line still finishing its
+/// opening reads `unknown branch` as busy. A reply read late, after the
+/// quiet check's deadline, is the same reply as one read inside the check.
+fn read_idle_reply(
+    branch: &str,
+    reply: dim_client::Result<Value>,
+    phases: &mut BTreeMap<String, LinePhase>,
+    calls: &mut IdleCalls,
+) -> std::result::Result<bool, String> {
+    let opening = phases.get(branch) == Some(&LinePhase::Opening);
+    match calls.reply_opening(branch, reply, opening) {
+        Ok(true) => {
+            phases.remove(branch);
+            Ok(true)
+        }
+        other => other,
+    }
+}
+
 /// Whether every known line is idle and no notice arrived while it asked.
 /// `session.idle` returns when the line is idle; a short deadline keeps a busy
 /// line from holding the driver, and a call whose deadline passes stays
@@ -10191,7 +10246,6 @@ async fn idle(
         if phases.get(branch) == Some(&LinePhase::Creating) {
             continue;
         }
-        let opening = phases.get(branch) == Some(&LinePhase::Opening);
         let request = match calls.outstanding(branch) {
             Some(request) => request,
             None => {
@@ -10210,10 +10264,8 @@ async fn idle(
             // The line has not gone idle: the request stays outstanding and
             // the next check waits on the same one.
             Err(_) => return Ok(false),
-            Ok(reply) => match calls.reply_opening(branch, reply, opening) {
-                Ok(true) => {
-                    phases.remove(branch);
-                }
+            Ok(reply) => match read_idle_reply(branch, reply, phases, calls) {
+                Ok(true) => {}
                 // The reply is below an event already read on the line, or the
                 // line is still finishing its opening.
                 Ok(false) => return Ok(false),
@@ -24533,6 +24585,22 @@ mod tests {
         /// A tool line `2` is announced and its creation fails, and no later
         /// line opens: the move's role has no line to name.
         FailedToolLineTarget,
+        /// A tool line `2` is announced and opens, and its first
+        /// `session.idle` is held past [`IDLE_WAIT`] by the peer's hold
+        /// mechanism, then answered `unknown branch`; the line's next idle
+        /// answers success. The reply reaches the driver after the quiet
+        /// check's deadline, not inside the check.
+        LateOpeningUnknownReply,
+        /// A tool line `2` is announced and its creation fails while the root
+        /// turn still runs; tool line `3` opens and starts its first turn, and
+        /// tool line `4` is announced and fails. The later move to the latest
+        /// tool line names `3`.
+        LaterToolLineAfterFailedTarget,
+        /// Tool line `2` opens and starts its first turn; a later tool line `3`
+        /// is announced and its creation fails before the first explicit move
+        /// fires. The chained move to the latest tool line must still name
+        /// `2`.
+        ToolLineBeforeFailedCreate,
         /// The root's `session.idle` answers `unknown branch`: a line that is
         /// not being created has no opening window to excuse it.
         IdleUnknownOnRoot,
@@ -24706,6 +24774,9 @@ mod tests {
                     | PeerScript::CreationOutlastsQuietThenFails
                     | PeerScript::ToolLineStartsAfterCreate
                     | PeerScript::FailedToolLineTarget
+                    | PeerScript::LateOpeningUnknownReply
+                    | PeerScript::LaterToolLineAfterFailedTarget
+                    | PeerScript::ToolLineBeforeFailedCreate
                     | PeerScript::IdleUnknownOnRoot
                     | PeerScript::IdleFailsOnOpeningLine
             );
@@ -24719,6 +24790,9 @@ mod tests {
             // the line's first idle already answered the opening window.
             let mut opened = false;
             let mut opening_answered = false;
+            // [`PeerScript::LateOpeningUnknownReply`] answered the opening
+            // window once; later idle calls answer success.
+            let mut late_answered = false;
             loop {
                 let line = match hold_until {
                     Some(at) if !held.is_empty() => {
@@ -24728,6 +24802,16 @@ mod tests {
                             // here, then every call it kept is answered at the
                             // peer's next sequence.
                             Err(_) => {
+                                if matches!(script, PeerScript::LateOpeningUnknownReply) {
+                                    for call in held.drain(..) {
+                                        let body = json!({"error": {"code": -32000,
+                                            "message": "unknown branch: 2",
+                                            "data": {"appError": "session_invalid_input"}}});
+                                        write.write_all(&frame(&call, body)).await.unwrap();
+                                    }
+                                    late_answered = true;
+                                    continue;
+                                }
                                 if matches!(script, PeerScript::CreationOutlastsQuietThenStarts) {
                                     opened = true;
                                     write
@@ -24801,6 +24885,20 @@ mod tests {
                         .unwrap_or_default()
                         .to_owned();
                     recorded.idle_lines.lock().unwrap().push(branch.clone());
+                    // The opening window's answer arrives after the quiet
+                    // check's deadline, so the driver reads it on its next
+                    // notice read instead of inside the check.
+                    if matches!(script, PeerScript::LateOpeningUnknownReply)
+                        && branch == "2"
+                        && !late_answered
+                    {
+                        let at = *hold_until
+                            .get_or_insert_with(|| Instant::now() + IDLE_WAIT + QUIET / 2);
+                        if Instant::now() < at {
+                            held.push(request);
+                            continue;
+                        }
+                    }
                     let holds = matches!(
                         script,
                         PeerScript::HeldIdle
@@ -24959,6 +25057,9 @@ mod tests {
                         | PeerScript::CreationOutlastsQuietThenFails
                         | PeerScript::ToolLineStartsAfterCreate
                         | PeerScript::FailedToolLineTarget
+                        | PeerScript::LateOpeningUnknownReply
+                        | PeerScript::LaterToolLineAfterFailedTarget
+                        | PeerScript::ToolLineBeforeFailedCreate
                         | PeerScript::IdleUnknownOnRoot
                         | PeerScript::IdleFailsOnOpeningLine => None,
                     };
@@ -25035,6 +25136,8 @@ mod tests {
                         script,
                         PeerScript::ChainedToolLineBeforeActivation
                             | PeerScript::ChainedToolLineAfterActivation
+                            | PeerScript::LaterToolLineAfterFailedTarget
+                            | PeerScript::ToolLineBeforeFailedCreate
                             | PeerScript::SwitchNoteAfterTheLastTurn
                             | PeerScript::CreationOutlastsQuietThenStarts
                             | PeerScript::ToolLineStartsAfterCreate
@@ -25065,6 +25168,8 @@ mod tests {
                         script,
                         PeerScript::ChainedToolLineBeforeActivation
                             | PeerScript::ChainedToolLineAfterActivation
+                            | PeerScript::LaterToolLineAfterFailedTarget
+                            | PeerScript::ToolLineBeforeFailedCreate
                     )
                 {
                     let consumed = json!({
@@ -25107,6 +25212,9 @@ mod tests {
                             | PeerScript::CreationOutlastsQuietThenFails
                             | PeerScript::ToolLineStartsAfterCreate
                             | PeerScript::FailedToolLineTarget
+                            | PeerScript::LateOpeningUnknownReply
+                            | PeerScript::LaterToolLineAfterFailedTarget
+                            | PeerScript::ToolLineBeforeFailedCreate
                             | PeerScript::IdleUnknownOnRoot
                             | PeerScript::IdleFailsOnOpeningLine
                     ) {
@@ -25151,6 +25259,57 @@ mod tests {
                                                 "createEvent": 2, "reason": "fixture"}}),
                                 ),
                                 ("main", turn(4, "end")),
+                            ],
+                            (PeerScript::LateOpeningUnknownReply, 1) => vec![
+                                ("main", turn(2, "end")),
+                                ("main", created(3, "2")),
+                                (
+                                    "2",
+                                    json!({"type": "branch", "name": "start",
+                                       "id": "e4", "sequence": 4, "data": {}}),
+                                ),
+                            ],
+                            (PeerScript::LaterToolLineAfterFailedTarget, 1) => vec![
+                                ("main", created(2, "2")),
+                                (
+                                    "main",
+                                    json!({"type": "branch", "name": "create-failed",
+                                       "id": "e3", "sequence": 3,
+                                       "data": {"status": "cancelled", "branch": "2",
+                                                "createEvent": 2, "reason": "fixture"}}),
+                                ),
+                                ("main", created(4, "3")),
+                                (
+                                    "3",
+                                    json!({"type": "branch", "name": "start",
+                                       "id": "e5", "sequence": 5, "data": {}}),
+                                ),
+                                ("main", created(6, "4")),
+                                (
+                                    "main",
+                                    json!({"type": "branch", "name": "create-failed",
+                                       "id": "e7", "sequence": 7,
+                                       "data": {"status": "cancelled", "branch": "4",
+                                                "createEvent": 6, "reason": "fixture"}}),
+                                ),
+                                ("7", turn(8, "start")),
+                            ],
+                            (PeerScript::ToolLineBeforeFailedCreate, 1) => vec![
+                                ("main", created(2, "2")),
+                                (
+                                    "2",
+                                    json!({"type": "branch", "name": "start",
+                                       "id": "e3", "sequence": 3, "data": {}}),
+                                ),
+                                ("main", created(4, "3")),
+                                (
+                                    "main",
+                                    json!({"type": "branch", "name": "create-failed",
+                                       "id": "e5", "sequence": 5,
+                                       "data": {"status": "cancelled", "branch": "3",
+                                                "createEvent": 4, "reason": "fixture"}}),
+                                ),
+                                ("7", turn(6, "start")),
                             ],
                             (PeerScript::IdleUnknownOnRoot, 1) => vec![("main", turn(2, "end"))],
                             (PeerScript::IdleFailsOnOpeningLine, 1) => vec![
@@ -25921,6 +26080,202 @@ mod tests {
         assert!(
             !error.contains("line 2"),
             "the line whose creation failed is not the move's target: {error}"
+        );
+    }
+
+    /// A late opening answer is the same answer the quiet check would have
+    /// read: the child's first `unknown branch` arrives after the idle wait,
+    /// the driver reads it on its next notice, and the line's next idle
+    /// answers success (model-prompts §8.1).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_opening_reply_is_read_as_a_line_still_opening() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-late-reply-{}",
+            std::process::id()
+        ));
+        let (socket, reads) =
+            scripted_peer(&directory, 8_000, PeerScript::LateOpeningUnknownReply).await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.seconds = 10.;
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let idles: Vec<String> = reads.idle_lines.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(driven.stop, "idle", "{:?}", driven.error);
+        assert_eq!(driven.error, None);
+        assert!(
+            idles.iter().filter(|line| *line == "2").count() >= 2,
+            "the late opening answer was spent, and the line answered idle afterwards: {idles:?}"
+        );
+    }
+
+    /// A move whose latest tool line failed to be created settles into its
+    /// missing-target outcome once the remaining lines are idle: it does not
+    /// hold the run until the wall-clock budget (model-prompts §8.1).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_released_tool_line_target_settles_before_the_wall_clock() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-released-settles-{}",
+            std::process::id()
+        ));
+        let (socket, _) = scripted_peer(&directory, 8_000, PeerScript::FailedToolLineTarget).await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.turns = 2;
+        scenario.budget.seconds = 10.;
+        scenario.switch = Some(Switch {
+            to: SwitchTarget::Role(SwitchRole::LatestToolLine),
+            message: "take the line that opened".into(),
+            branch_id: None,
+            former_message: None,
+        });
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(
+            driven.stop, "switch_target_not_reached",
+            "{:?}",
+            driven.error
+        );
+        assert!(
+            !driven.timed_out,
+            "the run settled once the remaining lines were idle, not on its wall clock"
+        );
+        let error = driven.error.as_deref().unwrap_or_default();
+        assert!(error.contains("never opened"), "{error}");
+    }
+
+    /// The target's creation fails, a later tool line opens while the work in
+    /// flight still runs, and a still later creation fails: the chained move
+    /// keeps the line that opened, and its messages go only to the lines each
+    /// move takes (model-prompts §9.8).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_later_tool_line_takes_the_role_after_a_failed_creation() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-later-tool-line-{}",
+            std::process::id()
+        ));
+        let (socket, reads) = scripted_peer(
+            &directory,
+            8_000,
+            PeerScript::LaterToolLineAfterFailedTarget,
+        )
+        .await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.seconds = 10.;
+        scenario.moves = vec![
+            Switch {
+                to: SwitchTarget::Id("7".into()),
+                message: "to the line that waited".into(),
+                branch_id: None,
+                former_message: None,
+            },
+            Switch {
+                to: SwitchTarget::Role(SwitchRole::LatestToolLine),
+                message: "to the tool line".into(),
+                branch_id: None,
+                former_message: None,
+            },
+        ];
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let moves: Vec<String> = reads.moves.lock().unwrap().clone();
+        let switch_lines: Vec<String> = driven
+            .switch_notes
+            .inputs
+            .iter()
+            .filter(|input| input.what == SWITCH_INPUT)
+            .map(|input| input.line.clone())
+            .collect();
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(driven.stop, "idle", "{:?}", driven.error);
+        assert_eq!(
+            moves,
+            ["7", "3"],
+            "the chained move takes the line that opened"
+        );
+        assert_eq!(
+            switch_lines,
+            ["7", "3"],
+            "each switch's message goes only to the line that move takes"
+        );
+    }
+
+    /// A line opened before a later creation failed stays the latest line the
+    /// chained move can name: the failed line never opened, so it does not
+    /// take the role away (model-prompts §9.8).
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chained_move_uses_the_tool_line_that_opened_before_a_failure() {
+        let directory = std::env::temp_dir().join(format!(
+            "dim-scenario-eval-before-failure-{}",
+            std::process::id()
+        ));
+        let (socket, reads) =
+            scripted_peer(&directory, 8_000, PeerScript::ToolLineBeforeFailedCreate).await;
+        let mut client = driver_client(socket).await;
+        let mut scenario = scenario(Vec::new());
+        scenario.budget.seconds = 10.;
+        scenario.moves = vec![
+            Switch {
+                to: SwitchTarget::Id("7".into()),
+                message: "to the line that waited".into(),
+                branch_id: None,
+                former_message: None,
+            },
+            Switch {
+                to: SwitchTarget::Role(SwitchRole::LatestToolLine),
+                message: "to the tool line".into(),
+                branch_id: None,
+                former_message: None,
+            },
+        ];
+        let driven = drive(
+            &mut client,
+            &RunSettings::default(),
+            &scenario,
+            &std::env::temp_dir(),
+            &peer_model(),
+            &ProducerState::default(),
+            None,
+        )
+        .await;
+        let moves: Vec<String> = reads.moves.lock().unwrap().clone();
+        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(driven.stop, "idle", "{:?}", driven.error);
+        assert_eq!(
+            moves,
+            ["7", "2"],
+            "the chained move takes the tool line that opened before the failure"
         );
     }
 
