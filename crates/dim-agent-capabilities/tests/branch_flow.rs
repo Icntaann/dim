@@ -11257,6 +11257,54 @@ async fn a_pinned_branch_command_is_not_replayed_after_a_compaction() {
         3,
         "the Session holds main and the two opened lines"
     );
+    let create = format!(
+        "tool:branch {}",
+        serde_json::json!({"action": "create", "prompt": renderer})
+    );
+    let events = local_events(&session, "main").await;
+    let command = events
+        .iter()
+        .find(|event| {
+            matches!(&event.kind, EventKind::InputMessage(data) if data.user.as_ref().is_some_and(|user| {
+                user.content
+                    .iter()
+                    .any(|block| matches!(block, ContentBlock::Text { text } if text == &create))
+            }))
+        })
+        .map(|event| event.id.clone())
+        .expect("the second create's input is committed");
+    let (turn, replacement) = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ContextCompaction(ContextCompactionData {
+                turn_id,
+                outcome:
+                    ContextCompactionResult::Completed {
+                        replacement,
+                        pinned_inputs,
+                        ..
+                    },
+                ..
+            }) if pinned_inputs
+                .as_deref()
+                .is_some_and(|ids| ids.contains(&command)) =>
+            {
+                Some((turn_id.as_deref(), replacement))
+            }
+            _ => None,
+        })
+        .expect("the second create's turn committed a compaction pinning its input");
+    assert!(turn.is_some(), "the compaction names the turn that pinned it");
+    assert!(
+        replacement
+            .iter()
+            .any(|message| said(message).contains(ANSWERED_OPERATOR)),
+        "the compaction marks the pinned input answered: {replacement:?}"
+    );
+    assert!(
+        replacement.iter().any(|message| said(message) == create),
+        "the compaction carries the answered input: {replacement:?}"
+    );
     let opening = local_events(&session, &parser_line).await;
     assert!(
         !opening.iter().any(
