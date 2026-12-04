@@ -65,9 +65,11 @@ Record {
 ```
 
 Tool calls and results pair by call id, and a call id may be used again once its result settled. A
-record that cannot be expressed — a result naming a call that is still open or was never issued, a
-part the native history has no room for — is refused by kind with its index (§8); it is never
-flattened, truncated or dropped.
+result closes an outstanding call. A result without one, a second call while its id is open, a
+call left open at the end, an incompatible part or a native event above the existing 8 MiB limit
+produces a refusal with its zero-based record index. If supplied, `content` must encode the same
+native message as `parts` so that the stored history and the context used for continuation agree.
+A session-wide provenance or compaction fact above that limit rejects the transcript as a whole.
 
 ## 4. Provenance belongs to the source
 
@@ -90,7 +92,11 @@ sessionImport.apply(ImportedSession)   -> { sessionId, outcome: imported | alrea
 
 `preview` writes nothing and answers what the Session would contain and which records it refuses —
 the same refusals, by the same kind and record, that `apply` reports. `apply` commits one Session per
-call: Session, facts, provenance and receipt together.
+call once the publishing owner provides the operation in §7. For the extraction, `preview`
+returns the canonical transcript as `session`. A refused `apply` carries the same indexed
+`refusals` in its error data (`code: refused_records`). Invalid transcript envelopes carry
+`invalid_transcript`. A valid `apply` carries `publish_unavailable` until SessionStore can commit
+the Session, facts, provenance and receipt together.
 
 ## 6. Identity, receipts and conflicts
 
@@ -163,8 +169,24 @@ seam.
 
 ## 11. Rule check
 
-- [Design rules §1](../../architecture/rust-agent/principles.md): one owner per state; the renderer,
-  context and query stay unaware.
-- [ADR 002](../../adr/002-plugin-scope.md) D1–D5: process scope, one row, contracts in neutral form,
-  no adapter layer, the Rust binding calls the same operations in-process.
-- Ablation: the module's only justification is the second adapter (§10).
+- §1 and ADR 002 D1–D3. The process service owns the transcript contract. Migration depends on that
+  core converter and retains its own lease, ledger and transaction. Session and branch parts gain
+  no dependency. There is one process row and no wiring module.
+- §4.1–4.3. Conversion requests no state change from a running branch. Historical `input/applied`
+  and `input/consumed` keep their original handover. No `before` handler participates.
+- §4.4–4.7. Existing readers consume ordinary native events and the committed effective-context
+  baseline. Each source record ends an atomic batch. No historical command runs, and the
+  converter reads only its input data.
+- §4.8–4.9. Publication remains with the store owner. Only history needed to read and continue the
+  conversation enters the timeline. Process configuration and UI status stay with their owners.
+- ADR 002 D4–D5. The process row carries no business configuration. JSON defines the transcript,
+  preview and refusal data. Rust, TypeScript and Python callers use the same service by name.
+- Ablation. One conversion computes both the facts and their record refusals. It replaces the
+  separate tool-pair scan in preview. The second-adapter condition in §10 still applies.
+
+## 12. Requirements raised to mechanism owners
+
+| Owner and issue | Problem and existing contract | Required capability and effect on ordering, interruption and reload |
+| --- | --- | --- |
+| Session/Store, [#2455](https://github.com/arcships/dim/issues/2455) and [#2585](https://github.com/arcships/dim/issues/2585) | The offline writer holds the database lease. Ordinary Session input would execute history. `timeline.append` excludes core domains. | Confirm the face and per-source provenance. For online adoption, commit an ordered history, ownership, catalog and receipt in one publication. Concurrent or interrupted callers must see zero or one complete Session and recover the same receipt after reload. |
+| Agents, [#2585](https://github.com/arcships/dim/issues/2585) | A source `cwd` is data. Imported history cannot grant access to an external workspace or choose its permission profile. | Apply normal configuration and workspace authorization before creation. Keep the accepted `origin: unknown` and `interactive: true` defaults. The decision precedes all writes and adds no timeline event or recovery state. |

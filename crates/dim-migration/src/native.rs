@@ -16,8 +16,6 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_HISTORY_RECORD_BYTES: usize = 8 * 1024 * 1024;
-
 fn legacy_millis(text: &str) -> Result<u64> {
     let instant = dim_agent_capabilities::timestamp::parse(text)
         .map_err(|_| Error::Object("Legacy message timestamp is invalid".into()))?;
@@ -441,11 +439,6 @@ impl Native {
     pub fn session(&self, data: &SessionData, digest: &str, files: &[String]) -> Result<String> {
         let session = uuid::Uuid::new_v4().to_string();
         let events = history(data)?;
-        for event in &events {
-            if serde_json::to_vec(&event.event).map_err(failure)?.len() > MAX_HISTORY_RECORD_BYTES {
-                return Err(Error::Object("Converted history record exceeds the native 8 MiB migration limit; Session retained in source".into()));
-            }
-        }
         let mut connection = self.db.lock().unwrap();
         let tx = connection.transaction().map_err(failure)?;
         let agent: Option<String> = tx
@@ -612,8 +605,7 @@ impl Native {
 
 /// The native facts a legacy Session becomes. The mapping lives in `dim-import`; this adapter only
 /// turns a legacy record into the canonical transcript.
-fn legacy_transcript(data: &SessionData) -> Result<dim_import::ImportedSession> {
-    let now = dim_agent_runtime::core::unix_millis();
+fn legacy_transcript(data: &SessionData, now: u64) -> Result<dim_import::ImportedSession> {
     let mut records = Vec::with_capacity(data.records.len());
     for record in &data.records {
         let at = match record.created_at.as_deref() {
@@ -667,14 +659,17 @@ fn legacy_transcript(data: &SessionData) -> Result<dim_import::ImportedSession> 
 }
 
 pub(crate) fn history(data: &SessionData) -> Result<Vec<StoredEvent>> {
-    let transcript = legacy_transcript(data)?;
-    let facts = dim_import::facts(&transcript).map_err(|error| match error {
-        dim_import::ImportError::Unrepresentable { .. }
-        | dim_import::ImportError::UnfinishedToolCall { .. }
-        | dim_import::ImportError::Refused { .. } => {
-            Error::Deferred(format!("{error:?}; Session retained in source"))
+    let now = dim_agent_runtime::core::unix_millis();
+    let transcript = legacy_transcript(data, now)?;
+    let facts = dim_import::facts_at(&transcript, now, "legacy-effective-context").map_err(|error| {
+        use dim_import::{ImportError, RefusalKind};
+        let oversized = || Error::Object("Converted history record exceeds the native 8 MiB migration limit; Session retained in source".into());
+        match &error {
+            ImportError::OversizedHistory => oversized(),
+            ImportError::Refused { refusals } if refusals.iter().any(|refusal| refusal.kind == RefusalKind::OversizedRecord) => oversized(),
+            ImportError::Refused { .. } => Error::Deferred(format!("{error:?}; Session retained in source")),
+            _ => Error::Object(format!("{error:?}")),
         }
-        other => Error::Object(format!("{other:?}")),
     })?;
     Ok(facts
         .into_iter()

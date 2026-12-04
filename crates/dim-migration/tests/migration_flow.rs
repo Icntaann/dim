@@ -3158,11 +3158,8 @@ async fn the_imported_legacy_session_keeps_its_facts_times_batches_and_tags() {
     for row in &rows[4..10] {
         assert_eq!(row.2, source_time, "{} keeps the source time", row.0);
     }
-    for index in [1, 10] {
-        assert!(
-            rows[index].2 > source_time,
-            "record {index} uses the import time"
-        );
+    for row in rows[..4].iter().chain(&rows[10..]) {
+        assert_eq!(row.2, rows[0].2, "{} uses the shared import time", row.0);
     }
 
     assert!(
@@ -3187,12 +3184,14 @@ async fn the_imported_legacy_session_keeps_its_facts_times_batches_and_tags() {
         )
         .unwrap();
     let document: serde_json::Value = serde_json::from_str(&body).unwrap();
-    let id = document["record"]["event"]["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(
-        body.contains(&id),
-        "the compaction keeps its own id as its cut"
+    let event = &document["record"]["event"];
+    let cut = event["id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(cut).unwrap().get_version_num(), 7);
+    assert_eq!(event["data"]["retain_from"], cut);
+    let diagnostics = &event["data"]["diagnostics"];
+    assert_eq!(diagnostics["retainFrom"], cut);
+    assert_eq!(
+        diagnostics["strategy"]["source"],
+        "legacy-effective-context"
     );
 }

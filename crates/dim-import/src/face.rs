@@ -4,7 +4,7 @@
 //! `apply` answers `publish_unavailable` until the SessionStore publish path lands
 //! ([#2455](https://github.com/arcships/dim/issues/2455)); see design §7.
 
-use crate::{ImportError, ImportedSession, SessionPlan, preview};
+use crate::{ImportError, ImportedSession, Refusal, SessionPlan, facts, preview};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -23,7 +23,8 @@ impl SessionImport {
     }
 
     /// Writes the Session. Refused until the publish owner exists (design §7).
-    pub async fn apply(&self, _request: ImportedSession) -> Result<SessionPlan, FaceError> {
+    pub async fn apply(&self, request: ImportedSession) -> Result<(), FaceError> {
+        facts(&request)?;
         Err(publish_unavailable())
     }
 }
@@ -33,6 +34,8 @@ impl SessionImport {
 pub struct FaceError {
     pub code: &'static str,
     pub message: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<Refusal>,
 }
 
 impl std::fmt::Display for FaceError {
@@ -43,9 +46,17 @@ impl std::fmt::Display for FaceError {
 
 impl From<ImportError> for FaceError {
     fn from(error: ImportError) -> Self {
-        Self {
-            code: "invalid_transcript",
-            message: format!("{error:?}"),
+        match error {
+            ImportError::Refused { refusals } => Self {
+                code: "refused_records",
+                message: "import refused one or more records".into(),
+                refusals,
+            },
+            other => Self {
+                code: "invalid_transcript",
+                message: format!("{other:?}"),
+                refusals: Vec::new(),
+            },
         }
     }
 }
@@ -53,6 +64,7 @@ impl From<ImportError> for FaceError {
 fn publish_unavailable() -> FaceError {
     FaceError {
         code: "publish_unavailable",
+        refusals: Vec::new(),
         message: "publishing an imported Session waits for SessionStore (#2455)".into(),
     }
 }

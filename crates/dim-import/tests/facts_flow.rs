@@ -1,5 +1,5 @@
 use dim_agent_types::{EventKind, InputMode, MessagePart, ToolContent};
-use dim_import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION, facts};
+use dim_import::{ImportedSession, Record, Refusal, RefusalKind, Role, TRANSCRIPT_VERSION, facts};
 
 fn text(value: &str) -> MessagePart {
     MessagePart::Text {
@@ -257,6 +257,37 @@ fn a_tool_call_and_its_result_pair_up_in_order() {
 }
 
 #[test]
+fn native_assistant_images_survive_in_model_content() {
+    let mut transcript = transcript();
+    let image = serde_json::from_value(serde_json::json!({"type":"image","source":{"type":"url","mediaType":"image/png","url":"https://example.test/image.png"}})).unwrap();
+    transcript.records[1].parts.push(image);
+    let facts = events(&transcript);
+    let model = facts
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelContent(data) => Some(data),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(model.content, transcript.records[1].parts);
+}
+
+#[test]
+fn an_oversized_source_fact_names_its_record_before_publication() {
+    let mut transcript = transcript();
+    transcript.records[0].parts = vec![text(&"x".repeat(8 * 1024 * 1024))];
+    let refusals = vec![Refusal {
+        record: 0,
+        kind: RefusalKind::OversizedRecord,
+    }];
+    assert_eq!(dim_import::preview(&transcript).unwrap().refusals, refusals);
+    assert_eq!(
+        facts(&transcript),
+        Err(dim_import::ImportError::Refused { refusals })
+    );
+}
+
+#[test]
 fn a_tool_call_without_its_result_is_unfinished() {
     let mut transcript = transcript();
     transcript.records.push(record(
@@ -268,7 +299,12 @@ fn a_tool_call_without_its_result_is_unfinished() {
 
     assert_eq!(
         facts(&transcript),
-        Err(dim_import::ImportError::UnfinishedToolCall { record: 2 })
+        Err(dim_import::ImportError::Refused {
+            refusals: vec![Refusal {
+                record: 2,
+                kind: RefusalKind::UnfinishedToolCall
+            }]
+        })
     );
 }
 
@@ -285,7 +321,15 @@ fn a_transcript_with_a_refused_record_produces_no_facts() {
     let Err(error) = facts(&transcript) else {
         panic!("expected a refusal");
     };
-    assert_eq!(error, dim_import::ImportError::Refused { records: vec![2] });
+    assert_eq!(
+        error,
+        dim_import::ImportError::Refused {
+            refusals: vec![Refusal {
+                record: 2,
+                kind: RefusalKind::UnpairedToolResult
+            }]
+        }
+    );
 }
 
 #[test]
@@ -376,6 +420,8 @@ fn a_second_call_before_its_result_is_refused_by_preview_and_facts_alike() {
     );
     assert_eq!(
         facts(&transcript),
-        Err(dim_import::ImportError::Refused { records: vec![1] })
+        Err(dim_import::ImportError::Refused {
+            refusals: plan.refusals
+        })
     );
 }

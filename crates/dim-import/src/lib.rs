@@ -126,19 +126,22 @@ impl Role {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionPlan {
-    pub source: String,
-    pub source_id: String,
-    pub cwd: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    pub records: Vec<Record>,
+    pub session: ImportedSession,
     pub refusals: Vec<Refusal>,
 }
 
+// Existing Rust adapters read transcript fields directly on the plan. Keep that access while
+// the wire face carries the canonical transcript as a single `session`.
+impl std::ops::Deref for SessionPlan {
+    type Target = ImportedSession;
+
+    fn deref(&self) -> &Self::Target {
+        &self.session
+    }
+}
+
 /// A record the native format cannot represent. A Session with any refusal is not written.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Refusal {
     pub record: usize,
@@ -146,13 +149,16 @@ pub struct Refusal {
 }
 
 /// Why a record is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalKind {
     /// A tool result names a call no earlier record made.
     UnpairedToolResult,
     /// A call id appears twice, so a result cannot be attributed.
     DuplicateCallId,
+    UnfinishedToolCall,
+    Unrepresentable,
+    OversizedRecord,
 }
 
 /// A transcript this crate will not read at all.
@@ -166,72 +172,24 @@ pub enum ImportError {
     },
     /// The transcript preview refused these records, so nothing is written.
     Refused {
-        records: Vec<usize>,
+        refusals: Vec<Refusal>,
     },
-    /// This record holds a part the native history cannot represent.
-    Unrepresentable {
-        record: usize,
-    },
-    /// A tool call has no result by the end of the transcript.
-    UnfinishedToolCall {
-        record: usize,
-    },
+    /// A session-wide fact (provenance or the effective context) exceeds the store limit.
+    OversizedHistory,
+    Encoding(String),
     /// The provenance domain or name is not a valid extension key.
     Provenance(String),
 }
 
 /// The Session a transcript would produce, and the records it refuses.
 pub fn preview(session: &ImportedSession) -> Result<SessionPlan, ImportError> {
-    if session.version != TRANSCRIPT_VERSION {
-        return Err(ImportError::UnsupportedVersion {
-            found: session.version,
-        });
-    }
-    for (field, value) in [
-        ("source", &session.source),
-        ("sourceId", &session.source_id),
-    ] {
-        if value.is_empty() {
-            return Err(ImportError::EmptyIdentity { field });
-        }
-    }
-    let mut refusals = Vec::new();
-    let mut calls: Vec<&str> = Vec::new();
-    for (index, record) in session.records.iter().enumerate() {
-        for part in &record.parts {
-            match part {
-                MessagePart::ToolUse { id, .. } => {
-                    if calls.contains(&id.as_str()) {
-                        refusals.push(Refusal {
-                            record: index,
-                            kind: RefusalKind::DuplicateCallId,
-                        });
-                    } else {
-                        calls.push(id);
-                    }
-                }
-                MessagePart::ToolResult { tool_use_id, .. } => {
-                    if let Some(position) = calls.iter().position(|call| *call == tool_use_id) {
-                        // A result closes its call, so the same id may be issued again later.
-                        calls.remove(position);
-                    } else {
-                        refusals.push(Refusal {
-                            record: index,
-                            kind: RefusalKind::UnpairedToolResult,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
+    let refusals = match facts(session) {
+        Ok(_) => Vec::new(),
+        Err(ImportError::Refused { refusals }) => refusals,
+        Err(other) => return Err(other),
+    };
     Ok(SessionPlan {
-        source: session.source.clone(),
-        source_id: session.source_id.clone(),
-        cwd: session.cwd.clone(),
-        title: session.title.clone(),
-        model: session.model.clone(),
-        records: session.records.clone(),
+        session: session.clone(),
         refusals,
     })
 }
@@ -249,13 +207,30 @@ pub struct Fact {
 /// The sequence is the one Migration produces today: provenance, then each record's facts, then one
 /// compaction over the imported records. Turn boundaries are not part of it.
 pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
-    let plan = preview(session)?;
-    if !plan.refusals.is_empty() {
-        return Err(ImportError::Refused {
-            records: plan.refusals.iter().map(|refusal| refusal.record).collect(),
+    facts_at(session, unix_millis(), &session.source)
+}
+
+/// Convert at the time the source adapter used for undated records. Existing sources may
+/// have a distinct persisted name for their effective context in compaction diagnostics.
+pub fn facts_at(
+    session: &ImportedSession,
+    now: u64,
+    context_source: &str,
+) -> Result<Vec<Fact>, ImportError> {
+    if session.version != TRANSCRIPT_VERSION {
+        return Err(ImportError::UnsupportedVersion {
+            found: session.version,
         });
     }
-    let now = unix_millis();
+    for (field, value) in [
+        ("source", &session.source),
+        ("sourceId", &session.source_id),
+    ] {
+        if value.is_empty() {
+            return Err(ImportError::EmptyIdentity { field });
+        }
+    }
+    let mut refusals = Vec::new();
     let marking = session
         .provenance
         .clone()
@@ -278,8 +253,29 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
         vec![source_tag.clone()],
     );
 
-    for (index, record) in plan.records.iter().enumerate() {
+    if oversized(&events[0])? {
+        return Err(ImportError::OversizedHistory);
+    }
+    for (index, record) in session.records.iter().enumerate() {
         let first = events.len();
+        let mut refuse = |kind| {
+            refusals.push(Refusal {
+                record: index,
+                kind,
+            })
+        };
+        // The optional original representation is only a choice of encoding. The facts and
+        // the effective context must describe the same message.
+        let same_content = match &record.content {
+            None => true,
+            Some(MessageContent::Parts(parts)) => *parts == record.parts,
+            Some(MessageContent::Text(original)) => {
+                matches!(&record.parts[..], [MessagePart::Text { text, .. }] if text == original)
+            }
+        };
+        if !same_content {
+            refuse(RefusalKind::Unrepresentable);
+        }
         let mut tags = vec![
             source_tag.clone(),
             format!("{}:{}", marking.record_tag, record.source_id),
@@ -300,7 +296,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                         MessagePart::Image { source } => content.push(ContentBlock::Image {
                             source: source.clone(),
                         }),
-                        _ => return Err(ImportError::Unrepresentable { record: index }),
+                        _ => refuse(RefusalKind::Unrepresentable),
                     }
                 }
                 let id = push(
@@ -330,7 +326,6 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                 );
             }
             Role::Assistant => {
-                let mut parts = Vec::new();
                 let mut called = false;
                 for part in &record.parts {
                     match part {
@@ -362,7 +357,15 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                             id, name, input, ..
                         } => {
                             called = true;
-                            pending.insert(id.clone(), (request.clone(), index));
+                            match pending.entry(id.clone()) {
+                                std::collections::btree_map::Entry::Vacant(entry) => {
+                                    entry.insert((request.clone(), index));
+                                }
+                                std::collections::btree_map::Entry::Occupied(_) => {
+                                    refuse(RefusalKind::DuplicateCallId);
+                                    continue;
+                                }
+                            }
                             push(
                                 &mut events,
                                 EventKind::ToolUseStart(ToolUseStartData {
@@ -389,16 +392,20 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                                 tags.clone(),
                             );
                         }
-                        _ => return Err(ImportError::Unrepresentable { record: index }),
+                        // Images and archived non-context parts have no streamed step.
+                        // ModelContent still carries the original parts.
+                        MessagePart::ToolResult { .. } if record.in_context => {
+                            refuse(RefusalKind::Unrepresentable)
+                        }
+                        MessagePart::Image { .. } | MessagePart::ToolResult { .. } => {}
                     }
-                    parts.push(part.clone());
                 }
                 push(
                     &mut events,
                     EventKind::ModelContent(ModelContentData {
                         turn_id: request.clone(),
                         request_id: request.clone(),
-                        content: parts,
+                        content: record.parts.clone(),
                     }),
                     at,
                     tags.clone(),
@@ -421,6 +428,9 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                 );
             }
             Role::Tool => {
+                if record.in_context && record.parts.is_empty() {
+                    refuse(RefusalKind::Unrepresentable);
+                }
                 for part in &record.parts {
                     let MessagePart::ToolResult {
                         tool_use_id,
@@ -429,10 +439,12 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                         is_error,
                     } = part
                     else {
-                        return Err(ImportError::Unrepresentable { record: index });
+                        refuse(RefusalKind::Unrepresentable);
+                        continue;
                     };
                     let Some((turn, _)) = pending.remove(tool_use_id) else {
-                        return Err(ImportError::Unrepresentable { record: index });
+                        refuse(RefusalKind::UnpairedToolResult);
+                        continue;
                     };
                     push(
                         &mut events,
@@ -460,10 +472,24 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
             }
         }
         close_batch(&mut events, first);
+        for fact in &events[first..] {
+            if oversized(fact)? {
+                refuse(RefusalKind::OversizedRecord);
+                break;
+            }
+        }
     }
 
-    if let Some((_, (_, record))) = pending.iter().next() {
-        return Err(ImportError::UnfinishedToolCall { record: *record });
+    for (_, record) in pending.into_values() {
+        refusals.push(Refusal {
+            record,
+            kind: RefusalKind::UnfinishedToolCall,
+        });
+    }
+    if !refusals.is_empty() {
+        refusals.sort_by_key(|r| (r.record, r.kind));
+        refusals.dedup();
+        return Err(ImportError::Refused { refusals });
     }
 
     let through = events.len() as u64;
@@ -494,7 +520,8 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
     );
     let mut replacement = vec![Message::text(NativeRole::User, marker)];
     replacement.extend(
-        plan.records
+        session
+            .records
             .iter()
             .filter(|record| record.in_context)
             .map(|record| Message {
@@ -505,10 +532,12 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                     .unwrap_or_else(|| MessageContent::Parts(record.parts.clone())),
             }),
     );
-    let details = json!({"source": session.source, "tokenEstimateUnavailable": true})
-        .as_object()
-        .cloned()
-        .unwrap_or_default();
+    let details = [
+        ("source".into(), json!(context_source)),
+        ("tokenEstimateUnavailable".into(), json!(true)),
+    ]
+    .into_iter()
+    .collect();
     push_with_id(
         &mut events,
         EventKind::ContextCompaction(ContextCompactionData {
@@ -532,7 +561,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                     retain_limit: None,
                     estimated_input_tokens: 0.0,
                     estimated_output_tokens: None,
-                    entries_replaced: plan.records.len() as u64,
+                    entries_replaced: session.records.len() as u64,
                     model_call_count: 0,
                     duration_ms: 0,
                     model_usage: None,
@@ -548,7 +577,17 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
         vec![source_tag],
         Some(cut),
     );
+    if oversized(events.last().expect("just appended the compaction"))? {
+        return Err(ImportError::OversizedHistory);
+    }
     Ok(events)
+}
+
+/// The native offline writer's limit applies to each serialized event, including the baseline.
+fn oversized(fact: &Fact) -> Result<bool, ImportError> {
+    let bytes =
+        serde_json::to_vec(&fact.event).map_err(|e| ImportError::Encoding(e.to_string()))?;
+    Ok(bytes.len() > 8 * 1024 * 1024)
 }
 
 fn push(events: &mut Vec<Fact>, kind: EventKind, create_at: u64, tags: Vec<String>) -> String {

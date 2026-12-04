@@ -84,10 +84,16 @@ fn a_tool_result_without_its_call_is_refused() {
 
     assert_eq!(
         plan.refusals,
-        vec![Refusal {
-            record: 1,
-            kind: RefusalKind::UnpairedToolResult,
-        }]
+        vec![
+            Refusal {
+                record: 0,
+                kind: RefusalKind::UnfinishedToolCall
+            },
+            Refusal {
+                record: 1,
+                kind: RefusalKind::UnpairedToolResult,
+            }
+        ]
     );
 }
 
@@ -109,10 +115,16 @@ fn a_call_id_used_twice_is_refused() {
 
     assert_eq!(
         plan.refusals,
-        vec![Refusal {
-            record: 1,
-            kind: RefusalKind::DuplicateCallId,
-        }]
+        vec![
+            Refusal {
+                record: 0,
+                kind: RefusalKind::UnfinishedToolCall
+            },
+            Refusal {
+                record: 1,
+                kind: RefusalKind::DuplicateCallId,
+            }
+        ]
     );
 }
 
