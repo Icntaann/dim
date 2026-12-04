@@ -6,7 +6,7 @@ mod native;
 
 use crate::storage::SqliteStorage;
 use dim_agent_capabilities::file_storage::{
-    AddRoot, Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest,
+    AddRoot, Bytes, FileError, FileStorage, FileStorageRoots, ReadRequest, RootRef, UpdateRequest,
 };
 use dim_agent_runtime::{Names, Registrations};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -188,6 +188,7 @@ enum Kind {
 
 pub struct SettingsService {
     files: Arc<FileStorage>,
+    roots: Arc<FileStorageRoots>,
     home: PathBuf,
     database: Option<Arc<SqliteStorage>>,
     native_publication: tokio::sync::Mutex<()>,
@@ -306,7 +307,7 @@ impl SettingsService {
             let cancel = cancel.clone();
             self.updates.spawn(async move {
                 let root = owner
-                    .files
+                    .roots
                     .add_root(AddRoot {
                         path: cwd.to_string_lossy().into_owned(),
                     })
@@ -695,6 +696,11 @@ impl DynPlugin for SettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let files = ctx.require_at(&self.files)?;
+            let roots = ctx.get::<FileStorageRoots>().ok_or_else(|| {
+                rutis::Error::from(ErrorKind::PluginFailed(
+                    "Settings FileStorageRoots is unavailable".into(),
+                ))
+            })?;
             let database = match &self.database {
                 Some(key) => Some(ctx.require_at(key)?),
                 None => None,
@@ -720,6 +726,7 @@ impl DynPlugin for SettingsPlugin {
                 })?;
             let service = Arc::new(SettingsService {
                 files,
+                roots,
                 home,
                 database,
                 native_publication: Default::default(),

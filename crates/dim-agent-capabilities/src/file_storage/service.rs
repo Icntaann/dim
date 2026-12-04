@@ -562,9 +562,7 @@ impl FileStorage {
 
 #[rutis::service(name = "fsHost")]
 impl FileStorage {
-    /// Registers the host's absolute directory as a root and answers its
-    /// append-only index.
-    pub async fn add_root(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
+    async fn add_root_inner(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let root = self.register_root(request.path.into(), &cancel).await?;
@@ -885,6 +883,21 @@ impl FileStorage {
     pub async fn release(&self, request: ReleaseRequest) -> Result<(), FileError> {
         self.release_claim(request.claim_id).await?;
         Ok(())
+    }
+}
+
+/// Host-only root registration for the FileStorage owner. It is provided as a
+/// Rust process value, not as a catalog service, so a plugin row cannot reach it.
+#[derive(Clone)]
+pub struct FileStorageRoots(Arc<FileStorage>);
+
+impl FileStorageRoots {
+    pub fn new(storage: Arc<FileStorage>) -> Self {
+        Self(storage)
+    }
+
+    pub async fn add_root(&self, request: AddRoot) -> Result<AddedRoot, FileError> {
+        self.0.add_root_inner(request).await
     }
 }
 

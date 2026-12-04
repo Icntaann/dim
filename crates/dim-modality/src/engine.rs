@@ -89,6 +89,8 @@ enum HostHelper {
 /// The most page text `data.pages` carries in one task record; later pages
 /// keep their number only and `data.textTruncated` points at `text.txt`.
 const MAX_DATA_TEXT_BYTES: u64 = 1024 * 1024;
+/// The largest `result.json` the record projection buffers before parsing.
+const MAX_RESULT_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Terminal tasks older than this many days are deleted (A.4, A2).
 const RETENTION_DAYS: i64 = 30;
@@ -2772,16 +2774,23 @@ impl Shared {
                 .await;
                 return;
             }
-            let staged =
-                match task::stage_result_from(&self.files, &record.task_id, &source_name).await {
-                    Ok(staged) => staged,
-                    Err(error) => {
-                        self.discard_results(&record.task_id, &written).await;
-                        self.fail_settled(slot, cap, "storage_error", error.to_string())
-                            .await;
-                        return;
-                    }
-                };
+            let remaining = cap.map(|limit| limit.saturating_sub(total));
+            let staged = match task::stage_result_from(
+                &self.files,
+                &record.task_id,
+                &source_name,
+                remaining,
+            )
+            .await
+            {
+                Ok(staged) => staged,
+                Err(error) => {
+                    self.discard_results(&record.task_id, &written).await;
+                    self.fail_settled(slot, cap, "storage_error", error.to_string())
+                        .await;
+                    return;
+                }
+            };
             if let Some(limit) = cap {
                 total = total.saturating_add(staged.bytes);
                 if total > limit {
@@ -2886,6 +2895,9 @@ impl Shared {
                 break;
             }
             bytes.extend_from_slice(&page);
+            if bytes.len() as u64 > MAX_RESULT_JSON_BYTES {
+                return Err("The OCR result document is too large".to_owned());
+            }
             offset += page.len() as u64;
             if offset >= reply.size {
                 break;

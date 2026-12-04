@@ -501,6 +501,7 @@ pub async fn stage_result_from(
     files: &Arc<PluginFiles>,
     task_id: &str,
     source_name: &str,
+    max_bytes: Option<u64>,
 ) -> Result<StagedResult, StoreError> {
     let staging = format!("{}/.stage-{}", result_dir_name(task_id), Uuid::new_v4());
     let digest = Digest::default();
@@ -559,6 +560,11 @@ pub async fn stage_result_from(
                     }
                     *page.lock().unwrap() = at + bytes.len() as u64;
                     digest.update(&bytes);
+                    if max_bytes.is_some_and(|max| at.saturating_add(bytes.len() as u64) > max) {
+                        return Err(PluginFileError::Io(
+                            "the result exceeds the remaining artifact budget".into(),
+                        ));
+                    }
                     Ok(Some(Bytes::new(&bytes)))
                 })
             },

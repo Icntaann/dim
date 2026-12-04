@@ -1,7 +1,7 @@
 use dim_agent_capabilities::file_storage::{
     AddRoot, Bytes, ClaimRequest, EntryKind, FileError, FileStorage, FileStoragePlugin,
-    ImportRequest, Name, PathRequest, Permissions, ReadRequest, ReleaseRequest, RemoveTarget,
-    RootRef, StatKind, UpdateRequest, WriteRequest,
+    FileStorageRoots, ImportRequest, Name, PathRequest, Permissions, ReadRequest, ReleaseRequest,
+    RemoveTarget, RootRef, StatKind, UpdateRequest, WriteRequest,
 };
 use rutis::host::{BoxFuture, CtxHost, FiberState, FiberView};
 use rutis::{Ctx, Plugin};
@@ -45,7 +45,7 @@ impl Plugin for Consumer {
     }
 }
 
-async fn mount(path: PathBuf) -> (Ctx, FiberView, Arc<FileStorage>) {
+async fn mount(path: PathBuf) -> (Ctx, FiberView, Arc<FileStorage>, Arc<FileStorageRoots>) {
     let root = Ctx::root().unwrap();
     let plugin = root.plugin(FileStoragePlugin::new(vec![path]));
     let captured = Arc::new(OnceLock::new());
@@ -63,7 +63,8 @@ async fn mount(path: PathBuf) -> (Ctx, FiberView, Arc<FileStorage>) {
         status.changed().await.unwrap();
     }
     let storage = captured.get().unwrap().clone();
-    (root, plugin, storage)
+    let roots = root.get::<FileStorageRoots>().unwrap();
+    (root, plugin, storage, roots)
 }
 
 fn source(
@@ -90,8 +91,8 @@ fn rejected() -> impl Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Byte
     move |_| Box::pin(async { Err(FileError::rejected("conflict", "revision moved")) })
 }
 
-async fn root_of(storage: &FileStorage, root: &Path) -> (usize, PathBuf) {
-    let added = storage
+async fn root_of(storage: &FileStorage, roots: &FileStorageRoots, root: &Path) -> (usize, PathBuf) {
+    let added = roots
         .add_root(AddRoot {
             path: root.to_string_lossy().into_owned(),
         })
@@ -117,8 +118,8 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
 async fn run_the_face_reads_writes_updates_lists_and_removes() {
     let directory = Directory::new();
     let root = directory.root();
-    let (_ctx, _plugin, storage) = mount(root.clone()).await;
-    let (_index, path) = root_of(&storage, &root).await;
+    let (_ctx, _plugin, storage, roots) = mount(root.clone()).await;
+    let (_index, path) = root_of(&storage, &roots, &root).await;
     assert_eq!(path, root);
 
     let document = path.join("document.json");
@@ -333,8 +334,8 @@ async fn a_claim_holds_the_marker_across_updates() {
 async fn run_a_claim_holds_the_marker_across_updates() {
     let directory = Directory::new();
     let root = directory.root();
-    let (_ctx, _plugin, storage) = mount(root.clone()).await;
-    let (_index, path) = root_of(&storage, &root).await;
+    let (_ctx, _plugin, storage, roots) = mount(root.clone()).await;
+    let (_index, path) = root_of(&storage, &roots, &root).await;
     let auth = path.join("auth.json");
 
     let caller = Ctx::root().unwrap();

@@ -6,7 +6,8 @@ pub use resources::{PublishFile, ResourceRef, UiResources};
 use crate::methods::ManagementMethods;
 use dim_agent_capabilities::{
     file_storage::{
-        AddRoot, EntryKind, FileStorage, Listing, PathRequest, ReadRequest, RootRef, StatKind,
+        AddRoot, EntryKind, FileStorage, FileStorageRoots, Listing, PathRequest, ReadRequest,
+        RootRef, StatKind,
     },
     methods::{Interruption, MethodCall, MethodDecl, params, reply},
 };
@@ -89,6 +90,7 @@ impl Configuration {
 }
 
 pub struct UiExtensions {
+    roots: Arc<FileStorageRoots>,
     configuration: Arc<Configuration>,
     files: Arc<FileStorage>,
     cache: PathBuf,
@@ -245,7 +247,7 @@ impl UiExtensions {
     ) -> Result<BTreeSet<String>, String> {
         let cancel = &self.reads.stop;
         let source = self
-            .files
+            .roots
             .add_root(AddRoot {
                 path: root
                     .parent()
@@ -483,6 +485,9 @@ impl DynPlugin for UiExtensionsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let files = ctx.require_at(&self.files)?;
+            let roots = ctx.get::<FileStorageRoots>().ok_or_else(|| {
+                ErrorKind::PluginFailed("UiExtensions FileStorageRoots is unavailable".into())
+            })?;
             crate::create_private_directory(&self.configuration.cache)
                 .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
             let mut stale = tokio::fs::read_dir(&self.configuration.cache)
@@ -510,6 +515,7 @@ impl DynPlugin for UiExtensionsPlugin {
             crate::create_private_directory(&cache)
                 .map_err(|error| ErrorKind::PluginFailed(error.into()))?;
             let service = Arc::new(UiExtensions {
+                roots,
                 configuration: self.configuration.clone(),
                 files,
                 cache,
@@ -524,7 +530,7 @@ impl DynPlugin for UiExtensionsPlugin {
                 Ok(())
             })?;
             service
-                .files
+                .roots
                 .add_root(AddRoot {
                     path: self.configuration.cache.to_string_lossy().into_owned(),
                 })

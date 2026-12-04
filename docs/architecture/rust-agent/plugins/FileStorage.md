@@ -39,7 +39,6 @@ The Rust binding is the same `FileStorage` methods, called directly.
 
 | Operation | Request | Reply |
 | --- | --- | --- |
-| `add_root` | `{path}` | `{root}` |
 | `root_path` | `{root}` | `{path}` |
 | `stat` | `{path}` | `{kind, size}` |
 | `read` | `{path, offset?, length?}` | `{data?, size, eof}` |
@@ -89,7 +88,8 @@ operations. Row unload waits for admitted claim-carrying updates to settle, then
 releases the claim; owner close drains accepted operations before releasing
 every claim.
 
-Errors are one `FileError` value with a `code`: `invalid`, `missing_parent`, `too_large`,
+Root registration is a host-only Rust binding (`FileStorageRoots::add_root`), not a
+catalog operation; no plugin row can name it. Errors are one `FileError` value with a `code`: `invalid`, `missing_parent`, `too_large`,
 `rejected`, `io`, `unsynced`, `cancelled` or `closed`.
 `rejected` carries the code the failing callback threw in `reason`. A callback
 failure crossing the language bridge keeps that code.

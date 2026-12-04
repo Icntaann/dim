@@ -21,7 +21,7 @@ Resource and state operations use these public services:
 | --- | --- | --- | --- |
 | `execShellSettingsHost` | `read`, `update` | the process owner | #1295 |
 | `hostPlatform` | `info`, `execShell`, `persistentShell`, `sandboxBackend`, `execRoot`, `spawn`, `wait`, `kill`, `settle`, `output`, `retainOutput`, `tail`, `readOutput`, `stderrTail`, `closeStdin`, `shell`, `write`, `resize`, `spawnWithStdin`, `spawnConfined`, `removeOutputDirectory`, `childPath` | the process owner | #1295 |
-| `fsHost` | `addRoot`, `rootPath`, `stat`, `read`, `write`, `import`, `update`, `createDirectory`, `list`, `remove`, `claim`, `release` | the file-storage owner | #1297 |
+| `fsHost` | `rootPath`, `stat`, `read`, `write`, `import`, `update`, `createDirectory`, `list`, `remove`, `claim`, `release`; root registration is the host-only Rust `FileStorageRoots` binding | the file-storage owner | #1297 |
 | `store` | Session-row repository operations (§5.2) | the process state owner | #1298 |
 | `timelineStore` | Timeline operations and completion notifications (§5.1) | the Session state owner | #1298 |
 
@@ -183,11 +183,12 @@ UTF-8 path that is a persistent-shell output directory strictly below the canoni
 ### 4.1 Methods
 
 `fsHost` is the FileStorage data face of the file-storage owner. Tool-family resolution and
-editing operations are separate tool operations and are not part of this face.
+editing operations are separate tool operations and are not part of this face. Root
+registration is the host-only Rust `FileStorageRoots::add_root` binding, not a catalog
+operation.
 
 | Method | Mode | Request | Reply |
 | --- | --- | --- | --- |
-| `addRoot` | async | `{path}` | `{root}` |
 | `rootPath` | async | `{root}` | `{path}` |
 | `stat` | async | `{path}` | `{kind: "file" \| "directory" \| "missing" \| "other", size?}` |
 | `read` | async | `{path, offset?, length?}` | `{data, size, eof}`; whole read is capped at 8 MiB, page at 64 KiB |

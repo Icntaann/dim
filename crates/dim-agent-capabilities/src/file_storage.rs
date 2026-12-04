@@ -32,10 +32,10 @@ use uuid::Uuid;
 
 mod service;
 pub use service::{
-    AddRoot, AddedRoot, Bytes, ClaimRequest, Claimed, Entry, FileError, ImportRequest, Listing,
-    Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest, ReleaseRequest,
-    RemoveTarget, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated, WHOLE_LIMIT,
-    WriteRequest, Written,
+    AddRoot, AddedRoot, Bytes, ClaimRequest, Claimed, Entry, FileError, FileStorageRoots,
+    ImportRequest, Listing, Name, PAGE_LIMIT, PathRequest, Permissions, ReadReply, ReadRequest,
+    ReleaseRequest, RemoveTarget, RootPathReply, RootRef, Stat, StatKind, UpdateRequest, Updated,
+    WHOLE_LIMIT, WriteRequest, Written,
 };
 
 /// Whether process `pid` started no later than `created_at` (Unix
@@ -1505,6 +1505,7 @@ impl Plugin for FileStoragePlugin {
                 .await
                 .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))
         })?;
+        ctx.provide(FileStorageRoots::new(storage.clone()))?;
         ctx.provide_as::<FileStorage>(storage)?;
         Ok(())
     }

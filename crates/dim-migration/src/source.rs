@@ -229,6 +229,7 @@ fn excluded_from_context(metadata: &Value) -> bool {
 impl Source {
     pub async fn open(
         files: Arc<FileStorage>,
+        roots: Arc<dim_agent_capabilities::file_storage::FileStorageRoots>,
         home: PathBuf,
         target_root: usize,
         cancel: &CancellationToken,
@@ -260,7 +261,7 @@ impl Source {
                 })
                 .await?;
         }
-        let _root = files
+        let _root = roots
             .add_root(AddRoot {
                 path: home.to_string_lossy().into_owned(),
             })

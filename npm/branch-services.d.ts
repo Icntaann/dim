@@ -159,12 +159,12 @@ export interface WorktreeAssociations {
   associate(request: WorktreeAssociation): Promise<void>
 }
 
-export type AddRoot = {
-  path: string
+export type RootRef = {
+  root: number | bigint
 }
 
-export type AddedRoot = {
-  root: number | bigint
+export type RootPathReply = {
+  path: string
 }
 
 /**
@@ -180,14 +180,6 @@ export type FileError =
   | { code: "unsynced"; message: string }
   | { code: "cancelled"; message: string }
   | { code: "closed"; message: string }
-
-export type RootRef = {
-  root: number | bigint
-}
-
-export type RootPathReply = {
-  path: string
-}
 
 export type PathRequest = {
   path: string
@@ -280,12 +272,6 @@ export type ReleaseRequest = {
 }
 
 export interface FileStorage {
-  /**
-   * Registers the host's absolute directory as a root and answers its
-   * append-only index.
-   * @throws {FileErrorThrown}
-   */
-  addRoot(request: AddRoot): Promise<AddedRoot>
   /**
    * The absolute path of an authorized root.
    * @throws {FileErrorThrown}
