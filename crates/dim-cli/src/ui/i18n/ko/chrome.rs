@@ -115,6 +115,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count}개 더 · {hint}",
         "steer or delete queued messages" => "대기열 메시지 steer 또는 삭제",
         "export this conversation" => "이 대화 내보내기",
+        "copy the last assistant message as Markdown" => {
+            "마지막 어시스턴트 메시지를 Markdown으로 복사"
+        }
+        "No assistant message to copy." => "복사할 어시스턴트 메시지가 없습니다.",
+        "Copied the last assistant message as Markdown." => {
+            "마지막 어시스턴트 메시지를 Markdown으로 복사했습니다."
+        }
+        "Copy request sent to terminal." => "터미널에 복사 요청을 보냈습니다.",
+        "Could not copy: clipboard unavailable." => {
+            "클립보드를 사용할 수 없어 복사하지 못했습니다."
+        }
+        "Usage: /copy" => "사용법: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "/copy 실행 전에 화면이 바뀌어 아무것도 복사하지 않았습니다."
+        }
         "That message has already left the queue." => "해당 메시지는 이미 대기열에서 나갔습니다.",
         "Exported {format}: {path}" => "{format} 내보내기 완료: {path}",
         // tui.rs

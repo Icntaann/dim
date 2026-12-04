@@ -286,9 +286,9 @@ impl Composer {
                     self.area.insert_str(&text);
                     previous_text = true;
                 }
-                block @ dim_agent_types::ContentBlock::Image { .. } => {
+                block => {
                     previous_text = false;
-                    let buffer = "[Image]".to_owned();
+                    let buffer = block.text().unwrap_or("[Image]").to_owned();
                     let id =
                         self.area
                             .insert_element(&buffer, TOKEN_KIND, Some(token_line(&buffer)));
@@ -296,7 +296,7 @@ impl Composer {
                         id,
                         label: buffer.clone(),
                         buffer,
-                        content: String::new(),
+                        content: block.text().unwrap_or_default().to_owned(),
                         block: Some(block),
                         file: None,
                         target_image: None,
@@ -339,12 +339,11 @@ impl Composer {
                     text,
                     None,
                 ),
-                DraftPart::Block(dim_agent_types::ContentBlock::Text { text }) => (
-                    text.clone(),
-                    text.clone(),
-                    Some(dim_agent_types::ContentBlock::Text { text }),
+                DraftPart::Block(block) => (
+                    block.text().unwrap_or("[Image]").to_owned(),
+                    block.text().unwrap_or_default().to_owned(),
+                    Some(block),
                 ),
-                DraftPart::Block(block) => ("[Image]".to_owned(), String::new(), Some(block)),
             };
             let id = self
                 .area
@@ -395,10 +394,10 @@ impl Composer {
                     at += text.len();
                     previous_text = true;
                 }
-                block @ dim_agent_types::ContentBlock::Image { .. } => {
+                block => {
                     at = self.open_message(at, &mut inserted);
                     previous_text = false;
-                    let buffer = "[Image]".to_owned();
+                    let buffer = block.text().unwrap_or("[Image]").to_owned();
                     let id = self.area.replace_range_with_element(
                         at..at,
                         &buffer,
@@ -410,7 +409,7 @@ impl Composer {
                         id,
                         label: buffer.clone(),
                         buffer,
-                        content: String::new(),
+                        content: block.text().unwrap_or_default().to_owned(),
                         block: Some(block),
                         file: None,
                         target_image: None,
@@ -1052,7 +1051,7 @@ impl Composer {
                                 target_image: false,
                             }
                         }
-                        (Some(block @ dim_agent_types::ContentBlock::Text { .. }), None) => {
+                        (Some(block), None) if block.text().is_some() => {
                             DraftPart::Block(block.clone())
                         }
                         (Some(_), None) if !self.accepts_images => {
@@ -1367,8 +1366,7 @@ impl Composer {
             return self.accepts_images && image;
         }
         match (&token.block, &token.file) {
-            (Some(dim_agent_types::ContentBlock::Text { .. }), None) => false,
-            (Some(_), None) => true,
+            (Some(block), None) => matches!(block, dim_agent_types::ContentBlock::Image { .. }),
             (Some(_), Some(_)) => self.accepts_images,
             (None, Some(path)) => self.accepts_images && crate::images::is_image(path),
             (None, None) => false,
@@ -1764,6 +1762,31 @@ mod tests {
             "both paths give the same image tokens"
         );
         assert!(!of(&inserted).is_empty(), "the image is a token");
+
+        let attachment = dim_agent_types::ContentBlock::Attachment {
+            text: "[notes.txt](/files/notes.txt)".into(),
+            file_id: "stored-id".into(),
+            name: "notes.txt".into(),
+            media_type: None,
+            bytes: 12,
+        };
+        let message = dim_agent_types::UserInput {
+            content: vec![attachment.clone()],
+        };
+        let mut appended = Composer::new(Vec::new());
+        appended.restore(message.clone());
+        let mut inserted = Composer::new(Vec::new());
+        inserted.restore_at(0, message);
+        let mut retried = Composer::new(Vec::new());
+        retried.restore_draft(vec![DraftPart::Block(attachment.clone())]);
+        for mut composer in [appended, inserted, retried] {
+            composer.accepts_images = false;
+            let Outcome::SubmitDraft { text, parts } = composer.submit() else {
+                panic!("a restored file must submit its original attachment");
+            };
+            assert_eq!(text, "[notes.txt](/files/notes.txt)");
+            assert_eq!(parts, vec![DraftPart::Block(attachment.clone())]);
+        }
     }
 
     /// The transcript row a message made of these parts shows.

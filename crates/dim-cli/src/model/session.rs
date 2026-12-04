@@ -466,6 +466,10 @@ pub enum Command {
         report_start: bool,
     },
     Export(crate::export::Format),
+    Copy {
+        line: String,
+        session: Origin,
+    },
     /// `/compact`: ask the line the command was typed on to compact its
     /// context; a command whose line has moved is cancelled.
     Compact {
@@ -1430,6 +1434,7 @@ pub enum Update {
         branch_id: String,
         text: String,
     },
+    CopyToTerminal(String),
     Exported {
         format: crate::export::Format,
         path: std::path::PathBuf,
