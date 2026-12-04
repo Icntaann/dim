@@ -30,7 +30,9 @@ pub use legacy::{
     LegacySelection, LegacySnapshot, convert_legacy_provider, convert_legacy_selection,
     legacy_omitted_fields, read_legacy_source,
 };
-pub use models::PreferencesPatch;
+pub use models::{
+    ModelUpdateReply, PreferencesPatch, PreferencesUpdateReply, VersionReply,
+};
 use secrets::StaticCredential;
 pub use secrets::{ProviderSecret, ProviderSecretHost, ResolveProviderSecret};
 pub use startup::{AutoCompactWindowElevation, StartupInput, StartupSelection};
@@ -607,6 +609,8 @@ impl ProviderRecord {
     }
 
     fn catalog(&self, bundled: &BundledCatalog) -> ProviderCatalog {
+        #[cfg(feature = "testing")]
+        read_work::catalog_projection();
         let effective = self.effective_models(bundled);
         let names = naming::unique(effective.iter().map(|model| &model.entry));
         let models = effective
@@ -1497,6 +1501,8 @@ fn static_catalog(
     account_available: bool,
     chat_destination: Option<&str>,
 ) -> ProviderCatalog {
+    #[cfg(feature = "testing")]
+    read_work::catalog_projection();
     ProviderCatalog {
         account: None,
         models: static_models(

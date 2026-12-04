@@ -2,6 +2,30 @@
 use super::*;
 use crate::model_catalog::FieldUpdate;
 
+/// A model write's reply: the full catalog by default, the committed version
+/// alone for a caller that rereads only the rows it needs.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum ModelUpdateReply {
+    Full(Box<ProviderCatalog>),
+    Summary(VersionReply),
+}
+
+/// A preference write's reply: the full management view by default, the
+/// committed version alone for a summary caller.
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum PreferencesUpdateReply {
+    Full(Box<ManagementProvider>),
+    Summary(VersionReply),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VersionReply {
+    pub version: u32,
+}
+
 pub(super) fn validate_context_window(
     requested: u64,
     maximum: Option<u64>,
@@ -124,6 +148,31 @@ impl ProviderService {
         patch: PreferencesPatch,
         cancel: &CancellationToken,
     ) -> Result<ManagementProvider, ProviderError> {
+        match self
+            .update_preferences_reply(
+                provider_id,
+                expected_version,
+                model_id,
+                patch,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            PreferencesUpdateReply::Full(provider) => Ok(*provider),
+            PreferencesUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn update_preferences_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        model_id: String,
+        patch: PreferencesPatch,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<PreferencesUpdateReply, ProviderError> {
         if patch.reasoning_effort.is_none() && patch.service_tier.is_none() {
             return Err(ProviderError::InvalidConfig(
                 "Preference patch must not be empty".into(),
@@ -158,7 +207,14 @@ impl ProviderService {
                     cancel,
                 )
                 .await?;
-            return self.static_management(provider_id, record, cancel).await;
+            return match reply {
+                UpdateReplyKind::Full => Ok(PreferencesUpdateReply::Full(Box::new(
+                    self.static_management(provider_id, record, cancel).await?,
+                ))),
+                UpdateReplyKind::Summary => Ok(PreferencesUpdateReply::Summary(VersionReply {
+                    version: record.version,
+                })),
+            };
         }
         let descriptor = self
             .oauth
@@ -212,21 +268,46 @@ impl ProviderService {
                 })
             })
             .await?;
-        Ok(Self::managed_management(
-            descriptor,
-            account,
-            Some(record),
-            &bundled,
-        ))
+        match reply {
+            UpdateReplyKind::Full => Ok(PreferencesUpdateReply::Full(Box::new(
+                Self::managed_management(descriptor, account, Some(record), &bundled),
+            ))),
+            UpdateReplyKind::Summary => Ok(PreferencesUpdateReply::Summary(VersionReply {
+                version: record.version,
+            })),
+        }
     }
 
     pub async fn create_model(
         self: &Arc<Self>,
         provider_id: String,
         expected_version: u32,
-        mut model: ModelEntry,
+        model: ModelEntry,
         cancel: &CancellationToken,
     ) -> Result<ProviderCatalog, ProviderError> {
+        match self
+            .create_model_reply(
+                provider_id,
+                expected_version,
+                model,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            ModelUpdateReply::Full(catalog) => Ok(*catalog),
+            ModelUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn create_model_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        mut model: ModelEntry,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<ModelUpdateReply, ProviderError> {
         if self.oauth.contains(&provider_id, cancel).await? {
             return Err(ProviderError::Unsupported(
                 "Account catalogs do not accept user models".into(),
@@ -276,7 +357,18 @@ impl ProviderService {
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true, None))
+        match reply {
+            UpdateReplyKind::Full => Ok(ModelUpdateReply::Full(Box::new(static_catalog(
+                &self.bundled,
+                &id,
+                &record,
+                true,
+                None,
+            )))),
+            UpdateReplyKind::Summary => {
+                Ok(ModelUpdateReply::Summary(VersionReply { version: record.version }))
+            }
+        }
     }
 
     pub async fn delete_model(
@@ -286,6 +378,29 @@ impl ProviderService {
         model_id: String,
         cancel: &CancellationToken,
     ) -> Result<ProviderCatalog, ProviderError> {
+        match self
+            .delete_model_reply(
+                provider_id,
+                expected_version,
+                model_id,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            ModelUpdateReply::Full(catalog) => Ok(*catalog),
+            ModelUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn delete_model_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        model_id: String,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<ModelUpdateReply, ProviderError> {
         if self.oauth.contains(&provider_id, cancel).await? {
             return Err(ProviderError::Unsupported(
                 "Account catalogs do not own user models".into(),
@@ -323,7 +438,18 @@ impl ProviderService {
                 cancel,
             )
             .await?;
-        Ok(static_catalog(&self.bundled, &id, &record, true, None))
+        match reply {
+            UpdateReplyKind::Full => Ok(ModelUpdateReply::Full(Box::new(static_catalog(
+                &self.bundled,
+                &id,
+                &record,
+                true,
+                None,
+            )))),
+            UpdateReplyKind::Summary => {
+                Ok(ModelUpdateReply::Summary(VersionReply { version: record.version }))
+            }
+        }
     }
 
     pub async fn update_model_config(
@@ -331,9 +457,34 @@ impl ProviderService {
         provider_id: String,
         expected_version: u32,
         model_id: String,
-        mut edit: Option<ModelEdit>,
+        edit: Option<ModelEdit>,
         cancel: &CancellationToken,
     ) -> Result<ProviderCatalog, ProviderError> {
+        match self
+            .update_model_config_reply(
+                provider_id,
+                expected_version,
+                model_id,
+                edit,
+                UpdateReplyKind::Full,
+                cancel,
+            )
+            .await?
+        {
+            ModelUpdateReply::Full(catalog) => Ok(*catalog),
+            ModelUpdateReply::Summary(_) => unreachable!("full reply was requested"),
+        }
+    }
+
+    pub async fn update_model_config_reply(
+        self: &Arc<Self>,
+        provider_id: String,
+        expected_version: u32,
+        model_id: String,
+        mut edit: Option<ModelEdit>,
+        reply: UpdateReplyKind,
+        cancel: &CancellationToken,
+    ) -> Result<ModelUpdateReply, ProviderError> {
         if edit
             .as_ref()
             .and_then(|edit| edit.display_name.as_ref())
@@ -504,13 +655,18 @@ impl ProviderService {
                     cancel,
                 )
                 .await?;
-            return Ok(static_catalog(
-                &self.bundled,
-                &result_id,
-                &record,
-                available,
-                None,
-            ));
+            return match reply {
+                UpdateReplyKind::Full => Ok(ModelUpdateReply::Full(Box::new(static_catalog(
+                    &self.bundled,
+                    &result_id,
+                    &record,
+                    available,
+                    None,
+                )))),
+                UpdateReplyKind::Summary => {
+                    Ok(ModelUpdateReply::Summary(VersionReply { version: record.version }))
+                }
+            };
         }
         if endpoint.is_some() {
             return Err(ProviderError::Unsupported(
@@ -518,7 +674,7 @@ impl ProviderService {
             ));
         }
         let owner = self.clone();
-        self.owned(cancel, move |cancel| {
+        let record = self.owned(cancel, move |cancel| {
             Box::pin(async move {
                 let account = owner.oauth.status(&provider_id, &cancel).await?;
                 let bundled = owner.bundled.clone();
@@ -596,13 +752,21 @@ impl ProviderService {
                                 record.version.checked_add(1).ok_or(ProviderError::Failed)?;
                             save_catalog(&tx, &provider_id, &record)?;
                             tx.commit()?;
-                            Ok(record.catalog(&bundled))
+                            Ok(record)
                         })())
                     })
                     .await?
             })
         })
-        .await
+        .await?;
+        match reply {
+            UpdateReplyKind::Full => Ok(ModelUpdateReply::Full(Box::new(
+                record.catalog(&self.bundled),
+            ))),
+            UpdateReplyKind::Summary => {
+                Ok(ModelUpdateReply::Summary(VersionReply { version: record.version }))
+            }
+        }
     }
 
     pub async fn set_model_enabled(
