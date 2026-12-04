@@ -50,6 +50,7 @@ pub fn session(records: Vec<Record>) -> ImportedSession {
         cwd: "/home/dennis/projekte/agents/openwebui-sessions".into(),
         title: Some("Imported chat".into()),
         model: None,
+        provenance: None,
         records,
     }
 }

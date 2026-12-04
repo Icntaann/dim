@@ -649,6 +649,19 @@ fn legacy_transcript(data: &SessionData) -> Result<dim_import::ImportedSession> 
         cwd: data.cwd.clone(),
         title: data.title.clone(),
         model: None,
+        provenance: Some(dim_import::Provenance {
+            event: "migration/imported".into(),
+            data: serde_json::json!({
+                "version": 1,
+                "source": "legacy-session",
+                "sourceSessionId": data.id,
+                "meaning": "Imported history; historical execution is not resumed",
+            }),
+            tag: "migration:legacy-import".into(),
+            record_tag: "legacy-message".into(),
+            strategy: "migration".into(),
+            label: "legacy".into(),
+        }),
         records,
     })
 }

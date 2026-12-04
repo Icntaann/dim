@@ -2872,7 +2872,7 @@ async fn migration_continuation_preserves_tool_pairs_revert_and_retry_boundaries
                             params![
                                 id,
                                 format!("import:{message}"),
-                                format!("import-record:{message}")
+                                format!("legacy-message:{message}")
                             ],
                         )
                         .unwrap()

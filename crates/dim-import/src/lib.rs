@@ -38,7 +38,48 @@ pub struct ImportedSession {
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The facts this source writes to mark its history. Absent: the module's own names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
     pub records: Vec<Record>,
+}
+
+/// The source's own provenance strings. A source that predates this contract keeps the names it
+/// already writes; a new source takes the defaults.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Provenance {
+    /// The extension fact that opens the imported history, as `domain/name`.
+    pub event: String,
+    /// That fact's payload.
+    pub data: serde_json::Value,
+    /// The tag every imported fact carries.
+    pub tag: String,
+    /// The tag prefix that names one record, `{prefix}:{sourceId}`.
+    pub record_tag: String,
+    /// The compaction strategy the imported context baseline is recorded under.
+    pub strategy: String,
+    /// How the baseline sentence names the source, as in "Imported history from {label} Session".
+    pub label: String,
+}
+
+impl Provenance {
+    /// What a source that names nothing gets: the module's own names.
+    pub fn for_source(source: &str, source_id: &str) -> Self {
+        Self {
+            event: "import/imported".into(),
+            data: json!({
+                "version": TRANSCRIPT_VERSION,
+                "source": source,
+                "sourceId": source_id,
+                "meaning": "Imported history; historical execution is not resumed",
+            }),
+            tag: format!("import:{source}"),
+            record_tag: "import-record".into(),
+            strategy: source.to_owned(),
+            label: source.to_owned(),
+        }
+    }
 }
 
 /// One original message, in the parts the native format stores.
@@ -212,21 +253,21 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
         });
     }
     let now = unix_millis();
-    let source_tag = format!("import:{}", session.source);
+    let marking = session
+        .provenance
+        .clone()
+        .unwrap_or_else(|| Provenance::for_source(&session.source, &session.source_id));
+    let (domain, name) = marking
+        .event
+        .split_once('/')
+        .filter(|(domain, name)| !domain.is_empty() && !name.is_empty())
+        .ok_or_else(|| ImportError::Provenance(marking.event.clone()))?;
+    let source_tag = marking.tag.clone();
     let mut events = Vec::new();
     let mut pending: BTreeMap<String, (String, usize)> = BTreeMap::new();
 
-    let provenance = ExtensionEvent::new(
-        "import",
-        "imported",
-        json!({
-            "version": session.version,
-            "source": session.source,
-            "sourceId": session.source_id,
-            "meaning": "Imported history; historical execution is not resumed",
-        }),
-    )
-    .map_err(ImportError::Provenance)?;
+    let provenance =
+        ExtensionEvent::new(domain, name, marking.data.clone()).map_err(ImportError::Provenance)?;
     push(
         &mut events,
         EventKind::Extension(provenance),
@@ -238,10 +279,10 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
         let first = events.len();
         let mut tags = vec![
             source_tag.clone(),
-            format!("import-record:{}", record.source_id),
+            format!("{}:{}", marking.record_tag, record.source_id),
         ];
         if !record.in_context {
-            tags.push("import:context-excluded".into());
+            tags.push(format!("{}:context-excluded", marking.strategy));
         }
         let at = record.at;
         let request = format!("import:{}", record.source_id);
@@ -438,7 +479,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
             command: Some(command),
             through,
             trigger: CompactionTrigger::Manual,
-            strategy: session.source.clone(),
+            strategy: marking.strategy.clone(),
         }),
         now,
         vec![source_tag.clone()],
@@ -446,7 +487,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
     let cut = uuid::Uuid::new_v4().to_string();
     let marker = format!(
         "Imported history from {} Session {}. These messages and tool results were imported; no historical model request or tool was executed by this import.",
-        session.source, session.source_id
+        marking.label, session.source_id
     );
     let mut replacement = vec![Message::text(NativeRole::User, marker)];
     replacement.extend(
@@ -476,7 +517,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
             outcome: ContextCompactionResult::Completed {
                 retain_from: cut.clone(),
                 replacement,
-                strategy: session.source.clone(),
+                strategy: marking.strategy.clone(),
                 context_baseline: Vec::new(),
                 replacement_parts: None,
                 pinned_inputs: None,
@@ -494,7 +535,7 @@ pub fn facts(session: &ImportedSession) -> Result<Vec<Fact>, ImportError> {
                     model_usage: None,
                     insufficient_space: None,
                     strategy: CompactionStrategyRecord {
-                        kind: session.source.clone(),
+                        kind: marking.strategy.clone(),
                         details,
                     },
                 }),

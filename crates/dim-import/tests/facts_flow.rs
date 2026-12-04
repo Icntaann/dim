@@ -65,6 +65,7 @@ fn transcript() -> ImportedSession {
         cwd: "/home/dennis/projekte/agents/openwebui-sessions".into(),
         title: Some("Imported chat".into()),
         model: None,
+        provenance: None,
         records: vec![
             record(Role::User, 1_700_000_000_000, "m1", vec![text("hello")]),
             record(Role::Assistant, 1_700_000_001_000, "m2", vec![text("hi")]),
@@ -167,7 +168,7 @@ fn a_record_outside_the_context_is_tagged_as_excluded() {
 
     let tags = events[4].tags.as_ref().unwrap();
     assert!(
-        tags.iter().any(|tag| tag == "import:context-excluded"),
+        tags.iter().any(|tag| tag == "openwebui:context-excluded"),
         "{tags:?}"
     );
 }
@@ -285,4 +286,96 @@ fn a_transcript_with_a_refused_record_produces_no_facts() {
         panic!("expected a refusal");
     };
     assert_eq!(error, dim_import::ImportError::Refused { records: vec![2] });
+}
+
+#[test]
+fn a_call_id_may_be_used_again_once_its_result_settled() {
+    let mut transcript = transcript();
+    transcript.records = vec![
+        record(
+            Role::Assistant,
+            1_700_000_000_000,
+            "m1",
+            vec![call("old-call", "read", serde_json::json!({}))],
+        ),
+        record(
+            Role::Assistant,
+            1_700_000_001_000,
+            "m2",
+            vec![call("other-call", "read", serde_json::json!({}))],
+        ),
+        record(
+            Role::Tool,
+            1_700_000_002_000,
+            "m3",
+            vec![result("other-call", "b")],
+        ),
+        record(
+            Role::Tool,
+            1_700_000_003_000,
+            "m4",
+            vec![result("old-call", "a")],
+        ),
+        record(
+            Role::Assistant,
+            1_700_000_004_000,
+            "m5",
+            vec![call("old-call", "read", serde_json::json!({}))],
+        ),
+        record(
+            Role::Tool,
+            1_700_000_005_000,
+            "m6",
+            vec![result("old-call", "a again")],
+        ),
+    ];
+
+    let events = events(&transcript);
+    let turns: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(data.turn_id.as_str()),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(turns, vec!["import:m2", "import:m1", "import:m5"]);
+}
+
+#[test]
+fn a_second_call_before_its_result_is_refused_by_preview_and_facts_alike() {
+    let mut transcript = transcript();
+    transcript.records = vec![
+        record(
+            Role::Assistant,
+            1_700_000_000_000,
+            "m1",
+            vec![call("old-call", "read", serde_json::json!({}))],
+        ),
+        record(
+            Role::Assistant,
+            1_700_000_001_000,
+            "m2",
+            vec![call("old-call", "read", serde_json::json!({}))],
+        ),
+        record(
+            Role::Tool,
+            1_700_000_002_000,
+            "m3",
+            vec![result("old-call", "a")],
+        ),
+    ];
+
+    let plan = dim_import::preview(&transcript).unwrap();
+    assert_eq!(
+        plan.refusals,
+        vec![dim_import::Refusal {
+            record: 1,
+            kind: dim_import::RefusalKind::DuplicateCallId,
+        }]
+    );
+    assert_eq!(
+        facts(&transcript),
+        Err(dim_import::ImportError::Refused { records: vec![1] })
+    );
 }
