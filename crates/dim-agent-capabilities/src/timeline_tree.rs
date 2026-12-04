@@ -2644,9 +2644,10 @@ impl TimelineTree {
             if let Some(title) = options.title.as_deref()
                 && !dim_agent_types::is_valid_branch_title(title)
             {
-                return Err(AgentError::InvalidInput(
-                    "branch title must be a single non-empty line".into(),
-                ));
+                return Err(AgentError::InvalidInput(format!(
+                    "branch title must be a single non-empty line of at most {} characters",
+                    dim_agent_types::BRANCH_TITLE_LIMIT
+                )));
             }
             if self.state.lock().unwrap().ended.contains_key(&parent) {
                 return Err(AgentError::BranchEnded(parent.clone()));
@@ -5552,14 +5553,15 @@ fn parent_from(view: &LineView, parent: &str, opened: u64) -> u64 {
 }
 /// Whether `event` is activity a line must hear about (design §7.1.1): an
 /// operator input, or a tool call.
-/// The first line of a purpose, at most 120 characters (design §12.1).
+/// The first line of a purpose, at most [`dim_agent_types::BRANCH_TITLE_LIMIT`]
+/// characters (design §12.1).
 fn first_line(purpose: &str) -> String {
     purpose
         .lines()
         .next()
         .unwrap_or_default()
         .chars()
-        .take(120)
+        .take(dim_agent_types::BRANCH_TITLE_LIMIT)
         .collect()
 }
 
@@ -5648,7 +5650,10 @@ impl BranchTool {
         if let Some(title) = input.title.as_deref()
             && !dim_agent_types::is_valid_branch_title(title)
         {
-            return Err(invalid("title must be a single non-empty line"));
+            return Err(invalid(format!(
+                "title must be a single non-empty line of at most {} characters",
+                dim_agent_types::BRANCH_TITLE_LIMIT
+            )));
         }
         if input.action != "create" && has_idle_notice {
             return Err(invalid("idleNotice is only available for create"));
@@ -6617,7 +6622,7 @@ fn branch_definition(description: &str) -> ToolDefinition {
             serde_json::json!({"type":"object","required":["action"],"additionalProperties":false,"properties":{
                 "action":{"type":"string","enum":["create","message","read","end"],"description":"What the call does."},
                 "prompt":{"type":"string","description":"create: the purpose of the new line."},
-                "title":{"type":"string","minLength":1,"description":"create: a short single-line name for the line; defaults to the first line of prompt."},
+                "title":{"type":"string","minLength":1,"maxLength":dim_agent_types::BRANCH_TITLE_LIMIT,"description":"create: a short single-line name for the line, at most 120 characters; defaults to the first line of prompt."},
                 "at":{"type":"number","minimum":0,"description":"create: the position to cut at; defaults to before this request."},
                 "idleNotice":{"type":"string","enum":["steer","none"],"description":"create: automatic notice to the parent after the line goes idle. Use none for a line that should wait quietly. Defaults to steer."},
                 "to":{"type":"string","description":"message: the line to send to."},

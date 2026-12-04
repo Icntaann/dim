@@ -881,9 +881,10 @@ impl Connection {
         if let Some(title) = params.title.as_deref()
             && !dim_agent_types::is_valid_branch_title(title)
         {
-            return Err(RpcError::invalid(
-                "Branch title must be a single non-empty line",
-            ));
+            return Err(RpcError::invalid(format!(
+                "Branch title must be a single non-empty line of at most {} characters",
+                dim_agent_types::BRANCH_TITLE_LIMIT
+            )));
         }
         if !session
             .config()

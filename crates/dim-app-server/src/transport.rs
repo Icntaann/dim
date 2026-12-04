@@ -729,6 +729,7 @@ async fn run_connection(
                                             "session.model.progress",
                                             "session.methods",
                                             "session.branch_create",
+                                            BRANCH_CREATE_TITLE_FEATURE,
                                             "session.branch_end",
                                             "session.branch_set_default",
                                             "session.create.origin",

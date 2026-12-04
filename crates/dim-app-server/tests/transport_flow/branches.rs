@@ -1532,7 +1532,8 @@ async fn a_branch_title_rpc_must_name_one_line_before_any_fact() {
             .await;
         assert_eq!(refused["error"]["code"], -32602, "{title:?}: {refused}");
         assert_eq!(
-            refused["error"]["message"], "Branch title must be a single non-empty line",
+            refused["error"]["message"],
+            "Branch title must be a single non-empty line of at most 120 characters",
             "{title:?}"
         );
     }
@@ -1549,6 +1550,96 @@ async fn a_branch_title_rpc_must_name_one_line_before_any_fact() {
         !events
             .iter()
             .any(|event| matches!(event.kind, EventKind::BranchCreate(_))),
+        "a refused title writes no fact: {events:#?}"
+    );
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A title of exactly `characters` Unicode scalar values, mixing multibyte
+/// characters with ASCII.
+fn bounded_title(characters: usize) -> String {
+    ["中", "🙂", "a"]
+        .into_iter()
+        .cycle()
+        .take(characters)
+        .collect()
+}
+
+/// #2550: the daemon advertises the `title` member beside
+/// `session.branch_create`, so a client sends it only when it is offered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn branch_create_title_is_advertised_beside_the_method() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let client = Client::new_version(&server, false, 3).await;
+    let features = client.features.as_array().unwrap();
+    assert!(
+        features.contains(&json!("session.branch_create")),
+        "{features:?}"
+    );
+    assert!(
+        features.contains(&json!("session.branch_create.title")),
+        "{features:?}"
+    );
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// #2550: `session.branch_create` takes a title at the 120-character bound and
+/// refuses one character more before any fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_title_at_the_rpc_limit_passes_and_one_more_is_refused() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let at = through(&mut client, &id, "main").await;
+
+    let title = bounded_title(120);
+    assert_eq!(title.chars().count(), 120);
+    let opened = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"work","title":title.clone()}),
+        )
+        .await;
+    assert_ok(&opened);
+    let child = opened["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(opened["result"]["branch"]["title"], title.as_str());
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &child)["title"], title.as_str());
+
+    let refused = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"work","title":bounded_title(121)}),
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], -32602, "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "Branch title must be a single non-empty line of at most 120 characters"
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchCreate(_)))
+            .count(),
+        1,
         "a refused title writes no fact: {events:#?}"
     );
 

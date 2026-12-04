@@ -1045,11 +1045,18 @@ pub struct BranchCreateData {
     pub title: Option<String>,
 }
 
-/// Whether `title` names a line: it is not blank and carries no line break.
-/// The branch tool, `session.branch_create` and `TimelineTree::create_child`
-/// reject a title this refuses before writing any fact.
+/// The longest `title` a line may carry, in Unicode scalar values. The
+/// branch tool, `session.branch_create` and `TimelineTree::create_child`
+/// enforce it, and a name derived from a prompt stops at the same length.
+pub const BRANCH_TITLE_LIMIT: usize = 120;
+
+/// Whether `title` names a line: it is not blank, carries no line break and
+/// is at most [`BRANCH_TITLE_LIMIT`] characters long. The branch tool,
+/// `session.branch_create` and `TimelineTree::create_child` reject a title
+/// this refuses before writing any fact.
 pub fn is_valid_branch_title(title: &str) -> bool {
     !title.trim().is_empty()
+        && title.chars().count() <= BRANCH_TITLE_LIMIT
         && !title
             .chars()
             .any(|c| matches!(c, '\r' | '\n' | '\u{0085}' | '\u{2028}' | '\u{2029}'))

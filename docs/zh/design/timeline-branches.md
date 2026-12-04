@@ -413,12 +413,12 @@ WorkspaceTools 不变。
 
 | 动作 | 输入 | 谁 | 作用 | 结果文本 |
 | --- | --- | --- | --- | --- |
-| `create` | `prompt`、`title?`、`at?`、`idleNotice?`（`steer` \| `none`） | 根，以及当前的默认分支 | 开一条切在 `at` 的工具线（默认与现在相同：在本次请求的模型开始之前），它向调用方汇报。这次开线会越过 Session 上限时以 `branch_limit_reached` 被拒绝，名额在预留时扣除（§6.1）。空闲通知默认是 `steer`。`title` 是线的短名，必须是非空的一行；缺省时用 `prompt` 的第一行作名字 | `Line created: C` |
+| `create` | `prompt`、`title?`、`at?`、`idleNotice?`（`steer` \| `none`） | 根，以及当前的默认分支 | 开一条切在 `at` 的工具线（默认与现在相同：在本次请求的模型开始之前），它向调用方汇报。这次开线会越过 Session 上限时以 `branch_limit_reached` 被拒绝，名额在预留时扣除（§6.1）。空闲通知默认是 `steer`。`title` 是线的短名，必须是非空的一行、不超过 120 个字符；缺省时用 `prompt` 的第一行作名字 | `Line created: C` |
 | `message` | `to`、`content`、`mode?`（`append` \| `steer`） | 一条线，给它开出的工具线，或给它被切出来的那条线 | 在 `to` 上写一条 `input/message` | `Sent to C.` |
 | `read` | `branch`、`after?`、`limit?`（1–200） | 一条线，读被切出来的那条线或它开出的工具线，未结束或已结束都可。用户开出的线按这一条读它被切出来的那条线；那条线不给它发消息、也不读它，因为它是用户开出的 | 从存储读一页；不给 `after` 时从调用方的游标开始（§6） | 这一页的 JSON：items、`nextCursor`、`done` |
 | `end` | `content` | 不是默认分支的工具线，对它自己 | 树锁下的一次 `TimelineTree.end(C, source, final_message)`：先检查守卫，在 C 上写带最终消息的 `branch/end`，再用由 `source` 推出的 submission id 把这条消息（steer）送到父线（§10）。被拒绝的结束不写最终消息 | `Line C is ending; your final message was sent to P.` |
 
-输入 schema 为 `{action, prompt?, title?, at?, idleNotice?, to?, content?, mode?, branch?, after?, limit?}`，`action` 必填，`additionalProperties: false`。`idleNotice` 与 `title` 只对 `create` 有效。
+输入 schema 为 `{action, prompt?, title?, at?, idleNotice?, to?, content?, mode?, branch?, after?, limit?}`，`action` 必填，`additionalProperties: false`。`idleNotice` 与 `title` 只对 `create` 有效，且 `title` 不超过 120 个字符。
 
 拒绝以错误结果返回（代码在 `structuredContent`），什么也不写：
 
@@ -567,7 +567,7 @@ WorkspaceTools 不变。
 
 **分支目录。** `session.branches {sessionId}`（v3，按与 `session.history` 相同的准入规则，在 `hello.features` 里与其他会话方法一起列出）为每条线回答一条记录：它的身份（`branchId`，有的话还有 `parentBranchId`、`branchPoint` 和 `createEvent`）、按 `TimelineInfo.source` 给出的 `source`、`state`（`open`、`ending` 或 `ended`）、`head`，处于结束中或已结束的线还有 `endEvent`。`main` 排第一，其余按 `branchId` 顺序。回复不分页：它随线的数量增长，而线的数量由 Session 自己的使用决定，不随历史增长。答案归 `TimelineTree`（`directory()`）；`branches()` 列出尚未结束的线（`open` 和 `ending`），供持有活动线的调用方使用。
 
-目录读取不访问历史，显示字段为空或省略；每行带 `title`，即线的名字：`branch/create` 记录的 title，没有时取目的的第一行（最多 120 个字符），根的行为空。事件用同样的名字，但不加宽它的 data：`branch/create` 把 `title` 记进存储的 data；v2 连接的事件投影随其余冻结编码一起丢掉它，v3 和 v4 则把它作为事件信封顶层的可选 `title` 送出。这些客户端用拒绝未知字段的类型解码事件 `data`，所以 title 不能进 `data`；信封上的成员是可加的，不认识它的客户端会忽略它。`session.branch_create` 的回复在线的身份旁带这个可选 `title`，冻结的 v2 回复不带。`session.branch.get {sessionId, branchId}`（v3，在 `hello.features` 单独声明）读取一条线的目录记录和显示详情：`title` 与目录行一致，`purpose` 为创建提示的首行；`end` 为可用的 `BranchEndData`。`cutMessages` 只是可选的兼容字段，不计算。main 的 `title`、`purpose` 为空，没有可读结束事实时 `end` 为空。该读取只读指定的创建与结束事实；未知分支和读取失败在本次详情调用中报错，不阻断目录列举，不写事实，也不重新打开结束的线。CLI 在选中一条线时才读取详情。
+目录读取不访问历史，显示字段为空或省略；每行带 `title`，即线的名字：`branch/create` 记录的 title，没有时取目的的第一行（最多 120 个字符），根的行为空。事件用同样的名字，但不加宽它的 data：`branch/create` 把 `title` 记进存储的 data；v2 连接的事件投影随其余冻结编码一起丢掉它，v3 和 v4 则把它作为事件信封顶层的可选 `title` 送出。这些客户端用拒绝未知字段的类型解码事件 `data`，所以 title 不能进 `data`；信封上的成员是可加的，不认识它的客户端会忽略它。`session.branch_create` 的回复在线的身份旁带这个可选 `title`，冻结的 v2 回复不带。客户端只在 `hello.features` 宣告 `session.branch_create.title` 时发送该成员：请求类型拒绝未知字段，看不到这个特性的客户端省略它，守护进程按 `prompt` 的第一行为线命名。`session.branch.get {sessionId, branchId}`（v3，在 `hello.features` 单独声明）读取一条线的目录记录和显示详情：`title` 与目录行一致，`purpose` 为创建提示的首行；`end` 为可用的 `BranchEndData`。`cutMessages` 只是可选的兼容字段，不计算。main 的 `title`、`purpose` 为空，没有可读结束事实时 `end` 为空。该读取只读指定的创建与结束事实；未知分支和读取失败在本次详情调用中报错，不阻断目录列举，不写事实，也不重新打开结束的线。CLI 在选中一条线时才读取详情。
 
 `session.model.get {sessionId, branchId, through?}`（v3，与其他 Session 方法一起列在 `hello.features`，准入与 `session.attach` 相同）读取一条线在它自己截止位上的已采纳配置：`{branchId, through, configuration: {model: {providerId, modelId}, catalogProviderId?, capabilitySnapshot?, modelPreferences?} | null}`。返回的 `through` 永远是所请求这条线自己的已提交截止位，绝不是祖先某次采纳的序号，所以客户端只应用这条线上 `sequence > through` 的 `Configuration` 事件，刷新时不传 `through` 再调一次。打开的线先等 Dispatcher 追平已提交的头，所以刚提交的采纳也会包含在内，不会被漏掉；返回的 `through` 是它作答时那个状态的截止位：owner 还停在捕获的头时就是那个头，owner 已经应用了更晚的 source 事件时就是最后那条已应用 source 事件的序号，所以按返回的 `through` 去读，读到的永远是返回的那份配置。作用域正在关闭的线按它已发布的头作答，不再经过 owner：发布还没完成的事实对任何读取都不可见，这条线也不越过它作答；关闭期间这次读取不回放 source，也不写恢复检查点。已结束的线按它固定的头经祖先链读取，不会被重新打开；传入 `through` 时按同一规则读那个截止位，超过这条线头的值按未来序号拒绝。不存在的线报错。旧服务器不宣告这个方法：客户端只对根线继续用 attach 回复（attach 回复里的 model 字段描述的始终是根线，即使它的 `defaultBranch` 指向另一条线），绝不把根线的配置当成另一条线的。
 

@@ -5407,6 +5407,7 @@ async fn a_title_is_refused_with_what_names_a_line() {
     );
     assert_eq!(schema["properties"]["title"]["type"], "string");
     assert_eq!(schema["properties"]["title"]["minLength"], 1);
+    assert_eq!(schema["properties"]["title"]["maxLength"], 120);
     let mut properties: Vec<&str> = schema["properties"]
         .as_object()
         .expect("the schema declares properties")
@@ -5510,31 +5511,31 @@ async fn a_branch_title_must_name_one_line_before_any_fact() {
     for (arguments, text) in [
         (
             r#"{"action":"create","title":"","prompt":"work"}"#,
-            "Invalid branch arguments: title must be a single non-empty line",
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
         ),
         (
             r#"{"action":"create","title":"   ","prompt":"work"}"#,
-            "Invalid branch arguments: title must be a single non-empty line",
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
         ),
         (
             r#"{"action":"create","title":"a\nb","prompt":"work"}"#,
-            "Invalid branch arguments: title must be a single non-empty line",
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
         ),
         (
             r#"{"action":"create","title":"a\rb","prompt":"work"}"#,
-            "Invalid branch arguments: title must be a single non-empty line",
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
         ),
         (
             r#"{"action":"create","title":"a\u0085b","prompt":"work"}"#,
-            "Invalid branch arguments: title must be a single non-empty line",
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
         ),
         (
             r#"{"action":"create","title":"a\u2028b","prompt":"work"}"#,
-            "Invalid branch arguments: title must be a single non-empty line",
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
         ),
         (
             r#"{"action":"create","title":"a\u2029b","prompt":"work"}"#,
-            "Invalid branch arguments: title must be a single non-empty line",
+            "Invalid branch arguments: title must be a single non-empty line of at most 120 characters",
         ),
         (
             r#"{"action":"message","title":"ci watch","to":"main","content":"x"}"#,
@@ -5609,7 +5610,10 @@ async fn the_tree_refuses_a_title_that_names_no_single_line() {
             .await;
         match refused {
             Err(AgentError::InvalidInput(message)) => {
-                assert_eq!(message, "branch title must be a single non-empty line");
+                assert_eq!(
+                    message,
+                    "branch title must be a single non-empty line of at most 120 characters"
+                );
             }
             other => panic!("{title:?} was not refused: {other:?}"),
         }
@@ -5619,6 +5623,126 @@ async fn the_tree_refuses_a_title_that_names_no_single_line() {
         !events
             .iter()
             .any(|event| matches!(event.kind, EventKind::BranchCreate(_))),
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// A title of exactly `characters` Unicode scalar values, mixing multibyte
+/// characters with ASCII.
+fn bounded_title(characters: usize) -> String {
+    ["中", "🙂", "a"]
+        .into_iter()
+        .cycle()
+        .take(characters)
+        .collect()
+}
+
+/// #2550: a title at the 120-character bound names the line, and one
+/// character more is refused before any fact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_branch_title_at_the_limit_passes_and_one_more_character_is_refused() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let title = bounded_title(120);
+    assert_eq!(title.chars().count(), 120);
+    let call = serde_json::json!({"action": "create", "title": title.clone(), "prompt": "work"})
+        .to_string();
+    let opened = tool_call(&session, "main", &call).await;
+    assert_eq!(opened.is_error, None, "{:?}", opened.content);
+    let events = local_events(&session, "main").await;
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "the call opened one line: {created:?}");
+    assert_eq!(created[0].title.as_deref(), Some(title.as_str()));
+
+    let long = bounded_title(121);
+    let call = serde_json::json!({"action": "create", "title": long, "prompt": "work"}).to_string();
+    let refused = tool_call(&session, "main", &call).await;
+    assert_eq!(refused.is_error, Some(true), "{:?}", refused.content);
+    assert!(
+        matches!(&refused.content, ToolContent::Text(shown) if shown.contains("120")),
+        "{:?}",
+        refused.content
+    );
+    let events = local_events(&session, "main").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchCreate(_)))
+            .count(),
+        1,
+        "a refused title writes no fact: {events:#?}"
+    );
+    soon(agent.close()).await.unwrap();
+}
+
+/// #2550: the tree takes a title at the 120-character bound and refuses one
+/// character more before its creation event is appended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_tree_takes_a_title_at_the_limit_and_refuses_one_more() {
+    let probe = Arc::new(Probe::default());
+    let agent = setup(&probe).await;
+    let session = soon(agent.create_session(SessionConfig::default(), Default::default()))
+        .await
+        .unwrap();
+    let title = bounded_title(120);
+    soon(session.branch(
+        "main".into(),
+        0,
+        BranchOptions {
+            prompt: "work".into(),
+            source: BranchSource::Host {
+                operation_id: "tree-title-at-limit".into(),
+            },
+            title: Some(title.clone()),
+        },
+    ))
+    .await
+    .unwrap();
+    let events = local_events(&session, "main").await;
+    let created: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            EventKind::BranchCreate(data) => Some(data),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(created.len(), 1, "the tree opened one line: {created:?}");
+    assert_eq!(created[0].title.as_deref(), Some(title.as_str()));
+
+    let refused = session
+        .branch(
+            "main".into(),
+            0,
+            BranchOptions {
+                prompt: "work".into(),
+                source: BranchSource::Host {
+                    operation_id: "tree-title-over-limit".into(),
+                },
+                title: Some(bounded_title(121)),
+            },
+        )
+        .await;
+    match refused {
+        Err(AgentError::InvalidInput(message)) => assert!(message.contains("120"), "{message}"),
+        other => panic!("a title over the bound was not refused: {other:?}"),
+    }
+    let events = local_events(&session, "main").await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| matches!(event.kind, EventKind::BranchCreate(_)))
+            .count(),
+        1,
         "a refused title writes no fact: {events:#?}"
     );
     soon(agent.close()).await.unwrap();

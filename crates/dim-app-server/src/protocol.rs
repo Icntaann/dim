@@ -331,6 +331,11 @@ pub const LOCAL_EXECUTION_METHODS: [&str; 10] = [
     "session.mcp.app.call",
 ];
 
+/// The request member `session.branch_create` accepts: a line's `title`.
+/// A client sends it only when `hello.features` names this feature, because
+/// an older daemon's request type refuses unknown fields.
+pub const BRANCH_CREATE_TITLE_FEATURE: &str = "session.branch_create.title";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStateResult {
