@@ -899,6 +899,18 @@ retry command. The sign-in still succeeds.
 +---------------------- Up/Down move, Enter activate -+
 ```
 
+When [`account.usage`](../../crates/dim-oauth/docs/runtime-contract.md#account-billing-and-referrals)
+confirms the Dim plan has expired, `/login` shows `Renew current plan` in
+place of `View plan`. Enter opens the same subscription page for the signed-in
+account. If expiration is not confirmed, the entry stays `View plan`.
+
+```text
+  Open models
+  Refresh model list
+> Renew current plan   [Enter opens the subscription page]
+  Sign out
+```
+
 ### ChatGPT plan
 
 Open `/connect`, select OpenAI ChatGPT, then choose Continue with ChatGPT.
