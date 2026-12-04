@@ -856,6 +856,53 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "証拠 · タイムラインを省略",
         "Evidence · Timeline read failed" => "証拠 · タイムラインを読み取れません",
         "Evidence · Timeline unavailable" => "証拠 · タイムラインは利用できません",
+        "Choose what to share. Nothing leaves this computer automatically." => {
+            "共有する内容を選択してください。共有するまで、何も送信されません。"
+        }
+        "[x] Sensitive values are redacted" => "[x] 機密値は秘匿済みです",
+        "[ ] Sensitive values are not redacted" => "[ ] 機密値は秘匿されていません",
+        "[x] Include chat context (also redacted)" => {
+            "[x] チャットの文脈を含める（同じく秘匿されます）"
+        }
+        "[ ] Include chat context (without it the team may be unable to debug)" => {
+            "[ ] チャットの文脈を含める（含めないと原因を特定できない可能性があります）"
+        }
+        "Generate report and save it locally" => "レポートを生成してローカルに保存",
+        "Generate report and email it to the Dim team" => {
+            "レポートを生成して Dim チームにメールで送信"
+        }
+        "Includes app version, system info, and error details. No chat text." => {
+            "アプリのバージョン、システム情報、エラー詳細を含みます。チャット文は含みません。"
+        }
+        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
+            "アプリのバージョン、システム情報、プロバイダーのエラー、最近のアクティビティを含みます。チャット文は含みません。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "このコンピューター上で生成されます。共有を選ぶまで、何も送信されません。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "最近のチャットメッセージを含みます。明らかな機密情報は秘匿されます。共有前に確認してください。"
+        }
+        "Includes your recent chat messages without removing secrets. Review before sharing." => {
+            "最近のチャットメッセージを機密情報を秘匿せずに含みます。共有前に確認してください。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "共有前にプレビューを確認してください。チャット文に機密情報が含まれる可能性があります。"
+        }
+        "Recent activity · no records to include" => {
+            "最近のアクティビティ · 含められる記録はありません"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "最近のアクティビティ · 診断情報に含まれます"
+        }
+        "Recent activity · not included in the report" => {
+            "最近のアクティビティ · レポートには含まれません"
+        }
+        "Recent activity · could not be read" => "最近のアクティビティ · 読み取れませんでした",
+        "Recent activity · unavailable" => "最近のアクティビティ · 利用できません",
+        "Recent activity · no records; only the error is included" => {
+            "最近のアクティビティ · 記録なし。エラー情報のみ含まれます"
+        }
         "Generate report" => "レポートを生成",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "何もアップロードされません。ZIP は共有するまでこのコンピューターに残ります。"

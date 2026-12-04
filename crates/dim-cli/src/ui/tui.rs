@@ -4297,7 +4297,6 @@ impl App {
                     Some(Prompt::Settings(panel)) => panel.paste(&text),
                     Some(Prompt::Isolation(panel)) => panel.paste(&text),
                     Some(Prompt::Management(panel)) => panel.paste(&text),
-                    Some(Prompt::Report(panel)) => panel.paste(&text),
                     Some(Prompt::Ask(prompt)) => prompt.paste(&text),
                     Some(_) => {}
                 }
@@ -27240,13 +27239,13 @@ mod tests {
             };
             let screen = report.render(110, 20, &app.palette).join("\n");
             assert!(screen.contains(t(
-                "This report contains error diagnostics only; session text is unavailable."
+                "Includes app version, system info, provider errors, and recent activity. No chat text."
             )));
-            assert!(!screen.contains(t("[ ] Include conversation")));
+            assert!(!screen.contains(t("[ ] Include chat context"),));
             assert!(!screen.contains(t(
                 "Review the ZIP before sharing; it may contain sensitive text."
             )));
-            for _ in 0..6 {
+            for _ in 0..5 {
                 press(&mut app, KeyCode::Down);
             }
             press(&mut app, KeyCode::Enter);
@@ -27289,8 +27288,8 @@ mod tests {
             };
             let screen = report.render(90, 20, &app.palette).join("\n");
             assert!(screen.contains(t("Create a session report")));
-            assert!(screen.contains(t("Evidence · No recent session activity")));
-            assert!(screen.contains(t("[x] Redact")));
+            assert!(screen.contains(t("Recent activity · no records to include")));
+            assert!(screen.contains(t("[x] Sensitive values are redacted"),));
             for (width, budget) in [(110, 20), (36, 20)] {
                 let screen = report.render(width, budget, &app.palette);
                 assert!(screen.len() <= budget);
@@ -27309,9 +27308,9 @@ mod tests {
                     })
                     .collect();
                 for notice in [
-                    "Only diagnostics are included. No chat text.",
-                    "[ ] Include conversation",
-                    "Nothing is uploaded. The ZIP stays on this computer until you share it.",
+                    "Includes app version, system info, and error details. No chat text.",
+                    "[ ] Include chat context",
+                    "Built on your computer. Nothing is sent until you choose to share it.",
                 ] {
                     let notice: String = t(notice).chars().filter(|c| !c.is_whitespace()).collect();
                     assert!(
@@ -27320,7 +27319,7 @@ mod tests {
                     );
                 }
             }
-            for _ in 0..7 {
+            for _ in 0..6 {
                 press(&mut app, KeyCode::Down);
             }
             let Some(Prompt::Report(report)) = &app.prompt else {
@@ -27425,9 +27424,11 @@ mod tests {
             panic!("expected report panel")
         };
         let notice = report.render(110, 20, &app.palette).join("\n");
-        assert!(notice.contains(t("[ ] Redact")));
-        assert!(notice.contains(t("Only diagnostics are included. No chat text.")));
-        assert!(notice.contains(t("[ ] Include conversation")));
+        assert!(notice.contains(t("[ ] Sensitive values are not redacted"),));
+        assert!(notice.contains(t(
+            "Includes app version, system info, and error details. No chat text."
+        )));
+        assert!(notice.contains(t("[ ] Include chat context"),));
         app.apply(Update::ReportReply {
             panel,
             reply: Reply::Plan(prepared_report("r1", "p2").plan),
@@ -27452,26 +27453,10 @@ mod tests {
         for _ in 0..4 {
             press(&mut app, KeyCode::Down);
         }
-        press(&mut app, KeyCode::Enter);
-        typed(&mut app, "omit timeline");
-        press(&mut app, KeyCode::Enter);
-        let mut plan = prepared_report("r1", "p3").plan;
-        plan.evidence.timeline = None;
-        plan.evidence.unavailable = Some(crate::report::EvidenceUnavailable::Omitted);
         app.apply(Update::ReportReply {
             panel,
-            reply: Reply::Plan(plan),
+            reply: Reply::Plan(prepared_report("r1", "p3").plan),
         });
-        let Some(Prompt::Report(report)) = &app.prompt else {
-            panic!("expected report panel");
-        };
-        assert!(
-            report
-                .render(90, 20, &app.palette)
-                .join("\n")
-                .contains(t("Evidence · Timeline omitted"))
-        );
-        press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Enter);
         assert!(matches!(
             sent.borrow().last(),
@@ -27490,14 +27475,9 @@ mod tests {
         assert!(matches!(
             sent.borrow().last(),
             Some(Command::Report(Request {
-                action: Action::Plan {
-                    draft,
-                    redact: false,
-                    include_conversation: true,
-                    instructions,
-                },
+                action: Action::Plan { draft, redact: false, include_conversation: true, .. },
                 ..
-            })) if draft.report_id == "r1" && instructions == "omit timeline"
+            })) if draft.report_id == "r1"
         ));
         app.apply(Update::ReportReply {
             panel,
@@ -27516,9 +27496,6 @@ mod tests {
             "{screen}"
         );
         assert!(screen.contains("Report not found"), "{screen}");
-        press(&mut app, KeyCode::Up);
-        press(&mut app, KeyCode::Up);
-        press(&mut app, KeyCode::Enter);
         let Some(Prompt::Report(report)) = &app.prompt else {
             panic!("expected report panel")
         };
@@ -27529,8 +27506,6 @@ mod tests {
                 .contains("Report not found"),
             "email without a preview keeps the failure reason"
         );
-        press(&mut app, KeyCode::Down);
-        press(&mut app, KeyCode::Down);
         app.apply(Update::Switched {
             session_id: "s2".into(),
             kind: SwitchKind::Resumed,
@@ -27549,16 +27524,10 @@ mod tests {
         assert!(matches!(
             sent.borrow().last(),
             Some(Command::Report(Request {
-                action: Action::Plan {
-                    draft,
-                    redact: false,
-                    include_conversation: true,
-                    instructions,
-                },
+                action: Action::Plan { draft, redact: false, include_conversation: true, .. },
                 ..
             })) if draft.report_id == "r2"
                 && draft.session.as_deref() == Some("s1")
-                && instructions == "omit timeline"
         ));
     }
 
@@ -27639,7 +27608,7 @@ mod tests {
         )));
         assert!(
             screen.contains(t(
-                "Mail purpose · email text only; it does not change the ZIP"
+                "Choose what to share. Nothing leaves this computer automatically."
             )),
             "{screen}"
         );
@@ -27791,7 +27760,7 @@ mod tests {
             press(&mut app, KeyCode::Esc);
             press(&mut app, KeyCode::Down);
             press(&mut app, KeyCode::Down);
-            assert!(render(&app, 32, 6).contains(t("[ ] Include conversation")));
+            assert!(render(&app, 32, 6).contains(t("[ ] Include chat context"),));
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -27816,10 +27785,10 @@ mod tests {
                 reply: Reply::Plan(plan),
             });
             let screen = render(&app, 90, 20);
-            assert!(screen.contains(t("[x] Include conversation")));
+            assert!(screen.contains(t("[x] Include chat context"),));
             assert!(screen.contains(t(
-                "Conversation included; redaction does not remove all sensitive text."
-            )));
+                "Includes recent chat messages. Obvious secrets are removed; review before sharing."
+            )), "SCREEN:\n{screen}");
             press(&mut app, KeyCode::Enter);
             assert!(matches!(
                 sent.borrow().last(),
@@ -27833,7 +27802,9 @@ mod tests {
                 }))
             ));
             let screen = render(&app, 90, 20);
-            assert!(screen.contains(t("Only diagnostics are included. No chat text.")));
+            assert!(screen.contains(t(
+                "Includes app version, system info, and error details. No chat text."
+            )));
             assert!(!screen.contains("redacted-excerpt-marker"));
         }
     }
@@ -27888,7 +27859,7 @@ mod tests {
                 assert!(
                     screen.contains(t("(o) Investigation only"))
                         && screen.contains(t("( ) Allow team-internal regression testing"))
-                        && screen.contains(t("Open email draft"))
+                        && screen.contains(t("Generate report and email it to the Dim team"))
                 );
                 if outcome == "match" {
                     assert!(
@@ -27904,12 +27875,8 @@ mod tests {
                     press(&mut app, KeyCode::Enter);
                 }
                 press(&mut app, KeyCode::Down);
+                press(&mut app, KeyCode::Down);
                 press(&mut app, KeyCode::Enter);
-                press(&mut app, KeyCode::Enter);
-                if outcome == "old" {
-                    assert_eq!(sent.borrow().len(), before);
-                    continue;
-                }
                 assert_eq!(sent.borrow().len(), before + 1);
                 assert!(
                     matches!(sent.borrow().last(),Some(Command::Report(crate::report::Request {action:crate::report::Action::Generate(draft),..})) if draft.plan_id == "p1")
@@ -27923,7 +27890,7 @@ mod tests {
                     press(&mut app, KeyCode::Esc);
                 }
                 if outcome == "close" {
-                    for _ in 0..3 {
+                    for _ in 0..4 {
                         press(&mut app, KeyCode::Down);
                     }
                     press(&mut app, KeyCode::Enter);
@@ -27951,7 +27918,12 @@ mod tests {
                 );
                 if outcome != "match" {
                     assert!(mail.is_empty(), "{outcome}");
-                    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+                    let saved = std::fs::read_dir(home.path()).unwrap().count();
+                    if matches!(outcome, "mismatch" | "old") {
+                        assert_eq!(saved, 1, "{outcome}");
+                    } else {
+                        assert_eq!(saved, 0, "{outcome}");
+                    }
                     if outcome == "mismatch" {
                         let Some(Prompt::Report(report)) = &app.prompt else {
                             panic!("expected result")
@@ -28053,7 +28025,7 @@ mod tests {
                     panel,
                     reply: Reply::Prepared(Some("s1".into()), prepared),
                 });
-                for _ in 0..if retry { 5 } else { 7 } {
+                for _ in 0..if retry { 6 } else { 5 } {
                     press(&mut app, KeyCode::Down);
                 }
                 press(&mut app, KeyCode::Enter);

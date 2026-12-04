@@ -890,6 +890,53 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "Evidências · Linha do tempo omitida",
         "Evidence · Timeline read failed" => "Evidências · Falha ao ler a linha do tempo",
         "Evidence · Timeline unavailable" => "Evidências · Linha do tempo indisponível",
+        "Choose what to share. Nothing leaves this computer automatically." => {
+            "Escolha o que compartilhar. Nada sai deste computador automaticamente."
+        }
+        "[x] Sensitive values are redacted" => "[x] Os valores sensíveis estão ocultos",
+        "[ ] Sensitive values are not redacted" => "[ ] Os valores sensíveis não estão ocultos",
+        "[x] Include chat context (also redacted)" => {
+            "[x] Incluir contexto do chat (também é ocultado)"
+        }
+        "[ ] Include chat context (without it the team may be unable to debug)" => {
+            "[ ] Incluir contexto do chat (sem ele o bug pode ficar sem diagnóstico)"
+        }
+        "Generate report and save it locally" => "Gerar o relatório e salvá-lo localmente",
+        "Generate report and email it to the Dim team" => {
+            "Gerar o relatório e enviá-lo por e-mail à equipe Dim"
+        }
+        "Includes app version, system info, and error details. No chat text." => {
+            "Inclui a versão do app, informações do sistema e detalhes do erro. Sem texto de chat."
+        }
+        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
+            "Inclui versão do app, sistema, erros do provedor e atividade recente. Sem texto de chat."
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "Gerado no seu computador. Nada é enviado até você escolher compartilhar."
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "Inclui mensagens recentes do chat. Segredos evidentes são ocultados; revise antes de compartilhar."
+        }
+        "Includes your recent chat messages without removing secrets. Review before sharing." => {
+            "Inclui mensagens recentes do chat sem ocultar segredos. Revise antes de compartilhar."
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "Revise a prévia antes de compartilhar: o chat pode conter informações sensíveis."
+        }
+        "Recent activity · no records to include" => {
+            "Atividade recente · sem registros para incluir"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "Atividade recente · incluída nos diagnósticos"
+        }
+        "Recent activity · not included in the report" => {
+            "Atividade recente · não incluída no relatório"
+        }
+        "Recent activity · could not be read" => "Atividade recente · não foi possível ler",
+        "Recent activity · unavailable" => "Atividade recente · indisponível",
+        "Recent activity · no records; only the error is included" => {
+            "Atividade recente · sem registros; apenas o erro é incluído"
+        }
         "Generate report" => "Gerar relatório",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "Nada é enviado. O ZIP fica neste computador até você compartilhá-lo."

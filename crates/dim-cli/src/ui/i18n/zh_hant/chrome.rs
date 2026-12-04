@@ -794,6 +794,43 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "依据 · 已省略工作階段記錄",
         "Evidence · Timeline read failed" => "依据 · 無法讀取工作階段記錄",
         "Evidence · Timeline unavailable" => "依据 · 工作階段記錄不可用",
+        "Choose what to share. Nothing leaves this computer automatically." => {
+            "選擇報告要包含的內容。在你分享之前，任何內容都不會離開本機。"
+        }
+        "[x] Sensitive values are redacted" => "[x] 資訊已遮蔽",
+        "[ ] Sensitive values are not redacted" => "[ ] 資訊未遮蔽，可能包含敏感內容",
+        "[x] Include chat context (also redacted)" => "[x] 包含近期對話（同樣會遮蔽）",
+        "[ ] Include chat context (without it the team may be unable to debug)" => {
+            "[ ] 包含近期對話（不包含則可能無法排查問題）"
+        }
+        "Generate report and save it locally" => "產生報告並儲存到本機",
+        "Generate report and email it to the Dim team" => "產生報告並寄送回饋郵件給 Dim 團隊",
+        "Includes app version, system info, and error details. No chat text." => {
+            "包含應用程式版本、系統資訊和錯誤詳情；不包含聊天內容。"
+        }
+        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
+            "包含應用程式版本、系統資訊、介面錯誤詳情和最近活動；不包含聊天內容。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "報告在本機產生；在你選擇分享之前，不會傳送任何內容。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "包含近期對話內容；明顯的敏感資訊會被自動遮蔽，分享前請先檢查。"
+        }
+        "Includes your recent chat messages without removing secrets. Review before sharing." => {
+            "包含近期對話內容，且未遮蔽敏感資訊；分享前請仔細檢查。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "分享前請檢查預覽：對話內容可能包含敏感資訊。"
+        }
+        "Recent activity · no records to include" => "最近活動記錄 · 本次工作階段沒有可包含的記錄",
+        "Recent activity · included in the diagnostics" => "最近活動記錄 · 已包含在診斷資訊中",
+        "Recent activity · not included in the report" => "最近活動記錄 · 未包含在報告中",
+        "Recent activity · could not be read" => "最近活動記錄 · 無法讀取",
+        "Recent activity · unavailable" => "最近活動記錄 · 不可用",
+        "Recent activity · no records; only the error is included" => {
+            "最近活動記錄 · 沒有工作階段記錄，僅包含錯誤資訊"
+        }
         "Generate report" => "產生報告",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "不會上傳任何內容。ZIP 只保存在本機，是否分享由你決定。"

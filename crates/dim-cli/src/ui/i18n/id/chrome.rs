@@ -874,6 +874,51 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "Bukti · Linimasa dihilangkan",
         "Evidence · Timeline read failed" => "Bukti · Gagal membaca linimasa",
         "Evidence · Timeline unavailable" => "Bukti · Linimasa tidak tersedia",
+        "Choose what to share. Nothing leaves this computer automatically." => {
+            "Pilih yang ingin dibagikan. Tidak ada yang otomatis keluar dari komputer ini."
+        }
+        "[x] Sensitive values are redacted" => "[x] Nilai sensitif telah disamarkan",
+        "[ ] Sensitive values are not redacted" => "[ ] Nilai sensitif tidak disamarkan",
+        "[x] Include chat context (also redacted)" => {
+            "[x] Sertakan konteks obrolan (juga disamarkan)"
+        }
+        "[ ] Include chat context (without it the team may be unable to debug)" => {
+            "[ ] Sertakan konteks obrolan (tanpanya bug mungkin sulit dianalisis)"
+        }
+        "Generate report and save it locally" => "Buat laporan dan simpan secara lokal",
+        "Generate report and email it to the Dim team" => "Buat laporan dan kirim email ke tim Dim",
+        "Includes app version, system info, and error details. No chat text." => {
+            "Berisi versi aplikasi, info sistem, dan detail error. Tanpa teks obrolan."
+        }
+        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
+            "Berisi versi aplikasi, info sistem, error penyedia, dan aktivitas terbaru. Tanpa obrolan."
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "Dibuat di komputer Anda. Tidak ada yang dikirim sampai Anda membagikannya."
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "Berisi pesan obrolan terbaru. Rahasia yang jelas disamarkan; periksa sebelum membagikan."
+        }
+        "Includes your recent chat messages without removing secrets. Review before sharing." => {
+            "Berisi pesan obrolan terbaru tanpa menyamarkan rahasia. Periksa sebelum membagikan."
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "Periksa pratinjau sebelum membagikan: obrolan mungkin berisi informasi sensitif."
+        }
+        "Recent activity · no records to include" => {
+            "Aktivitas terbaru · tidak ada catatan untuk disertakan"
+        }
+        "Recent activity · included in the diagnostics" => {
+            "Aktivitas terbaru · disertakan dalam diagnostik"
+        }
+        "Recent activity · not included in the report" => {
+            "Aktivitas terbaru · tidak disertakan dalam laporan"
+        }
+        "Recent activity · could not be read" => "Aktivitas terbaru · tidak dapat dibaca",
+        "Recent activity · unavailable" => "Aktivitas terbaru · tidak tersedia",
+        "Recent activity · no records; only the error is included" => {
+            "Aktivitas terbaru · tidak ada catatan; hanya error yang disertakan"
+        }
         "Generate report" => "Buat laporan",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "Tidak ada yang diunggah. ZIP tetap di komputer ini sampai kamu membagikannya."

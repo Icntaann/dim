@@ -834,6 +834,45 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "증거 · 타임라인 생략됨",
         "Evidence · Timeline read failed" => "증거 · 타임라인을 읽지 못함",
         "Evidence · Timeline unavailable" => "증거 · 타임라인 사용 불가",
+        "Choose what to share. Nothing leaves this computer automatically." => {
+            "공유할 내용을 선택하세요. 공유하기 전에는 아무것도 전송되지 않습니다."
+        }
+        "[x] Sensitive values are redacted" => "[x] 민감한 값이 가려져 있습니다",
+        "[ ] Sensitive values are not redacted" => "[ ] 민감한 값이 가려져 있지 않습니다",
+        "[x] Include chat context (also redacted)" => "[x] 채팅 맥락 포함 (마찬가지로 가려집니다)",
+        "[ ] Include chat context (without it the team may be unable to debug)" => {
+            "[ ] 채팅 맥락 포함 (없으면 문제 원인을 파악하기 어려울 수 있습니다)"
+        }
+        "Generate report and save it locally" => "보고서를 생성하여 로컬에 저장",
+        "Generate report and email it to the Dim team" => {
+            "보고서를 생성하고 Dim 팀에 이메일로 전송"
+        }
+        "Includes app version, system info, and error details. No chat text." => {
+            "앱 버전, 시스템 정보, 오류 세부 정보를 포함합니다. 채팅 내용은 없습니다."
+        }
+        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
+            "앱 버전, 시스템 정보, 공급자 오류, 최근 활동을 포함합니다. 채팅 내용은 없습니다."
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "이 컴퓨터에서 생성됩니다. 공유를 선택하기 전까지는 아무것도 전송되지 않습니다."
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "최근 채팅 메시지를 포함합니다. 뚜렷한 비밀 정보는 가립니다. 공유 전에 확인하세요."
+        }
+        "Includes your recent chat messages without removing secrets. Review before sharing." => {
+            "최근 채팅 메시지를 비밀 정보를 가리지 않고 포함합니다. 공유 전에 확인하세요."
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "공유 전에 미리 보기를 확인하세요. 채팅 내용에 민감한 정보가 있을 수 있습니다."
+        }
+        "Recent activity · no records to include" => "최근 활동 · 포함할 기록 없음",
+        "Recent activity · included in the diagnostics" => "최근 활동 · 진단 정보에 포함됨",
+        "Recent activity · not included in the report" => "최근 활동 · 보고서에 포함되지 않음",
+        "Recent activity · could not be read" => "최근 활동 · 읽지 못함",
+        "Recent activity · unavailable" => "최근 활동 · 사용 불가",
+        "Recent activity · no records; only the error is included" => {
+            "최근 활동 · 기록 없음, 오류 정보만 포함됨"
+        }
         "Generate report" => "보고서 생성",
         "Nothing is uploaded. The ZIP stays on this computer until you share it." => {
             "아무것도 업로드되지 않습니다. ZIP은 공유하기 전까지 이 컴퓨터에 남습니다."

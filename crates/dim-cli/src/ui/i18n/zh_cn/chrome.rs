@@ -530,6 +530,43 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Evidence · Timeline omitted" => "依据 · 已省略会话记录",
         "Evidence · Timeline read failed" => "依据 · 无法读取会话记录",
         "Evidence · Timeline unavailable" => "依据 · 会话记录不可用",
+        "Choose what to share. Nothing leaves this computer automatically." => {
+            "选择报告要包含的内容。在你分享之前，任何内容都不会离开本机。"
+        }
+        "[x] Sensitive values are redacted" => "[x] 信息已脱敏",
+        "[ ] Sensitive values are not redacted" => "[ ] 信息未脱敏，可能包含敏感内容",
+        "[x] Include chat context (also redacted)" => "[x] 包含近期对话（同样会脱敏）",
+        "[ ] Include chat context (without it the team may be unable to debug)" => {
+            "[ ] 包含近期对话（不包含则可能无法排查问题）"
+        }
+        "Generate report and save it locally" => "生成报告并保存到本地",
+        "Generate report and email it to the Dim team" => "生成报告并发送反馈邮件给 Dim 团队",
+        "Includes app version, system info, and error details. No chat text." => {
+            "包含应用版本、系统信息和错误详情；不包含聊天内容。"
+        }
+        "Includes app version, system info, provider errors, and recent activity. No chat text." => {
+            "包含应用版本、系统信息、接口错误详情和最近活动；不包含聊天内容。"
+        }
+        "Built on your computer. Nothing is sent until you choose to share it." => {
+            "报告在本机生成；在你选择分享之前，不会发送任何内容。"
+        }
+        "Includes recent chat messages. Obvious secrets are removed; review before sharing." => {
+            "包含近期聊天内容；明显的敏感信息会被自动遮蔽，分享前请先检查。"
+        }
+        "Includes your recent chat messages without removing secrets. Review before sharing." => {
+            "包含近期聊天内容，且未遮蔽敏感信息；分享前请仔细检查。"
+        }
+        "Review the preview before sharing: chat messages may contain sensitive information." => {
+            "分享前请检查预览：聊天内容可能包含敏感信息。"
+        }
+        "Recent activity · no records to include" => "最近活动记录 · 本次会话没有可包含的记录",
+        "Recent activity · included in the diagnostics" => "最近活动记录 · 已包含在诊断信息中",
+        "Recent activity · not included in the report" => "最近活动记录 · 未包含在报告中",
+        "Recent activity · could not be read" => "最近活动记录 · 读取失败",
+        "Recent activity · unavailable" => "最近活动记录 · 不可用",
+        "Recent activity · no records; only the error is included" => {
+            "最近活动记录 · 没有会话记录，仅包含错误信息"
+        }
         "Some options were unsupported." => "部分说明未能应用。",
         "Options · for example: omit timeline, keep error codes" => {
             "补充说明（可选）· 例如：不要时间线，保留错误码"
