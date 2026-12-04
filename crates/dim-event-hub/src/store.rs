@@ -339,8 +339,8 @@ impl Store {
                             Ok((false, value)) => (None, value),
                             Err(error) => {
                                 return Err(PluginFileError::Rejected {
-                                    reason: "eventhub".into(),
-                                    message: error.to_string(),
+                                    reason: error.code.into(),
+                                    message: error.message,
                                 });
                             }
                         };
@@ -364,5 +364,14 @@ impl Store {
 /// A failed file transaction is the design's `storage`: the change did not
 /// happen and the in-memory copy is unchanged (design A.5, Appendix C).
 fn storage_error(error: PluginFileError) -> EventHubError {
-    EventHubError::storage(error.to_string())
+    match error {
+        PluginFileError::Rejected { reason, message } => match reason.as_str() {
+            "limit_reached" => EventHubError::new("limit_reached", message),
+            "subscription_unknown" => EventHubError::new("subscription_unknown", message),
+            "invalid_params" => EventHubError::invalid_params(message),
+            "invalid_event" => EventHubError::invalid_event(message),
+            _ => EventHubError::storage(message),
+        },
+        error => EventHubError::storage(error.to_string()),
+    }
 }

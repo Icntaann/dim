@@ -16,7 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -844,7 +844,7 @@ impl FileStorage {
             parent,
             name,
             nonce,
-            held,
+            _held: held,
             gate: tokio::sync::Mutex::new(()),
         });
         {

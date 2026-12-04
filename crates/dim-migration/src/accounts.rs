@@ -65,6 +65,7 @@ async fn insert(
                     doc.insert(receipt, Value::String(digest));
                     let bytes = serde_json::to_vec_pretty(doc)
                         .map_err(|error| rejected(error.to_string()))?;
+                    *slot.lock().unwrap() = Some(Outcome::Imported);
                     Ok(Some(Bytes::new(bytes)))
                 })
             },
@@ -443,6 +444,7 @@ async fn import_mcp(
                     doc[receipt] = Value::String(digest);
                     let bytes = serde_json::to_vec_pretty(&doc)
                         .map_err(|error| rejected(error.to_string()))?;
+                    *slot.lock().unwrap() = Some(Outcome::Imported);
                     Ok(Some(Bytes::new(bytes)))
                 })
             },

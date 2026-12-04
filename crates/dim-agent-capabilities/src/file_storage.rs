@@ -200,7 +200,7 @@ struct Claim {
     parent: File,
     name: OsString,
     nonce: Vec<u8>,
-    held: service::Held,
+    _held: service::Held,
     gate: tokio::sync::Mutex<()>,
 }
 

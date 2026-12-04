@@ -308,20 +308,49 @@ impl Source {
             let path = snapshot.clone();
             let (db, mut tables) = tokio::task::spawn_blocking(move || -> Result<_> {
                 let (connection, tables) = read_database(path)?;
-                {
-                    let table = "sessions";
-                    let columns: &[&str] = &[
-                        "sessionId",
-                        "cwd",
-                        "title",
-                        "status",
-                        "tags",
-                        "createdAt",
-                        "updatedAt",
-                        "sessionMode",
-                        "cursor",
-                        "compactionSegments",
-                    ];
+                for (table, columns) in [
+                    (
+                        "sessions",
+                        &[
+                            "sessionId",
+                            "cwd",
+                            "title",
+                            "status",
+                            "tags",
+                            "createdAt",
+                            "updatedAt",
+                            "version",
+                        ][..],
+                    ),
+                    (
+                        "messages",
+                        &[
+                            "messageId",
+                            "sessionId",
+                            "role",
+                            "parts",
+                            "attachments",
+                            "metadata",
+                            "orderKey",
+                            "createdAt",
+                        ][..],
+                    ),
+                    (
+                        "session_states",
+                        &[
+                            "sessionId",
+                            "selectedProviderId",
+                            "selectedModelId",
+                            "settings",
+                            "permissionSettings",
+                            "currentMode",
+                        ][..],
+                    ),
+                    (
+                        "compaction_states",
+                        &["sessionId", "cursor", "compactionSegments"][..],
+                    ),
+                ] {
                     if !tables.contains_key(table) {
                         return Err(Error::Source(format!(
                             "Legacy database lacks required table {table}"

@@ -2694,8 +2694,8 @@ impl Shared {
                 .await;
                 return;
             }
-            let source_name = match file.source {
-                OutputSource::Work => format!("{work_name}/{}", file.name),
+            let (source_name, adapter_path) = match file.source {
+                OutputSource::Work => (format!("{work_name}/{}", file.name), false),
                 OutputSource::Path(path) => {
                     let Some(relative) = work_relative_name(&work, &path) else {
                         self.discard_results(&record.task_id, &written).await;
@@ -2708,7 +2708,7 @@ impl Shared {
                         .await;
                         return;
                     };
-                    format!("{work_name}/{relative}")
+                    (format!("{work_name}/{relative}"), true)
                 }
             };
             let first = match self
@@ -2723,20 +2723,40 @@ impl Shared {
                 Ok(reply) => reply,
                 Err(error) => {
                     self.discard_results(&record.task_id, &written).await;
-                    self.fail_settled(slot, cap, "executor_error", error.to_string())
+                    if adapter_path {
+                        self.fail_settled(
+                            slot,
+                            cap,
+                            "provider_error",
+                            "The adapter returned a file outside its work directory",
+                        )
                         .await;
+                    } else {
+                        self.fail_settled(slot, cap, "executor_error", error.to_string())
+                            .await;
+                    }
                     return;
                 }
             };
             if first.data.is_none() {
-                let message = match file.name.as_str() {
-                    dim_ocr::RESULT_FILE => "The OCR helper wrote no readable result",
-                    dim_ocr::TEXT_FILE => "The OCR helper wrote no text",
-                    _ => "The OCR artifacts cannot be read",
-                };
                 self.discard_results(&record.task_id, &written).await;
-                self.fail_settled(slot, cap, "executor_error", message)
+                if adapter_path {
+                    self.fail_settled(
+                        slot,
+                        cap,
+                        "provider_error",
+                        "The adapter returned a file outside its work directory",
+                    )
                     .await;
+                } else {
+                    let message = match file.name.as_str() {
+                        dim_ocr::RESULT_FILE => "The OCR helper wrote no readable result",
+                        dim_ocr::TEXT_FILE => "The OCR helper wrote no text",
+                        _ => "The OCR artifacts cannot be read",
+                    };
+                    self.fail_settled(slot, cap, "executor_error", message)
+                        .await;
+                }
                 return;
             }
             let result =
