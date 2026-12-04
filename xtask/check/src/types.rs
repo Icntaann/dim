@@ -846,11 +846,9 @@ fn present_or_absent(services: String) -> Result<String> {
                     if *declaring != owner {
                         return None;
                     }
+                    let ty = rest.strip_suffix(" | null")?;
                     narrowed[index] = true;
-                    Some(match rest.strip_suffix(" | null") {
-                        Some(ty) => format!("{prefix}{ty}"),
-                        None => line.to_owned(),
-                    })
+                    Some(format!("{prefix}{ty}"))
                 });
         text += member.as_deref().unwrap_or(line);
         text.push('\n');
