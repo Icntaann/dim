@@ -1225,9 +1225,10 @@ export type TimelineInfo = {
   create_anchor?: number | bigint | null
   source?: BranchSource | null
   /**
-   * The line's short name; `None` for the root and for a line whose
-   * `branch/create` recorded none. A populated directory already names such
-   * a line by the first line of its prompt.
+   * The line's short name: its `branch/create` title, or the first line of
+   * its prompt. The directory row stores it, so a restore reads no creation
+   * body; `None` only for the root and for a row written before the row
+   * carried a name, which a restore names from its creation.
    */
   title?: string
 }
