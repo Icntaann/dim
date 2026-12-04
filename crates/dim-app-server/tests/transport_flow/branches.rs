@@ -1850,3 +1850,129 @@ async fn a_format_57_ended_line_is_named_by_its_prompt_after_upgrade() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+/// #2550: a directory row written before it carried names is read only for a
+/// line that enters the directory. A creation the parent recorded as failed,
+/// and a child of an inactive line that never opened, keep their rows yet are
+/// dropped without either creation body being read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cold_restore_drops_legacy_rows_without_reading_their_creations() {
+    let store = Store::new();
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let created = client.rpc("session.create", create_with_branch()).await;
+    assert_ok(&created);
+    let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let session = agent.get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let ended = open_line(&mut client, &id, "main", "review the queue\nsend one note").await;
+    session.idle(&ended).await.unwrap();
+    let failed = open_line(&mut client, &id, "main", "a line that fails\nnever opened").await;
+    session.idle(&failed).await.unwrap();
+    let unopened = open_line(
+        &mut client,
+        &id,
+        &failed,
+        "a child of the failed line\nnever opened",
+    )
+    .await;
+    session.idle(&unopened).await.unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_end",
+                json!({"sessionId":id,"branchId":ended}),
+            )
+            .await,
+    );
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    // A store written before the directory carried names: no row has one, and
+    // the two creations below lose their opening, so the next restore settles
+    // them without touching their bodies.
+    let connection = store.connection();
+    connection
+        .execute_batch(
+            "DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57));
+             INSERT INTO agent_store_format VALUES (57);",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "UPDATE timeline_branches SET info=json_remove(info,'$.title') WHERE session_id=?1",
+            [id.as_str()],
+        )
+        .unwrap();
+    let named: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_branches WHERE session_id=?1 AND json_type(info,'$.title') IS NOT NULL",
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(named, 0, "a v57 directory carries no name");
+    for line in [&failed, &unopened] {
+        let opening = connection
+            .execute(
+                "DELETE FROM timeline_events WHERE session_id=?1 AND branch_id=?2 AND kind IN ('branch/start','input/message')",
+                [id.as_str(), line.as_str()],
+            )
+            .unwrap();
+        assert!(opening > 0, "{line} held an opening before");
+    }
+    drop(connection);
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    assert_eq!(row(&rows, &ended)["title"], "review the queue");
+    for dropped in [&failed, &unopened] {
+        assert!(
+            rows.iter().all(|row| row["branchId"] != dropped.as_str()),
+            "{dropped} never enters the directory: {rows:?}"
+        );
+    }
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let connection = store.connection();
+    for (parent, line) in [
+        ("main", failed.as_str()),
+        (failed.as_str(), unopened.as_str()),
+    ] {
+        let corrupted = connection
+            .execute(
+                "UPDATE timeline_events SET body='{}' WHERE session_id=?1 AND branch_id=?2 AND kind='branch/create' AND instr(body,?3)>0",
+                [id.as_str(), parent, line],
+            )
+            .unwrap();
+        assert_eq!(corrupted, 1, "{line} loses its creation body");
+    }
+    drop(connection);
+
+    let (server, agent) = launch_with_agent(Arc::new(MockTools), store.config()).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let rows = directory(&mut client, &id).await;
+    let line = row(&rows, &ended);
+    assert_eq!(line["title"], "review the queue");
+    assert_eq!(line["state"], "ended");
+    for dropped in [&failed, &unopened] {
+        assert!(
+            rows.iter().all(|row| row["branchId"] != dropped.as_str()),
+            "{dropped} never enters the directory: {rows:?}"
+        );
+    }
+
+    drop(client);
+    drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
