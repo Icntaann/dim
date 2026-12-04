@@ -1,42 +1,33 @@
 import type { AgentEvent, JsonValue, JsonObject } from "./client-protocol.js";
 export type { AgentEvent, JsonValue, JsonObject } from "./client-protocol.js";
 /** Named services implemented by Dim's App Server. No runtime code is exported. */
-export type FileError = 'closed' | 'exists' | 'invalid_data' | 'invalid_path' | 'internal' | 'io' | 'locked';
-export type FileResult<T> = { ok: true; value: T } | { ok: false; error: FileError };
-
 export type FileKind = 'file' | 'directory' | 'other';
-/** One entry of `FileScope.list`: a path relative to the authorized root, ready
- * for another operation, and what it is without following links. */
+/** One entry of `PluginFiles.list`: a path relative to the authorized root,
+ * ready for another operation, and what it is without following links. */
 export interface FileEntry { name: string; kind: FileKind }
 
-export interface FileLease {
-  read(): Promise<FileResult<string | null>>;
-  replace(text: string): Promise<FileResult<null>>;
-  backup(suffix: string): Promise<FileResult<null>>;
-  /** The raw file, envelope included, up to 8 MiB; null when absent. Text
-   * files are read as their stored envelope bytes. */
-  readBytes(): Promise<FileResult<Uint8Array | null>>;
-  /** Replaces the file with raw bytes, up to 8 MiB, atomically. No envelope. */
-  replaceBytes(bytes: Uint8Array): Promise<FileResult<null>>;
-}
-
-export interface FileScope {
-  writeStream(name: string, next: () => Uint8Array | null | Promise<Uint8Array | null>): Promise<FileResult<null>>;
-  directory(name: string): Promise<FileResult<string>>;
-  openRead(name: string): Promise<FileResult<Awaited<ReturnType<FsHost["openRead"]>> | null>>;
-  withLock<T>(path: string, work: (file: FileLease) => T | Promise<T>, cancelled?: Promise<void>): Promise<FileResult<T>>;
-  /** One level of the directory `prefix`, sorted, never entering a directory
-   * entry and never listing the root itself. */
-  list(prefix: string): Promise<FileResult<FileEntry[]>>;
-  /** Removes a file, or a directory and everything beneath it; `locked` while
-   * a lease holds it or a file beneath it. */
-  remove(name: string): Promise<FileResult<null>>;
-  quiesce(): null;
-  close(): Promise<null>;
-}
-
+/** Process data face `pluginFiles`; errors reject with PluginFileError {code,message}. */
 export interface PluginFiles {
-  open(): Promise<FileScope>;
+  /** Runs `work` on the file's current inner text (`null` when absent) under its
+   * key. `text` writes the next inner text; a missing `text` leaves the file as
+   * it is. Answers the callback's `value`. */
+  withLock(request: { name: string }, work: (text: string | null) =>
+    Promise<{ text?: string | null; value: unknown }>): Promise<unknown>;
+  /** One page of at most 64 KiB from `offset`, with the file's size and whether
+   * the page reaches its end. An absent file answers `data: null`. */
+  read(request: { name: string; offset: number; length: number }):
+    Promise<{ data: Uint8Array | null; size: number; eof: boolean }>;
+  /** The whole file, or null when absent; refuses over 8 MiB. */
+  readBytes(request: { name: string }): Promise<Uint8Array | null>;
+  /** Replaces the file with raw bytes, at most 8 MiB, atomically. */
+  replaceBytes(request: { name: string; bytes: Uint8Array }): Promise<void>;
+  /** Pulls chunks from `source` until it answers null. */
+  write(request: { name: string }, source: () => Promise<Uint8Array | null>): Promise<void>;
+  /** Creates `name` and its missing parents and answers the absolute path. */
+  createDirectory(request: { name: string }): Promise<string>;
+  /** One level under `prefix`, sorted by name and named relative to the root. */
+  list(request: { prefix: string }): Promise<FileEntry[]>;
+  remove(request: { name: string }): Promise<void>;
 }
 
 /** JSON data carried by the native bridge. Integers outside JavaScript's safe range
