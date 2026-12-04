@@ -1,5 +1,8 @@
+use dim_agent_types::{
+    ContextCompactionResult, EventKind, MessageContent, MessagePart, ToolContent,
+};
 use dim_import::face::SessionImport;
-use dim_import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION};
+use dim_import::{ImportedSession, Record, Role, TRANSCRIPT_VERSION, facts};
 use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Value as BridgeValue, decode_value, host_key, settle};
 
@@ -93,6 +96,116 @@ async fn apply_and_preview_name_the_same_refused_records() {
     );
     assert_eq!(error["code"], "refused_records");
     assert_eq!(error["refusals"], plan["refusals"]);
+}
+
+#[tokio::test]
+async fn tool_pairs_remain_paired_in_history_and_continuation() {
+    let root = rutis::Ctx::root().unwrap();
+    root.plugin(SessionImport).await.unwrap();
+    let face = root
+        .get_at::<dyn HostDispatch>(&host_key("sessionImport"))
+        .unwrap();
+    let mut input = transcript();
+    for (index, (role, part)) in [
+        (
+            Role::Assistant,
+            MessagePart::ToolUse {
+                id: "call".into(),
+                name: "lookup".into(),
+                input: Default::default(),
+                provider_metadata: None,
+                start_time: None,
+            },
+        ),
+        (
+            Role::Tool,
+            MessagePart::ToolResult {
+                tool_use_id: "call".into(),
+                content: ToolContent::Text("found".into()),
+                structured_content: None,
+                is_error: None,
+            },
+        ),
+    ]
+    .into_iter()
+    .cycle()
+    .take(4)
+    .enumerate()
+    {
+        input.records.push(Record {
+            role,
+            at: 1_700_000_000_001 + index as u64,
+            source_id: format!("tool-{index}"),
+            in_context: false,
+            parts: vec![part],
+            content: None,
+        });
+    }
+    for (call_in_context, result_in_context, expected) in [
+        (
+            true,
+            false,
+            serde_json::json!([{"record":3,"kind":"unfinished_tool_call"}]),
+        ),
+        (
+            false,
+            true,
+            serde_json::json!([{"record":4,"kind":"unpaired_tool_result"}]),
+        ),
+        (true, true, serde_json::json!([])),
+        (false, false, serde_json::json!([])),
+    ] {
+        input.records[3].in_context = call_in_context;
+        input.records[4].in_context = result_in_context;
+        let args = || BridgeValue::List(vec![serde_json::to_value(&input).unwrap().into()]);
+        let plan: serde_json::Value = decode_value(
+            settle(face.invoke("preview", args()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plan["refusals"], expected);
+        let error = settle(face.invoke("apply", args()).unwrap())
+            .await
+            .unwrap_err()
+            .data()
+            .unwrap();
+        if call_in_context != result_in_context {
+            assert_eq!(error["code"], "refused_records");
+            assert_eq!(error["refusals"], expected);
+            continue;
+        }
+        assert_eq!(error["code"], "publish_unavailable");
+
+        let facts = facts(&input).unwrap();
+        let result_requests: Vec<_> = facts
+            .iter()
+            .filter_map(|fact| match &fact.event.kind {
+                EventKind::ToolResult(result) => Some(result.request_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(result_requests, ["import:tool-0", "import:tool-2"]);
+        let EventKind::ContextCompaction(compaction) = &facts.last().unwrap().event.kind else {
+            panic!("expected continuation context");
+        };
+        let ContextCompactionResult::Completed { replacement, .. } = &compaction.outcome else {
+            panic!("expected completed compaction");
+        };
+        if call_in_context {
+            assert_eq!(replacement.len(), 4);
+            assert_eq!(
+                replacement[2].content,
+                MessageContent::Parts(input.records[3].parts.clone())
+            );
+            assert_eq!(
+                replacement[3].content,
+                MessageContent::Parts(input.records[4].parts.clone())
+            );
+        } else {
+            assert_eq!(replacement.len(), 2);
+        }
+    }
 }
 
 #[tokio::test]

@@ -67,8 +67,11 @@ Record {
 Tool calls and results pair by call id, and a call id may be used again once its result settled. A
 result closes an outstanding call. A result without one, a second call while its id is open, a
 call left open at the end, an incompatible part or a native event above the existing 8 MiB limit
-produces a refusal with its zero-based record index. If supplied, `content` must encode the same
-native message as `parts` so that the stored history and the context used for continuation agree.
+produces a refusal with its zero-based record index. Both sides of each pair must agree on
+`inContext`. A call included without its result is unfinished. A result included without its call
+is unpaired. Fully archived pairs stay in history and are omitted from the continuation context.
+If supplied, `content` must encode the same native message as `parts` so that the stored history
+and the context used for continuation agree.
 A session-wide provenance or compaction fact above that limit rejects the transcript as a whole.
 
 ## 4. Provenance belongs to the source

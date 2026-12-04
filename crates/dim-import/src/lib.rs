@@ -152,10 +152,11 @@ pub struct Refusal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RefusalKind {
-    /// A tool result names a call no earlier record made.
+    /// A tool result has no matching call in its history or continuation context.
     UnpairedToolResult,
     /// A call id appears twice, so a result cannot be attributed.
     DuplicateCallId,
+    /// A tool call has no matching result in its history or continuation context.
     UnfinishedToolCall,
     Unrepresentable,
     OversizedRecord,
@@ -258,12 +259,7 @@ pub fn facts_at(
     }
     for (index, record) in session.records.iter().enumerate() {
         let first = events.len();
-        let mut refuse = |kind| {
-            refusals.push(Refusal {
-                record: index,
-                kind,
-            })
-        };
+        let mut refuse = |record, kind| refusals.push(Refusal { record, kind });
         // The optional original representation is only a choice of encoding. The facts and
         // the effective context must describe the same message.
         let same_content = match &record.content {
@@ -274,7 +270,7 @@ pub fn facts_at(
             }
         };
         if !same_content {
-            refuse(RefusalKind::Unrepresentable);
+            refuse(index, RefusalKind::Unrepresentable);
         }
         let mut tags = vec![
             source_tag.clone(),
@@ -296,7 +292,7 @@ pub fn facts_at(
                         MessagePart::Image { source } => content.push(ContentBlock::Image {
                             source: source.clone(),
                         }),
-                        _ => refuse(RefusalKind::Unrepresentable),
+                        _ => refuse(index, RefusalKind::Unrepresentable),
                     }
                 }
                 let id = push(
@@ -362,7 +358,7 @@ pub fn facts_at(
                                     entry.insert((request.clone(), index));
                                 }
                                 std::collections::btree_map::Entry::Occupied(_) => {
-                                    refuse(RefusalKind::DuplicateCallId);
+                                    refuse(index, RefusalKind::DuplicateCallId);
                                     continue;
                                 }
                             }
@@ -395,7 +391,7 @@ pub fn facts_at(
                         // Images and archived non-context parts have no streamed step.
                         // ModelContent still carries the original parts.
                         MessagePart::ToolResult { .. } if record.in_context => {
-                            refuse(RefusalKind::Unrepresentable)
+                            refuse(index, RefusalKind::Unrepresentable)
                         }
                         MessagePart::Image { .. } | MessagePart::ToolResult { .. } => {}
                     }
@@ -429,7 +425,7 @@ pub fn facts_at(
             }
             Role::Tool => {
                 if record.in_context && record.parts.is_empty() {
-                    refuse(RefusalKind::Unrepresentable);
+                    refuse(index, RefusalKind::Unrepresentable);
                 }
                 for part in &record.parts {
                     let MessagePart::ToolResult {
@@ -439,13 +435,18 @@ pub fn facts_at(
                         is_error,
                     } = part
                     else {
-                        refuse(RefusalKind::Unrepresentable);
+                        refuse(index, RefusalKind::Unrepresentable);
                         continue;
                     };
-                    let Some((turn, _)) = pending.remove(tool_use_id) else {
-                        refuse(RefusalKind::UnpairedToolResult);
+                    let Some((turn, call_index)) = pending.remove(tool_use_id) else {
+                        refuse(index, RefusalKind::UnpairedToolResult);
                         continue;
                     };
+                    match (session.records[call_index].in_context, record.in_context) {
+                        (true, false) => refuse(call_index, RefusalKind::UnfinishedToolCall),
+                        (false, true) => refuse(index, RefusalKind::UnpairedToolResult),
+                        _ => {}
+                    }
                     push(
                         &mut events,
                         EventKind::ToolResult(ToolResultData {
@@ -474,7 +475,7 @@ pub fn facts_at(
         close_batch(&mut events, first);
         for fact in &events[first..] {
             if oversized(fact)? {
-                refuse(RefusalKind::OversizedRecord);
+                refuse(index, RefusalKind::OversizedRecord);
                 break;
             }
         }
