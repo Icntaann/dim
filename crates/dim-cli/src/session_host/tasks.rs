@@ -2441,6 +2441,117 @@ mod tests {
         );
     }
 
+    /// A metadata-only cut of a child line settles that line's counts and
+    /// nothing else: the root's pending text-start marker survives the cut,
+    /// and the root's own prefix still judges the block by its start.
+    #[tokio::test]
+    async fn a_child_cut_counts_the_line_and_keeps_the_main_block_start() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&TRANSCRIPT_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("main");
+        {
+            let history = worker.task_history.get_mut("main").unwrap();
+            history.done = true;
+            history.window.before = Some(50);
+            history.window.through = Some(1000);
+        }
+        worker.apply("main", tell(said(2, "find the leak")));
+        worker.apply("main", tell(line_created(4, "b-7c", 2)));
+        worker.apply(
+            "main",
+            tell(text_with_id(
+                20,
+                "text-main",
+                "rMain",
+                "<thinking>literal</thinking> tail",
+            )),
+        );
+        worker.apply("main", tell(output_end(21, "rMain")));
+
+        worker.task_history_queue.clear();
+        worker.task_history_queue.push_back("b-7c".into());
+        worker.poll_task_history().await.unwrap();
+        worker.apply("b-7c", tell(said(10, "carry on")));
+        worker.apply("b-7c", tell(line_created(12, "b-90", 10)));
+        assert_eq!(
+            listed(&worker, "b-90").cut,
+            Some(crate::model::view::LineCut {
+                sequence: 10,
+                messages: 2,
+            }),
+            "the live events counted the cut before the read settled"
+        );
+        let before = rows_of(&worker.projection);
+        assert!(
+            before
+                .iter()
+                .any(|(kind, text, _)| *kind == RowKind::Thinking && text == "literal"),
+            "the main row is an unproven block the live fold grouped: {before:?}"
+        );
+
+        answer(
+            &mut worker,
+            json!({"branchId":"b-7c","through":12,"turn":null,"output":null}),
+        )
+        .await;
+        assert_eq!(
+            listed(&worker, "b-90").cut,
+            None,
+            "a line read only through its cut counts nothing"
+        );
+        assert_eq!(
+            rows_of(&worker.projection),
+            before,
+            "the metadata-only cut leaves the main text-start marker pending"
+        );
+
+        worker.task_history_queue.clear();
+        read_earlier_pages(
+            &mut worker,
+            vec![transcript_page(
+                vec![text_with_id(3, "text-3", "rMain", "示例：")],
+                1,
+                true,
+            )],
+        )
+        .await;
+        let joined: Vec<(RowKind, String, String)> = worker
+            .projection
+            .snapshot()
+            .rows
+            .iter()
+            .filter(|row| row.text.contains("literal"))
+            .map(|row| (row.kind, row.text.clone(), row.row_id.clone()))
+            .collect();
+        let whole: Vec<(RowKind, String, String)> = whole_rows(
+            "main",
+            &[
+                said(2, "find the leak"),
+                text_with_id(3, "text-3", "rMain", "示例："),
+                line_created(4, "b-7c", 2),
+                text_with_id(
+                    20,
+                    "text-main",
+                    "rMain",
+                    "<thinking>literal</thinking> tail",
+                ),
+                output_end(21, "rMain"),
+            ],
+        )
+        .into_iter()
+        .filter(|(_, text, _)| text.contains("literal"))
+        .collect();
+        assert_eq!(
+            joined, whole,
+            "the root's prefix judges the block by its start, as the whole history does"
+        );
+        assert_eq!(
+            joined[0].2, "assistant-text-3",
+            "the joined block keeps its first event's id"
+        );
+    }
+
     /// A completed child read declares its own history incomplete or whole;
     /// neither declaration rescans the main transcript, whose prefix was
     /// never read.
