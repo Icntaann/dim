@@ -6,6 +6,7 @@ use dim_agent_capabilities::file_storage::{
 use dim_agent_types::{Message, MessageContent, MessagePart, ModelId, Role};
 use dim_app_server::protocol::SessionOrigin;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use rutis::{Ctx, host::CtxHost};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -253,12 +254,15 @@ impl Source {
             .entries
         {
             files
-                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                    path: snapshots
-                        .join(entry.name.as_os())
-                        .to_string_lossy()
-                        .into_owned(),
-                })
+                .remove(
+                    &Ctx::root().unwrap(),
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: snapshots
+                            .join(entry.name.as_os())
+                            .to_string_lossy()
+                            .into_owned(),
+                    },
+                )
                 .await?;
         }
         let _root = roots
@@ -434,9 +438,12 @@ impl Source {
         .await;
         if result.is_err() {
             files
-                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                    path: directory.to_string_lossy().into_owned(),
-                })
+                .remove(
+                    &Ctx::root().unwrap(),
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: directory.to_string_lossy().into_owned(),
+                    },
+                )
                 .await?;
         }
         result
@@ -1189,9 +1196,12 @@ impl Source {
         drop(self.terminal.lock().unwrap().take());
         let _ = cancel;
         self.files
-            .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                path: self.directory.to_string_lossy().into_owned(),
-            })
+            .remove(
+                &Ctx::root().unwrap(),
+                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: self.directory.to_string_lossy().into_owned(),
+                },
+            )
             .await?;
         Ok(())
     }
@@ -1329,6 +1339,7 @@ async fn copy_snapshot(
     let storage_for_pull = storage.clone();
     storage
         .write(
+            &Ctx::root().unwrap(),
             WriteRequest {
                 path: destination,
                 permissions: Permissions::Preserve,

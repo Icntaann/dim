@@ -10,7 +10,7 @@ use super::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rutis::Ctx;
-use rutis::host::BoxFuture;
+use rutis::host::{BoxFuture, CtxHost};
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -21,9 +21,26 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// The whole-document read limit.
-pub const WHOLE_LIMIT: u64 = 8 * 1024 * 1024;
+pub const WHOLE_LIMIT: u64 = 16 * 1024 * 1024 + 64 * 1024;
 /// The page read limit.
 pub const PAGE_LIMIT: u64 = 64 * 1024;
+
+/// Ends an operation's wait when the calling row unloads. Dropping it stops
+/// observing the caller; the storage generation's own token still ends it.
+struct CallerCancel(tokio::task::JoinHandle<()>);
+impl Drop for CallerCancel {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+fn caller_cancel(cancel: &CancellationToken, caller: &Ctx) -> CallerCancel {
+    let caller = caller.cancellation_token();
+    let cancel = cancel.clone();
+    CallerCancel(tokio::spawn(async move {
+        caller.cancelled().await;
+        cancel.cancel();
+    }))
+}
 
 /// Base64-encoded bytes on the wire. A JSON array would grow every byte into
 /// its decimal digits; the contract keeps binary data one string.
@@ -617,7 +634,7 @@ impl FileStorage {
         })
     }
 
-    /// Reads a whole document, capped at 8 MiB, or one 64 KiB page when
+    /// Reads a whole document, capped at 16 MiB, or one 64 KiB page when
     /// `offset` and `length` are both given. `offset == size` is an empty
     /// last page; `offset > size` is `invalid`.
     pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, FileError> {
@@ -692,12 +709,18 @@ impl FileStorage {
     /// Replaces `path` with the chunks `source` yields, one chunk at a time,
     /// under the file's key. A failing or cancelled source leaves the target
     /// as it was and removes the temporary file.
-    pub async fn write<F>(&self, request: WriteRequest, source: F) -> Result<Written, FileError>
+    pub async fn write<F>(
+        &self,
+        caller: &Ctx,
+        request: WriteRequest,
+        source: F,
+    ) -> Result<Written, FileError>
     where
         F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
+        let _caller = caller_cancel(&cancel, caller);
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         let held = self.hold(parent, name, &cancel).await?;
@@ -709,9 +732,10 @@ impl FileStorage {
     }
 
     /// Copies a host regular file into `path`, atomically.
-    pub async fn import(&self, request: ImportRequest) -> Result<Written, FileError> {
+    pub async fn import(&self, caller: &Ctx, request: ImportRequest) -> Result<Written, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
+        let _caller = caller_cancel(&cancel, caller);
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         let held = self.hold(parent, name, &cancel).await?;
@@ -729,12 +753,18 @@ impl FileStorage {
     /// the next content, and writes it back atomically. `change` returning
     /// `None` writes nothing. With `claim_id`, the call runs under that claim
     /// without taking the marker again.
-    pub async fn update<F>(&self, request: UpdateRequest, change: F) -> Result<Updated, FileError>
+    pub async fn update<F>(
+        &self,
+        caller: &Ctx,
+        request: UpdateRequest,
+        change: F,
+    ) -> Result<Updated, FileError>
     where
         F: Fn(Option<Bytes>) -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
     {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
+        let _caller = caller_cancel(&cancel, caller);
         let path = self.resolve(Path::new(&request.path))?;
         match request.claim_id {
             Some(id) => {
@@ -809,9 +839,10 @@ impl FileStorage {
     /// Removes one entry, a tree for a directory. Waits for a writer's key;
     /// cancellation ends the wait with `cancelled`. An absent entry counts as
     /// removed.
-    pub async fn remove(&self, request: RemoveTarget) -> Result<(), FileError> {
+    pub async fn remove(&self, caller: &Ctx, request: RemoveTarget) -> Result<(), FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
+        let _caller = caller_cancel(&cancel, caller);
         let path = match request {
             RemoveTarget::Path { path } => self.resolve(Path::new(&path))?,
             RemoveTarget::Entry { parent, name } => {
@@ -834,6 +865,7 @@ impl FileStorage {
     pub async fn claim(&self, caller: &Ctx, request: ClaimRequest) -> Result<Claimed, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
+        let _caller = caller_cancel(&cancel, caller);
         let path = self.resolve(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         if name != OsStr::new("auth.json") {
@@ -932,7 +964,7 @@ impl FileStorage {
         let Some(next) = next else { return Ok(None) };
         let bytes = next.decode()?;
         if bytes.len() as u64 > WHOLE_LIMIT {
-            return Err(FileError::too_large("the new content exceeds 8 MiB"));
+            return Err(FileError::too_large("the new content exceeds 16 MiB"));
         }
         let owner = self.owner()?;
         let parent = parent.try_clone()?;

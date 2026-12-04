@@ -118,13 +118,14 @@ async fn the_face_reads_writes_updates_lists_and_removes() {
 async fn run_the_face_reads_writes_updates_lists_and_removes() {
     let directory = Directory::new();
     let root = directory.root();
-    let (_ctx, _plugin, storage, roots) = mount(root.clone()).await;
+    let (ctx, _plugin, storage, roots) = mount(root.clone()).await;
     let (_index, path) = root_of(&storage, &roots, &root).await;
     assert_eq!(path, root);
 
     let document = path.join("document.json");
     let written = storage
         .write(
+            &ctx,
             WriteRequest {
                 path: text(&document),
                 permissions: Permissions::Preserve,
@@ -199,6 +200,7 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
 
     let updated = storage
         .update(
+            &ctx,
             UpdateRequest {
                 path: text(&document),
                 claim_id: None,
@@ -210,6 +212,7 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
     assert!(updated.applied);
     let unchanged = storage
         .update(
+            &ctx,
             UpdateRequest {
                 path: text(&document),
                 claim_id: None,
@@ -235,6 +238,7 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
     );
     let skipped = storage
         .update(
+            &ctx,
             UpdateRequest {
                 path: text(&path.join("new.json")),
                 claim_id: None,
@@ -267,6 +271,7 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
 
     storage
         .write(
+            &ctx,
             WriteRequest {
                 path: text(&path.join("a/b/c/entry.bin")),
                 permissions: Permissions::Preserve,
@@ -286,40 +291,52 @@ async fn run_the_face_reads_writes_updates_lists_and_removes() {
     assert_eq!(listing.entries[0].kind, EntryKind::File);
 
     storage
-        .remove(RemoveTarget::Entry {
-            parent: text(&path.join("a/b/c")),
-            name: Name::new("entry.bin"),
-        })
+        .remove(
+            &ctx,
+            RemoveTarget::Entry {
+                parent: text(&path.join("a/b/c")),
+                name: Name::new("entry.bin"),
+            },
+        )
         .await
         .unwrap();
     assert!(!path.join("a/b/c/entry.bin").exists());
     storage
-        .remove(RemoveTarget::Path {
-            path: text(&path.join("a")),
-        })
+        .remove(
+            &ctx,
+            RemoveTarget::Path {
+                path: text(&path.join("a")),
+            },
+        )
         .await
         .unwrap();
     assert!(!path.join("a").exists());
 
     let missing_source = storage
-        .import(ImportRequest {
-            path: text(&path.join("imported.bin")),
-            source: "/definitely/not/here".into(),
-            max_bytes: 1024,
-            permissions: Permissions::Preserve,
-        })
+        .import(
+            &ctx,
+            ImportRequest {
+                path: text(&path.join("imported.bin")),
+                source: "/definitely/not/here".into(),
+                max_bytes: 1024,
+                permissions: Permissions::Preserve,
+            },
+        )
         .await;
     assert!(matches!(missing_source, Err(FileError::Invalid { .. })));
 
     let host_source = directory.0.join("source.bin");
     fs::write(&host_source, b"host bytes").unwrap();
     let imported = storage
-        .import(ImportRequest {
-            path: text(&path.join("imported.bin")),
-            source: text(&host_source),
-            max_bytes: 1024,
-            permissions: Permissions::Preserve,
-        })
+        .import(
+            &ctx,
+            ImportRequest {
+                path: text(&path.join("imported.bin")),
+                source: text(&host_source),
+                max_bytes: 1024,
+                permissions: Permissions::Preserve,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(imported.size, 10);
@@ -334,7 +351,7 @@ async fn a_claim_holds_the_marker_across_updates() {
 async fn run_a_claim_holds_the_marker_across_updates() {
     let directory = Directory::new();
     let root = directory.root();
-    let (_ctx, _plugin, storage, roots) = mount(root.clone()).await;
+    let (ctx, _plugin, storage, roots) = mount(root.clone()).await;
     let (_index, path) = root_of(&storage, &roots, &root).await;
     let auth = path.join("auth.json");
 
@@ -347,6 +364,7 @@ async fn run_a_claim_holds_the_marker_across_updates() {
 
     storage
         .update(
+            &ctx,
             UpdateRequest {
                 path: text(&auth),
                 claim_id: Some(claimed.claim_id),
@@ -360,6 +378,7 @@ async fn run_a_claim_holds_the_marker_across_updates() {
     let blocked = tokio::time::timeout(
         std::time::Duration::from_millis(100),
         storage.write(
+            &ctx,
             WriteRequest {
                 path: text(&auth),
                 permissions: Permissions::Preserve,
@@ -394,4 +413,82 @@ fn file_storage_flow() {
         run_the_face_reads_writes_updates_lists_and_removes().await;
         run_a_claim_holds_the_marker_across_updates().await;
     });
+}
+
+struct Caller(Arc<OnceLock<Ctx>>);
+impl Plugin for Caller {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "test.file-storage-caller"
+    }
+    async fn apply(&self, ctx: &Ctx, _: Self::Deps) -> rutis::Result {
+        let _ = self.0.set(ctx.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_queued_update_cancelled_with_its_caller_leaves_the_file_unchanged() {
+    let directory = Directory::new();
+    let root = directory.root();
+    let (ctx, _plugin, storage, roots) = mount(root.clone()).await;
+    let (_index, path) = root_of(&storage, &roots, &root).await;
+    let captured = Arc::new(OnceLock::new());
+    let _caller_view = ctx.plugin(Caller(captured.clone()));
+    while captured.get().is_none() {
+        tokio::task::yield_now().await;
+    }
+    let caller = captured.get().unwrap().clone();
+    let target = path.join("queued.json");
+
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let entered = std::sync::Arc::new(std::sync::Mutex::new(Some(entered)));
+    let first_caller = caller.clone();
+    let first_path = text(&target);
+    let writer = storage.clone();
+    let first = tokio::spawn(async move {
+        writer
+            .write(
+                &first_caller,
+                WriteRequest {
+                    path: first_path,
+                    permissions: Permissions::Preserve,
+                },
+                move || {
+                    let entered = entered.clone();
+                    Box::pin(async move {
+                        if let Some(entered) = entered.lock().unwrap().take() {
+                            let _ = entered.send(());
+                        }
+                        std::future::pending().await
+                    })
+                },
+            )
+            .await
+    });
+    entered_rx.await.unwrap();
+
+    let queued = storage.update(
+        &caller,
+        UpdateRequest {
+            path: text(&target),
+            claim_id: None,
+        },
+        whole(b"queued"),
+    );
+    tokio::pin!(queued);
+    tokio::select! {
+        result = &mut queued => panic!("the update did not wait: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+    }
+    caller.dispose_self().unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), queued)
+        .await
+        .unwrap();
+    assert!(
+        matches!(result, Err(FileError::Cancelled { .. })),
+        "{result:?}"
+    );
+    assert!(!target.exists());
+    first.abort();
 }

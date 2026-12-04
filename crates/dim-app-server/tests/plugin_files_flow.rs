@@ -100,6 +100,7 @@ async fn the_face_serves_text_records_and_raw_bytes() {
 
     let created = files
         .with_lock(
+            &Ctx::root().unwrap(),
             WithLock {
                 name: "kit/config.json".into(),
             },
@@ -119,6 +120,7 @@ async fn the_face_serves_text_records_and_raw_bytes() {
 
     let read = files
         .with_lock(
+            &Ctx::root().unwrap(),
             WithLock {
                 name: "kit/config.json".into(),
             },
@@ -130,6 +132,7 @@ async fn the_face_serves_text_records_and_raw_bytes() {
 
     let unchanged = files
         .with_lock(
+            &Ctx::root().unwrap(),
             WithLock {
                 name: "kit/config.json".into(),
             },
@@ -141,6 +144,7 @@ async fn the_face_serves_text_records_and_raw_bytes() {
 
     let rejected = files
         .with_lock(
+            &Ctx::root().unwrap(),
             WithLock {
                 name: "kit/config.json".into(),
             },
@@ -161,6 +165,7 @@ async fn the_face_serves_text_records_and_raw_bytes() {
     std::fs::write(&invalid, br#"{"version":2,"text":"x"}"#).unwrap();
     let refused = files
         .with_lock(
+            &Ctx::root().unwrap(),
             WithLock {
                 name: "kit/invalid.json".into(),
             },
@@ -175,18 +180,24 @@ async fn the_face_serves_text_records_and_raw_bytes() {
 
     let bytes = vec![7u8; MAX_WHOLE_FILE_BYTES + 1];
     let too_large = files
-        .replace_bytes(WriteRequestBytes {
-            name: "kit/big.bin".into(),
-            bytes: dim_agent_capabilities::file_storage::Bytes::new(&bytes),
-        })
+        .replace_bytes(
+            &Ctx::root().unwrap(),
+            WriteRequestBytes {
+                name: "kit/big.bin".into(),
+                bytes: dim_agent_capabilities::file_storage::Bytes::new(&bytes),
+            },
+        )
         .await;
     assert!(matches!(too_large, Err(PluginFileError::InvalidData)));
 
     files
-        .replace_bytes(WriteRequestBytes {
-            name: "kit/raw.bin".into(),
-            bytes: dim_agent_capabilities::file_storage::Bytes::new(b"payload"),
-        })
+        .replace_bytes(
+            &Ctx::root().unwrap(),
+            WriteRequestBytes {
+                name: "kit/raw.bin".into(),
+                bytes: dim_agent_capabilities::file_storage::Bytes::new(b"payload"),
+            },
+        )
         .await
         .unwrap();
     let raw = files
@@ -235,6 +246,7 @@ async fn the_face_serves_text_records_and_raw_bytes() {
     ]));
     files
         .write(
+            &Ctx::root().unwrap(),
             NameRequest {
                 name: "kit/streamed.bin".into(),
             },
@@ -274,9 +286,12 @@ async fn the_face_serves_text_records_and_raw_bytes() {
     assert!(names.contains(&"kit/work"));
 
     files
-        .remove(NameRequest {
-            name: "kit/work".into(),
-        })
+        .remove(
+            &Ctx::root().unwrap(),
+            NameRequest {
+                name: "kit/work".into(),
+            },
+        )
         .await
         .unwrap();
     assert!(!directory.0.join("kit/work").exists());
@@ -298,6 +313,7 @@ async fn close_joins_an_admitted_transaction() {
     let task = tokio::spawn(async move {
         transaction
             .with_lock(
+                &Ctx::root().unwrap(),
                 WithLock {
                     name: "kit/slow.json".into(),
                 },

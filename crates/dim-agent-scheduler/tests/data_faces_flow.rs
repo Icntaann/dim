@@ -160,6 +160,7 @@ impl Rig {
         let task = tokio::spawn(async move {
             files
                 .with_lock(
+                    &Ctx::root().unwrap(),
                     dim_app_server::plugin_files::WithLock {
                         name: "scheduler/loops.json".into(),
                     },

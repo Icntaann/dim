@@ -12,6 +12,7 @@ use dim_agent_capabilities::file_storage::{
 use dim_app_server::managed_provider::{AccountSnapshot, AccountView, ManagedError};
 use reqwest::Client;
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -373,6 +374,7 @@ impl AuthFile {
         match self
             .files
             .update(
+                &Ctx::root().unwrap(),
                 UpdateRequest {
                     path: self.path.clone(),
                     claim_id: Some(claim),
@@ -489,6 +491,7 @@ impl AuthFile {
         let original = Arc::new(std::sync::Mutex::new(Some(original)));
         self.files
             .write(
+                &Ctx::root().unwrap(),
                 WriteRequest {
                     path: backup,
                     permissions: Permissions::Private,
@@ -793,6 +796,7 @@ impl Store {
         let generated = id.clone();
         self.files
             .update(
+                &Ctx::root().unwrap(),
                 UpdateRequest {
                     path,
                     claim_id: None,

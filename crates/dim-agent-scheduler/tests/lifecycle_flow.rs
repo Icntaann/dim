@@ -3,6 +3,7 @@
 //! past `at` job records `missed`, DST gaps skip and repeated times fire
 //! once, and a launch Session runs until its stop time.
 use crate::support;
+use rutis::Ctx;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use support::*;
@@ -622,6 +623,7 @@ async fn hold_runs_file(
     let task = tokio::spawn(async move {
         files
             .with_lock(
+                &Ctx::root().unwrap(),
                 dim_app_server::plugin_files::WithLock {
                     name: "scheduler/runs.json".into(),
                 },

@@ -24,6 +24,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::Result as StoreResult;
 use rusqlite::{Connection, TransactionBehavior, params};
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -397,10 +398,14 @@ impl SessionFiles {
                     candidate.display()
                 )));
             }
+            let caller = Ctx::root().map_err(|_| error("file storage is unavailable"))?;
             storage
-                .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                    path: candidate.to_string_lossy().into_owned(),
-                })
+                .remove(
+                    &caller,
+                    dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                        path: candidate.to_string_lossy().into_owned(),
+                    },
+                )
                 .await
                 .map_err(|failure| error(storage_failure(failure)))?;
         }
@@ -797,6 +802,9 @@ impl Files {
                     path: file_path.to_string_lossy().into_owned(),
                 })
                 .await?;
+            let caller = Ctx::root().map_err(|_| FileError::Io {
+                message: "file storage is unavailable".into(),
+            })?;
             match content {
                 ImportContent::Bytes(content) => {
                     let bytes = content.len() as u64;
@@ -804,6 +812,7 @@ impl Files {
                     let offset = std::sync::Arc::new(std::sync::Mutex::new(0usize));
                     storage
                         .write(
+                            &caller,
                             WriteRequest {
                                 path: file.clone(),
                                 permissions: Permissions::PrivateReadOnly,
@@ -828,12 +837,15 @@ impl Files {
                     Ok(bytes)
                 }
                 ImportContent::Path(source) => Ok(storage
-                    .import(ImportRequest {
-                        path: file.clone(),
-                        source: source.to_string_lossy().into_owned(),
-                        max_bytes: MAX_BYTES as u64,
-                        permissions: Permissions::PrivateReadOnly,
-                    })
+                    .import(
+                        &caller,
+                        ImportRequest {
+                            path: file.clone(),
+                            source: source.to_string_lossy().into_owned(),
+                            max_bytes: MAX_BYTES as u64,
+                            permissions: Permissions::PrivateReadOnly,
+                        },
+                    )
                     .await?
                     .size),
             }
@@ -981,14 +993,20 @@ impl Files {
             Ok(reply) => PathBuf::from(reply.path),
             Err(_) => return ControlFlow::Break(()),
         };
+        let Ok(caller) = Ctx::root() else {
+            return ControlFlow::Break(());
+        };
         let removed = storage
-            .remove(dim_agent_capabilities::file_storage::RemoveTarget::Path {
-                path: base
-                    .join(&self.directory)
-                    .join(name)
-                    .to_string_lossy()
-                    .into_owned(),
-            })
+            .remove(
+                &caller,
+                dim_agent_capabilities::file_storage::RemoveTarget::Path {
+                    path: base
+                        .join(&self.directory)
+                        .join(name)
+                        .to_string_lossy()
+                        .into_owned(),
+                },
+            )
             .await;
         match removed {
             Ok(()) => ControlFlow::Continue(()),

@@ -283,7 +283,7 @@ export interface FileStorage {
    */
   stat(request: PathRequest): Promise<Stat>
   /**
-   * Reads a whole document, capped at 8 MiB, or one 64 KiB page when
+   * Reads a whole document, capped at 16 MiB, or one 64 KiB page when
    * `offset` and `length` are both given. `offset == size` is an empty
    * last page; `offset > size` is `invalid`.
    * @throws {FileErrorThrown}

@@ -16,6 +16,7 @@ use dim_agent_capabilities::{
 use openid::{Discovery, TokenReply, has_plan, receive};
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -333,11 +334,13 @@ impl ChatGpt {
     async fn commit(&self, expected: Option<(Uuid, u64)>, state: &Store) -> Result<()> {
         let path = self.path().await?;
         let bytes = serde_json::to_vec(state).map_err(|_| ManagedError::InvalidStore)?;
+        let caller = Ctx::root().map_err(|_| ManagedError::Transient)?;
         if expected.is_none() {
             let bytes = Arc::new(Mutex::new(Some(bytes)));
             return self
                 .files
                 .update(
+                    &caller,
                     UpdateRequest {
                         path,
                         claim_id: None,
@@ -365,6 +368,7 @@ impl ChatGpt {
         let outcome = self
             .files
             .update(
+                &caller,
                 UpdateRequest {
                     path,
                     claim_id: None,
@@ -911,6 +915,7 @@ impl ChatGpt {
         _cancel: &CancellationToken,
     ) -> Result<(AccountSnapshot, String)> {
         let path = self.path().await?;
+        let caller = Ctx::root().map_err(|_| ManagedError::Transient)?;
         let owner = self.clone();
         let rejected = rejected.map(str::to_owned);
         let result = Arc::new(Mutex::new(None));
@@ -918,6 +923,7 @@ impl ChatGpt {
         let outcome = self
             .files
             .update(
+                &caller,
                 UpdateRequest {
                     path,
                     claim_id: None,

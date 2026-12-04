@@ -3,6 +3,7 @@ use dim_agent_capabilities::file_storage::{
     Bytes, FileError, FileStorage, PathRequest, Permissions, ReadRequest, RootRef, UpdateRequest,
     WriteRequest, process_owns_marker, process_started_at,
 };
+use rutis::{Ctx, host::CtxHost};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -62,6 +63,7 @@ impl Drop for RunGuard {
                 let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
                 let _ = files
                     .update(
+                        &Ctx::root().unwrap(),
                         UpdateRequest {
                             path,
                             claim_id: None,
@@ -124,6 +126,7 @@ pub(crate) async fn acquire_run(files: &Arc<FileStorage>, path: String) -> Resul
     let bytes = Arc::new(Mutex::new(Some(bytes)));
     let updated = files
         .update(
+            &Ctx::root().unwrap(),
             UpdateRequest {
                 path: path.clone(),
                 claim_id: None,
@@ -214,6 +217,7 @@ impl Ledger {
         let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
         self.files
             .write(
+                &Ctx::root().unwrap(),
                 WriteRequest {
                     path: self.at(relative),
                     permissions: Permissions::Preserve,

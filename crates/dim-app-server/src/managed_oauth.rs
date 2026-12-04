@@ -5,6 +5,7 @@ use dim_agent_capabilities::file_storage::{
 };
 use reqwest::{Client, StatusCode};
 use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -619,9 +620,11 @@ impl Service {
             .map_err(|_| OAuthError::InvalidStore("cannot encode"))?;
         bytes.push(b'\n');
         let bytes = Arc::new(std::sync::Mutex::new(Some(bytes)));
+        let caller = Ctx::root().map_err(|_| OAuthError::Transient(None))?;
         match self
             .files
             .update(
+                &caller,
                 UpdateRequest {
                     path,
                     claim_id: Some(claim_id),

@@ -10,6 +10,7 @@ use dim_agent_runtime::{BranchRecord, SessionConfig, StoredEvent};
 use dim_agent_types::*;
 use dim_app_server::storage::SqliteStorage;
 use rusqlite::{Connection, OptionalExtension, params};
+use rutis::{Ctx, host::CtxHost};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -98,7 +99,7 @@ impl Native {
         &self,
         name: &str,
         bytes: Vec<u8>,
-        _cancel: &CancellationToken,
+        cancel: &CancellationToken,
     ) -> Result<(String, String)> {
         let container = self.directory.join("dimcode.sqlite.session-files");
         self.files
@@ -115,25 +116,46 @@ impl Native {
             .await?;
         let relative = directory.join(name);
         let path = self.home.join(&relative).to_string_lossy().into_owned();
-        let bytes = Arc::new(Mutex::new(Some(bytes)));
+        let bytes = Arc::new(Mutex::new(bytes));
+        let offset = Arc::new(Mutex::new(0usize));
+        let cancel = cancel.clone();
         let written = self
             .files
             .write(
+                &Ctx::root().unwrap(),
                 WriteRequest {
                     path: path.clone(),
                     permissions: Permissions::PrivateReadOnly,
                 },
                 move || {
                     let bytes = bytes.clone();
-                    Box::pin(async move { Ok(bytes.lock().unwrap().take().map(Bytes::new)) })
+                    let offset = offset.clone();
+                    let cancel = cancel.clone();
+                    Box::pin(async move {
+                        if cancel.is_cancelled() {
+                            return Err(FileError::cancelled());
+                        }
+                        let bytes = bytes.lock().unwrap();
+                        let mut offset = offset.lock().unwrap();
+                        if *offset == bytes.len() {
+                            return Ok(None);
+                        }
+                        let end = (*offset + 64 * 1024).min(bytes.len());
+                        let chunk = bytes[*offset..end].to_vec();
+                        *offset = end;
+                        Ok(Some(Bytes::new(chunk)))
+                    })
                 },
             )
             .await;
         if written.is_err() {
             self.files
-                .remove(RemoveTarget::Path {
-                    path: self.home.join(&directory).to_string_lossy().into_owned(),
-                })
+                .remove(
+                    &Ctx::root().unwrap(),
+                    RemoveTarget::Path {
+                        path: self.home.join(&directory).to_string_lossy().into_owned(),
+                    },
+                )
                 .await?;
         }
         written?;
@@ -158,14 +180,18 @@ impl Native {
                 .map_err(failure)?;
             if !owned {
                 self.files
-                    .remove(RemoveTarget::Path {
-                        path: self
-                            .home
-                            .join("dimcode.sqlite.session-files")
-                            .join(id)
-                            .to_string_lossy()
-                            .into_owned(),
-                    })
+                    .remove(
+                        &Ctx::root().unwrap(),
+                        RemoveTarget::Path {
+                            path: self
+                                .home
+                                .join(&self.directory)
+                                .join("dimcode.sqlite.session-files")
+                                .join(id)
+                                .to_string_lossy()
+                                .into_owned(),
+                        },
+                    )
                     .await?;
             }
         }
@@ -353,6 +379,7 @@ impl Native {
         )?;
         self.files
             .update(
+                &Ctx::root().unwrap(),
                 UpdateRequest {
                     path,
                     claim_id: None,
@@ -1051,5 +1078,32 @@ mod tests {
     #[test]
     fn a_legacy_pre_epoch_fraction_is_rejected() {
         assert!(legacy_millis("1969-12-31T23:59:59.999999999Z").is_err());
+    }
+}
+
+#[cfg(test)]
+mod discard_tests {
+    use super::*;
+    use dim_agent_capabilities::file_storage::FileStoragePlugin;
+    use rutis::Ctx;
+    use rutis::host::CtxHost;
+
+    #[tokio::test]
+    async fn discard_files_uses_the_configured_target_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = Ctx::root().unwrap();
+        let plugin = root.plugin(FileStoragePlugin::new(vec![directory.path().to_path_buf()]));
+        (&plugin).await.unwrap();
+        let files = root.get::<FileStorage>().unwrap();
+        let native = Native::open(files, Path::new("rust")).await.unwrap();
+        let path = directory
+            .path()
+            .join("rust/dimcode.sqlite.session-files/attachments/data");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"attachment").unwrap();
+        native.discard_files(&["attachments".into()]).await.unwrap();
+        assert!(!path.exists());
+        plugin.dispose().await.unwrap();
+        root.shutdown().await.unwrap();
     }
 }

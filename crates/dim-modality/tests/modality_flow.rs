@@ -17,6 +17,7 @@ use futures_util::{
     future::{AbortHandle, Abortable},
 };
 use rutis::Disposer;
+use rutis::host::CtxHost;
 use rutis::{Ctx, Plugin};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -47,6 +48,7 @@ fn hold_file(
         let entered = entered;
         let _ = storage
             .write(
+                &Ctx::root().unwrap(),
                 dim_agent_capabilities::file_storage::WriteRequest {
                     path,
                     permissions: dim_agent_capabilities::file_storage::Permissions::Preserve,
@@ -5714,6 +5716,13 @@ case "$name" in
     printf '%s' "$text" > "$artifacts/text.txt"
     printf '%s\n' '{"ok":true,"pageCount":3}'
     exit 0 ;;
+  huge.png)
+    text=$(yes a | tr -d '\n' | head -c 17000000)
+    printf '{"text":"%s","pageCount":1,"pages":[{"page":1,"text":"%s","width":10,"height":10,"regions":[]}]}' \
+      "$text" "$text" > "$artifacts/result.json"
+    printf '%s' "$text" > "$artifacts/text.txt"
+    printf '%s\n' '{"ok":true,"pageCount":1}'
+    exit 0 ;;
   fifo.png)
     mkfifo "$artifacts/result.json"
     printf '%s\n' '{"ok":true,"pageCount":1}'
@@ -5992,6 +6001,28 @@ async fn data_carries_at_most_one_mebibyte_of_page_text() {
     // The whole text is still in text.txt.
     let text = result_bytes(&mut client, &task_id, "text.txt", 1_048_576).await;
     assert_eq!(text.len(), 600_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg_attr(not(target_os = "macos"), ignore = "expects a host with Apple Vision")]
+async fn a_result_document_above_sixteen_mebibytes_still_projects() {
+    let home = home("dm-ocr");
+    let helper = fake_helper(&home);
+    let server = start_with_helper(home, helper).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let task = submit_task(&mut client, ocr_submit("huge.png", "text")).await;
+    let task_id = task["task_id"].as_str().unwrap().to_owned();
+    let done = wait_terminal(&mut client, &task_id).await;
+    assert_eq!(state_of(&done), "succeeded", "{done}");
+    let data = &done["result"]["data"];
+    assert_eq!(data["textTruncated"], true, "{data}");
+    assert_eq!(data["pages"][0]["page"], 1, "{data}");
+    assert!(
+        data["pages"][0]["text"].as_str().unwrap().len() <= 1024 * 1024,
+        "{data}"
+    );
+    let document = result_bytes(&mut client, &task_id, "result.json", 1024 * 1024).await;
+    assert!(document.len() > 16 * 1024 * 1024, "{}", document.len());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6449,7 +6480,6 @@ async fn ocr_is_absent_when_the_build_starts_no_helper() {
 // test code. No plugin package, engine or downloaded file is involved.
 // ---------------------------------------------------------------------------
 
-use rutis::host::CtxHost;
 use rutis_bridge::session::{HostDispatch, Reply, Value as ServiceValue, host_key};
 
 const PP_OCR_MODEL: &str = "pp-ocr";

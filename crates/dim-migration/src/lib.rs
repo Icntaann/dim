@@ -153,11 +153,7 @@ impl Plugin for MigrationPlugin {
                 "Migration FileStorage is unavailable".into(),
             ))
         })?;
-        let roots = ctx.get::<FileStorageRoots>().ok_or_else(|| {
-            rutis::Error::from(ErrorKind::PluginFailed(
-                "Migration FileStorageRoots is unavailable".into(),
-            ))
-        })?;
+        let roots = Arc::new(FileStorageRoots::new(files.clone()));
         let (progress, _) = watch::channel(None);
         let ledger = ledger::Ledger::open(files, progress.clone())
             .await

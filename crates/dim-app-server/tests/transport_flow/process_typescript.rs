@@ -134,6 +134,10 @@ async fn node_public_plugin_files_process_storage_and_caller_cancel() {
         client.rpc("files.missing", json!({})).await["result"],
         json!({"ok":false,"error":"io"})
     );
+    assert_eq!(
+        client.rpc("files.large_text", json!({})).await["result"],
+        json!({"ok":true,"value":{"length":16777216}})
+    );
     assert!(!home.join("unprovisioned").exists());
     let invalid = home.join("public-files/invalid.json");
     let bytes = b"unversioned original text";
@@ -201,6 +205,7 @@ async fn node_public_plugin_files_process_storage_and_caller_cancel() {
         json!({"ok":true,"value":[
             {"name":"public-files/blob.bin","kind":"file"},
             {"name":"public-files/invalid.json","kind":"file"},
+            {"name":"public-files/large.json","kind":"file"},
             {"name":"public-files/state.json","kind":"file"},
         ]})
     );
@@ -221,6 +226,7 @@ async fn node_public_plugin_files_process_storage_and_caller_cancel() {
         client.rpc("files.list", json!({})).await["result"],
         json!({"ok":true,"value":[
             {"name":"public-files/invalid.json","kind":"file"},
+            {"name":"public-files/large.json","kind":"file"},
             {"name":"public-files/state.json","kind":"file"},
         ]})
     );

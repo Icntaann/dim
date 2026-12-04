@@ -21,6 +21,7 @@ use dim_agent_capabilities::session_broadcast::{SessionNotice, notify};
 use dim_agent_types::markup::escaped;
 use dim_app_server::plugin_files::{PluginFileError, PluginFiles, WithLock, WithLockChange};
 use jiff::{SignedDuration, Timestamp};
+use rutis::{Ctx, host::CtxHost};
 use rutis_bridge::session::{Error as BridgeError, HostDispatch, Reply, Value as BridgeValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -298,8 +299,11 @@ fn encode(loops: Vec<Loop>) -> String {
 /// Reads the records. A file that is not valid v1 is an error, not an empty
 /// list.
 pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
+    let caller =
+        Ctx::root().map_err(|_| SchedulerError::new("storage", "scheduler has no runtime"))?;
     let value = files
         .with_lock(
+            &caller,
             WithLock {
                 name: LOOPS_FILE.into(),
             },
@@ -326,7 +330,14 @@ pub async fn read(files: &PluginFiles) -> Result<Vec<Loop>, SchedulerError> {
 
 fn scheduler_error(error: PluginFileError) -> SchedulerError {
     match error {
-        PluginFileError::Rejected { message, .. } => SchedulerError::invalid_data(message),
+        PluginFileError::Rejected { reason, message } => SchedulerError::new(
+            match reason.as_str() {
+                "loop_limit" => "loop_limit",
+                "loop_not_found" => "loop_not_found",
+                _ => "invalid_data",
+            },
+            message,
+        ),
         PluginFileError::InvalidData => {
             SchedulerError::invalid_data("the loop records are not a version 1 record")
         }
@@ -344,8 +355,11 @@ async fn update<R: Send + 'static>(
         std::sync::Arc::new(std::sync::Mutex::new(None));
     let slot = result.clone();
     let change = std::sync::Arc::new(std::sync::Mutex::new(Some(change)));
+    let caller =
+        Ctx::root().map_err(|_| SchedulerError::new("storage", "scheduler has no runtime"))?;
     files
         .with_lock(
+            &caller,
             WithLock {
                 name: LOOPS_FILE.into(),
             },
@@ -1284,5 +1298,21 @@ impl HostDispatch for LoopsFace {
             }
         };
         Ok(operation)
+    }
+}
+
+#[cfg(test)]
+mod code_tests {
+    use super::*;
+
+    #[test]
+    fn business_codes_survive_the_store_rejection() {
+        for code in [LOOP_LIMIT, LOOP_NOT_FOUND] {
+            let error = scheduler_error(PluginFileError::Rejected {
+                reason: code.into(),
+                message: "business refusal".into(),
+            });
+            assert_eq!(error.code, code);
+        }
     }
 }

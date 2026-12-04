@@ -89,8 +89,6 @@ enum HostHelper {
 /// The most page text `data.pages` carries in one task record; later pages
 /// keep their number only and `data.textTruncated` points at `text.txt`.
 const MAX_DATA_TEXT_BYTES: u64 = 1024 * 1024;
-/// The largest `result.json` the record projection buffers before parsing.
-const MAX_RESULT_JSON_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Terminal tasks older than this many days are deleted (A.4, A2).
 const RETENTION_DAYS: i64 = 30;
@@ -464,6 +462,13 @@ pub struct TaskResultReply {
     pub eof: bool,
 }
 
+/// The store caller for plugin-owned task records. These writes belong to the
+/// loaded generation, not to the request that started the task, so they keep
+/// settling while a caller is gone.
+fn store_caller() -> Ctx {
+    Ctx::root().expect("task storage runs inside the runtime")
+}
+
 /// The plugin's shared state: everything the scheduler, the methods and the
 /// running tasks read.
 pub(crate) struct Shared {
@@ -484,6 +489,49 @@ pub(crate) struct Shared {
     /// The seam a test uses after one host artifact is counted and before it
     /// is copied.
     pub(crate) artifacts: Arc<dyn ArtifactHook>,
+}
+
+struct PagedReader {
+    files: Arc<PluginFiles>,
+    name: String,
+    offset: u64,
+    page: Vec<u8>,
+    at: usize,
+    handle: tokio::runtime::Handle,
+}
+
+impl Read for PagedReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.at == self.page.len() {
+            let reply = self
+                .handle
+                .block_on(self.files.read(PluginRead {
+                    name: self.name.clone(),
+                    offset: self.offset,
+                    length: PAGE_BYTES,
+                }))
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            let Some(data) = reply.data else {
+                return Ok(0);
+            };
+            let page = data
+                .decode()
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if page.is_empty() {
+                return Ok(0);
+            }
+            self.offset += page.len() as u64;
+            self.page = page;
+            self.at = 0;
+        }
+        let count = buf.len().min(self.page.len() - self.at);
+        buf[..count].copy_from_slice(&self.page[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
 }
 
 impl Shared {
@@ -575,7 +623,7 @@ impl Shared {
                 ExpectKind::Queued => Expect::Queued(expected),
                 ExpectKind::NonTerminal => Expect::NonTerminal(expected),
             };
-            match task::write(&self.files, next, expect).await {
+            match task::write(&self.files, &store_caller(), next, expect).await {
                 Ok(Write::Written(record)) => {
                     self.observe(slot, record.clone());
                     return Write::Written(record);
@@ -612,7 +660,14 @@ impl Shared {
             let mut next = current.clone();
             change(&mut next);
             next.updated_at = self.now_text();
-            match task::write(&self.files, next, Expect::NonTerminal(base)).await {
+            match task::write(
+                &self.files,
+                &store_caller(),
+                next,
+                Expect::NonTerminal(base),
+            )
+            .await
+            {
                 Ok(Write::Written(record)) => {
                     // Retention runs after every terminal write, before the
                     // terminal state becomes visible to `wait`/`status`
@@ -652,7 +707,7 @@ impl Shared {
         message: impl Into<String>,
     ) {
         let record = self.record(slot);
-        let _ = task::remove_work(&self.files, &record.task_id).await;
+        let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
         self.fail(slot, code, message).await;
     }
 
@@ -667,7 +722,7 @@ impl Shared {
     ) {
         if cap.is_some() {
             let record = self.record(slot);
-            let _ = task::remove_work(&self.files, &record.task_id).await;
+            let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
         }
         self.fail(slot, code, message).await;
     }
@@ -1157,16 +1212,17 @@ impl ModalityTasks {
             }
             let result = task::write_chunks(
                 &shared.files,
+                &store_caller(),
                 task::input_name(&task_id, &input.name),
                 written,
             )
             .await;
             if let Err(error) = result {
-                let _ = task::remove_task(&shared.files, &task_id).await;
+                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
                 return Err(storage_error(error.to_string()));
             }
             if digest.bytes() != input.bytes {
-                let _ = task::remove_task(&shared.files, &task_id).await;
+                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
                 return Err(invalid_input("Input file changed size during import"));
             }
             metadata.push(InputFile {
@@ -1179,10 +1235,10 @@ impl ModalityTasks {
         }
         record.params["files"] =
             serde_json::to_value(metadata).expect("input metadata is serializable");
-        let record = match task::create(&shared.files, record).await {
+        let record = match task::create(&shared.files, &store_caller(), record).await {
             Ok(record) => record,
             Err(error) => {
-                let _ = task::remove_task(&shared.files, &task_id).await;
+                let _ = task::remove_task(&shared.files, &store_caller(), &task_id).await;
                 return Err(storage_error(error.to_string()));
             }
         };
@@ -1646,7 +1702,7 @@ impl Shared {
             let Some(task_id) = entry_task_id(&entry.name) else {
                 continue;
             };
-            match task::load(&self.files, &task_id).await {
+            match task::load(&self.files, &store_caller(), &task_id).await {
                 Ok(Some(record)) if record.task_id == task_id => records.push(record),
                 Ok(_) => {}
                 Err(error) => {
@@ -1679,7 +1735,7 @@ impl Shared {
         .into_iter()
         .collect();
         for task_id in &expired {
-            let _ = task::remove_task(&self.files, task_id).await;
+            let _ = task::remove_task(&self.files, &store_caller(), task_id).await;
             dim_agent_runtime::opening_advanced(&self.ctx);
         }
         settled.retain(|record| !expired.contains(&record.task_id));
@@ -1794,7 +1850,14 @@ impl Shared {
             });
         }
         let expected = record.revision;
-        match task::write(&self.files, next, Expect::Revision(expected)).await {
+        match task::write(
+            &self.files,
+            &store_caller(),
+            next,
+            Expect::Revision(expected),
+        )
+        .await
+        {
             Ok(Write::Written(record)) => record,
             Ok(Write::Discarded(Some(current))) => current,
             _ => {
@@ -1873,7 +1936,7 @@ impl Shared {
             if keep == Some(task_id.as_str()) {
                 continue;
             }
-            let _ = task::remove_task(&self.files, &task_id).await;
+            let _ = task::remove_task(&self.files, &store_caller(), &task_id).await;
             let mut state = self.state.lock().unwrap();
             if let Some(slot) = state.slots.remove(&task_id)
                 && let Some(client_id) = &slot.record.lock().unwrap().client_task_id
@@ -2402,7 +2465,7 @@ impl Shared {
         let outcome = platform.spawn_confined(request, cancelled).await;
         if slot.cancel_requested() {
             // The helper was killed: nothing it wrote is published (A.2.1).
-            let _ = task::remove_work(&self.files, &record.task_id).await;
+            let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
             return;
         }
         let output = match outcome {
@@ -2411,7 +2474,7 @@ impl Shared {
                 output
             }
             Err(HostPlatformError::Cancelled) => {
-                let _ = task::remove_work(&self.files, &record.task_id).await;
+                let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
                 return;
             }
             Err(error) => {
@@ -2777,6 +2840,7 @@ impl Shared {
             let remaining = cap.map(|limit| limit.saturating_sub(total));
             let staged = match task::stage_result_from(
                 &self.files,
+                &store_caller(),
                 &record.task_id,
                 &source_name,
                 remaining,
@@ -2794,7 +2858,7 @@ impl Shared {
             if let Some(limit) = cap {
                 total = total.saturating_add(staged.bytes);
                 if total > limit {
-                    task::discard_staged_result(&self.files, &staged).await;
+                    task::discard_staged_result(&self.files, &store_caller(), &staged).await;
                     self.discard_results(&record.task_id, &written).await;
                     self.fail_settled(
                         slot,
@@ -2807,10 +2871,16 @@ impl Shared {
                 }
             }
             self.artifacts.after_count(&work, &file.name);
-            if let Err(error) =
-                task::commit_staged_result(&self.files, &record.task_id, &file.name, &staged).await
+            if let Err(error) = task::commit_staged_result(
+                &self.files,
+                &store_caller(),
+                &record.task_id,
+                &file.name,
+                &staged,
+            )
+            .await
             {
-                task::discard_staged_result(&self.files, &staged).await;
+                task::discard_staged_result(&self.files, &store_caller(), &staged).await;
                 self.discard_results(&record.task_id, &written).await;
                 self.fail_settled(slot, cap, "storage_error", error.to_string())
                     .await;
@@ -2836,7 +2906,7 @@ impl Shared {
                 }
             },
         };
-        let _ = task::remove_work(&self.files, &record.task_id).await;
+        let _ = task::remove_work(&self.files, &store_caller(), &record.task_id).await;
         let result = TaskResult {
             files: results,
             data,
@@ -2874,40 +2944,21 @@ impl Shared {
     /// parsed from the published file with the same text budget, so the record
     /// describes exactly the bytes it names (decision 8).
     async fn published_result_pages(&self, task_id: &str) -> Result<Value, String> {
+        let files = self.files.clone();
         let name = task::result_name(task_id, dim_ocr::RESULT_FILE);
-        let mut offset = 0u64;
-        let mut bytes = Vec::new();
-        loop {
-            let reply = self
-                .files
-                .read(PluginRead {
-                    name: name.clone(),
-                    offset,
-                    length: PAGE_BYTES,
-                })
-                .await
-                .map_err(|error| error.to_string())?;
-            let Some(data) = reply.data else {
-                break;
-            };
-            let page = data.decode().map_err(|error| error.to_string())?;
-            if page.is_empty() {
-                break;
-            }
-            bytes.extend_from_slice(&page);
-            if bytes.len() as u64 > MAX_RESULT_JSON_BYTES {
-                return Err("The OCR result document is too large".to_owned());
-            }
-            offset += page.len() as u64;
-            if offset >= reply.size {
-                break;
-            }
-        }
-        if bytes.is_empty() {
-            return Err("The OCR helper wrote no readable result".to_owned());
-        }
+        let handle = tokio::runtime::Handle::current();
         let parsed = tokio::task::spawn_blocking(move || {
-            dim_ocr::read_pages(std::io::Cursor::new(bytes), MAX_DATA_TEXT_BYTES)
+            dim_ocr::read_pages(
+                PagedReader {
+                    files,
+                    name,
+                    offset: 0,
+                    page: Vec::new(),
+                    at: 0,
+                    handle,
+                },
+                MAX_DATA_TEXT_BYTES,
+            )
         })
         .await;
         let Ok(Ok(pages)) = parsed else {
@@ -2922,7 +2973,7 @@ impl Shared {
 
     async fn discard_results(&self, task_id: &str, names: &[String]) {
         for name in names {
-            let _ = task::remove_result(&self.files, task_id, name).await;
+            let _ = task::remove_result(&self.files, &store_caller(), task_id, name).await;
         }
     }
 

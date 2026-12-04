@@ -383,8 +383,8 @@ ends. Use `read({name, offset, length})` for larger files: it returns at most
 file answers `data: null`, and there is no reader id to release.
 `write({name}, next)` pulls chunks until null and preserves the old file on
 failure or cancellation. `createDirectory({name})` creates the work directory
-and returns its node-local path. A text replacement whose serialized record
-would exceed the 8 MiB whole-update limit fails that call; the file is
+and returns its node-local path. A text replacement whose inner text would
+exceed the 16 MiB limit fails that call; the file is
 unchanged.
 
 Native storage locking and durability do not make remote side effects atomic.

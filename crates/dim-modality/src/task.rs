@@ -12,6 +12,7 @@ use dim_agent_types::ModelId;
 use dim_app_server::plugin_files::{
     NameRequest, PluginFileError, PluginFiles, WithLock, WithLockChange,
 };
+use rutis::Ctx;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -224,9 +225,14 @@ fn parse(text: &str) -> Result<TaskRecord, serde_json::Error> {
 
 /// Reads a task record, or `None` when it does not exist. The file's lock is
 /// taken and the bytes are left unchanged.
-pub async fn load(files: &PluginFiles, task_id: &str) -> Result<Option<TaskRecord>, StoreError> {
+pub async fn load(
+    files: &PluginFiles,
+    caller: &Ctx,
+    task_id: &str,
+) -> Result<Option<TaskRecord>, StoreError> {
     let value = files
         .with_lock(
+            caller,
             WithLock {
                 name: record_name(task_id),
             },
@@ -260,8 +266,12 @@ pub async fn load(files: &PluginFiles, task_id: &str) -> Result<Option<TaskRecor
 }
 
 /// Writes the first revision of a new record. The file must not exist yet.
-pub async fn create(files: &PluginFiles, record: TaskRecord) -> Result<TaskRecord, StoreError> {
-    match write(files, record, Expect::Revision(0)).await? {
+pub async fn create(
+    files: &PluginFiles,
+    caller: &Ctx,
+    record: TaskRecord,
+) -> Result<TaskRecord, StoreError> {
+    match write(files, caller, record, Expect::Revision(0)).await? {
         Write::Written(record) => Ok(record),
         Write::Discarded(_) => Err(StoreError::Invalid("task id already exists".into())),
     }
@@ -271,6 +281,7 @@ pub async fn create(files: &PluginFiles, record: TaskRecord) -> Result<TaskRecor
 /// record; `record.revision` becomes one more than the current revision.
 pub async fn write(
     files: &PluginFiles,
+    caller: &Ctx,
     record: TaskRecord,
     expect: Expect,
 ) -> Result<Write, StoreError> {
@@ -278,6 +289,7 @@ pub async fn write(
     let record = Arc::new(Mutex::new(Some(record)));
     let value = files
         .with_lock(
+            caller,
             WithLock { name },
             move |text| {
                 let mut record = record
@@ -361,23 +373,25 @@ pub async fn write(
 /// Writes an inline input file of `task_id`.
 pub async fn write_input(
     files: &PluginFiles,
+    caller: &Ctx,
     task_id: &str,
     name: &str,
     bytes: Vec<u8>,
 ) -> Result<(), StoreError> {
-    write_chunks(files, input_name(task_id, name), bytes).await?;
+    write_chunks(files, caller, input_name(task_id, name), bytes).await?;
     Ok(())
 }
 
 /// Replaces `name` with `bytes` through the async chunk source.
 pub async fn write_chunks(
     files: &PluginFiles,
+    caller: &Ctx,
     name: String,
     bytes: Vec<u8>,
 ) -> Result<(), StoreError> {
     let bytes = Arc::new(Mutex::new(Some(bytes)));
     files
-        .write(NameRequest { name }, move || {
+        .write(caller, NameRequest { name }, move || {
             let bytes = bytes.clone();
             Box::pin(async move {
                 let next = bytes.lock().unwrap().take();
@@ -452,6 +466,7 @@ pub fn sha256(bytes: &[u8]) -> String {
 /// bytes written and their SHA-256.
 pub async fn write_result(
     files: &PluginFiles,
+    caller: &Ctx,
     task_id: &str,
     name: &str,
     source: impl Read + Send + 'static,
@@ -461,6 +476,7 @@ pub async fn write_result(
     let counted = digest.clone();
     files
         .write(
+            caller,
             NameRequest {
                 name: result_name(task_id, name),
             },
@@ -499,6 +515,7 @@ pub struct StagedResult {
 /// instead of being published short or mixed.
 pub async fn stage_result_from(
     files: &Arc<PluginFiles>,
+    caller: &Ctx,
     task_id: &str,
     source_name: &str,
     max_bytes: Option<u64>,
@@ -514,6 +531,7 @@ pub async fn stage_result_from(
     let wanted = expected.clone();
     files
         .write(
+            caller,
             NameRequest {
                 name: staging.clone(),
             },
@@ -581,6 +599,7 @@ pub async fn stage_result_from(
 /// digest are unchanged. The staging file is removed on both outcomes.
 pub async fn commit_staged_result(
     files: &Arc<PluginFiles>,
+    caller: &Ctx,
     task_id: &str,
     name: &str,
     staged: &StagedResult,
@@ -594,6 +613,7 @@ pub async fn commit_staged_result(
     let page = offset.clone();
     files
         .write(
+            caller,
             NameRequest {
                 name: final_name.clone(),
             },
@@ -630,12 +650,15 @@ pub async fn commit_staged_result(
     let bytes = digest.bytes();
     let sha256 = digest.sha256();
     let _ = files
-        .remove(NameRequest {
-            name: staged.staging.clone(),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: staged.staging.clone(),
+            },
+        )
         .await;
     if bytes != staged.bytes || sha256 != staged.sha256 {
-        let _ = files.remove(NameRequest { name: final_name }).await;
+        let _ = files.remove(caller, NameRequest { name: final_name }).await;
         return Err(StoreError::Invalid(
             "the staged result changed while it was committed".into(),
         ));
@@ -644,44 +667,65 @@ pub async fn commit_staged_result(
 }
 
 /// Removes a staging file whose result is not going to be published.
-pub async fn discard_staged_result(files: &PluginFiles, staged: &StagedResult) {
+pub async fn discard_staged_result(files: &PluginFiles, caller: &Ctx, staged: &StagedResult) {
     let _ = files
-        .remove(NameRequest {
-            name: staged.staging.clone(),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: staged.staging.clone(),
+            },
+        )
         .await;
 }
 
 /// Removes one result file of `task_id`, if it exists.
 pub async fn remove_result(
     files: &PluginFiles,
+    caller: &Ctx,
     task_id: &str,
     name: &str,
 ) -> Result<(), StoreError> {
     files
-        .remove(NameRequest {
-            name: result_name(task_id, name),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: result_name(task_id, name),
+            },
+        )
         .await?;
     Ok(())
 }
 
 /// Removes the task's work directory, if it exists.
-pub async fn remove_work(files: &PluginFiles, task_id: &str) -> Result<(), StoreError> {
+pub async fn remove_work(
+    files: &PluginFiles,
+    caller: &Ctx,
+    task_id: &str,
+) -> Result<(), StoreError> {
     files
-        .remove(NameRequest {
-            name: work_name(task_id),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: work_name(task_id),
+            },
+        )
         .await?;
     Ok(())
 }
 
 /// Removes the whole task directory with its inputs and results.
-pub async fn remove_task(files: &PluginFiles, task_id: &str) -> Result<(), StoreError> {
+pub async fn remove_task(
+    files: &PluginFiles,
+    caller: &Ctx,
+    task_id: &str,
+) -> Result<(), StoreError> {
     files
-        .remove(NameRequest {
-            name: task_dir(task_id),
-        })
+        .remove(
+            caller,
+            NameRequest {
+                name: task_dir(task_id),
+            },
+        )
         .await?;
     Ok(())
 }

@@ -302,7 +302,7 @@ impl SettingsService {
         }
         let task = {
             let _guard = self.gate.lock().unwrap();
-            self.check_open(cancel)?;
+            self.check_open(&CancellationToken::new())?;
             let owner = self.clone();
             let cancel = cancel.clone();
             self.updates.spawn(async move {
@@ -431,7 +431,7 @@ impl SettingsService {
         cancel: &CancellationToken,
     ) -> Result<SettingsSnapshot<D>> {
         document.validate()?;
-        self.check_open(cancel)?;
+        self.check_open(&CancellationToken::new())?;
         let path = self.path::<D>(scope)?;
         self.replace(
             typed::<D>(),
@@ -489,7 +489,7 @@ impl SettingsService {
     ) -> Result<SettingsSnapshot<F::Document>> {
         let task = {
             let _guard = self.gate.lock().unwrap();
-            self.check_open(cancel)?;
+            self.check_open(&CancellationToken::new())?;
             let owner = self.clone();
             let expected = expected.to_owned();
             let cancel = cancel.clone();
@@ -500,6 +500,7 @@ impl SettingsService {
                         .await;
                 }
                 let stopping = owner.stopping.clone();
+                let caller = Ctx::root().map_err(|_| SettingsError::Closed)?;
                 let file = async move {
                     let check = std::sync::Mutex::new(Some(check));
                     let changed = format.clone();
@@ -512,6 +513,7 @@ impl SettingsService {
                     let outcome = owner
                         .files
                         .update(
+                            &caller,
                             UpdateRequest {
                                 path,
                                 claim_id: None,
@@ -600,12 +602,8 @@ impl SettingsService {
                         Err(error) => Err(error.into()),
                     }
                 };
-                tokio::select! {
-                    biased;
-                    _ = stopping.cancelled() => Err(SettingsError::Closed),
-                    _ = cancel.cancelled() => Err(SettingsError::Cancelled),
-                    result = file => result,
-                }
+                let _ = stopping;
+                file.await
             })
         };
         task.await?
@@ -696,11 +694,7 @@ impl DynPlugin for SettingsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let files = ctx.require_at(&self.files)?;
-            let roots = ctx.get::<FileStorageRoots>().ok_or_else(|| {
-                rutis::Error::from(ErrorKind::PluginFailed(
-                    "Settings FileStorageRoots is unavailable".into(),
-                ))
-            })?;
+            let roots = Arc::new(FileStorageRoots::new(files.clone()));
             let database = match &self.database {
                 Some(key) => Some(ctx.require_at(key)?),
                 None => None,

@@ -1,5 +1,7 @@
 use super::{ShellStatus, native, parse_preference, resolve_shell};
 use crate::file_storage::{Bytes, FileError, FileStorage, ReadRequest, RootRef, UpdateRequest};
+use rutis::Ctx;
+use rutis::host::CtxHost;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{ffi::OsString, path::PathBuf, sync::Arc};
@@ -214,8 +216,10 @@ impl ExecShellSettingsHost {
             .into_owned();
         let expected = request.expected_revision;
         let written = bytes.clone();
+        let caller = Ctx::root().map_err(|_| ExecShellSettingsError::Unavailable)?;
         storage
             .update(
+                &caller,
                 UpdateRequest {
                     path,
                     claim_id: None,

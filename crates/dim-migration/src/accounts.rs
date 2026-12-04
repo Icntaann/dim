@@ -4,6 +4,7 @@ use crate::{
     source::{Source, fingerprint},
 };
 use dim_agent_capabilities::file_storage::{Bytes, UpdateRequest};
+use rutis::{Ctx, host::CtxHost};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -25,6 +26,7 @@ async fn insert(
     target
         .files
         .update(
+            &Ctx::root().unwrap(),
             UpdateRequest {
                 path,
                 claim_id: None,
@@ -393,6 +395,7 @@ async fn import_mcp(
     target
         .files
         .update(
+            &Ctx::root().unwrap(),
             UpdateRequest {
                 path,
                 claim_id: None,

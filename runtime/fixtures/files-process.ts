@@ -27,9 +27,9 @@ export default definePlugin({
     const files = ctx.use<PluginFiles>('pluginFiles')
     await ctx.use<ManagementMethods>('managementMethods').register(
       'files',
-      ['read', 'write', 'hold', 'missing', 'invalid', 'bytes', 'envelope', 'list', 'remove', 'invalid_names', 'directory', 'pinned', 'absent', 'stream', 'failed_stream', 'cancel_stream'].map(name => ({
+      ['read', 'write', 'hold', 'missing', 'invalid', 'bytes', 'envelope', 'large_text', 'list', 'remove', 'invalid_names', 'directory', 'pinned', 'absent', 'stream', 'failed_stream', 'cancel_stream'].map(name => ({
         name: `files.${name}`,
-        mutating: ['write', 'hold', 'bytes', 'remove', 'directory', 'stream', 'failed_stream', 'cancel_stream'].includes(name),
+        mutating: ['write', 'hold', 'bytes', 'large_text', 'remove', 'directory', 'stream', 'failed_stream', 'cancel_stream'].includes(name),
         interruption: 'drain', progress: ['hold', 'cancel_stream'].includes(name),
       })),
       async (call, cancelled, progress) => {
@@ -71,6 +71,10 @@ export default definePlugin({
             const bytes = await files.readBytes({ name: 'public-files/state.json' })
             return { ok: true, value: bytes === null ? null : new TextDecoder().decode(Buffer.from(bytes, 'base64')) }
           }) }
+        }
+        if (call.method === 'files.large_text') {
+          const text = 'x'.repeat(16 * 1024 * 1024)
+          return { kind: 'value', value: await outcome(() => files.withLock({ name: 'public-files/large.json' }, async () => ({ text, value: { length: text.length } }))) }
         }
         if (call.method === 'files.list') {
           return { kind: 'value', value: await outcome(() => files.list({ prefix: 'public-files' })) }

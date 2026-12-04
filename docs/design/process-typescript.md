@@ -457,7 +457,7 @@ envelope, `readBytes({name})` and `replaceBytes({name, bytes})` carry raw bytes.
 file fails `invalid_data` and leaves it untouched, and a binary read of a text
 file returns its envelope bytes. The byte operations are whole-buffer and
 capped at 8 MiB, which bounds one allocation. A text replacement is admitted
-when its serialized record fits FileStorage's 8 MiB whole-update limit; a larger
+when its inner text fits the 16 MiB text-record limit; a larger
 one fails `invalid_data` before the file changes. This is the owner's content
 limit, independent of transport framing; the former 16 MiB frame is not a text
 record limit.
