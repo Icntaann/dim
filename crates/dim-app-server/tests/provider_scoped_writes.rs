@@ -278,3 +278,58 @@ async fn summary_writes_scope_their_replies_and_payloads() {
     summary_model_and_preference_replies_build_no_discarded_projection().await;
     summary_writes_decode_only_the_target_at_one_and_4096_models().await;
 }
+
+/// The static write guard keeps its typed error: enabling a non-anonymous
+/// Provider with no credential is refused as auth-required, not as a storage
+/// validation failure.
+#[tokio::test]
+async fn an_enabled_static_provider_without_a_credential_requires_auth() {
+    let cancel = CancellationToken::new();
+    let home = temp_home("provider-auth-required");
+    let (root, provider) = provider_root(&home).await;
+    let id = "00000000-0000-4000-8000-000000001758";
+    let config = dim_app_server::provider::CreateProvider {
+        provider_id: id.into(),
+        display_name: "Auth required".into(),
+        connection: dim_app_server::provider::ConnectionInput {
+            driver_kind: "openai-compatible".into(),
+            base_url: "http://127.0.0.1:1/v1".into(),
+            auth: dim_app_server::provider::StaticAuth::Bearer,
+            network: None,
+            headers: None,
+            credential: None,
+        },
+        models: vec![model("model-0000", "Distinct 0000")],
+        enabled: false,
+        glued_prefix: None,
+    };
+    provider.create(config, &cancel).await.unwrap();
+    let error = match provider
+        .update_reply(
+            id.into(),
+            1,
+            serde_json::from_value(json!({"enabled":true,"gluedPrefix":"prefix"})).unwrap(),
+            dim_app_server::provider::UpdateReplyKind::Summary,
+            &cancel,
+        )
+        .await
+    {
+        Ok(_) => panic!("enabling without a credential must fail"),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(error, dim_app_server::provider::ProviderError::AuthRequired),
+        "{error:?}"
+    );
+    let list = provider.list(&cancel).await.unwrap();
+    let row = list
+        .providers
+        .iter()
+        .find(|row| row.provider_id == id)
+        .unwrap();
+    assert_eq!(row.version, 1);
+    assert!(!row.enabled);
+    drop(provider);
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
