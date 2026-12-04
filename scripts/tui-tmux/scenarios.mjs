@@ -2458,6 +2458,72 @@ const scenarios = [
     },
   },
   ...['scrollback', 'fullscreen'].map((mode) => ({
+    name: `${mode}_dollar_opens_the_skill_picker`,
+    area: 'skills',
+    title: '$ opens a Skills-only picker and Enter fills the draft before sending',
+    async run(tui) {
+      await tui.setup({
+        files: {
+          '.agents/skills/review-flow/SKILL.md': '---\nname: review-flow\ndescription: Review a draft\n---\nFollow the review flow.',
+          '.agents/skills/review-note/SKILL.md': '---\nname: review-note\ndescription: Review a note\n---\nRead the selected review note.',
+        },
+        respond: () => ({text: ANSWER}),
+      });
+      const args = ['--cwd', path.join(tui.root, 'workspace')];
+      if (mode === 'fullscreen') args.push('--fullscreen');
+      const terminal = await tui.launch(args, {waitForComposer: true});
+
+      terminal.send('$');
+      await terminal.waitFor('Review a draft');
+      await terminal.waitFor('Review a note');
+      const picker = terminal.capture();
+      assert.match(picker, /\sreview-flow\s+Review a draft/);
+      assert.match(picker, /\sreview-note\s+Review a note/);
+      assert(!/\s\/new\s/.test(picker), 'the list has no slash commands');
+      terminal.send('draft');
+      await terminal.waitFor('No matches');
+      terminal.key('Enter');
+      assert(await settleWithout(tui.model, (request) => userText(request).includes('$draft')), 'Enter does not send an unmatched query');
+      assert.match(terminal.capture(), /\$draft\b/, 'Enter keeps an unmatched query');
+      terminal.key('Escape');
+      await terminal.waitFor('Review a draft');
+      terminal.key('Escape');
+      await terminal.waitForAbsent('Review a draft');
+
+      terminal.send('$review-');
+      await terminal.waitFor('$review-');
+      terminal.key('Down', 'Enter');
+      terminal.send('check this note');
+      await terminal.waitFor('/skill:review-note check this note');
+      assert.equal(turnRequests(tui.model).length, 0, 'completing the Skill does not send');
+      terminal.key('Enter');
+      const turn = await waitForRequest(tui.model, (request) => request.tools?.length && userText(request).includes('check this note'));
+      assert(userText(turn.body).includes('Read the selected review note.'), 'the submitted reference loads the selected Skill');
+      await terminal.waitFor(ANSWER);
+      await terminal.untilComposer();
+
+      terminal.send('review-note');
+      terminal.key('Home');
+      terminal.send('$');
+      await terminal.waitFor('$review-note');
+      assert(!terminal.capture().includes('Tab / Enter complete'), '$ in an existing draft stays literal');
+
+      terminal.key('End', 'C-u');
+      terminal.paste('$review-note');
+      terminal.key('Enter');
+      await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note');
+      await terminal.untilComposer();
+      terminal.send('$ draft');
+      await terminal.waitFor('$ draft');
+      terminal.key('Home', 'Up');
+      await terminal.waitForAbsent('$ draft');
+      assert(!terminal.capture().includes('Tab / Enter complete'), 'history recall does not open the Skill picker');
+      const after = tui.model.requests.length;
+      terminal.key('Enter');
+      await waitForRequest(tui.model, (request) => request.tools?.length && userText(request) === '$review-note', {after});
+    },
+  })),
+  ...['scrollback', 'fullscreen'].map((mode) => ({
     name: `${mode}_skill_draft_at_home_and_over_a_question`,
     area: 'skills',
     title: 'A Skill completes at Home and keeps the task draft in focus over a question',
@@ -2539,12 +2605,12 @@ const scenarios = [
       const args = ['--cwd', path.join(tui.root, 'workspace')];
       if (mode === 'fullscreen') args.push('--fullscreen');
       const terminal = await tui.launch(args, {waitForComposer: true});
-      for (turn of ['command', 'skill row', 'skill draft']) {
+      for (turn of ['command', 'skill row', 'dollar skill row', 'skill draft']) {
         gate = Promise.withResolvers();
         terminal.send(`ask about ${turn}`);
         terminal.key('Enter');
         await waitForRequest(tui.model, (r) => r.tools?.length && userText(r).includes(`ask about ${turn}`));
-        terminal.send(turn === 'command' ? '/goal' : '/review-de');
+        terminal.send(turn === 'command' ? '/goal' : turn === 'dollar skill row' ? '$review-de' : '/review-de');
         await terminal.waitFor(turn === 'command' ? 'follow or change' : 'Tab / Enter complete');
         if (turn === 'skill draft') {
           terminal.key('Enter', 'Home');
@@ -2554,9 +2620,9 @@ const scenarios = [
         gate.resolve();
         await terminal.waitFor('answer required');
         if (turn !== 'skill draft') terminal.key(turn === 'command' ? 'Tab' : 'Enter');
-        if (turn === 'skill row') terminal.key('Home');
+        if (turn.endsWith('skill row')) terminal.key('Home');
         terminal.send('keep typing');
-        await terminal.waitFor({command: '/goal keep typing', 'skill row': 'keep typing/skill:review-demo', 'skill draft': 'before keep typing/skill:review-demo'}[turn]);
+        await terminal.waitFor(turn === 'command' ? '/goal keep typing' : `${turn === 'skill draft' ? 'before ' : ''}keep typing/skill:review-demo`);
         terminal.key('Escape');
         await terminal.waitFor(`Choose for ${turn}`);
         terminal.key('Down', 'Enter', 'Enter');

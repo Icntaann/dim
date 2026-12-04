@@ -111,12 +111,22 @@ Skill 行补全 `/skill:<name> ` 标记。没有匹配项时草稿保持不变�
 `Esc` 行为。Web 输入框遵循同样的层级
 （[Web 工作区 §4.2](../../design/web-workspace.md#42-model-discovery-and-slash-commands)）。
 
-Skill 行读作 `/skill:<name>`，带其描述。只列出已启用、未被其他来源遮蔽、且可被用户调用、名称可被 token 承载的 Skill：名称含 `A-Z`、`a-z`、`0-9`、`_`、`-`、`.` 之外字符，或以句点结尾的 Skill 无法被引用，因此也不列出。列表跟随会话的目录：
+`/` 菜单里的 Skill 行读作 `/skill:<name>`，带其描述。只列出已启用、未被其他来源遮蔽、且可被用户调用、名称可被 token 承载的 Skill：名称含 `A-Z`、`a-z`、`0-9`、`_`、`-`、`.` 之外字符，或以句点结尾的 Skill 无法被引用，因此也不列出。列表跟随会话的目录：
 Home 在启动时和从会话返回时读取启动工作区的 Skill 目录。进入或切换会话则读取该会话工作区的目录；`/reload-skills` 和 `/skills` 的状态变更也会刷新目录。不提供 `skills.catalog` 的守护进程只显示命令，不报错。
 选中 Skill 行时，Tab 和 Enter 都只填入 `/skill:<name> ` 以便继续输入，不发送。
 输入 `/skill:` 会把菜单缩到只剩 Skill：`skill:` 命名空间之后的查询只匹配 Skill 名称。以 `/skill:` 开头的草稿作为消息发送，绝不当作命令执行；token 只要位于消息开头或空白之后，就可以出现在句中。Skill 排在命令之后；
 只有当查询是某个 Skill 名称的前缀、且不是任何命令名或别名的前缀时，Skill 才排在前面；因此与命令同名的 Skill 两行都保留，命令在前。
-`/` 是唯一的触发器：`@` 仍是文件选择器。
+
+在 scrollback 和 fullscreen 模式下，在空输入框键入 `$` 会列出与 `/` 菜单相同的可选 Skill，但每行只显示技能名和描述，不带 `/skill:` 前缀。
+继续输入按 Skill 名称筛选，上下方向键移动选中项。Enter 或 Tab 仍然填入 `/skill:<name>` 引用，不发送草稿。
+没有匹配结果时，Enter 保留查询，不发送。Esc 先清除筛选，再关闭未筛选的列表。
+在已有草稿中键入 `$` 仍是普通文本。`/` 仍打开综合命令菜单，`@` 仍打开文件选择器。
+
+```text
+› $|                     Enter → › /skill:status |
+  > status
+    staged
+```
 
 草稿和聊天记录都高亮同一个 `/skill:<name>` 引用，后续输入按普通文字显示：
 
@@ -183,7 +193,7 @@ Commands
   /compact     compact the context of the shown line
   /usage       show the context window usage
   /effort      show or set the reasoning effort
-  $commit      write a commit message for the staged changes
+  /skill:commit  write a commit message for the staged changes
 
 / + Enter          -> start a new session
 /ex + Enter        -> /exit (completion only)
