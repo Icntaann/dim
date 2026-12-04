@@ -180,9 +180,14 @@ impl Matcher {
         let aliased = |candidate: &str| aliases.iter().any(|alias| candidate == alias);
         match self {
             Self::All => true,
-            Self::Names(names) => names
-                .iter()
-                .any(|candidate| candidate == name || aliased(candidate)),
+            // The former opaque shape names an identity, never a literal tool:
+            // it selects only through the alias the call's own declaration
+            // derives, so a registration that merely occupies the spelling is
+            // not selected by a matcher written for the MCP tool.
+            Self::Names(names) => names.iter().any(|candidate| {
+                (candidate == name && !crate::mcp_names::is_legacy_spelling(candidate))
+                    || aliased(candidate)
+            }),
             Self::Pattern(pattern) => {
                 pattern.is_match(name) || aliases.iter().any(|alias| pattern.is_match(alias))
             }
