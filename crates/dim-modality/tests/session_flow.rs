@@ -9,7 +9,6 @@ use dim_agent_capabilities::host::{
     HostFuture, ModalityConnection, ModelChunk, ModelConnection, ModelDriver, ModelStopReason,
     ModelStream,
 };
-use dim_agent_capabilities::methods::RpcError;
 use dim_agent_capabilities::{defaults, host::ToolDriver};
 use dim_agent_runtime::{AgentBuilder, AgentConfig, Feature, Names, SessionConfig};
 use dim_agent_types::grant::GrantMode;
@@ -20,8 +19,7 @@ use dim_agent_types::{
 use dim_app_server::{RunningServer, ServerConfig, serve};
 use dim_modality::{
     AdapterError, AdapterFuture, AdapterOperation, AdapterOutput, Job, JobFile, ModalityAdapter,
-    ModalityAdapterService, ModalityTasksError, RealtimeEvent, RealtimeFrame, RealtimeOpened,
-    RemoteCancel, Submitted,
+    ModalityAdapterService, RealtimeEvent, RealtimeFrame, RealtimeOpened, RemoteCancel, Submitted,
 };
 use rutis::Ctx;
 use rutis::Plugin;
@@ -997,43 +995,6 @@ async fn a_build_unavailable_operation_keeps_the_owner_code_and_reasons_in_the_t
     }
     assert_eq!(tool_text(&session), expected);
     session.cleanup().await;
-}
-
-#[test]
-fn every_owner_code_round_trips_through_the_data_face_error() {
-    for (code, number) in [
-        ("invalid_input", -32602),
-        ("invalid_params", -32602),
-        ("not_found", -32000),
-        ("unavailable", -32000),
-        ("modality_unavailable", -32000),
-        ("modality_unknown_operation", -32000),
-        ("modality_invalid_selection", -32000),
-        ("modality_conflict", -32000),
-        ("model_unavailable", -32000),
-        ("default_unavailable", -32000),
-        ("no_default_model", -32000),
-        ("provider_error", -32000),
-        ("realtime_limit", -32000),
-        ("storage_error", -32000),
-        ("operation_interrupted", -32000),
-        ("service_reloading", -32000),
-        ("modality_failed", -32000),
-    ] {
-        let message = format!("{code} message");
-        let face = ModalityTasksError::from(RpcError::app(number, code, message.clone()));
-        assert_eq!(face.code(), code, "{code}");
-        let back = RpcError::from(face);
-        assert_eq!(back.code, number, "{code}");
-        assert_eq!(back.message, message, "{code}");
-        let data = back.data.expect("the owner's code travels as data");
-        assert_eq!(data.app_error, code, "{code}");
-        assert!(data.details.is_empty(), "{code}");
-        assert!(data.daemon_busy.is_none(), "{code}");
-    }
-    let unknown = ModalityTasksError::from(RpcError::app(-32000, "future_code", "future message"));
-    assert_eq!(unknown.code(), "modality_failed");
-    assert_eq!(unknown.to_string(), "future message");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

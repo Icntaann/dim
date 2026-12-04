@@ -3299,3 +3299,46 @@ mod tests {
         assert_eq!(confinement_code(&limit), "executor_error");
     }
 }
+
+#[cfg(test)]
+mod error_tests {
+    use super::{ModalityTasksError, RpcError};
+
+    #[test]
+    fn every_owner_code_round_trips_through_the_data_face_error() {
+        for (code, number) in [
+            ("invalid_input", -32602),
+            ("invalid_params", -32602),
+            ("not_found", -32000),
+            ("unavailable", -32000),
+            ("modality_unavailable", -32000),
+            ("modality_unknown_operation", -32000),
+            ("modality_invalid_selection", -32000),
+            ("modality_conflict", -32000),
+            ("model_unavailable", -32000),
+            ("default_unavailable", -32000),
+            ("no_default_model", -32000),
+            ("provider_error", -32000),
+            ("realtime_limit", -32000),
+            ("storage_error", -32000),
+            ("operation_interrupted", -32000),
+            ("service_reloading", -32000),
+            ("modality_failed", -32000),
+        ] {
+            let message = format!("{code} message");
+            let face = ModalityTasksError::from(RpcError::app(number, code, message.clone()));
+            assert_eq!(face.code(), code, "{code}");
+            let back = RpcError::from(face);
+            assert_eq!(back.code, number, "{code}");
+            assert_eq!(back.message, message, "{code}");
+            let data = back.data.expect("the owner's code travels as data");
+            assert_eq!(data.app_error, code, "{code}");
+            assert!(data.details.is_empty(), "{code}");
+            assert!(data.daemon_busy.is_none(), "{code}");
+        }
+        let unknown =
+            ModalityTasksError::from(RpcError::app(-32000, "future_code", "future message"));
+        assert_eq!(unknown.code(), "modality_failed");
+        assert_eq!(unknown.to_string(), "future message");
+    }
+}
