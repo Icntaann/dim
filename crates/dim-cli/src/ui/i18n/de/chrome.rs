@@ -119,6 +119,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
             "Nachrichten in der Warteschlange steuern oder löschen"
         }
         "export this conversation" => "dieses Gespräch exportieren",
+        "copy the last assistant message as Markdown" => {
+            "letzte Assistentenantwort als Markdown kopieren"
+        }
+        "No assistant message to copy." => "Keine Assistentenantwort zum Kopieren vorhanden.",
+        "Copied the last assistant message as Markdown." => {
+            "Letzte Assistentenantwort als Markdown kopiert."
+        }
+        "Copy request sent to terminal." => "Kopieranfrage an das Terminal gesendet.",
+        "Could not copy: clipboard unavailable." => {
+            "Kopieren fehlgeschlagen: Zwischenablage nicht verfügbar."
+        }
+        "Usage: /copy" => "Verwendung: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "Die Ansicht hat vor /copy gewechselt. Es wurde nichts kopiert."
+        }
         "That message has already left the queue." => {
             "Diese Nachricht ist nicht mehr in der Warteschlange."
         }

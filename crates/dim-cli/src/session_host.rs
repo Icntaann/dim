@@ -1860,6 +1860,12 @@ impl Worker {
                 None,
                 "The centre moved before /usage ran; no report was printed",
             ),
+            Command::Copy { line, session } => (
+                session,
+                Some(line),
+                None,
+                "The centre moved before /copy ran; nothing was copied",
+            ),
             Command::Earlier { line, session, .. } => (
                 session,
                 Some(line),
@@ -2313,6 +2319,33 @@ impl Worker {
             }
             Command::Compact { line, .. } => self.compact(&line).await,
             Command::Report(request) => self.report_request(request).await,
+            Command::Copy { .. } => {
+                let text = match self.last_assistant_message().await {
+                    Ok(Some(text)) => text,
+                    Ok(None) => {
+                        self.send(Update::Notice("No assistant message to copy.".into()));
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.report(error.to_string(), true);
+                        return Ok(());
+                    }
+                };
+                if let Some(writer) = crate::clipboard::native_writer() {
+                    let written = tokio::task::spawn_blocking(move || {
+                        crate::clipboard::write_native(writer, &text)
+                    })
+                    .await;
+                    let notice = if written.is_ok_and(|result| result.is_ok()) {
+                        "Copied the last assistant message as Markdown."
+                    } else {
+                        "Could not copy: clipboard unavailable."
+                    };
+                    self.send(Update::Notice(notice.into()));
+                } else {
+                    self.send(Update::CopyToTerminal(text));
+                }
+            }
             Command::Export(format) => {
                 let extension = match format {
                     crate::export::Format::Markdown => "md",
@@ -6135,6 +6168,66 @@ impl Worker {
                 Err(error) => self.send(Update::Notice(format!("Branch details: {error}"))),
             }
         }
+    }
+
+    async fn last_assistant_message(&mut self) -> crate::Result<Option<String>> {
+        let branch = &self.focus;
+        // A bounded window can omit the newest body or start halfway through it.
+        // Read backward at a fixed head, replaying one turn at a time without
+        // changing the shown window. Only the facts that form assistant rows
+        // need to travel across page boundaries.
+        let mut window = dim_client::window::Window::default();
+        let display = self
+            .client
+            .supports(&["session.history.display", "session.history.detail"]);
+        let indexed = self.client.offers("session.history.display.transcript");
+        let mut turn = Vec::new();
+        loop {
+            let params = window.params_with_display(&self.session_id, branch, false, indexed);
+            let (page, at_start): (dim_client::wire::HistoryWindow, bool) = if display {
+                let page: dim_client::wire::DisplayPage =
+                    self.client.typed("session.history.display", params).await?;
+                let at_start = indexed && page.done();
+                (page.into(), at_start)
+            } else {
+                (self.client.typed("session.history", params).await?, false)
+            };
+            let before = page.next(window.before, window.through)?;
+            for value in page.events.into_iter().rev() {
+                let event: Event = serde_json::from_value(value)?;
+                match &event.content {
+                    EventContent::Text(_)
+                    | EventContent::ToolUse(_)
+                    | EventContent::ModelEnd(_) => turn.push(event),
+                    EventContent::TurnEnd(_)
+                        if let Some(text) = Self::assistant_in_turn(branch, &mut turn) =>
+                    {
+                        return Ok(Some(text));
+                    }
+                    _ => {}
+                }
+            }
+            let Some(before) = before.filter(|_| !at_start) else {
+                return Ok(Self::assistant_in_turn(branch, &mut turn));
+            };
+            window = dim_client::window::Window::earlier(before, page.through);
+        }
+    }
+
+    fn assistant_in_turn(branch: &str, reversed: &mut Vec<Event>) -> Option<String> {
+        let mut projection = Projection::for_branch(branch);
+        for event in reversed.drain(..).rev() {
+            projection.replay(branch, &event);
+        }
+        projection
+            .rows()
+            .iter()
+            .rev()
+            .find(|row| {
+                row.kind == crate::model::view::RowKind::AssistantMessage
+                    && !row.text.trim().is_empty()
+            })
+            .map(|row| row.text.clone())
     }
 
     /// The transcript the screen shows: the focused line's, or `main`'s.

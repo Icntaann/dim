@@ -268,7 +268,7 @@ order, not alphabetically or by recent use. The menu draws no category column:
 ```text
 /new /resume /models /compact /usage
 /effort /fast /agent /permissions /settings
-/branch /fork /lines /timeline /queue /export /earlier /goal
+/branch /fork /lines /timeline /queue /export /copy /earlier /goal
 /tasks /rename /devices /web /connect /login
 /skills /reload-skills /mcp /plugins /runtime
 /hooks /scheduled /workflow /workflow:save
@@ -3296,6 +3296,41 @@ session is open. Ctrl+C before the open reply exits 130 and opens nothing. A `di
 prints its `connection` object as the first line and then holds: the caller talks to the
 provider's own transport, stdin lines are ignored, and EOF or Ctrl+C still closes the session
 over `modality.realtime.close`.
+
+## Copy the last assistant message
+
+In scrollback and fullscreen, `/copy` takes no arguments and requires an open
+Session. Its menu description is `copy the last assistant message as Markdown`.
+It uses the branch currently shown, regardless of scroll position, mouse
+selection or tool expansion. Switching branches changes which reply it copies.
+
+Starting at the end of that branch, select the most recent finished assistant
+body containing non-whitespace text. A still-streaming answer leaves the
+previous finished body eligible. Copy that body's source text verbatim,
+including Markdown syntax, indentation, and leading and trailing newlines.
+The projection joins consecutive text deltas in order. A tool call ends the
+preceding body, so an answer after the call is a separate candidate. Thinking,
+tool calls and results, user messages, UI status and terminal styling are
+excluded. When the branch has no eligible body, leave the clipboard untouched.
+
+```text
+> /copy
+  No assistant message to copy.
+
+> /copy
+  Copied the last assistant message as Markdown.
+
+> /copy
+  Could not copy: clipboard unavailable.
+
+> /copy
+  Copy request sent to terminal.
+```
+
+Show the success message after a native clipboard write succeeds. When using
+OSC 52, the last message confirms delivery of the request to the terminal.
+The terminal controls whether it accepts the request. A write error uses the
+clipboard-unavailable message.
 
 ## Conversation export
 
