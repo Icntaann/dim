@@ -284,7 +284,7 @@ pub enum LineState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApprovalView {
     pub member: Option<
-        Result<dim_agent_types::MemberApprovalDescriptor, crate::member_approval::DetailError>,
+        Result<dim_agent_types::MemberApprovalDescriptorView, crate::member_approval::DetailError>,
     >,
     pub request_id: String,
     pub branch_id: String,
@@ -431,14 +431,48 @@ pub enum MemberTarget {
     Provider,
 }
 
-/// The last stored run the owner returned for this Session.
+/// The task view's control request for one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkflowAction {
+    Pause,
+    Resume,
+    Stop,
+}
+
+impl WorkflowAction {
+    /// The `workflow.control` action name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Stop => "stop",
+        }
+    }
+
+    /// The row's word while the request awaits its reply.
+    pub fn pending(self) -> &'static str {
+        match self {
+            Self::Pause => "Pausing",
+            Self::Resume => "Resuming",
+            Self::Stop => "Stopping",
+        }
+    }
+}
+
+/// The last stored run the owner returned for this Session, with the page of
+/// activities that read carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkflowView {
     pub run: crate::wire::WorkflowRun,
+    pub activities: Vec<crate::wire::WorkflowActivity>,
+    /// The run has more activities than this page holds.
+    pub activities_truncated: bool,
+    /// How many activities the run has.
+    pub activities_total: u32,
     /// The owner no longer returns the run; the record is the last observed.
     pub unavailable: bool,
-    /// A stop request awaits its reply.
-    pub stop_pending: bool,
+    /// A control request awaits its reply.
+    pub pending: Option<WorkflowAction>,
 }
 
 /// How far the Session's Workflow runs are known.
@@ -447,8 +481,6 @@ pub enum WorkflowInventory {
     /// The connection offers no `workflow.status`.
     #[default]
     Absent,
-    /// An explicit discovery has not replied yet.
-    Loading,
     Ready,
     /// Reads stopped after an error; `observed` when some read succeeded.
     Failed {
@@ -519,8 +551,8 @@ pub struct ViewSnapshot {
     pub task_history_loading: usize,
     pub task_history_errors: Vec<String>,
     pub workflow: WorkflowInventory,
-    /// The connection offers `workflow.stop`.
-    pub workflow_stop: bool,
+    /// The connection offers `workflow.control`.
+    pub workflow_control: bool,
     /// The newest turn that ended on main: its sequence and how it ended.
     pub ended: Option<(u64, TurnEnd)>,
     /// `main` followed by this Session's lines, as the lines panel lists them.

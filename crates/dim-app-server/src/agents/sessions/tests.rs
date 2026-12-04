@@ -158,6 +158,8 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
         starter: None,
         origin: None,
         title: None,
+        tools: None,
+        skills: None,
         worktree: None,
     };
     // The previous process reserved the launch but stopped before committing a Session.
@@ -279,6 +281,173 @@ async fn launch_lifecycle(postgres: Option<std::path::PathBuf>) {
     server.join().await.unwrap();
 }
 
+/// Without a starter, a launch that chooses no policy is read-only; a wider
+/// request is still capped by the host Session default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_launch_without_a_starter_is_read_only_unless_it_requests_a_policy() {
+    use crate::agents::sessions::LaunchRequest;
+    use dim_agent_types::{PermissionPolicy, PermissionPreset};
+
+    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/agents-launch-policy")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::install(&mut builder);
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::adapters::MockTools),
+    );
+    let defaults = SessionConfig {
+        permission_policy: PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            ..PermissionPolicy::default()
+        },
+        ..SessionConfig::default()
+    };
+    let server = crate::serve(
+        builder,
+        crate::ServerConfig {
+            database_path: Some(directory.join("dimcode.sqlite")),
+            session_defaults: defaults.clone(),
+            startup_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let request = |launch_id: &str, policy: Option<PermissionPolicy>| LaunchRequest {
+        launch_id: Some(launch_id.into()),
+        agent: None,
+        cwd: directory.to_string_lossy().into_owned(),
+        model: None,
+        policy,
+        starter: None,
+        origin: None,
+        title: None,
+        tools: None,
+        skills: None,
+        worktree: None,
+    };
+
+    let launched = index
+        .launch(request("workflow:default", None))
+        .await
+        .unwrap();
+    assert_eq!(
+        launched.policy,
+        PermissionPolicy::default(),
+        "a launch that names neither a starter nor a policy is read-only"
+    );
+
+    let wider = PermissionPolicy {
+        preset: PermissionPreset::FullAccess,
+        ..PermissionPolicy::default()
+    };
+    let capped = index
+        .launch(request("workflow:capped", Some(wider)))
+        .await
+        .unwrap();
+    assert_eq!(
+        capped.policy, defaults.permission_policy,
+        "the host Session default still caps a wider request"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launch_id_reclaims_a_stale_reservation() {
+    use crate::agents::sessions::{LaunchRequest, launch_fingerprint};
+
+    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target/agents-launch-stale")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&directory).unwrap();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::defaults::install(&mut builder);
+    dim_agent_capabilities::defaults::mock_model_hosts(&mut builder);
+    dim_agent_capabilities::defaults::tool_host(
+        &mut builder,
+        Arc::new(dim_agent_capabilities::adapters::MockTools),
+    );
+    let server = crate::serve(
+        builder,
+        crate::ServerConfig {
+            database_path: Some(directory.join("dimcode.sqlite")),
+            startup_timeout: Duration::from_secs(30),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let index = server.root.get::<AgentIndex>().unwrap();
+    let request = LaunchRequest {
+        launch_id: Some("workflow:stale:stage".into()),
+        agent: None,
+        cwd: directory.to_string_lossy().into_owned(),
+        model: None,
+        policy: None,
+        starter: None,
+        origin: None,
+        title: None,
+        tools: None,
+        skills: None,
+        worktree: None,
+    };
+    let fingerprint = launch_fingerprint(&request).unwrap();
+    let key = request.launch_id.clone().unwrap();
+    assert!(
+        index
+            .reserve_launch_key(key, fingerprint, 0)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let launched = index.launch(request).await.unwrap();
+    assert!(!launched.session_id.is_empty());
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+/// A launch stored before `tools` and `skills` existed omits both keys. An
+/// identical retry with both omitted must match that stored fingerprint, while
+/// naming either list is a different request.
+#[test]
+fn an_omitted_tool_or_skill_list_keeps_the_stored_fingerprint() {
+    use crate::agents::sessions::{LaunchRequest, launch_fingerprint};
+
+    let request = LaunchRequest {
+        launch_id: Some("workflow:stage".into()),
+        agent: None,
+        cwd: "/work".into(),
+        model: None,
+        policy: None,
+        starter: None,
+        origin: None,
+        title: None,
+        tools: None,
+        skills: None,
+        worktree: None,
+    };
+    let stored = r#"{"agent":null,"cwd":"/work","model":null,"policy":null,"starter":null,"origin":null,"title":null,"worktree":null}"#;
+    assert_eq!(launch_fingerprint(&request).unwrap(), stored);
+
+    let tools = LaunchRequest {
+        tools: Some(vec!["exec".into()]),
+        ..request.clone()
+    };
+    let skills = LaunchRequest {
+        skills: Some(vec!["review".into()]),
+        ..request.clone()
+    };
+    assert_ne!(launch_fingerprint(&tools).unwrap(), stored);
+    assert_ne!(launch_fingerprint(&skills).unwrap(), stored);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_resolution_does_not_consume_the_launch_id() {
     use crate::agents::sessions::LaunchRequest;
@@ -314,6 +483,8 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
         starter: None,
         origin: None,
         title: None,
+        tools: None,
+        skills: None,
         worktree: None,
     };
     assert!(index.launch(request).await.is_err());
@@ -327,6 +498,8 @@ async fn a_failed_resolution_does_not_consume_the_launch_id() {
         starter: None,
         origin: None,
         title: None,
+        tools: None,
+        skills: None,
         worktree: None,
     };
     let launched = index.launch(request).await.unwrap();

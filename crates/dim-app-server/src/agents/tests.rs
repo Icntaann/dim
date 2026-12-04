@@ -221,6 +221,8 @@ async fn launch(index: &Arc<AgentIndex>, agent: Option<String>, cwd: &Path) -> S
             starter: None,
             origin: None,
             title: None,
+            tools: None,
+            skills: None,
             worktree: None,
         })
         .await

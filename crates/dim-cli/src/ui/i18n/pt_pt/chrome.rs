@@ -117,6 +117,21 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "+{count} mais · {hint}",
         "steer or delete queued messages" => "orientar com mensagens em fila ou eliminá-las",
         "export this conversation" => "exportar esta conversa",
+        "copy the last assistant message as Markdown" => {
+            "copiar a última mensagem do assistente em Markdown"
+        }
+        "No assistant message to copy." => "Não há mensagens do assistente para copiar.",
+        "Copied the last assistant message as Markdown." => {
+            "A última mensagem do assistente foi copiada em Markdown."
+        }
+        "Copy request sent to terminal." => "Pedido de cópia enviado ao terminal.",
+        "Could not copy: clipboard unavailable." => {
+            "Não foi possível copiar: a área de transferência está indisponível."
+        }
+        "Usage: /copy" => "Utilização: /copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "A vista mudou antes de executar /copy. Nada foi copiado."
+        }
         "That message has already left the queue." => "Essa mensagem já saiu da fila.",
         "Exported {format}: {path}" => "Exportado em {format}: {path}",
         // tui.rs
@@ -1109,6 +1124,24 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "Normal",
         "Code Mode" => "Modo código",
         "Shell" => "Shell",
+        "Paused" => "Em pausa",
+        "Pausing" => "A colocar em pausa",
+        "Resuming" => "A retomar",
+        "Activities" => "Atividades",
+        "Only the first page of activities is shown" => {
+            "Apenas a primeira página de atividades é mostrada"
+        }
+        "Final result" => "Resultado final",
+        "The preview is cut; the run archive holds the whole result" => {
+            "A pré-visualização está cortada; o arquivo da execução guarda o resultado completo"
+        }
+        "No result yet" => "Ainda sem resultado",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p pausar · r retomar · x parar fluxo · Esc voltar"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p pausar · r retomar · x parar fluxo · Esc fechar"
+        }
         _ => return None,
     })
 }

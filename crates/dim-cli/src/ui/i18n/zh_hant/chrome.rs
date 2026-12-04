@@ -107,6 +107,17 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "+{count} more · {hint}" => "還有 {count} 則 · {hint}",
         "steer or delete queued messages" => "對佇列訊息執行 steer 或刪除",
         "export this conversation" => "匯出此對話",
+        "copy the last assistant message as Markdown" => "複製最後一則助手訊息的 Markdown 原文",
+        "No assistant message to copy." => "沒有可複製的助手訊息。",
+        "Copied the last assistant message as Markdown." => {
+            "已複製最後一則助手訊息的 Markdown 原文。"
+        }
+        "Copy request sent to terminal." => "已向終端機傳送複製請求。",
+        "Could not copy: clipboard unavailable." => "複製失敗：剪貼簿無法使用。",
+        "Usage: /copy" => "用法：/copy",
+        "The centre moved before /copy ran; nothing was copied" => {
+            "執行 /copy 前已切換對話，未複製內容"
+        }
         "That message has already left the queue." => "該訊息已離開佇列。",
         "Exported {format}: {path}" => "已匯出 {format}：{path}",
         // tui.rs
@@ -985,6 +996,22 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Normal" => "一般",
         "Code Mode" => "程式碼模式",
         "Shell" => "Shell",
+        "Paused" => "已暫停",
+        "Pausing" => "正在暫停",
+        "Resuming" => "正在繼續",
+        "Activities" => "活動",
+        "Only the first page of activities is shown" => "只顯示第一頁活動",
+        "Final result" => "最終結果",
+        "The preview is cut; the run archive holds the whole result" => {
+            "預覽已截斷；執行封存保留完整結果"
+        }
+        "No result yet" => "尚無結果",
+        "p pause · r resume · x stop workflow · Esc back" => {
+            "p 暫停 · r 繼續 · x 停止工作流程 · Esc 返回"
+        }
+        "p pause · r resume · x stop workflow · Esc close" => {
+            "p 暫停 · r 繼續 · x 停止工作流程 · Esc 關閉"
+        }
         _ => return None,
     })
 }
