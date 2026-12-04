@@ -6,7 +6,7 @@
 
 > **P3：按 rutis 现有能力重新设计。** rutis 是外部依赖，本文向 rutis 提出的需求已撤回（[原则 §4 第 8 条](../../../architecture/rust-agent/principles.md)）。
 
-Modality 是一个进程插件（[ADR 002](../../adr/002-plugin-scope.md)：任务与提供方连接在各 Session 间共享），是九个类别非对话式多模态工作的唯一入口：图像、视频、语音、音乐、音频、3D 资产、动作、实时和 OCR。它按类别报告可用性及原因，按操作从它自己的 `modality` 设置文档解析默认模型（显式 → 配置的默认值 → 经 Provider 选择自动解析），运行异步任务（提交、状态、等待、取消）并通过 `pluginFiles`（扩展）保存，并持有绑定到发起客户端连接的实时连接。提供方适配器内置于 Modality，或由进程内的 Rust 适配器插件以 `modalityAdapter` 的进程副本提供；在 Provider 暴露执行操作之前，外部语言适配器完全无法执行媒体，而 Provider 目前不提供该操作（[Provider 管理 §3.8](../appserver/provider-management.md#38-适配器的媒体执行)），因为 `submit`、`wait`、`cancelRemote` 和 `realtimeOpen` 携带不可序列化的 `ModalityConnection`；OCR 作为控制节点上的宿主任务运行，由 Modality 经 HostPlatform 的受限 spawn 启动所解析目标的 helper——Apple Vision 用本构建自带的 `dimcode` helper，插件提供的目标用其进程插件提供的 helper。它的方法是它注册到 `managementMethods` 的命名空间 `modality`：关于宿主的进程插件方法，由 Rpc 分发，从不提供给已配对的远程设备。Modality 的设置（含其操作默认值）是业务配置，存放在它自己的 Settings 业务来源中，经 Settings 类型化操作写入，在使用时读取。它没有 Session 或分支部分：不写任何 Timeline 事件，也不提供模型可见的工具。Rust 实现位于 `dim-modality` crate，它依赖 App Server 提供 Settings 服务与管理方法；OCR helper 的契约与 Apple Vision 引擎位于 `dim-ocr` crate；产品的安装器把它们与执行 aimux 媒体操作（A.2）的内置 `dim-modality-aimux` 适配器一起加入进程装配。
+Modality 是一个进程插件（[ADR 002](../../adr/002-plugin-scope.md)：任务与提供方连接在各 Session 间共享），是九个类别非对话式多模态工作的唯一入口：图像、视频、语音、音乐、音频、3D 资产、动作、实时和 OCR。它按类别报告可用性及原因，按操作从它自己的 `modality` 设置文档解析默认模型（显式 → 配置的默认值 → 经 Provider 选择自动解析），运行异步任务（提交、状态、等待、取消）并通过 `pluginFiles`（扩展）保存，并持有绑定到发起客户端连接的实时连接。提供方适配器内置于 Modality，或由进程内的 Rust 适配器插件以 `modalityAdapter` 的进程副本提供；在 Provider 暴露执行操作之前，外部语言适配器完全无法执行媒体，而 Provider 目前不提供该操作（[Provider 管理 §3.8](../appserver/provider-management.md#38-适配器的媒体执行)），因为 `submit`、`wait`、`cancelRemote` 和 `realtimeOpen` 携带不可序列化的 `ModalityConnection`；OCR 作为控制节点上的宿主任务运行，由 Modality 经 HostPlatform 的受限 spawn 启动所解析目标的 helper——Apple Vision 用本构建自带的 `dimcode` helper，插件提供的目标用其进程插件提供的 helper。它的方法是它注册到 `managementMethods` 的命名空间 `modality`：关于宿主的进程插件方法，由 Rpc 分发，从不提供给已配对的远程设备。Modality 的设置（含其操作默认值）是业务配置，存放在它自己的 Settings 业务来源中，经 Settings 类型化操作写入，在使用时读取。它有一个 Session 部分和一个分支部分（[#2242](https://github.com/arcships/dim/issues/2242)）：名为 `modality` 的 Session 部分贡献唯一的模型可见工具 `modality`（动作 `capabilities`、`submit`、`status`、`wait`、`cancel`；`params` 是 owner 校验的开放对象；声明中不含类别或适配器 schema），分支部分在 Permission 本就要询问时向审批提示补充计费与视频不可取消的事实。该工具经 `modalityTasks` 提交和读取，不持有任何模态状态；任务、并发、计费、轮询、取消、恢复与保留仍在这里，Timeline 只记录工具调用及其文本结果。没有进程插件的 Session 不声明该工具。Rust 实现位于 `dim-modality` crate，它依赖 App Server 提供 Settings 服务与管理方法；OCR helper 的契约与 Apple Vision 引擎位于 `dim-ocr` crate；产品的安装器把它们与执行 aimux 媒体操作（A.2）的内置 `dim-modality-aimux` 适配器一起加入进程装配。
 
 ## 1. 结构
 
@@ -36,12 +36,14 @@ flowchart LR
   classDef new fill:#d3f9d8,stroke:#2b8a3e,color:#000
 ```
 
-所有依赖都是同一作用域的进程服务（[ADR 002 D3](../../adr/002-plugin-scope.md)）。适配器查找是 [#40](https://github.com/arcships/dim/issues/40) 在 [#19](https://github.com/arcships/dim/issues/19) 中决定的按任务解析：Modality 每次调用先读被调模型的提供方专属副本、再读家族名副本，不声明适配器依赖；两级读取都未取得副本时解析为空，因此重载由下一次调用看到，既不门控也不重载 Modality。这样每个提供方至多选中一个适配器；该适配器是否服务某个操作仍由它自己回答（A.2 `operations`）。§9.1 说明为何这不需要运行时改动。Rpc 按调用在 `managementMethods` 中查找 Modality 的 `modality` 命名空间，不随它重载（[方法 §3.2](../contracts/session-boundary.md#32-管理方法)）。没有 Session 或分支插件依赖 Modality。
+所有依赖都是同一作用域的进程服务（[ADR 002 D3](../../adr/002-plugin-scope.md)）。适配器查找是 [#40](https://github.com/arcships/dim/issues/40) 在 [#19](https://github.com/arcships/dim/issues/19) 中决定的按任务解析：Modality 每次调用先读被调模型的提供方专属副本、再读家族名副本，不声明适配器依赖；两级读取都未取得副本时解析为空，因此重载由下一次调用看到，既不门控也不重载 Modality。这样每个提供方至多选中一个适配器；该适配器是否服务某个操作仍由它自己回答（A.2 `operations`）。§9.1 说明为何这不需要运行时改动。Rpc 按调用在 `managementMethods` 中查找 Modality 的 `modality` 命名空间，不随它重载（[方法 §3.2](../contracts/session-boundary.md#32-管理方法)）。只有 A.3.1 的 Session 部分与分支部分依赖 Modality，且只经 `modalityTasks`；没有其他 Session 或分支部分依赖它的任何接口。
 
 | 部分 | 作用域 | 依赖 | 提供 |
 | --- | --- | --- | --- |
 | `Modality` | 进程（控制节点） | Provider 的模型选择（`ModelSelectionHost`）与非对话连接解析；`pluginFiles`（UTF-8 与二进制），已打开的读取器使用 `fsHost.readAt/closeRead`；Settings 业务来源 `modality`；按提供方适配器副本、并以家族名副本兜底的按调用读取（[#40](https://github.com/arcships/dim/issues/40) 已决定，A.2）；控制节点的 HostPlatform（OCR）；诊断 | `modalityTasks` 与 `modalityTargets` 进程服务；把 `modality`（`modality.*`）注册到 `managementMethods` |
 | 适配器插件 | 进程 | 各自的提供方依赖 | `modalityAdapter` 提供方专属副本（以该提供方的 id 为 key）；内置适配器只提供服务没有专属副本的提供方的家族名副本（A.2） |
+| `ModalitySession` | Session | `toolRegistry`、`sessionScope`（cwd 与 Session id）；按调用读取 `fileAccessFacts`；在 apply 时可选读取 `modalityTasks` | 唯一的 `modality` 工具（A.3.1） |
+| `ModalityApproval` | 分支 | `permission`（它注册的建议随该部分结束） | 在 Permission 询问处补充计费与视频不可取消事实的审批建议（A.3.1） |
 
 **依赖的契约：**[方法](../contracts/session-boundary.md)契约（注册到 `managementMethods` 的命名空间、每次调用的进度接收器、绑定连接的通知）；按提供方适配器副本、并以家族名副本兜底的按调用读取（[#40](https://github.com/arcships/dim/issues/40) 已决定，§1 与 A.2）；Provider 的模型选择（`ResolveModelSelection::resolve`，拒绝不可选的显式模型；[AuxiliaryModel](../appserver/auxiliary-model.md)）、用于选项列表的可选模型读取（§9.2），以及每个适配器操作与实时会话所需的非对话连接解析（[overview 附录 B.2](../overview.md#b2-app-server-进程插件)，§9.3）；`pluginFiles`（扩展），含二进制原子替换与格式版本（[App Server README](../../../../crates/dim-app-server/README.md#trusted-plugin-storage)）；带隔离的 HostPlatform spawn（[HostPlatform](../../../architecture/rust-agent/plugins/HostPlatform.md)，隔离补充见 [overview 附录 B.1](../overview.md#b1-session-与分支-capability)）。
 **此处定义的契约：**类别与操作标识符；`modality` 设置文档中的默认值 key `modality.<category>` 与 `modality.<category>.<operation>`（Modality 自有；Provider 不持有任何 key）；`modalityAdapter` 与 `modalityTasks` 服务（A.2 与 A.3；`modalityAdapter` 目前是进程内 Rust 绑定，因为它的调用携带不可序列化的 `ModalityConnection`，而 `modalityTasks` 是语言中立的；Rust 绑定见附录 G）；`modality` 设置文档及其 schema；任务记录与结果格式（格式版本 1）；`modality.*` 方法与 `modality.realtime.event`、`modality.realtime.ended` 通知。Provider 对模态一无所知；Modality 在适配器之外不了解任何提供方特有语义。
@@ -218,7 +220,7 @@ sequenceDiagram
 
 ## 5. 上下文映射
 
-无模型可见效果。Modality 不提供工具、提示词来源、输入或 Timeline 事实（决策 E16、A13）。结果只有在用户以常规方式（`@` 文件引用、附件、粘贴文本）将其放入 Session 时才会到达模型，这些是由各自插件拥有的输入事实。模型从不看到任务记录、可用性、默认值、进度或诊断。因此压缩、子分支和非交互 Session 均不受影响。
+模型可见的只有 Session 工具的那次调用及其文本结果（A.3.1）；Modality 本身不提供提示词来源或输入，也不写 Timeline 事实。结果以工具结果中的文本与真实路径到达模型，模型从不看到任务记录、默认值、进度或诊断。因此压缩、子分支和非交互 Session 不受影响。
 
 ## 6. 接口（摘要）
 
@@ -388,7 +390,17 @@ helper 以目标的描述调用（A.2.1）：描述中的 `executable` 与 `args
 
 ### A.3 方法
 
-命名空间 `modality`，注册到进程的 `managementMethods`（声明与 `call` 遵循[方法](../contracts/session-boundary.md)契约），每个方法都是管理方法。`modalityTasks`（进程，无 key）提供 `submit`、`status`、`list`、`wait`、`cancel` 与 `result`，请求与回复同下方的 `modality.task.*` 方法。`wait` 使用每次调用的进度接收器；实时使用绑定连接的通知（[方法](../contracts/session-boundary.md)）。
+命名空间 `modality`，注册到进程的 `managementMethods`（声明与 `call` 遵循[方法](../contracts/session-boundary.md)契约），每个方法都是管理方法。`modalityTasks`（进程，无 key）是数据面：`submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result` 沿用下方 `modality.task.*` 方法的请求与回复，`capabilities` 在使用时回答 `modality.capabilities` 的同一快照（A.3.2）。经路由的 `wait` 不带进度接收器；管理方法每次调用的接收器仍归它自己。实时使用绑定连接的通知（[方法](../contracts/session-boundary.md)）。
+
+#### A.3.1 Session 侧
+
+Session 部分注册一个工具 `modality`，使用 `toolRegistry`，`source: extension`，`risk: network`。它的声明列出五个动作，`params` 是开放对象；声明中从不列类别、适配器 schema 或候选模型，因为可用性由 owner 在调用时回答（`capabilities`）。`submit` 把每个本地路径按 Session 工作目录解析、定型（含符号链接），并在调用 `modalityTasks.submit` 之前询问 Session 的 `fileAccessFacts` 读边界，因此工作区、系统根、Session 自有文件与授权之外的路径会被拒绝，什么也不发出。回复是文本：任务 id、状态、操作、执行器、`remote_handle`、`remote_cancel`、`export` 给出的每个结果文件真实路径，以及转写或 OCR 文本（超出部分以文件路径指明）。Session 收不到图像内容块，也不发生文件复制。进程插件未装载的 Session 不声明该工具。
+
+分支部分向 `permission` 注册一个 `AdviseTool`。只有当调用是 `modality`、风险为 `network` 且 Permission 自己已经要询问时，它才以计费与视频不可取消的理由回答 `Ask`；其他档位不变，因此 `full-access` 直接放行、`read-only` 拒绝，`allowedTools: ["modality"]` 则放行。
+
+#### A.3.2 `modalityTasks` 方法
+
+数据面以无参数调用提供 `capabilities()`，并以下方 `modality.task.*` 行的请求与回复提供 `submit`、`status`、`list`、`wait`、`cancel`、`export` 与 `result`；`export` 取 `{ task_id, name }`，回答结果文件的真实路径而不复制。可能等待的方法接收调用方的取消函数，取消后以 `operation_interrupted` 结束且不改动记录。错误是内部标记的 `ModalityTasksError`，其变体名就是 owner 的码（`invalid_input`、`not_found`、`unavailable`、`modality_unknown_operation`、`model_unavailable`、`default_unavailable`、`no_default_model`、`provider_error`、`storage_error`、`operation_interrupted`、`service_reloading`、`modality_failed`）；Rust 读取方与 wire 收到相同的码与消息。
 
 `modalityTargets` 数据面（进程，无 key）提供一个异步方法
 `resolve({ category, operation, model? })`。回复为
@@ -607,9 +619,9 @@ wire 参数形状错误为 `invalid_params`，未知类别或操作为 `modality
 | A10 | 进度每秒至多写入一次 | 判断 | 存储写入更多 |
 | A11 | `queued` 任务在重启或重载后不再启动 | Overview §6.2 约束 4，扩展 | 排队任务在重启后启动 |
 | A12 | 存有句柄的运行中提供方任务通过轮询恢复（观察，而非重新执行） | 决策 E16 | 重启时所有运行中任务 `interrupted` |
-| A13 | 无模型可见工具 | 决策 E16；功能清单只定义了 CLI 命令 | 必须设计 Session 级工具贡献 |
+| A13 | 主入口是 CLI 与 Skill；一个 `modality` 工具覆盖没有 shell 的 Session | 决策 E16，[#2242](https://github.com/arcships/dim/issues/2242) | 这类 Session 无法生成媒体 |
 | A14 | OCR helper 受限运行：输入可读，产物与临时目录可写，无网络。在 HostPlatform 不提供任何隔离的平台上（Windows；没有 bubblewrap 的 Linux），helper 如那里的 agent 命令一样无隔离运行，任务记录 `confined: false`；其他平台记录 `true`。在 macOS arm64 与 CPU 提供方上已测量：读集合 {Node 安装根目录、插件目录、输入}、以任务工作目录为唯一可写路径、`SystemServices::None` 已足够；helper 不在工作目录之外写任何东西，也不创建 Core ML 缓存 | 判断；overview 隔离补充；HostPlatform 隔离表；已测量的受限运行 | 隔离更弱，且任务记录无法说明实际状态 |
-| A15 | OCR 在控制节点上运行；指明其他节点的任务以 `node_unavailable` 失败 | Modality 没有 Session；没有别的节点的 HostPlatform 可达 | 远程节点需要导入的 HostPlatform，如 ExternalAgent 的桥接 |
+| A15 | OCR 在控制节点上运行；指明其他节点的任务以 `node_unavailable` 失败 | 任务 owner 与其 HostPlatform 都是进程状态；没有别的节点的 HostPlatform 可达 | 远程节点需要导入的 HostPlatform，如 ExternalAgent 的桥接 |
 | A16 | Modality 设置（操作默认值、并发与保留上限）是 Settings 业务来源 `modality` 中的业务配置 | ADR 002 D4；变更在下次使用时读取，不改变已装载的行 | 设置变更会作为结构性 loader 字段重载 Modality |
 
 ## 附录 G. Rust 绑定
